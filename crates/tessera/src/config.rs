@@ -144,6 +144,52 @@ pub struct RunArgs {
     /// (and may not be below) the heartbeat hold's stop bound.
     #[arg(long, env = "SHUTDOWN_GRACE_MS")]
     pub shutdown_grace_ms: Option<u64>,
+    /// The MCP server registry: a strict JSON array of entries
+    /// `{id, url, protocolVersion?, headers? | tokenEnv? | auth?, actor?, tools?}`.
+    /// Malformed shapes fail boot; stdio shapes name the out-of-scope ruling.
+    /// Unset means the empty registry.
+    #[arg(long = "mcp-servers-json", env = "MCP_SERVERS_JSON")]
+    pub mcp_servers_json: Option<String>,
+    /// The envelope-servers kill-switch: `off` closes the per-push inline MCP
+    /// extension surface without unregistering anything (default `on`).
+    #[arg(long, env = "MCP_ENVELOPE_SERVERS", default_value = "on")]
+    pub mcp_envelope_servers: String,
+    /// Fixed override of every server's catalog TTL hint, in ms (>= 1000 when
+    /// set; unset honors hints). Schema freshness under operator control.
+    #[arg(long, env = "MCP_TOOL_CACHE_TTL_MS")]
+    pub mcp_tool_cache_ttl_ms: Option<u64>,
+    /// Per-MCP-call bound in ms (>= 100); a wedged call becomes an Error
+    /// observation at this bound.
+    #[arg(long, env = "MCP_TOOL_TIMEOUT_MS", default_value_t = 30_000)]
+    pub mcp_tool_timeout_ms: u64,
+    /// Per-call result byte cap (>= 1024); over it an Error observation
+    /// names the cap, never a truncation.
+    #[arg(long, env = "MCP_TOOL_RESULT_MAX_BYTES", default_value_t = 262_144)]
+    pub mcp_tool_result_max_bytes: usize,
+    /// Per-tool-definition byte cap (>= 1024); over-cap definitions filter
+    /// at registration with a WARN, never reaching the model.
+    #[arg(long, env = "MCP_TOOL_DEFINITION_MAX_BYTES", default_value_t = 16_384)]
+    pub mcp_tool_definition_max_bytes: usize,
+    /// Per-server tool-count cap (>= 1); first-N in tools/list order bind,
+    /// the WARN names the trim.
+    #[arg(long, env = "MCP_TOOLS_MAX_PER_SERVER", default_value_t = 32)]
+    pub mcp_tools_max_per_server: usize,
+    /// Per-push bound-tool-count cap across every bound server (>= 1).
+    #[arg(long, env = "MCP_TOOLS_MAX_BOUND", default_value_t = 64)]
+    pub mcp_tools_max_bound: usize,
+    /// Comma-separated hostnames trusted without SSRF address checks.
+    #[arg(long, env = "MCP_DOMAIN_ALLOWLIST")]
+    pub mcp_domain_allowlist: Option<String>,
+    /// `on` admits only allowlisted hosts on MCP connections (default `off`).
+    #[arg(long, env = "MCP_DOMAIN_ALLOWLIST_ONLY_MODE", default_value = "off")]
+    pub mcp_domain_allowlist_only_mode: String,
+    /// `on` trusts an actor-enabled server's exact host without the SSRF
+    /// address check; ignored in allowlist-only mode (default `on`).
+    #[arg(long, env = "MCP_SKIP_SSRF_CHECK_FOR_ACTOR", default_value = "on")]
+    pub mcp_skip_ssrf_check_for_actor: String,
+    /// Default cap on tool-loop turns per generation attempt (>= 1).
+    #[arg(long, env = "TOOL_MAX_TURNS_DEFAULT", default_value_t = 6)]
+    pub tool_max_turns_default: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -257,6 +303,7 @@ pub struct RunConfig {
     pub inference: InferenceConfig,
     pub outlet: OutletConfig,
     pub worker: WorkerConfig,
+    pub mcp: crate::generation::mcp::McpConfig,
 }
 
 fn present(value: &Option<String>) -> Option<&str> {
@@ -413,7 +460,84 @@ impl RunConfig {
                 task_entry_ttl_seconds: task_entry_ttl(args),
                 task_list_max: args.task_list_max,
             },
+            mcp: parse_mcp(args)?,
         })
+    }
+}
+
+/// The MCP registry plus knobs. The registry parses strictly (stdio refused,
+/// unknown keys rejected, pins validated); the knobs carry operator floors.
+fn parse_mcp(args: &RunArgs) -> Result<crate::generation::mcp::McpConfig, ConfigError> {
+    use crate::generation::mcp::McpConfig;
+    let mut config = McpConfig::from_env(args.mcp_servers_json.as_deref(), &|name| {
+        std::env::var(name).ok()
+    })
+    .map_err(|e| invalid(e.0))?;
+    config.envelope_servers = on_off("MCP_ENVELOPE_SERVERS", &args.mcp_envelope_servers)?;
+    config.tool_cache_ttl_ms = match args.mcp_tool_cache_ttl_ms {
+        Some(ttl) if ttl < 1_000 => {
+            return Err(invalid("MCP_TOOL_CACHE_TTL_MS must be at least 1000"));
+        }
+        ttl => ttl,
+    };
+    if args.mcp_tool_timeout_ms < 100 {
+        return Err(invalid("MCP_TOOL_TIMEOUT_MS must be at least 100"));
+    }
+    config.tool_timeout_ms = args.mcp_tool_timeout_ms;
+    if args.mcp_tool_result_max_bytes < 1024 {
+        return Err(invalid("MCP_TOOL_RESULT_MAX_BYTES must be at least 1024"));
+    }
+    config.tool_result_max_bytes = args.mcp_tool_result_max_bytes;
+    if args.mcp_tool_definition_max_bytes < 1024 {
+        return Err(invalid(
+            "MCP_TOOL_DEFINITION_MAX_BYTES must be at least 1024",
+        ));
+    }
+    config.tool_definition_max_bytes = args.mcp_tool_definition_max_bytes;
+    if args.mcp_tools_max_per_server < 1 {
+        return Err(invalid("MCP_TOOLS_MAX_PER_SERVER must be at least 1"));
+    }
+    config.tools_max_per_server = args.mcp_tools_max_per_server;
+    if args.mcp_tools_max_bound < 1 {
+        return Err(invalid("MCP_TOOLS_MAX_BOUND must be at least 1"));
+    }
+    config.tools_max_bound = args.mcp_tools_max_bound;
+    config.domain_allowlist = args
+        .mcp_domain_allowlist
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    config.allowlist_only = on_off(
+        "MCP_DOMAIN_ALLOWLIST_ONLY_MODE",
+        &args.mcp_domain_allowlist_only_mode,
+    )?;
+    if config.allowlist_only && config.domain_allowlist.is_empty() {
+        return Err(invalid(
+            "MCP_DOMAIN_ALLOWLIST_ONLY_MODE is on but MCP_DOMAIN_ALLOWLIST is empty — allowlist-only mode needs a non-empty list",
+        ));
+    }
+    config.skip_ssrf_check_for_actor = on_off(
+        "MCP_SKIP_SSRF_CHECK_FOR_ACTOR",
+        &args.mcp_skip_ssrf_check_for_actor,
+    )?;
+    if args.tool_max_turns_default < 1 {
+        return Err(invalid("TOOL_MAX_TURNS_DEFAULT must be at least 1"));
+    }
+    config.tool_max_turns = args.tool_max_turns_default;
+    Ok(config)
+}
+
+fn on_off(option: &str, raw: &str) -> Result<bool, ConfigError> {
+    match raw.trim() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(invalid(format!("{option} must be `on` or `off`"))),
     }
 }
 

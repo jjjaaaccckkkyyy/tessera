@@ -1,10 +1,19 @@
-//! OpenRouter over rig's OpenAI-compatible chat driver.
+//! OpenRouter over rig's OpenAI-compatible chat driver, plus the tool loop.
+//!
+//! The loop is plain multi-turn chat: each turn offers the bound tools,
+//! streams under the idle watchdog, executes the model's calls through a
+//! [`ToolExecutor`], and replays results as `tool` messages. Failures never
+//! fail generation — the executor renders them as error observations and
+//! the turn continues.
 
 use std::time::Duration;
 
-use rig_core::completion::{CompletionRequest, Message};
+use rig_core::completion::{
+    AssistantContent, AssistantMessage, CompletionRequest, Message, ToolDefinition,
+};
 use rig_core::driver::Model;
 use rig_core::error::ProviderError;
+use rig_core::message::{CallId, ToolCall as RigToolCall, ToolName};
 use rig_core::providers::openai::wire::{Chat, OPENROUTER};
 use rig_core::providers::openai::{OpenAI, OpenAIConfig};
 use rig_core::providers::openrouter::extension::{
@@ -13,6 +22,7 @@ use rig_core::providers::openrouter::extension::{
 
 use serde_json::json;
 
+use super::tools::{ToolCall, ToolExecutor, ToolOutcome, ToolSpec};
 use super::{Delta, GenError, GenOutcome, GenSpec, Role, Usage, watchdog};
 
 /// rig's own stall timer. SSE keepalive comments reset it, so it is only a
@@ -27,7 +37,6 @@ pub struct OpenRouterConfig {
     pub base_url: Option<String>,
     pub stall_backstop: Duration,
 }
-
 impl OpenRouterConfig {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
@@ -77,7 +86,7 @@ impl Client {
         spec: &GenSpec,
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
-        let mut stream = self.model(spec).stream(request(spec))?;
+        let mut stream = self.model(spec).stream(request(spec, &[], &[]))?;
         let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta).await?;
         let response = stream.finish().await?;
         let usage = &response.usage;
@@ -93,9 +102,96 @@ impl Client {
             upstream_provider: response.extras_lossy::<OpenRouterExt>().provider,
         })
     }
+
+    /// Multi-turn tool loop over fresh requests per turn. `history` replays
+    /// the assembled stack plus every answered tool round.
+    pub(super) async fn generate_loop(
+        &self,
+        spec: &GenSpec,
+        tools: &[ToolSpec],
+        executor: &impl ToolExecutor,
+        max_turns: u64,
+        mut on_delta: impl FnMut(Delta<'_>),
+    ) -> Result<GenOutcome, GenError> {
+        if tools.is_empty() {
+            return self.generate(spec, on_delta).await;
+        }
+        let mut history: Vec<Message> = Vec::new();
+        let mut reasoning_all = String::new();
+        let mut tool_turns = 0u64;
+        loop {
+            let request = request(spec, tools, &history);
+            let mut stream = self.model(spec).stream(request)?;
+            let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta).await?;
+            reasoning_all.push_str(&reasoning);
+            let response = stream.finish().await?;
+            // Usage and provider ride the terminal turn: earlier turns are
+            // tool rounds, not the answer.
+            let usage = Usage {
+                input_tokens: response.usage.input_tokens,
+                output_tokens: response.usage.output_tokens,
+                reasoning_tokens: response.usage.reasoning_tokens,
+                cost_usd: response.usage.cost.as_ref().map(|c| c.total),
+            };
+            let provider = response.extras_lossy::<OpenRouterExt>().provider;
+            let mut calls: Vec<(RigToolCall, Option<String>)> = Vec::new();
+            for content in response.choice {
+                if let AssistantContent::ToolCall(call) = content {
+                    let raw = call.function.invalid_arguments.clone();
+                    calls.push((call, raw));
+                }
+            }
+            if calls.is_empty() {
+                return Ok(GenOutcome {
+                    text,
+                    reasoning: reasoning_all,
+                    usage,
+                    upstream_provider: provider,
+                });
+            }
+            // The advisory turn bound: unexecuted calls drop and the text
+            // so far answers the push.
+            tool_turns += 1;
+            if tool_turns > max_turns {
+                return Ok(GenOutcome {
+                    text,
+                    reasoning: reasoning_all,
+                    usage,
+                    upstream_provider: provider,
+                });
+            }
+            let mut assistant_blocks: Vec<AssistantContent> = Vec::new();
+            if !text.is_empty() {
+                assistant_blocks.push(AssistantContent::text(text.clone()));
+            }
+            let mut results: Vec<(CallId, ToolName, String)> = Vec::new();
+            for (call, invalid) in &calls {
+                assistant_blocks.push(AssistantContent::ToolCall(call.clone()));
+                let outcome = match invalid {
+                    Some(raw) => ToolOutcome::error(format!("invalid arguments: {raw}")),
+                    None => {
+                        executor
+                            .execute(&ToolCall {
+                                id: call.id.wire().into_owned(),
+                                name: call.function.name.as_str().to_owned(),
+                                arguments: serde_json::Value::Object(
+                                    call.function.arguments.clone(),
+                                ),
+                            })
+                            .await
+                    }
+                };
+                results.push((call.id.clone(), call.function.name.clone(), outcome.text));
+            }
+            history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
+            for (id, name, text) in results {
+                history.push(Message::tool_result(id, name, text));
+            }
+        }
+    }
 }
 
-fn request(spec: &GenSpec) -> CompletionRequest {
+fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> CompletionRequest {
     // The assembled stack keeps its source order as distinct messages:
     // system levels, replayed exchanges, then ambient, ahead of the prompt.
     let messages = spec.messages.iter().map(|turn| match turn.role {
@@ -105,8 +201,24 @@ fn request(spec: &GenSpec) -> CompletionRequest {
     });
     let mut req = CompletionRequest::new(Message::user(spec.prompt.clone()))
         .messages(messages)
+        .messages(history.iter().cloned())
         .temperature(spec.temperature)
         .max_tokens(spec.max_output_tokens);
+    if !tools.is_empty() {
+        let definitions = tools
+            .iter()
+            .filter_map(|tool| {
+                Some(ToolDefinition::new(
+                    ToolName::new(tool.name.clone()).ok()?,
+                    tool.description.clone(),
+                    tool.parameters.clone(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        if !definitions.is_empty() {
+            req = req.tools(definitions);
+        }
+    }
     // rig's typed `.reasoning()` checks effort against its own model catalog
     // and refuses levels it believes a model lacks (e.g. `max` on Claude).
     // Effort rides verbatim instead and OpenRouter decides; ceilings are

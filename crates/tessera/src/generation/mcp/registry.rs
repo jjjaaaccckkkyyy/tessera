@@ -1,0 +1,827 @@
+//! The MCP registry: resolution, the per-push filter chain, and call
+//! execution. Registry servers refresh through the Redis catalog (live
+//! `tools/list` only on a miss); inline servers resolve per push and never
+//! touch the catalog's registry keys. Every failure degrades its server to
+//! unbound tools with a WARN — generation proceeds MCP-free rather than
+//! dying of auth, egress, or reachability.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use redis::aio::ConnectionManager;
+
+use super::catalog::Catalog;
+use super::client::{ListedTool, McpClient, McpError, scrub};
+use super::egress::{EgressPolicy, check_url};
+use super::oauth::{AuthServer, ResolvedAuth, TokenCache, bearer_for};
+use super::{AuthMethod, McpConfig, McpServerEntry, RESERVED_TOOL_NAMES};
+use crate::envelope::Envelope;
+use crate::generation::tools::{ToolCall, ToolExecutor, ToolOutcome, ToolSpec};
+/// Reads operator env vars (credential names resolve here, values never log).
+pub type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// One server ready to serve calls: static headers resolved, credential
+/// names dereferenced, catalog or live tools attached.
+#[derive(Clone, Debug)]
+pub struct ResolvedServer {
+    pub id: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub bearer: Option<String>,
+    pub auth: Option<ResolvedAuth>,
+    pub auth_unset_reason: Option<String>,
+    pub actor: bool,
+    pub pin: Option<String>,
+    pub allowlist: Option<HashSet<String>>,
+    pub tools: Vec<ListedTool>,
+}
+
+impl ResolvedServer {
+    /// Every secret value this server may leak: static bearer credentials
+    /// plus live OAuth tokens. Scrubbed from logs, observations, and the
+    /// catalog gate.
+    pub fn secrets(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case("authorization") {
+                secrets.push(value.clone());
+                if let Some(bare) = value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+                {
+                    secrets.push(bare.to_owned());
+                }
+            }
+        }
+        if let Some(bearer) = &self.bearer {
+            secrets.push(bearer.clone());
+        }
+        secrets
+    }
+
+    pub fn egress_policy(&self, config: &McpConfig) -> EgressPolicy {
+        EgressPolicy {
+            allowlist: config
+                .domain_allowlist
+                .iter()
+                .map(|host| host.to_lowercase())
+                .collect(),
+            allowlist_only: config.allowlist_only,
+            skip_ssrf_for_actor: config.skip_ssrf_check_for_actor,
+        }
+    }
+}
+
+/// One bound tool: its definition plus the server context that executes it.
+#[derive(Clone, Debug)]
+pub struct BoundTool {
+    pub server_id: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub bearer: Option<String>,
+    pub auth: Option<ResolvedAuth>,
+    pub actor: bool,
+    pub pin: Option<String>,
+    pub tool_name: String,
+    pub definition: ToolSpec,
+    pub secrets: Vec<String>,
+    pub timeout: std::time::Duration,
+    pub result_cap: usize,
+    /// The envelope's actor assertion, when this actor-enabled server
+    /// carries the push on behalf of the caller.
+    pub actor_assertion: Option<String>,
+}
+
+/// The per-push binding the generation loop executes through.
+#[derive(Clone, Debug, Default)]
+pub struct BoundTools {
+    pub tools: Vec<BoundTool>,
+}
+
+impl BoundTools {
+    pub fn definitions(&self) -> Vec<ToolSpec> {
+        self.tools.iter().map(|t| t.definition.clone()).collect()
+    }
+
+    pub fn find(&self, name: &str) -> Option<&BoundTool> {
+        self.tools.iter().find(|t| t.tool_name == name)
+    }
+}
+
+/// A per-push inline server request, already validated by the envelope
+/// schema (operator-only keys rejected at the door).
+#[derive(Clone, Debug)]
+pub struct InlineServer {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub protocol_version: Option<String>,
+}
+
+/// Cloneable handle over the registry: config, Redis catalog, token cache,
+/// and the env reader. Built once in the daemon, refreshed per push.
+#[derive(Clone)]
+pub struct McpHandle {
+    config: McpConfig,
+    catalog: Catalog,
+    tokens: TokenCache,
+    getenv: EnvReader,
+}
+
+impl McpHandle {
+    pub fn new(config: McpConfig, redis: ConnectionManager, prefix: String) -> Self {
+        Self::with_env(
+            config,
+            redis,
+            prefix,
+            Arc::new(|name| std::env::var(name).ok()),
+        )
+    }
+
+    pub fn with_env(
+        config: McpConfig,
+        redis: ConnectionManager,
+        prefix: String,
+        getenv: EnvReader,
+    ) -> Self {
+        let fixed_ttl_ms = config.tool_cache_ttl_ms;
+        Self {
+            config,
+            catalog: Catalog::new(redis, prefix, fixed_ttl_ms),
+            tokens: TokenCache::new(),
+            getenv,
+        }
+    }
+
+    pub fn config(&self) -> &McpConfig {
+        &self.config
+    }
+
+    fn policy(&self) -> EgressPolicy {
+        EgressPolicy {
+            allowlist: self
+                .config
+                .domain_allowlist
+                .iter()
+                .map(|host| host.to_lowercase())
+                .collect(),
+            allowlist_only: self.config.allowlist_only,
+            skip_ssrf_for_actor: self.config.skip_ssrf_check_for_actor,
+        }
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Resolve one registry entry's static shape: token envs, OAuth shape,
+    /// allowlist. Unset credential envs WARN here and connect without OAuth.
+    fn resolve_static(&self, entry: &McpServerEntry) -> StaticServer {
+        let mut headers = entry.headers.clone();
+        let mut bearer = None;
+        if let Some(name) = &entry.token_env {
+            match (self.getenv)(name) {
+                Some(token) if !token.is_empty() => {
+                    headers.retain(|(n, _)| !n.eq_ignore_ascii_case("authorization"));
+                    bearer = Some(token);
+                }
+                _ => tracing::warn!(
+                    warning = "mcp-tokenenv-unset",
+                    server_id = entry.id,
+                    "mcp server tokenEnv names an unset environment variable — connecting without it (the value never logs)"
+                ),
+            }
+        }
+        let mut auth = None;
+        let mut auth_unset_reason = None;
+        if let Some(spec) = &entry.auth {
+            if spec.method == AuthMethod::PrivateKeyJwt {
+                auth_unset_reason = Some(format!(
+                    "mcp server '{}' uses private-key-jwt, which this build does not sign — connecting without OAuth (a 401 degrades it to unbound tools)",
+                    entry.id
+                ));
+            } else {
+                match ResolvedAuth::resolve(spec, self.getenv.as_ref()) {
+                    Some(resolved) if resolved.secret.is_some() => auth = Some(resolved),
+                    Some(_) => {
+                        auth_unset_reason = Some(format!(
+                            "mcp server '{}' auth secretEnv names an unset environment variable — connecting without OAuth (the value never logs)",
+                            entry.id
+                        ));
+                    }
+                    None => {
+                        auth_unset_reason = Some(format!(
+                            "mcp server '{}' auth names an unset credential variable — connecting without OAuth (the value never logs)",
+                            entry.id
+                        ));
+                    }
+                }
+            }
+        }
+        StaticServer {
+            id: entry.id.clone(),
+            url: entry.url.clone(),
+            headers,
+            bearer,
+            auth,
+            auth_unset_reason,
+            actor: entry.actor,
+            pin: entry.protocol_version.clone(),
+            allowlist: entry.tools.clone().map(|names| names.into_iter().collect()),
+        }
+    }
+
+    /// Refresh every registry server: catalog hit wins, else a fresh live
+    /// discovery that republishes the catalog. Failures WARN and skip the
+    /// server — the push proceeds without its tools.
+    pub async fn refresh(&self) -> Vec<ResolvedServer> {
+        let mut out = Vec::new();
+        for entry in &self.config.servers {
+            let server = self.resolve_static(entry);
+            match self.discover(&server).await {
+                Ok(tools) => out.push(server.with_tools(tools)),
+                Err(err) => {
+                    warn_server_unreachable(&server, &err);
+                }
+            }
+        }
+        out
+    }
+
+    async fn discover(&self, server: &StaticServer) -> Result<Vec<ListedTool>, McpError> {
+        let now_ms = Self::now_ms();
+        if let Some(entry) = self.catalog.get(&server.id, &server.url, now_ms).await {
+            return Ok(entry.tools);
+        }
+        let (tools, hint) = self.list_live(server, None).await?;
+        let secrets = server.secrets();
+        self.catalog
+            .put(&server.id, &server.url, &tools, hint, now_ms, &secrets)
+            .await;
+        Ok(tools)
+    }
+
+    /// Open one fresh session and run `tools/list` through it.
+    async fn list_live(
+        &self,
+        server: &StaticServer,
+        actor_assertion: Option<&str>,
+    ) -> Result<(Vec<ListedTool>, Option<u64>), McpError> {
+        let client = self.client_for(server, actor_assertion).await?;
+        let session = client.open_session("tessera").await?;
+        let result = client.list_tools(&session).await;
+        client.close_session(&session).await;
+        result
+    }
+
+    /// Resolve one inline server for this push: egress, fresh session,
+    /// live `tools/list`. No catalog, no auth provider, no token env.
+    pub async fn resolve_inline(&self, inline: &InlineServer) -> Option<ResolvedServer> {
+        let server = StaticServer {
+            id: inline.url.clone(),
+            url: inline.url.clone(),
+            headers: inline.headers.clone(),
+            bearer: None,
+            auth: None,
+            auth_unset_reason: None,
+            actor: false,
+            pin: inline.protocol_version.clone(),
+            allowlist: None,
+        };
+        match self.list_live(&server, None).await {
+            Ok((tools, _)) => Some(server.with_tools(tools)),
+            Err(err) => {
+                warn_server_unreachable(&server, &err);
+                None
+            }
+        }
+    }
+
+    /// Build one attempt's client: gate, bearer (static, actor assertion,
+    /// or OAuth), and the fresh-connection constructor.
+    async fn client_for(
+        &self,
+        server: &StaticServer,
+        actor_assertion: Option<&str>,
+    ) -> Result<McpClient, McpError> {
+        check_url(&server.url, &self.policy(), server.actor)
+            .await
+            .map_err(McpError::Egress)?;
+        if let Some(reason) = &server.auth_unset_reason {
+            tracing::warn!(
+                warning = "mcp-auth-degraded",
+                server_id = server.id,
+                "{reason}"
+            );
+        }
+        let mut bearer = server.bearer.clone();
+        if let Some(assertion) = actor_assertion {
+            bearer = Some(assertion.to_owned());
+        } else if bearer.is_none()
+            && let Some(auth) = &server.auth
+        {
+            let timeout = std::time::Duration::from_millis(self.config.tool_timeout_ms);
+            let http = oauth_http_client(timeout)?;
+            let url = server.url.clone();
+            let policy = self.policy();
+            let probe = || http.post(url.clone());
+            bearer = bearer_for(
+                &http,
+                &policy,
+                AuthServer {
+                    id: &server.id,
+                    url: &server.url,
+                    auth,
+                },
+                &self.tokens,
+                timeout,
+                &probe,
+            )
+            .await?;
+        }
+        McpClient::new(
+            server.url.clone(),
+            server.headers.clone(),
+            bearer,
+            self.policy(),
+            server.actor,
+            server.pin.clone(),
+            std::time::Duration::from_millis(self.config.tool_timeout_ms),
+        )
+    }
+
+    /// The per-push filter chain: inline servers (unless the kill-switch is
+    /// off), registry refresh, id/tool allowlists, reserved and duplicate
+    /// names, per-server and per-push caps. Returns the bound tools plus
+    /// the resolved registry snapshot for late binding.
+    pub async fn bind_for(&self, envelope: &Envelope) -> BoundTools {
+        let mcp = envelope.json().get("mcp").cloned();
+        let mut inline_servers = Vec::new();
+        let mut wanted: Option<HashSet<String>> = None;
+        let mut inline_specs: Vec<InlineServer> = Vec::new();
+        if let Some(mcp) = mcp {
+            if let Some(entries) = mcp.get("servers").and_then(|s| s.as_array()) {
+                for entry in entries {
+                    if let Some(id) = entry.as_str() {
+                        let _ = id;
+                    } else if let Some(map) = entry.as_object() {
+                        if !self.config.envelope_servers {
+                            tracing::warn!(
+                                warning = "mcp-inline-filtered",
+                                url = map.get("url").and_then(|u| u.as_str()).unwrap_or("?"),
+                                "mcp inline server filtered — the operator's envelope-servers kill-switch is off"
+                            );
+                            continue;
+                        }
+                        if let Some(url) = map.get("url").and_then(|u| u.as_str()) {
+                            let mut headers = Vec::new();
+                            if let Some(raw) = map.get("headers").and_then(|h| h.as_object()) {
+                                for (name, value) in raw {
+                                    if let Some(text) = value.as_str() {
+                                        headers.push((name.clone(), text.to_owned()));
+                                    }
+                                }
+                            }
+                            inline_specs.push(InlineServer {
+                                url: url.to_owned(),
+                                headers,
+                                protocol_version: map
+                                    .get("protocolVersion")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_owned),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(names) = mcp.get("tools").and_then(|t| t.as_array()) {
+                wanted = Some(
+                    names
+                        .iter()
+                        .filter_map(|n| n.as_str())
+                        .map(str::to_owned)
+                        .collect(),
+                );
+            }
+        }
+        for spec in inline_specs {
+            if let Some(server) = self.resolve_inline(&spec).await {
+                inline_servers.push(server);
+            }
+        }
+
+        let mut registry = self.refresh().await;
+        registry.sort_by(|a, b| a.id.cmp(&b.id));
+        let configured: HashSet<&str> = self.config.servers.iter().map(|s| s.id.as_str()).collect();
+
+        // Unknown ids in the push filter with a WARN; no id list binds all.
+        let mut requested_ids: Option<HashSet<String>> = None;
+        if let Some(mcp) = envelope.json().get("mcp")
+            && let Some(entries) = mcp.get("servers").and_then(|s| s.as_array())
+        {
+            let ids: HashSet<String> = entries
+                .iter()
+                .filter_map(|e| e.as_str())
+                .map(str::to_owned)
+                .collect();
+            if entries.iter().any(|e| e.as_str().is_some()) {
+                for id in &ids {
+                    if !configured.contains(id.as_str()) {
+                        tracing::warn!(
+                            warning = "mcp-unknown-server",
+                            server_id = id,
+                            "mcp server id not in the registry — filtered from the push"
+                        );
+                    }
+                }
+                requested_ids = Some(ids);
+            }
+        }
+        if let Some(wanted) = &wanted {
+            let offered: HashSet<&str> = registry
+                .iter()
+                .chain(inline_servers.iter())
+                .flat_map(|s| s.tools.iter().map(|t| t.name.as_str()))
+                .collect();
+            for name in wanted {
+                if !offered.contains(name.as_str()) {
+                    tracing::warn!(
+                        warning = "mcp-unknown-tool",
+                        tool = name,
+                        "mcp tool name no bound server offers — filtered from the push"
+                    );
+                }
+            }
+        }
+
+        let actor_assertion = envelope.json().get("actor").and_then(|a| {
+            a.get("assertion")
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        });
+        let mut bound = BoundTools::default();
+        let mut kept_by: HashMap<String, String> = HashMap::new();
+        let mut ordered: Vec<&ResolvedServer> = Vec::new();
+        for server in registry
+            .iter()
+            .filter(|s| requested_ids.as_ref().is_none_or(|ids| ids.contains(&s.id)))
+        {
+            ordered.push(server);
+        }
+        ordered.extend(inline_servers.iter());
+        for server in ordered {
+            let mut tools: Vec<&ListedTool> = server.tools.iter().collect();
+            if let Some(allow) = &server.allowlist {
+                tools.retain(|t| allow.contains(&t.name));
+            }
+            if let Some(wanted) = &wanted {
+                tools.retain(|t| wanted.contains(&t.name));
+            }
+            // Per-server cap: first-N in tools/list order.
+            if tools.len() > self.config.tools_max_per_server {
+                let dropped: Vec<String> = tools[self.config.tools_max_per_server..]
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect();
+                tracing::warn!(
+                    warning = "mcp-tools-trimmed-server",
+                    server_id = server.id,
+                    kept = self.config.tools_max_per_server,
+                    dropped = dropped.join(", "),
+                    "mcp per-server tool cap trims the binding to first-N in tools/list order"
+                );
+                tools.truncate(self.config.tools_max_per_server);
+            }
+            for tool in tools {
+                if RESERVED_TOOL_NAMES.contains(&tool.name.as_str()) {
+                    tracing::warn!(
+                        warning = "mcp-reserved-tool-name",
+                        tool = tool.name,
+                        server_id = server.id,
+                        "mcp tool omitted because Tessera owns its reserved name"
+                    );
+                    continue;
+                }
+                if let Some(earlier) = kept_by.get(&tool.name) {
+                    tracing::warn!(
+                        warning = "mcp-duplicate-tool-name",
+                        tool = tool.name,
+                        server_id = server.id,
+                        kept_by = earlier,
+                        "mcp tool name already bound by an earlier server — the earlier binding stands, this one filtered (a bare name dispatches to one executor)"
+                    );
+                    continue;
+                }
+                // Over-cap definitions never reach the model.
+                let definition_bytes = serde_json::to_vec(&tool.input_schema)
+                    .map(|b| b.len())
+                    .unwrap_or(0)
+                    + tool.description.len()
+                    + tool.name.len();
+                if definition_bytes > self.config.tool_definition_max_bytes {
+                    tracing::warn!(
+                        warning = "mcp-definition-over-cap",
+                        tool = tool.name,
+                        server_id = server.id,
+                        cap = self.config.tool_definition_max_bytes,
+                        "mcp tool definition exceeds the byte cap — filtered at registration, never reaching the model"
+                    );
+                    continue;
+                }
+                let assertion = if actor_assertion.is_some() && server.actor {
+                    actor_assertion.clone()
+                } else {
+                    None
+                };
+                kept_by.insert(tool.name.clone(), server.id.clone());
+                bound.tools.push(BoundTool {
+                    server_id: server.id.clone(),
+                    url: server.url.clone(),
+                    headers: server.headers.clone(),
+                    bearer: server.bearer.clone(),
+                    auth: server.auth.clone(),
+                    actor: server.actor,
+                    pin: server.pin.clone(),
+                    tool_name: tool.name.clone(),
+                    definition: ToolSpec {
+                        name: tool.name.clone(),
+                        description: tool.description.clone(),
+                        parameters: tool.input_schema.clone(),
+                    },
+                    secrets: server.secrets(),
+                    timeout: std::time::Duration::from_millis(self.config.tool_timeout_ms),
+                    result_cap: self.config.tool_result_max_bytes,
+                    actor_assertion: assertion,
+                });
+            }
+        }
+        if bound.tools.len() > self.config.tools_max_bound {
+            let dropped: Vec<String> = bound.tools[self.config.tools_max_bound..]
+                .iter()
+                .map(|t| t.definition.name.clone())
+                .collect();
+            tracing::warn!(
+                warning = "mcp-tools-trimmed-bound",
+                kept = self.config.tools_max_bound,
+                dropped = dropped.join(", "),
+                "mcp per-push bound-tool cap trims the binding to first-N in binding order"
+            );
+            bound.tools.truncate(self.config.tools_max_bound);
+        }
+        if bound.tools.is_empty() {
+            tracing::warn!(
+                warning = "mcp-soft-unbind",
+                "mcp binding soft-unbound — nothing survived the filter chain, the push proceeds MCP-free"
+            );
+        }
+        bound
+    }
+
+    /// Execute one bound call over a fresh connection and render the model
+    /// observation: result JSON on success, an error observation naming the
+    /// failure otherwise. Credentials are scrubbed before anything
+    /// model-visible is built.
+    pub async fn call(&self, bound: &BoundTool, arguments: &serde_json::Value) -> String {
+        self.call_outcome(bound, arguments).await.text
+    }
+
+    /// [`call`] with the failure flag attached: only error observations
+    /// report `is_error`, never a tool's own payload shape.
+    pub async fn call_outcome(
+        &self,
+        bound: &BoundTool,
+        arguments: &serde_json::Value,
+    ) -> ToolOutcome {
+        let server = StaticServer {
+            id: bound.server_id.clone(),
+            url: bound.url.clone(),
+            headers: bound.headers.clone(),
+            bearer: bound.bearer.clone(),
+            auth: bound.auth.clone(),
+            auth_unset_reason: None,
+            actor: bound.actor,
+            pin: bound.pin.clone(),
+            allowlist: None,
+        };
+        let outcome = self.call_live(&server, bound, arguments).await;
+        // Refresh the cached bearer once after a call-stage auth failure,
+        // then retry the call a single time.
+        let retry = matches!(&outcome, Err(McpError::Auth { .. })) && bound.auth.is_some();
+        let outcome = if retry {
+            self.tokens.evict(&bound.server_id).await;
+            self.call_live(&server, bound, arguments).await
+        } else {
+            outcome
+        };
+        match outcome {
+            Ok(result) => {
+                if result.is_error {
+                    let wording = scrub(&error_wording(&result.content), &bound.secrets);
+                    return ToolOutcome::error(wording);
+                }
+                let text = serde_json::to_string(&result.content).unwrap_or_default();
+                if text.len() > bound.result_cap {
+                    return ToolOutcome::error(format!(
+                        "mcp tool result exceeded MCP_TOOL_RESULT_MAX_BYTES ({} bytes)",
+                        bound.result_cap
+                    ));
+                }
+                ToolOutcome::ok(text)
+            }
+            Err(err) => {
+                let failure = scrub(&err.wording(), &bound.secrets);
+                ToolOutcome::error(failure)
+            }
+        }
+    }
+
+    async fn call_live(
+        &self,
+        server: &StaticServer,
+        bound: &BoundTool,
+        arguments: &serde_json::Value,
+    ) -> Result<super::client::CallResult, McpError> {
+        let client = self
+            .client_for(server, bound.actor_assertion.as_deref())
+            .await?;
+        let session = client.open_session("tessera").await?;
+        let result = tokio::time::timeout(
+            bound.timeout,
+            client.call_tool(&session, &bound.tool_name, arguments),
+        )
+        .await
+        .map_err(|_| McpError::timeout(bound.timeout))?;
+        client.close_session(&session).await;
+        result
+    }
+
+    /// The [`ToolExecutor`] the generation loop drives: dispatches by bare
+    /// tool name to its one bound server.
+    pub fn executor(&self, bound: BoundTools) -> McpExecutor {
+        McpExecutor {
+            handle: self.clone(),
+            bound,
+        }
+    }
+}
+
+fn error_wording(content: &[serde_json::Value]) -> String {
+    for block in content {
+        if block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+            && let Some(text) = block.get("text").and_then(serde_json::Value::as_str)
+        {
+            return text.to_owned();
+        }
+    }
+    serde_json::to_string(content).unwrap_or_else(|_| "the mcp tool failed".into())
+}
+
+fn warn_server_unreachable(server: &StaticServer, err: &McpError) {
+    let secrets = server.secrets();
+    match err {
+        McpError::Egress(refusal) => tracing::warn!(
+            warning = "mcp-egress-refused",
+            rule = refusal.rule,
+            server_id = server.id,
+            "{}",
+            scrub(&refusal.message, &secrets)
+        ),
+        McpError::Auth { stage, message } => tracing::warn!(
+            warning = "mcp-auth-failed",
+            stage = stage.as_str(),
+            server_id = server.id,
+            "mcp server auth failed at stage {} — its tools skip until the next refresh names them again (a generation never dies of auth): {}",
+            stage.as_str(),
+            scrub(message, &secrets)
+        ),
+        _ => tracing::warn!(
+            warning = "mcp-server-unreachable",
+            server_id = server.id,
+            "mcp server unreachable at resolution — its tools skip until the next refresh names them again: {}",
+            scrub(&err.wording(), &secrets)
+        ),
+    }
+}
+
+fn oauth_http_client(timeout: std::time::Duration) -> Result<reqwest::Client, McpError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout + std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| McpError::unreachable(format!("building the mcp oauth client ({e})")))
+}
+
+#[derive(Clone, Debug)]
+struct StaticServer {
+    id: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    bearer: Option<String>,
+    auth: Option<ResolvedAuth>,
+    auth_unset_reason: Option<String>,
+    actor: bool,
+    pin: Option<String>,
+    allowlist: Option<HashSet<String>>,
+}
+
+impl StaticServer {
+    fn with_tools(&self, tools: Vec<ListedTool>) -> ResolvedServer {
+        ResolvedServer {
+            id: self.id.clone(),
+            url: self.url.clone(),
+            headers: self.headers.clone(),
+            bearer: self.bearer.clone(),
+            auth: self.auth.clone(),
+            auth_unset_reason: self.auth_unset_reason.clone(),
+            actor: self.actor,
+            pin: self.pin.clone(),
+            allowlist: self.allowlist.clone(),
+            tools,
+        }
+    }
+
+    fn secrets(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case("authorization") {
+                secrets.push(value.clone());
+                if let Some(bare) = value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+                {
+                    secrets.push(bare.to_owned());
+                }
+            }
+        }
+        if let Some(bearer) = &self.bearer {
+            secrets.push(bearer.clone());
+        }
+        secrets
+    }
+}
+
+/// Dispatches bound MCP tools for the generation loop over fresh
+/// connections per call.
+#[derive(Clone)]
+pub struct McpExecutor {
+    handle: McpHandle,
+    bound: BoundTools,
+}
+
+impl McpExecutor {
+    pub fn definitions(&self) -> Vec<ToolSpec> {
+        self.bound.definitions()
+    }
+}
+
+impl ToolExecutor for McpExecutor {
+    async fn execute(&self, call: &ToolCall) -> ToolOutcome {
+        let Some(bound) = self.bound.find(&call.name) else {
+            return ToolOutcome::error(format!(
+                "mcp tool '{}' is not bound for this push",
+                call.name
+            ));
+        };
+        self.handle.call_outcome(bound, &call.arguments).await
+    }
+}
+
+impl ToolExecutor for Option<McpExecutor> {
+    async fn execute(&self, call: &ToolCall) -> ToolOutcome {
+        match self {
+            Some(executor) => executor.execute(call).await,
+            None => ToolOutcome::error(format!(
+                "mcp tool '{}' is not bound for this push",
+                call.name
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_wording_prefers_first_text_block() {
+        let content = vec![
+            serde_json::json!({"type": "image", "data": "x"}),
+            serde_json::json!({"type": "text", "text": "boom"}),
+        ];
+        assert_eq!(error_wording(&content), "boom");
+    }
+
+    #[test]
+    fn unknown_tool_calls_error_cleanly() {
+        let outcome = ToolOutcome::error("mcp tool 'x' is not bound");
+        assert!(outcome.is_error);
+        let parsed: serde_json::Value = serde_json::from_str(&outcome.text).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"error": "mcp tool 'x' is not bound"})
+        );
+    }
+}

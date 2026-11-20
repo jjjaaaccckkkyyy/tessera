@@ -63,12 +63,18 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         openrouter = openrouter.with_base_url(base_url.clone());
     }
     let generator = crate::generation::Generator::openrouter(openrouter);
+    let mcp = crate::generation::mcp::McpHandle::new(
+        config.mcp.clone(),
+        redis.clone(),
+        config.redis.key_prefix.clone(),
+    );
     let responder = GenerationResponder::new(
         generator,
         config
             .inference
             .generation_config(config.worker.generation_total_ceiling_ms),
-    );
+    )
+    .with_mcp(mcp);
     let usage = UsageLedger::redis(
         redis.clone(),
         &config.redis.key_prefix,
