@@ -585,6 +585,126 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
     infra.teardown().await;
 }
 
+#[tokio::test]
+async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let infra = Infra::new(false).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let mock = support::mock_openai::start().await;
+    let keys = format!(r#"[{{"name":"it","key":"{KEY}"}}]"#);
+    // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
+    // https-or-loopback rule refuses; the path-style loopback form is the same queue.
+    let queue_name = infra.queue_url.rsplit('/').next().unwrap();
+    let queue_url = format!(
+        "{}/000000000000/{queue_name}",
+        sqs_endpoint().trim_end_matches('/')
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
+        .arg("run")
+        .env("INTAKE_PORT", "0")
+        .env("INTAKE_KEYS_JSON", keys)
+        .env("SQS_QUEUE_URL", &queue_url)
+        .env("SQS_ENDPOINT_URL", sqs_endpoint())
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("REDIS_URI", redis_url())
+        .env("REDIS_KEY_PREFIX", &infra.prefix)
+        .env("OPENROUTER_API_KEY", "sk-or-test")
+        .env("OPENROUTER_BASE_URL", &mock.base_url)
+        // Trickle streams one chunk per ~150 ms, so generation is still in
+        // flight when SIGTERM lands instead of racing it.
+        .env("OPENROUTER_MODEL", "mock/trickle")
+        .env("CALLBACK_URL", receiver.url())
+        .env("CALLBACK_SECRET", OUTLET_SECRET)
+        .env("RUST_LOG", "info")
+        .env_remove("SQS_CLAIM_BUCKET")
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let port = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut seen = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains("intake listening") {
+                let at = line.find("port=").expect("port field") + 5;
+                return line[at..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap();
+            }
+            seen.push(line);
+        }
+        panic!("tessera run exited before listening:\n{}", seen.join("\n"));
+    })
+    .await
+    .expect("intake listening within 30 s");
+    let logs = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            seen.push(line);
+        }
+        seen
+    });
+
+    let message_id = id("run-inflight");
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/envelopes"))
+        .header("x-api-key", KEY)
+        .json(&envelope(&message_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 202);
+    // Wait until the model request arrives: generation is in flight, so the
+    // SIGTERM below lands mid-stream rather than on an idle daemon.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while mock.recorded.bodies().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("generation starts within 20 s");
+
+    let pid = child.id().expect("child pid").to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exit = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("tessera run stops within 30 s of SIGTERM")
+        .unwrap();
+    let logs = logs.await.unwrap().join("\n");
+    assert!(exit.success(), "exit {exit:?}\n{logs}");
+    // The in-flight push settles exactly once instead of being dropped: one
+    // verified callback with the full trickle text, nothing left to redeliver.
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    let mut expected = delivered_body(&message_id);
+    expected["replyText"] = serde_json::json!("abcdefgh");
+    assert_eq!(only(&callbacks).body, expected);
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert_eq!(
+        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
+        Some("1")
+    );
+    assert!(logs.contains("drain stopped"), "{logs}");
+    // The shutdown really did land mid-generation: the drain logged the
+    // request before the reply was generated.
+    let shutdown_at = logs.find("shutdown requested").expect("sigterm log");
+    let reply_at = logs.find("reply generated").expect("settle log");
+    assert!(
+        shutdown_at < reply_at,
+        "SIGTERM landed mid-generation:\n{logs}"
+    );
+    infra.teardown().await;
+}
+
 /// The T4 seam: a queued envelope generates a real model reply through the
 /// drain and settles it through the loopback outlet with a verified proof.
 #[tokio::test]
