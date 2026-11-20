@@ -101,6 +101,7 @@ impl Responder for StubResponder {
 pub struct GenerationResponder {
     generator: crate::generation::Generator,
     config: crate::generation::GenerationConfig,
+    steering: Option<crate::steering::SteeringDeps>,
 }
 
 impl std::fmt::Debug for GenerationResponder {
@@ -117,7 +118,47 @@ impl GenerationResponder {
         generator: crate::generation::Generator,
         config: crate::generation::GenerationConfig,
     ) -> Self {
-        Self { generator, config }
+        Self {
+            generator,
+            config,
+            steering: None,
+        }
+    }
+
+    /// Wires the steering start boundary: the attempt drains the push's set
+    /// once before the first model call and injects what it read. Without a
+    /// seam the attempt generates without steering.
+    pub fn with_steering(mut self, deps: crate::steering::SteeringDeps) -> Self {
+        self.steering = Some(deps);
+        self
+    }
+
+    /// The start-boundary drain: everything pending injects, malformed
+    /// members skip, an empty set is a silent no-op, and a Redis failure
+    /// fails open with one WARN so generation continues unread.
+    async fn drain_steering(
+        &self,
+        envelope: &Envelope,
+        session: &mut crate::steering::SteeringSession,
+    ) -> Vec<crate::generation::Turn> {
+        use crate::generation::Turn;
+        let Some(deps) = &self.steering else {
+            return Vec::new();
+        };
+        let read = match crate::steering::drain(
+            &mut deps.redis.clone(),
+            &deps.keys,
+            envelope.message_id(),
+        )
+        .await
+        {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, message_id = envelope.message_id(), "steer read failed; generation continues");
+                return Vec::new();
+            }
+        };
+        session.inject(&read).into_iter().map(Turn::user).collect()
     }
 }
 
@@ -179,7 +220,7 @@ impl Responder for GenerationResponder {
             envelope.message_text(),
             false,
         );
-        let messages = stack
+        let mut messages: Vec<Turn> = stack
             .into_iter()
             .map(|message| Turn {
                 role: match message.role {
@@ -190,6 +231,8 @@ impl Responder for GenerationResponder {
                 text: message.text,
             })
             .collect::<Vec<_>>();
+        let mut session = crate::steering::SteeringSession::default();
+        messages.extend(self.drain_steering(envelope, &mut session).await);
 
         let deadline = std::time::Instant::now() + resolved.total;
         let mut last_error: Option<AttemptError> = None;
@@ -288,6 +331,9 @@ impl Responder for GenerationResponder {
                             "prompt".into(),
                             serde_json::json!({"name": selection.name, "version": 0}),
                         );
+                    }
+                    if let Some(applied) = session.applied_value() {
+                        extra.insert("steering".into(), applied);
                     }
                     tracing::debug!(
                         narrative = "attempt-outcome",

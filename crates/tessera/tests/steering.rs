@@ -79,19 +79,15 @@ fn steering_400_table_names_the_first_issue() {
 
 #[test]
 fn steering_text_bound_names_the_live_knob_and_counts_utf8_bytes() {
-    let err = validate_steering_body(
-        &json!({"steeringId": "s", "text": "x".repeat(513)}),
-        512,
-    )
-    .unwrap_err();
+    let err = validate_steering_body(&json!({"steeringId": "s", "text": "x".repeat(513)}), 512)
+        .unwrap_err();
     assert_eq!(
         err,
         "text: text exceeds the STEERING_MAX_TEXT_BYTES bound of 512 bytes"
     );
     // 'é' is two UTF-8 bytes: 4096 fit in 8192, 4097 do not.
     assert!(
-        validate_steering_body(&json!({"steeringId": "s", "text": "é".repeat(4096)}), 8192)
-            .is_ok()
+        validate_steering_body(&json!({"steeringId": "s", "text": "é".repeat(4096)}), 8192).is_ok()
     );
     assert!(
         validate_steering_body(&json!({"steeringId": "s", "text": "é".repeat(4097)}), 8192)
@@ -139,10 +135,7 @@ fn boundaries_accumulate_applied_ids_in_drain_order() {
     let first = session.inject(&SteeringRead {
         entries: vec![entry("s1", "one"), entry("s2", "two")],
     });
-    assert_eq!(
-        first,
-        ["[caller steering] one", "[caller steering] two"]
-    );
+    assert_eq!(first, ["[caller steering] one", "[caller steering] two"]);
     let second = session.inject(&SteeringRead {
         entries: vec![entry("s3", "three")],
     });
@@ -183,4 +176,47 @@ fn drain_time_parsing_skips_malformed_members_and_keeps_siblings() {
 fn all_malformed_set_drains_clean() {
     let read = parse_members(vec!["not json".to_owned()], "message-it");
     assert!(read.entries.is_empty());
+}
+
+use clap::Parser;
+use tessera::cli::{Cli, Command as Sub};
+use tessera::config::RunConfig;
+
+fn run_config(args: &[&str]) -> Result<RunConfig, String> {
+    let mut argv = vec![
+        "tessera",
+        "run",
+        "--callback-url",
+        "http://127.0.0.1:9/cb",
+        "--callback-secret",
+        "callback-secret-0123456789",
+        "--keys-json",
+        r#"[{"name":"local","key":"change-me-intake-key"}]"#,
+        "--sqs-queue-url",
+        "http://localhost:4566/000000000000/tessera-envelopes",
+    ];
+    argv.extend_from_slice(args);
+    let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
+    let Sub::Run(run) = cli.command else {
+        panic!("not run")
+    };
+    RunConfig::from_args(&run).map_err(|e| e.to_string())
+}
+
+#[test]
+fn steering_knobs_default_to_the_source_values() {
+    let config = run_config(&[]).unwrap();
+    assert_eq!(config.steering.ttl_seconds, 900);
+    assert_eq!(config.steering.max_text_bytes, 8192);
+}
+
+#[test]
+fn steering_knobs_refuse_zero() {
+    for args in [
+        vec!["--steering-ttl-seconds", "0"],
+        vec!["--steering-max-text-bytes", "0"],
+    ] {
+        let err = run_config(&args).unwrap_err();
+        assert!(err.contains("STEERING_"), "zero knob refused: {err}");
+    }
 }
