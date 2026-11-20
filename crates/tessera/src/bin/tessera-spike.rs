@@ -39,10 +39,11 @@ struct Args {
 fn canned(args: &Args) -> GenSpec {
     GenSpec {
         model: args.model.clone(),
-        system: "You are Tessera, a concise and friendly assistant. \
-                 Earlier in this conversation the user said they are planning a trip to Lisbon."
-            .into(),
-        history: vec![
+        messages: vec![
+            Turn::system(
+                "You are Tessera, a concise and friendly assistant. \
+                 Earlier in this conversation the user said they are planning a trip to Lisbon.",
+            ),
             Turn::user("I'm going to Lisbon next month."),
             Turn::assistant("Lovely! Spring there is mild. Anything you'd like to plan?"),
         ],

@@ -96,13 +96,15 @@ impl Client {
 }
 
 fn request(spec: &GenSpec) -> CompletionRequest {
-    let history = spec.history.iter().map(|turn| match turn.role {
+    // The assembled stack keeps its source order as distinct messages:
+    // system levels, replayed exchanges, then ambient, ahead of the prompt.
+    let messages = spec.messages.iter().map(|turn| match turn.role {
+        Role::System => Message::system(turn.text.clone()),
         Role::User => Message::user(turn.text.clone()),
         Role::Assistant => Message::assistant(turn.text.clone()),
     });
     let mut req = CompletionRequest::new(Message::user(spec.prompt.clone()))
-        .preamble(spec.system.clone())
-        .messages(history)
+        .messages(messages)
         .temperature(spec.temperature)
         .max_tokens(spec.max_output_tokens);
     // rig's typed `.reasoning()` checks effort against its own model catalog

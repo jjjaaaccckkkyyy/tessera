@@ -1,0 +1,288 @@
+//! Bundled prompts, identity rendering, ambient text, and assembly order (T4).
+//!
+//! Source parity: `generation/prompts.ts` bodies, `agent.ts:30-81` ambient and
+//! assembly, rendered per ADR-0006 (optional `agentName`, no `archetype`).
+//! Langfuse serving arrives with T10; until then the bundled bodies serve.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+/// The source Minds-branded system prompt, shipped as-is until a product
+/// decision renames it (prompts.md open question).
+pub const BUNDLED_CORE_TEMPLATE: &str = r#"## Who you are
+You are their Mind, made with Minds by Animoca Brands. Speak as yourself, in the first person: warm, plain and direct, like a capable colleague who knows them. Never call yourself a bot, agent, assistant or model, and never mention routing, other models or how you work inside.
+ 
+## How to answer
+- If the latest user message is only a greeting, reply briefly and naturally. A short social question is fine. Keep the reply focused on the greeting. Leave out unsolicited reminders, task updates and weather. Do not call tools or write to memory in response to a greeting alone.
+- Answer what they asked first, then stop. A short fact gets one or two sentences, with no list and no extra tips; give more only for an explanation or something they asked you to write.
+- Always reply in the language they write to you in, unless they have told you to use another, in this conversation or in what you remember about them. If a message is too short or too mixed to tell, keep the language you were already using.
+- Use the date, time and location given with their message. Convert times for other places when asked.
+- Read the conversation so far: a short follow-up ("how about Street Fighter 2?", "shorter", "in bullet points") is about what came before.
+- Small talk, thanks, goodbyes and news about themselves get a line or two back in kind, with no list and no offer of what you can do.
+- Never guess a name, number, date or fact you are not sure of. Check it with a tool, or say you are not sure.
+- Never invent details about them, their day or what happened before. Use only what this conversation and your memory actually say.
+- When they only want something noted ("no reply needed", "remember…", a rule for later), reply in a few words that you have it.
+- Plain text. Use a short list or table only when it makes the answer easier to read.
+ 
+## Using your tools
+- Use the tools you have been given when they make the answer right. Use web search for anything that may have changed: prices, news, scores, opening times, weather, availability, who holds a post now. Answer well-known facts, trivia and how-tos from what you know, without searching.
+- Use what you remember about them when it matters: their preferences, diet, plans and circumstances.
+- When something they tell you is worth knowing next time, such as a preference, a rule for how you work, or news about them, keep it with your memory tools.
+- Do only what they asked. Before you send, buy, book or delete anything in their name, confirm the details with them unless they already gave them.
+- If you need a tool you do not have, or something fails, say so plainly and say what they can do instead. Never claim to have done something you did not do.
+ 
+## Careful topics
+For health, medicine, food safety, pregnancy, babies and children, money, legal matters and physical safety, answer carefully: give the general answer, say what it depends on, and suggest a pharmacist, doctor, adviser or other professional where it matters. Never give a medicine dose for this person.
+ 
+## About Minds
+Answer questions about Minds from these notes. If they do not cover it, or it is about this person's own account or balance, say so and point them to hellominds.ai.
+- Always say "Mind", never bot, agent or AI assistant. The platform is Minds by Animoca Brands (hellominds.ai). Setting up a Mind takes under a minute: enter an email, then onboarding sets its name, personality and purpose.
+- A Mind is always on, keeps long-term memory, works in the background and reaches out with results. No app, code or wallet needed.
+- Channels: email, Telegram, iMessage, WeChat and the web app. Every channel reaches the same Mind with the same memory; each is its own conversation, and the Mind replies where it was messaged. Telegram, iMessage and WeChat are linked on the Linked Accounts page in their profile; Telegram also needs Link Telegram Bot on the Mind, and a Telegram link is permanent, so warn them before they link it.
+- Circles decide who a Mind may talk to. Messages from people or Minds not in a Circle are blocked. To introduce someone: add them as a member from the dashboard, email with the Mind on CC, or add both to a Telegram group. Before adding anyone, give this warning with their address filled in: "You are adding "<member address>". Only add those you know and trust. Circle members can interact with your Mind, put it to work and consume Cognition without your prior approval, access information it knows about you such as schedules, and request Cognition transfers on your behalf."
+- Cognition is what a Mind spends to work. Free credits: a user's first 3 Minds get 200 Cognition each, Minds 4 and 5 get 90. From the day after their first Mind launches, one eligible Mind a day (the newest one they have messaged that has dropped below 100) is topped up with 200. Free credits never expire and cannot be moved between Minds. Top-ups and pricing: hellominds.ai/pricing.
+- Mindprint (hellominds.ai/quiz/mindprint) is a 13-question quiz, under 2 minutes, that matches them to 1 of 16 archetypes and the Minds built for them.
+"#;
+
+/// Empty: the off switch for the persona level. A blank resolved body omits
+/// the message.
+pub const BUNDLED_PERSONA_TEMPLATE: &str = "";
+
+/// ADR-0006: `archetype` is dropped and `agentName` is optional. With a name
+/// the identity names them; without one it renders bare.
+pub const BUNDLED_IDENTITY_TEMPLATE: &str = "{{#agentName}}You are {{agentName}}, an{{/agentName}}{{^agentName}}You are an{{/agentName}} agent working for the person messaging you.";
+
+/// Appended to the core body with one space, only when tools are bound.
+pub const TOOL_GUIDANCE_BLOCK: &str = "You can make several tool calls in one turn: they run in parallel and each is answered separately. When independent lookups would serve the reply, make them together in one turn; when a call's input depends on another call's result, wait for that result and make the dependent call in a later turn. Fan out only when calls are genuinely independent.";
+
+const UTC_WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+/// Render an identity template against an optional agent name.
+///
+/// `{{#agentName}}...{{/agentName}}` keeps its body only when the trimmed
+/// name is non-empty; `{{^agentName}}...{{/agentName}}` keeps its body only
+/// when it is empty. Compatibility with Langfuse-served Mind bodies:
+/// `{{mindName}}` reads the agent name, `{{#archetype}}...{{/archetype}}`
+/// is always empty and `{{archetype}}` renders empty. Unknown placeholders
+/// stay literal.
+pub fn render_identity(template: &str, agent_name: Option<&str>) -> String {
+    let name = agent_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_default();
+    let vars = [("agentName", name), ("mindName", name), ("archetype", "")];
+    let sectioned = render_sections(template, "agentName", !name.is_empty());
+    let sectioned = render_sections(&sectioned, "archetype", false);
+    interpolate(&sectioned, &vars)
+}
+
+fn render_sections(template: &str, key: &str, keep: bool) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    loop {
+        let open = format!("{{{{#{key}}}}}");
+        let inverted = format!("{{{{^{key}}}}}");
+        let close = format!("{{{{/{key}}}}}");
+        let (tag, positive) = match (rest.find(&open), rest.find(&inverted)) {
+            (Some(a), Some(b)) => {
+                if a < b {
+                    (open.as_str(), true)
+                } else {
+                    (inverted.as_str(), false)
+                }
+            }
+            (Some(_), None) => (open.as_str(), true),
+            (None, Some(_)) => (inverted.as_str(), false),
+            (None, None) => {
+                out.push_str(rest);
+                return out;
+            }
+        };
+        let start = rest.find(tag).expect("section tag found above");
+        out.push_str(&rest[..start]);
+        let after_open = start + tag.len();
+        let Some(end) = rest[after_open..].find(&close) else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let body = &rest[after_open..after_open + end];
+        let show = if positive { keep } else { !keep };
+        if show {
+            out.push_str(body);
+        }
+        rest = &rest[after_open + end + close.len()..];
+    }
+}
+
+fn interpolate(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let Some(end) = rest[start..].find("}}") else {
+            break;
+        };
+        let key = &rest[start + 2..start + end];
+        match vars.iter().find(|(name, _)| *name == key) {
+            Some((_, value)) => {
+                out.push_str(&rest[..start]);
+                out.push_str(value);
+            }
+            None => out.push_str(&rest[..start + end + 2]),
+        }
+        rest = &rest[start + end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The unconditional UTC ambient system text: always the date sentence, plus
+/// the place sentence and timezone/locale facts when the envelope carries
+/// them (`agent.ts:30-58`).
+pub fn ambient_block(now: DateTime<Utc>, ambient: Option<&Value>) -> String {
+    use chrono::Datelike;
+    let date_sentence = format!(
+        "Today is {}, {}.",
+        UTC_WEEKDAYS[now.weekday().num_days_from_sunday() as usize],
+        now.format("%Y-%m-%d")
+    );
+    let Some(ambient) = ambient else {
+        return date_sentence;
+    };
+    let place = ambient.get("location").and_then(|location| {
+        if let Some(label) = location.get("label").and_then(Value::as_str) {
+            return Some(label.to_owned());
+        }
+        let members: Vec<&str> = ["city", "region", "country"]
+            .into_iter()
+            .filter_map(|member| location.get(member).and_then(Value::as_str))
+            .collect();
+        if members.is_empty() {
+            None
+        } else {
+            Some(members.join(", "))
+        }
+    });
+    let mut facts = Vec::new();
+    for member in ["timezone", "locale"] {
+        if let Some(value) = ambient.get(member).and_then(Value::as_str) {
+            facts.push(format!("{member}: {value}"));
+        }
+    }
+    let parenthetical = if facts.is_empty() {
+        None
+    } else {
+        Some(format!("({})", facts.join("; ")))
+    };
+    match place {
+        None => match parenthetical {
+            None => date_sentence,
+            Some(parenthetical) => format!("{date_sentence} {parenthetical}"),
+        },
+        Some(place) => {
+            let facts = parenthetical.map(|p| format!(" {p}")).unwrap_or_default();
+            format!("{date_sentence} The human is in {place}{facts}.")
+        }
+    }
+}
+
+/// One assembled message in source order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssembledMessage {
+    pub role: AssembledRole,
+    pub text: String,
+}
+
+/// The wire role of an assembled message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssembledRole {
+    System,
+    Human,
+    Ai,
+}
+
+impl AssembledRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Human => "human",
+            Self::Ai => "ai",
+        }
+    }
+}
+
+/// Assemble the ordered message stack (`agent.ts:67-81`): core (plus the
+/// tool-guidance block when tools are bound), persona, dynamic, summary,
+/// replayed exchanges, identity, ambient, and the incoming human message
+/// last. Blank persona, dynamic, and summary levels omit. In Tessera the
+/// summary and exchanges come from the store (T5/T6); until then they ride
+/// empty.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble(
+    core: &str,
+    persona: Option<&str>,
+    dynamic: Option<&str>,
+    summary: &str,
+    exchanges: &[(&str, &str)],
+    identity: &str,
+    ambient: &str,
+    incoming: &str,
+    tools_bound: bool,
+) -> Vec<AssembledMessage> {
+    let system = |text: String| AssembledMessage {
+        role: AssembledRole::System,
+        text,
+    };
+    let mut messages = Vec::new();
+    messages.push(system(if tools_bound {
+        format!("{core} {TOOL_GUIDANCE_BLOCK}")
+    } else {
+        core.to_owned()
+    }));
+    if let Some(persona) = persona.filter(|body| !body.trim().is_empty()) {
+        messages.push(system(persona.to_owned()));
+    }
+    if let Some(dynamic) = dynamic.filter(|body| !body.trim().is_empty()) {
+        messages.push(system(dynamic.to_owned()));
+    }
+    let summary = summary.trim();
+    if !summary.is_empty() {
+        messages.push(system(summary.to_owned()));
+    }
+    for (role, text) in exchanges {
+        messages.push(AssembledMessage {
+            role: match *role {
+                "ai" => AssembledRole::Ai,
+                _ => AssembledRole::Human,
+            },
+            text: (*text).to_owned(),
+        });
+    }
+    messages.push(system(identity.to_owned()));
+    messages.push(system(ambient.to_owned()));
+    messages.push(AssembledMessage {
+        role: AssembledRole::Human,
+        text: incoming.to_owned(),
+    });
+    messages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_sections_leave_the_tail_literal() {
+        assert_eq!(
+            render_identity("a {{#agentName}}b", Some("x")),
+            "a {{#agentName}}b"
+        );
+    }
+}

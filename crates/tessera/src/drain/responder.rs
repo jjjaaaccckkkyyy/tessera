@@ -90,3 +90,232 @@ impl Responder for StubResponder {
         }
     }
 }
+
+/// Real generation (T4): assembles the bundled prompt stack, resolves the
+/// envelope against the operator ceilings, runs the idle watchdog under the
+/// total deadline, and falls back across the inference policy on retryable
+/// failures. No tools are bound yet (T11/T12); the tool-guidance block stays
+/// off and the summary and exchanges ride empty until the store (T5/T6)
+/// hydrates them.
+#[derive(Clone)]
+pub struct GenerationResponder {
+    generator: crate::generation::Generator,
+    config: crate::generation::GenerationConfig,
+}
+
+impl std::fmt::Debug for GenerationResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerationResponder")
+            .field("generator", &"<openrouter client>")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl GenerationResponder {
+    pub fn new(
+        generator: crate::generation::Generator,
+        config: crate::generation::GenerationConfig,
+    ) -> Self {
+        Self { generator, config }
+    }
+}
+
+impl Responder for GenerationResponder {
+    async fn respond(
+        &self,
+        envelope: &Envelope,
+        cancel: CancellationToken,
+    ) -> Result<Reply, AttemptError> {
+        use crate::generation::{Turn, prompts};
+
+        let resolved = crate::generation::resolve(envelope, &self.config);
+        if !self.config.has_openrouter_key && !resolved.models.is_empty() {
+            // Every route is OpenRouter (the envelope schema admits no other
+            // service); without a key every attempt would 401.
+            return Err(AttemptError::Permanent(
+                "OPENROUTER_API_KEY is required by the inference policy".into(),
+            ));
+        }
+        if resolved.models.is_empty() {
+            return Err(AttemptError::Permanent("no inference routes".into()));
+        }
+        if let Some(dynamic) = envelope.dynamic_prompt() {
+            tracing::warn!(
+                promptName = dynamic,
+                miss = "not-found",
+                "dynamic prompt '{dynamic}' miss (not-found): prompt serving is off, omitting the level"
+            );
+        }
+        tracing::debug!(
+            narrative = "attempt-start",
+            message_id = envelope.message_id(),
+            agent_id = envelope.agent_id(),
+            model = resolved.models[0],
+            effort = resolved
+                .effort
+                .as_ref()
+                .map(crate::generation::Effort::as_str),
+            temperature = resolved.temperature,
+            "generation attempt started"
+        );
+
+        // The assembled stack. Summary and exchanges come from the store
+        // (T5/T6); until then they ride empty.
+        let now = chrono::Utc::now();
+        let core = prompts::BUNDLED_CORE_TEMPLATE;
+        let persona = prompts::BUNDLED_PERSONA_TEMPLATE;
+        let identity =
+            prompts::render_identity(prompts::BUNDLED_IDENTITY_TEMPLATE, envelope.agent_name());
+        let ambient = prompts::ambient_block(now, envelope.ambient());
+        let stack = prompts::assemble(
+            core,
+            Some(persona),
+            None,
+            "",
+            &[],
+            &identity,
+            &ambient,
+            envelope.message_text(),
+            false,
+        );
+        let messages = stack
+            .into_iter()
+            .map(|message| Turn {
+                role: match message.role {
+                    prompts::AssembledRole::System => crate::generation::Role::System,
+                    prompts::AssembledRole::Human => crate::generation::Role::User,
+                    prompts::AssembledRole::Ai => crate::generation::Role::Assistant,
+                },
+                text: message.text,
+            })
+            .collect::<Vec<_>>();
+
+        let deadline = std::time::Instant::now() + resolved.total;
+        let mut last_error: Option<AttemptError> = None;
+        for (index, model) in resolved.models.iter().enumerate() {
+            let spec = crate::generation::GenSpec {
+                model: model.clone(),
+                messages: messages.clone(),
+                prompt: envelope.message_text().to_owned(),
+                temperature: resolved.temperature,
+                max_output_tokens: resolved.max_output_tokens,
+                effort: resolved.effort,
+                routing: envelope.provider_routing(),
+                idle: resolved.idle,
+            };
+            tracing::debug!(
+                narrative = "inference-leg",
+                message_id = envelope.message_id(),
+                attempt = index + 1,
+                requested_model = model,
+                "inference leg started"
+            );
+            let outcome = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err(AttemptError::Retryable("attempt cancelled".into()));
+                }
+                outcome = tokio::time::timeout_at(
+                    deadline.into(),
+                    self.generator.generate(&spec, |_| {}),
+                ) => outcome,
+            };
+            match outcome {
+                Err(_) => {
+                    let error =
+                        AttemptError::Retryable("generation total deadline exceeded".into());
+                    tracing::debug!(
+                        narrative = "attempt-outcome",
+                        message_id = envelope.message_id(),
+                        outcome = "failed-retryable",
+                        "generation attempt settled, retryable failure"
+                    );
+                    return Err(error);
+                }
+                Ok(Err(error)) if error.is_retryable() => {
+                    tracing::debug!(
+                        narrative = "inference-leg",
+                        message_id = envelope.message_id(),
+                        attempt = index + 1,
+                        requested_model = model,
+                        outcome = "failed-retryable",
+                        reason = %format!("{error}"),
+                        "inference leg failed, trying the next route"
+                    );
+                    last_error = Some(map_generation_error(error));
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(
+                        narrative = "attempt-outcome",
+                        message_id = envelope.message_id(),
+                        outcome = "failed-deterministic",
+                        "generation attempt settled, deterministic failure"
+                    );
+                    return Err(map_generation_error(error));
+                }
+                Ok(Ok(generated)) => {
+                    let reply_text = generated.text.trim().to_owned();
+                    if reply_text.is_empty() {
+                        tracing::debug!(
+                            narrative = "attempt-outcome",
+                            message_id = envelope.message_id(),
+                            outcome = "failed-deterministic",
+                            "generation attempt settled, deterministic failure"
+                        );
+                        return Err(AttemptError::Permanent(
+                            "generation response has no usable replyText".into(),
+                        ));
+                    }
+                    let mut extra = Map::new();
+                    if let Some(bounds) = resolved.bounds {
+                        let mut generation = Map::new();
+                        generation.insert("totalMs".into(), Value::Number(bounds.total_ms.into()));
+                        generation.insert("idleMs".into(), Value::Number(bounds.idle_ms.into()));
+                        if let Some(max_turn) = bounds.max_turn {
+                            generation.insert("maxTurn".into(), Value::Number(max_turn.into()));
+                        }
+                        if let Some(recursion_limit) = bounds.recursion_limit {
+                            generation.insert(
+                                "recursionLimit".into(),
+                                Value::Number(recursion_limit.into()),
+                            );
+                        }
+                        extra.insert("generation".into(), Value::Object(generation));
+                    }
+                    if let Some(selection) = envelope.prompt_selection() {
+                        extra.insert(
+                            "prompt".into(),
+                            serde_json::json!({"name": selection.name, "version": 0}),
+                        );
+                    }
+                    tracing::debug!(
+                        narrative = "attempt-outcome",
+                        message_id = envelope.message_id(),
+                        outcome = "delivered",
+                        "generation attempt settled, reply delivered"
+                    );
+                    return Ok(Reply { reply_text, extra });
+                }
+            }
+        }
+        tracing::debug!(
+            narrative = "attempt-outcome",
+            message_id = envelope.message_id(),
+            outcome = "failed-retryable",
+            "generation attempt settled, retryable failure"
+        );
+        Err(last_error.unwrap_or_else(|| AttemptError::Retryable("generation failed".into())))
+    }
+}
+
+fn map_generation_error(error: crate::generation::GenError) -> AttemptError {
+    use crate::generation::GenError;
+    match error {
+        GenError::Idle(window) => {
+            AttemptError::Retryable(format!("model stream idle for {window:?}"))
+        }
+        GenError::Provider { message, retryable } if retryable => AttemptError::Retryable(message),
+        GenError::Provider { message, .. } => AttemptError::Permanent(message),
+    }
+}

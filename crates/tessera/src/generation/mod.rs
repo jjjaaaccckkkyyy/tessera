@@ -7,21 +7,30 @@
 
 mod effort;
 mod openrouter;
+pub mod prompts;
+mod resolve;
+mod tools;
 mod watchdog;
 
 use std::time::Duration;
 
+pub use crate::envelope::ProviderRouting;
 pub use effort::{Effort, ParseEffortError};
 pub use openrouter::OpenRouterConfig;
+pub use resolve::{EffectiveBounds, GenerationConfig, Resolved, resolve};
 
-/// Who spoke a replayed turn of Agent context.
+pub use tools::error_observation;
+
+/// Who spoke one message of the assembled stack: a system level, or a
+/// replayed turn of Agent context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
+    System,
     User,
     Assistant,
 }
 
-/// One replayed exchange message.
+/// One ordered message of the assembled stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Turn {
     pub role: Role,
@@ -29,6 +38,13 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::System,
+            text: text.into(),
+        }
+    }
+
     pub fn user(text: impl Into<String>) -> Self {
         Self {
             role: Role::User,
@@ -44,27 +60,14 @@ impl Turn {
     }
 }
 
-/// OpenRouter provider routing preferences; empty means "let OpenRouter pick".
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProviderRouting {
-    pub order: Vec<String>,
-    pub allow_fallbacks: Option<bool>,
-}
-
-impl ProviderRouting {
-    pub fn is_empty(&self) -> bool {
-        self.order.is_empty() && self.allow_fallbacks.is_none()
-    }
-}
-
 /// Everything one generation needs, already resolved against operator
 /// defaults and ceilings.
 #[derive(Clone, Debug)]
 pub struct GenSpec {
     /// OpenRouter model slug, e.g. `anthropic/claude-sonnet-4.5`.
     pub model: String,
-    pub system: String,
-    pub history: Vec<Turn>,
+    /// The full ordered stack: system levels, replayed exchanges, ambient.
+    pub messages: Vec<Turn>,
     /// The incoming human message; always sent last.
     pub prompt: String,
     pub temperature: f64,

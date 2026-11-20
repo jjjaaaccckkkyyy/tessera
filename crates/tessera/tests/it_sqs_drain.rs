@@ -17,7 +17,9 @@ use it_support::loopback::{
 use it_support::{Infra, KEY, localstack_config, redis_url, run_suffix, sqs_endpoint};
 use serde_json::{Value, json};
 use support::outlet_receiver::{Callback, OutletReceiver};
-use tessera::drain::{AttemptError, DrainKnobs, Reply, Responder, STUB_REPLY_TEXT, StubResponder};
+use tessera::drain::{
+    AttemptError, DrainKnobs, GenerationResponder, Reply, Responder, STUB_REPLY_TEXT, StubResponder,
+};
 use tessera::envelope::Envelope;
 use tokio_util::sync::CancellationToken;
 
@@ -487,6 +489,7 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
 
     let infra = Infra::new(false).await;
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let mock = support::mock_openai::start().await;
     let keys = format!(r#"[{{"name":"it","key":"{KEY}"}}]"#);
     // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
     // https-or-loopback rule refuses; the path-style loopback form is the same queue.
@@ -507,6 +510,7 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
         .env("REDIS_URI", redis_url())
         .env("REDIS_KEY_PREFIX", &infra.prefix)
         .env("OPENROUTER_API_KEY", "sk-or-test")
+        .env("OPENROUTER_BASE_URL", &mock.base_url)
         .env("CALLBACK_URL", receiver.url())
         .env("CALLBACK_SECRET", OUTLET_SECRET)
         .env("RUST_LOG", "info")
@@ -553,7 +557,9 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
     assert_eq!(response.status().as_u16(), 202);
     receiver.wait_for(1, SETTLE_WITHIN).await;
     let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
-    assert_eq!(only(&callbacks).body, delivered_body(&message_id));
+    let mut expected = delivered_body(&message_id);
+    expected["replyText"] = serde_json::json!("Hello world");
+    assert_eq!(only(&callbacks).body, expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(infra.seen(&message_id).await.as_deref(), Some("1"));
     assert_eq!(
@@ -574,5 +580,64 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
     let logs = logs.await.unwrap().join("\n");
     assert!(exit.success(), "exit {exit:?}\n{logs}");
     assert!(logs.contains("drain stopped"), "{logs}");
+    infra.teardown().await;
+}
+
+/// The T4 seam: a queued envelope generates a real model reply through the
+/// drain and settles it through the loopback outlet with a verified proof.
+#[tokio::test]
+async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
+    use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig};
+
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let mock = support::mock_openai::start().await;
+    let responder = GenerationResponder::new(
+        Generator::openrouter(
+            OpenRouterConfig::new("sk-or-test").with_base_url(mock.base_url.clone()),
+        ),
+        GenerationConfig {
+            effort_default: Effort::High,
+            effort_max: Effort::Max,
+            max_output_tokens: 3500,
+            temperature: 0.9,
+            timeout_ms: 60_000,
+            idle_timeout_ms: 35_000,
+            total_ceiling_ms: 115_000,
+            has_openrouter_key: true,
+        },
+    );
+    let drain = infra.start_drain(&receiver.url(), responder, fast_knobs());
+    let message_id = id("model");
+    infra.send_envelope(&envelope(&message_id)).await;
+
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    let callback = only(&callbacks);
+    assert_eq!(
+        callback.body,
+        json!({
+            "v": 1,
+            "agentId": "agent-it",
+            "interfaceId": "web",
+            "messageId": message_id,
+            "outcome": "delivered",
+            "replyText": "Hello world",
+        })
+    );
+    let (_, body) = mock.recorded.last().await;
+    let roles: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["system", "system", "system", "user"],
+        "core, identity, ambient, then the incoming message (blank persona omits)"
+    );
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(drain.shutdown().await);
     infra.teardown().await;
 }

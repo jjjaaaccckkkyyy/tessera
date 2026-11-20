@@ -29,7 +29,9 @@ use crate::sqs::{Received, SqsFabric};
 
 pub use hold::{Hold, HoldKnobs, HoldLoss, VisibilityError, VisibilityExtender};
 pub use pool::DispatchPool;
-pub use responder::{AttemptError, Reply, Responder, STUB_REPLY_TEXT, StubResponder};
+pub use responder::{
+    AttemptError, GenerationResponder, Reply, Responder, STUB_REPLY_TEXT, StubResponder,
+};
 pub use settle::{Disposition, TaskDoneVerdict, settle_marks};
 
 /// Deliveries up to the cap run; the next receive settles

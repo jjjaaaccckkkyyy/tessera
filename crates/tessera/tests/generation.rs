@@ -15,8 +15,11 @@ fn generator(base_url: &str) -> Generator {
 fn spec(model: &str) -> GenSpec {
     GenSpec {
         model: model.into(),
-        system: "You are Tessera.".into(),
-        history: vec![Turn::user("hi"), Turn::assistant("hello")],
+        messages: vec![
+            Turn::system("You are Tessera."),
+            Turn::user("hi"),
+            Turn::assistant("hello"),
+        ],
         prompt: "how are you?".into(),
         temperature: 0.9,
         max_output_tokens: 3500,
