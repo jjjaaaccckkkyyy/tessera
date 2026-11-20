@@ -1,0 +1,145 @@
+# Tessera
+
+Tessera is the agent daemon: it receives messages, hydrates conversation context, generates replies, and delivers them.
+
+## Language
+
+**Tessera**:
+The agent itself: the named entity that replies in conversations.
+_Avoid_: Gordon, bot
+
+**Agent**:
+The entity the daemon generates replies for, identified by a single `agentId` and optionally named by `agentName`.
+_Avoid_: Mind, human, mindId, humanId
+
+**Interface**:
+The surface the agent is interacting through (e.g. web, discord, telegram), identified by `interfaceId`. A descriptive signal for prompts and traces, never a scope for stored state.
+_Avoid_: Channel, platform, source
+
+**Agent context**:
+The stored conversation state (a rolling summary plus recent messages) kept per agent and conversation. Producers send ids; tessera loads and stores the context itself.
+_Avoid_: History blob, envelope context
+
+**Compaction**:
+The process rewriting stored Agent context into a fresh summary. It trims messages to the cap; writes never trim.
+_Avoid_: Summarizer, memory consolidation
+
+**Envelope**:
+The v1 payload a producer submits through HTTP intake for one reply. It carries ids only — agent, interface, conversation, message — plus triage and retry metadata and optional selections. It never carries context; tessera hydrates that from its store.
+_Avoid_: Message, job, task
+
+**Message id**:
+The caller's non-empty `messageId` string identifying one push. It need not be a UUID. It keys steering, claim-check pointers, and outcomes.
+_Avoid_: Request id
+
+**Conversation**:
+A chat thread an agent replies in, identified by opaque `conversationId`. It correlates envelopes and outcomes. It creates no locks or queue ordering; beyond Agent context, tessera stores nothing per conversation.
+_Avoid_: Session, thread
+
+**Intake**:
+The authenticated HTTP entry point built into the daemon. It validates envelopes and sends them to the Inlet. Each caller presents its own key. The same process hosts workers and the Outlet.
+_Avoid_: Intake command
+
+**Inlet**:
+The service's SQS Standard envelope queue and fixed long-poll receive loops. A receive discovers work. Visibility expiry makes abandoned work eligible for recovery. Redis holds marks, not envelopes.
+_Avoid_: Queue listener, consumer
+
+**SQS fabric**:
+The transport client: send, receive-one, refresh-visibility, delete, plus approximate depth reads. Redis retains deduplication and settled marks, never envelopes.
+_Avoid_: Envelope store, FIFO queue
+
+**Drain**:
+The path that receives an envelope, runs generation, and settles its outcome. Settlement posts the callback, writes the settled-mark and deletes steering in one Redis `MULTI`, then deletes the SQS message. Retryable generation failures leave the message for visibility expiry.
+_Avoid_: Consume loop, processing loop
+
+**Outlet**:
+The HTTP callback reporting `delivered` or `failed-deterministic` for one message. It uses the configured callback route unless Reply-to overrides it. A Digest proof authenticates each request.
+_Avoid_: Poster, callback client
+
+**Digest proof**:
+The `x-timestamp` and `x-digest` headers authenticating an outcome POST. HMAC-SHA3-512 covers the timestamp and body hash using the shared secret. Stale proofs fail freshness validation.
+_Avoid_: Salted hash, API-key hash
+
+**Reply-to**:
+The optional `replyTo: {url, secret}` field selecting one envelope's callback address and credential. Without it, tessera uses the configured Outlet.
+_Avoid_: Callback override
+
+**Invisibility**:
+The visibility window after a drain loop receives a message from SQS. Other receives cannot normally obtain that message until the window expires. A holder refreshes the window while working; an abandoned message becomes eligible for redelivery after expiry.
+_Avoid_: Processing list
+
+**Heartbeat**:
+A holder's `ChangeMessageVisibility` request, sent on a fixed interval through generation, callback retries, and settlement. It keeps a message invisible without increasing its delivery count. Abandoned messages receive no more heartbeats.
+_Avoid_: Keep-alive, lease renewal
+
+**Delivery cap**:
+The fixed cap of 8 deliveries per envelope. A later receive settles `failed-deterministic` with `delivery-cap-exceeded`, keeping the message for the DLQ audit copy. This is neither an operator setting nor an envelope field.
+_Avoid_: Attempt budget, retry limit
+
+**Dispatch pool**:
+The semaphore-capped generation executor fed by the long-poll loops. The cap bounds generations in flight; loops wait for a slot before receiving, so saturation leaves work on SQS.
+_Avoid_: Thread pool, connection pool
+
+**In-flight backlog**:
+The envelope queue's approximate count of unsettled work, visible and invisible. Intake compares this depth against its max before accepting new work.
+_Avoid_: Conversation backlog
+
+**Steering**:
+Caller text submitted while a push is generating, stored per message id and delivered to the model at its next processing boundary. An intake `202` means accepted, not applied.
+_Avoid_: Interrupt, live edit, mid-turn message
+
+**Steering entry**:
+One JSON set member with caller-chosen `steeringId` and `text`. Byte-identical reposts deduplicate; a redelivery clears the previous delivery's steering at claim.
+_Avoid_: Steering packet, redirect command
+
+**Settled-mark**:
+The short-lived `tessera:push:settled:<messageId>` key. While present, steering receives `409` because the push has settled.
+_Avoid_: Done marker, tombstone
+
+**Claim-check**:
+The path for an envelope larger than the inline bound. Intake uploads the bytes to the configured S3 bucket and queues a pointer; the drain rehydrates the bytes before generation. Without a configured bucket, intake rejects the push.
+_Avoid_: Envelope store
+
+**Task**:
+A live generation the daemon records in Redis because its model-supplied work estimate exceeds the operator's admission threshold. Short generations do not become tasks. Each task belongs to one agent.
+_Avoid_: Task as a synonym for envelope
+
+**Task registry**:
+The per-agent Redis index of running tasks and their details. The intake task-list route reads the requested agent's index.
+_Avoid_: Global live set, task cache
+
+**Generation bounds**:
+The optional `generation` object combining timing and recursion bounds with the advisory `maxTurn` suggestion. Timing and recursion limits keep their operator ceilings; the recursion floor is fixed independently of the suggestion.
+_Avoid_: Timeout config
+
+**Model routing**:
+The optional per-envelope model selection. Without it, the configured model applies. Provider preferences are independent.
+_Avoid_: Model picker
+
+**Effort selection**:
+The optional per-envelope reasoning-effort ask, clamped to the operator ceiling, forwarded as the provider's effort field. Without it, the operator default applies.
+_Avoid_: Effort override
+
+**Temperature selection**:
+The optional per-envelope sampling temperature, validated on intake and used as-is against the operator default. Explicit zero survives.
+_Avoid_: Sampling knob
+
+**Operator knob**:
+An operator-owned setting with an environment key, optional CLI flag, and default. Flags beat environment, environment beats defaults. Envelope fields request behavior only within operator caps.
+_Avoid_: Per-server config
+
+**Prompt serving**:
+The per-push prompt lookup: envelope selection, then environment default, then bundled template — resolved at the `production` label. Persona and identity prompts resolve separately and serve verbatim; an empty body omits that message entirely.
+_Avoid_: Template render
+
+**Ambient block**:
+The system message between replayed exchanges and the incoming message. Its UTC date stays fixed for an attempt. It carries facts, never instructions.
+_Avoid_: Date header, context preamble
+
+**Idle watchdog**:
+The rule aborting a model stream after no content or reasoning chunk arrives within the effective idle window. Envelope fields can only shorten the operator default and maximum, and the window stays within the total duration.
+_Avoid_: Keepalive, stream timeout
+
+**Usage**:
+Token counts and cost reported for a push, including billed steps from earlier failed attempts. Missing accounting omits the field rather than reporting a partial total.
+_Avoid_: Estimate, partial spend
