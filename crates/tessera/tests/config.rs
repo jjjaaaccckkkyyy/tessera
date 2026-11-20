@@ -501,9 +501,9 @@ fn task_entry_ttl_floor_clamps_to_the_generation_ceiling() {
     // An explicit value under the floor clamps up; above wins.
     assert_eq!(floor(&["--task-entry-ttl-seconds", "60"]), 160);
     assert_eq!(floor(&["--task-entry-ttl-seconds", "600"]), 600);
-    // A tighter ceiling lowers the floor.
+    // A tighter ceiling lowers the floor (timeout stays under the ceiling).
     assert_eq!(
-        floor(&["--generation-total-ceiling-ms", "60000", "--task-entry-ttl-seconds", "60"]),
+        floor(&["--generation-total-ceiling-ms", "60000", "--generation-timeout-ms", "30000", "--task-entry-ttl-seconds", "60"]),
         105
     );
 }
