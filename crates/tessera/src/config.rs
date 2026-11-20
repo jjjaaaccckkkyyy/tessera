@@ -72,12 +72,36 @@ pub struct RunArgs {
     pub redis_key_prefix: String,
     #[arg(long, env = "OPENROUTER_API_KEY", hide_env_values = true)]
     pub openrouter_api_key: Option<String>,
+    /// Endpoint override for the OpenRouter-compatible chat API (tests and
+    /// mirrors); defaults to OpenRouter's public endpoint.
+    #[arg(long, env = "OPENROUTER_BASE_URL")]
+    pub openrouter_base_url: Option<String>,
     /// The default route when neither the envelope nor INFERENCE_ROUTING names one.
     #[arg(long, env = "OPENROUTER_MODEL", default_value = DEFAULT_OPENROUTER_MODEL)]
     pub openrouter_model: String,
     /// The operator default inference policy, as an Envelope `inference` JSON array.
     #[arg(long, env = "INFERENCE_ROUTING")]
     pub inference_routing: Option<String>,
+    /// Reasoning effort when the envelope omits `effort` (default high).
+    #[arg(long, env = "GENERATION_EFFORT_DEFAULT", default_value = "high")]
+    pub generation_effort_default: crate::generation::Effort,
+    /// Ceiling on an explicit `effort` ask; stronger asks clamp to it (default max).
+    #[arg(long, env = "GENERATION_EFFORT_MAX", default_value = "max")]
+    pub generation_effort_max: crate::generation::Effort,
+    /// Output-token default and ceiling per model call (default 3500).
+    #[arg(long, env = "GENERATION_MAX_OUTPUT_TOKENS", default_value_t = 3500)]
+    pub generation_max_output_tokens: u64,
+    /// Sampling temperature when the envelope omits it (default 0.9).
+    #[arg(long, env = "GENERATION_TEMPERATURE", default_value_t = 0.9)]
+    pub generation_temperature: f64,
+    /// Absolute backstop over one generation attempt; boot keeps it under
+    /// the total ceiling.
+    #[arg(long, env = "GENERATION_TIMEOUT_MS", default_value_t = 60_000)]
+    pub generation_timeout_ms: u64,
+    /// Abort a stalled stream after this silence; envelope `idleMs` can only
+    /// tighten it.
+    #[arg(long, env = "GENERATION_IDLE_TIMEOUT_MS", default_value_t = 35_000)]
+    pub generation_idle_timeout_ms: u64,
     /// The configured Outlet: where outcomes go when an envelope has no replyTo.
     #[arg(long, env = "CALLBACK_URL")]
     pub callback_url: Option<String>,
@@ -152,16 +176,44 @@ pub struct IntakeConfig {
 #[derive(Clone)]
 pub struct InferenceConfig {
     pub openrouter_api_key: Option<String>,
+    /// Endpoint override for the OpenRouter-compatible chat API.
+    pub openrouter_base_url: Option<String>,
     pub default_route: InferencePolicy,
+    pub effort_default: crate::generation::Effort,
+    pub effort_max: crate::generation::Effort,
+    pub max_output_tokens: u64,
+    pub temperature: f64,
+    pub timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+}
+
+impl InferenceConfig {
+    /// The per-envelope resolution ceilings for the generation responder.
+    pub fn generation_config(&self, total_ceiling_ms: u64) -> crate::generation::GenerationConfig {
+        crate::generation::GenerationConfig {
+            effort_default: self.effort_default,
+            effort_max: self.effort_max,
+            max_output_tokens: self.max_output_tokens,
+            temperature: self.temperature,
+            timeout_ms: self.timeout_ms,
+            idle_timeout_ms: self.idle_timeout_ms,
+            total_ceiling_ms,
+            has_openrouter_key: self
+                .openrouter_api_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty()),
+        }
+    }
 }
 
 impl fmt::Debug for InferenceConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InferenceConfig")
             .field(
                 "openrouter_api_key",
                 &self.openrouter_api_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("openrouter_base_url", &self.openrouter_base_url)
             .field("default_route", &self.default_route)
             .finish()
     }
@@ -269,6 +321,26 @@ impl RunConfig {
         if args.task_entry_ttl_seconds.is_some_and(|ttl| ttl < 1) {
             return Err(invalid("TASK_ENTRY_TTL_SECONDS must be at least 1"));
         }
+        if args.generation_timeout_ms < 1_000 {
+            return Err(invalid("GENERATION_TIMEOUT_MS must be at least 1000"));
+        }
+        if args.generation_timeout_ms >= args.generation_total_ceiling_ms {
+            return Err(invalid(format!(
+                "GENERATION_TIMEOUT_MS ({}) must be below GENERATION_TOTAL_CEILING_MS ({}) so a silent push settles inside its ceiling",
+                args.generation_timeout_ms, args.generation_total_ceiling_ms
+            )));
+        }
+        if args.generation_idle_timeout_ms < 1_000 {
+            return Err(invalid("GENERATION_IDLE_TIMEOUT_MS must be at least 1000"));
+        }
+        if args.generation_max_output_tokens < 1 {
+            return Err(invalid("GENERATION_MAX_OUTPUT_TOKENS must be at least 1"));
+        }
+        if !args.generation_temperature.is_finite()
+            || !(0.0..=2.0).contains(&args.generation_temperature)
+        {
+            return Err(invalid("GENERATION_TEMPERATURE must be between 0 and 2"));
+        }
         let hold_deadline_ms = heartbeat_stop_bound_ms(args.generation_total_ceiling_ms, &outlet);
         let shutdown_grace_ms = args.shutdown_grace_ms.unwrap_or(hold_deadline_ms);
         if shutdown_grace_ms < hold_deadline_ms {
@@ -280,6 +352,15 @@ impl RunConfig {
             Some(0) => return Err(invalid("INTAKE_MAX_BACKLOG must be at least 1")),
             Some(explicit) => explicit,
             None => intake_max_backlog_default(args.worker_concurrency, args.stale_envelope_ms),
+        };
+        let openrouter_base_url = match present(&args.openrouter_base_url) {
+            Some(url) => {
+                if url::Url::parse(url).is_err() {
+                    return Err(invalid("OPENROUTER_BASE_URL must be a URL"));
+                }
+                Some(url.to_owned())
+            }
+            None => None,
         };
         let default_route = match present(&args.inference_routing) {
             Some(raw) => parse_inference_routing(raw)?,
@@ -309,7 +390,14 @@ impl RunConfig {
             },
             inference: InferenceConfig {
                 openrouter_api_key: present(&args.openrouter_api_key).map(str::to_owned),
+                openrouter_base_url,
                 default_route,
+                effort_default: args.generation_effort_default,
+                effort_max: args.generation_effort_max,
+                max_output_tokens: args.generation_max_output_tokens,
+                temperature: args.generation_temperature,
+                timeout_ms: args.generation_timeout_ms,
+                idle_timeout_ms: args.generation_idle_timeout_ms,
             },
             outlet,
             worker: WorkerConfig {

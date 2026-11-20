@@ -129,6 +129,22 @@ async fn chat(
         }
         _ => {}
     }
+    if model == "mock/empty-reply" {
+        // A completed turn with no usable text: usage only, then done.
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({}), Some("stop")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
 
     let stream = async_stream::stream! {
         match model.as_str() {

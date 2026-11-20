@@ -86,6 +86,37 @@ impl std::fmt::Debug for ReplyTo {
             .finish()
     }
 }
+/// Whether the envelope carried a `generation` field, plus each asked bound.
+/// The effective bounds derive in `tessera::generation` against the operator
+/// ceilings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AskedBounds {
+    pub present: bool,
+    pub total_ms: Option<u64>,
+    pub idle_ms: Option<u64>,
+    pub max_turn: Option<u64>,
+    pub recursion_limit: Option<u64>,
+}
+
+/// The envelope's core prompt selection. Serving is T10's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptSelection {
+    pub name: String,
+    pub label: Option<String>,
+}
+
+/// OpenRouter provider routing preferences; empty means "let OpenRouter pick".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderRouting {
+    pub order: Vec<String>,
+    pub allow_fallbacks: Option<bool>,
+}
+
+impl ProviderRouting {
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty() && self.allow_fallbacks.is_none()
+    }
+}
 
 /// A validated, normalized Envelope: unknown keys stripped, `retries`
 /// defaulted, and legacy `model` folded into an explicit `inference` policy.
@@ -153,6 +184,87 @@ impl Envelope {
             .iter()
             .position(|entry| entry.get("actor") == Some(&Value::Bool(true)))
             .map(|i| format!("mcp.servers.{i}.actor"))
+    }
+    /// The per-envelope effort ask, when the producer chose one.
+    pub fn effort(&self) -> Option<&str> {
+        self.json.get("effort").and_then(Value::as_str)
+    }
+
+    /// The per-envelope temperature ask, riding verbatim when present.
+    pub fn temperature(&self) -> Option<f64> {
+        self.json.get("temperature").and_then(Value::as_f64)
+    }
+
+    /// The per-envelope output-token ask, when the producer chose one.
+    pub fn max_output_tokens(&self) -> Option<u64> {
+        self.json.get("maxOutputTokens").and_then(Value::as_u64)
+    }
+
+    /// The asked `generation` bounds: whether the envelope carried the field
+    /// at all plus each member. The store (T5/T6) owns context; prompts
+    /// (T10) own `prompt` serving.
+    pub fn generation_bounds(&self) -> AskedBounds {
+        match self.json.get("generation") {
+            None => AskedBounds::default(),
+            Some(bounds) => AskedBounds {
+                present: true,
+                total_ms: bounds.get("totalMs").and_then(Value::as_u64),
+                idle_ms: bounds.get("idleMs").and_then(Value::as_u64),
+                max_turn: bounds.get("maxTurn").and_then(Value::as_u64),
+                recursion_limit: bounds.get("recursionLimit").and_then(Value::as_u64),
+            },
+        }
+    }
+
+    /// The inference policy in fallback order: the envelope's own routes, or
+    /// the operator default the door folded in at intake.
+    pub fn inference_policy(&self) -> InferencePolicy {
+        policy_routes(self.json.get("inference").unwrap_or(&Value::Null))
+    }
+
+    /// The core prompt selection, when the envelope carried one. Serving is
+    /// T10's; until then the name rides the callback with bundled version 0.
+    pub fn prompt_selection(&self) -> Option<PromptSelection> {
+        let prompt = self.json.get("prompt")?;
+        Some(PromptSelection {
+            name: prompt.get("name")?.as_str()?.to_owned(),
+            label: prompt
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+
+    /// The inlet-selected dynamic prompt level, when the producer chose one.
+    pub fn dynamic_prompt(&self) -> Option<&str> {
+        self.json.get("dynamicPrompt").and_then(Value::as_str)
+    }
+
+    /// The ambient facts the push rode in with, when it carried any.
+    pub fn ambient(&self) -> Option<&Value> {
+        self.json.get("ambient")
+    }
+
+    /// OpenRouter routing preferences: the envelope's `openrouter_provider`
+    /// `order` and `allow_fallbacks`, when it carried them.
+    pub fn provider_routing(&self) -> ProviderRouting {
+        let provider = self.json.get("openrouter_provider");
+        ProviderRouting {
+            order: provider
+                .and_then(|p| p.get("order"))
+                .and_then(Value::as_array)
+                .map(|order| {
+                    order
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            allow_fallbacks: provider
+                .and_then(|p| p.get("allow_fallbacks"))
+                .and_then(Value::as_bool),
+        }
     }
 }
 
