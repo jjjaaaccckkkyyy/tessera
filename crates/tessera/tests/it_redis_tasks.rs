@@ -11,9 +11,7 @@ use std::collections::HashMap;
 use it_support::{redis_url, run_suffix};
 use tessera::envelope::{Envelope, validate_envelope};
 use tessera::keys::Keys;
-use tessera::task::{
-    EstimateSource, RegisterOutcome, TaskKnobs, TaskRegistration, TaskRegistry,
-};
+use tessera::task::{EstimateSource, RegisterOutcome, TaskKnobs, TaskRegistration, TaskRegistry};
 
 struct Harness {
     redis: redis::aio::ConnectionManager,
@@ -160,7 +158,14 @@ async fn a_below_threshold_revision_removes_atomically_beside_a_live_sibling() {
     registry.write(&env, &registration(None)).await.unwrap();
     registry.write(&sibling, &registration(None)).await.unwrap();
     registry.write(&env, &reg("t", 3)).await.unwrap();
-    assert!(registry.list(&env).await.unwrap().iter().any(|e| e.message_id == "msg-2"));
+    assert!(
+        registry
+            .list(&env)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.message_id == "msg-2")
+    );
     assert!(
         !registry
             .list(&env)
@@ -171,11 +176,24 @@ async fn a_below_threshold_revision_removes_atomically_beside_a_live_sibling() {
     );
     assert_eq!(h.hash("agent-7", "msg-1").await.len(), 0);
     let sibling_ttl = h.ttl(&h.keys.task_entry("agent-7", "msg-2")).await;
-    assert!(sibling_ttl > 0 && sibling_ttl <= 160, "sibling ttl kept: {sibling_ttl}");
+    assert!(
+        sibling_ttl > 0 && sibling_ttl <= 160,
+        "sibling ttl kept: {sibling_ttl}"
+    );
     let index_ttl = h.ttl(&h.keys.task_index("agent-7")).await;
-    assert!(index_ttl > 0 && index_ttl <= 160, "index ttl kept: {index_ttl}");
+    assert!(
+        index_ttl > 0 && index_ttl <= 160,
+        "index ttl kept: {index_ttl}"
+    );
     registry.update(&env, &reg("t", 4)).await.unwrap();
-    assert!(registry.list(&env).await.unwrap().iter().any(|e| e.message_id == "msg-1"));
+    assert!(
+        registry
+            .list(&env)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.message_id == "msg-1")
+    );
     h.teardown().await;
 }
 
@@ -236,7 +254,10 @@ async fn the_register_upsert_writes_the_hash_ttls_and_the_index() {
         .await
         .unwrap();
     assert_eq!(members, ["msg-1"]);
-    for key in [h.keys.task_entry("agent-7", "msg-1"), h.keys.task_index("agent-7")] {
+    for key in [
+        h.keys.task_entry("agent-7", "msg-1"),
+        h.keys.task_index("agent-7"),
+    ] {
         let ttl = h.ttl(&key).await;
         assert!(ttl > 0 && ttl <= 160, "{key} ttl: {ttl}");
     }
@@ -264,7 +285,10 @@ async fn the_register_loses_to_the_settling_flag_and_the_done_tombstone() {
         .await
         .unwrap();
     assert_eq!(
-        registry.write(&settling, &registration(None)).await.unwrap(),
+        registry
+            .write(&settling, &registration(None))
+            .await
+            .unwrap(),
         RegisterOutcome::AlreadySettling
     );
     assert_eq!(h.hash("agent-7", "msg-settling").await.len(), 0);
@@ -309,8 +333,14 @@ async fn update_on_a_never_registered_push_falls_back_to_a_full_write() {
     let h = Harness::new().await;
     let registry = h.registry(TaskKnobs::defaults());
     let env = h.envelope("msg-1", Some("Atlas"));
-    registry.update(&env, &reg("late register", 4)).await.unwrap();
-    assert_eq!(h.hash("agent-7", "msg-1").await["description"], "late register");
+    registry
+        .update(&env, &reg("late register", 4))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.hash("agent-7", "msg-1").await["description"],
+        "late register"
+    );
     h.teardown().await;
 }
 
@@ -327,7 +357,10 @@ async fn list_returns_newest_first_capped_at_list_max() {
         ("msg-3", "2026-01-03T00:00:00.000Z"),
     ] {
         let env = h.envelope(id, Some("Atlas"));
-        registry.write(&env, &reg(&format!("task {id}"), 5)).await.unwrap();
+        registry
+            .write(&env, &reg(&format!("task {id}"), 5))
+            .await
+            .unwrap();
         let _: () = redis::cmd("HSET")
             .arg(h.keys.task_entry("agent-7", id))
             .arg("registeredAt")
@@ -383,7 +416,10 @@ async fn list_skips_settling_and_done_prunes_dead_hashes_and_drops_malformed() {
         .unwrap();
     let listed = registry.list(&live).await.unwrap();
     assert_eq!(
-        listed.iter().map(|e| e.message_id.as_str()).collect::<Vec<_>>(),
+        listed
+            .iter()
+            .map(|e| e.message_id.as_str())
+            .collect::<Vec<_>>(),
         ["live"]
     );
     let members: Vec<String> = redis::cmd("SMEMBERS")
@@ -391,7 +427,10 @@ async fn list_skips_settling_and_done_prunes_dead_hashes_and_drops_malformed() {
         .query_async(&mut h.redis.clone())
         .await
         .unwrap();
-    assert!(!members.contains(&"dead".to_owned()), "dead id pruned: {members:?}");
+    assert!(
+        !members.contains(&"dead".to_owned()),
+        "dead id pruned: {members:?}"
+    );
     h.teardown().await;
 }
 
@@ -406,7 +445,10 @@ async fn list_filters_before_the_slice_and_sorts_equal_timestamps_by_steers() {
     for i in 0..12 {
         let id = format!("msg-{i:02}");
         let env = h.envelope(&id, Some("Atlas"));
-        registry.write(&env, &reg(&format!("task {i}"), 5)).await.unwrap();
+        registry
+            .write(&env, &reg(&format!("task {i}"), 5))
+            .await
+            .unwrap();
         if i >= 2 {
             // The dead siblings are NEWER, so a slice-before-filter would fill
             // the cap with corpses and return nothing live.
@@ -526,8 +568,16 @@ async fn estimate_provenance_round_trips_and_unknown_is_dropped() {
         .unwrap();
     let listed = registry.list(&model).await.unwrap();
     assert_eq!(listed.len(), 2);
-    assert!(listed.iter().any(|e| e.estimate_source == EstimateSource::Model));
-    assert!(listed.iter().any(|e| e.estimate_source == EstimateSource::System));
+    assert!(
+        listed
+            .iter()
+            .any(|e| e.estimate_source == EstimateSource::Model)
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|e| e.estimate_source == EstimateSource::System)
+    );
 
     let mut con = h.redis.clone();
     let _: () = redis::cmd("HSET")

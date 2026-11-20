@@ -14,6 +14,7 @@ use crate::intake::{Door, InletKnobs, SqsInlet, serve};
 use crate::keys::Keys;
 use crate::outlet::Outlet;
 use crate::sqs::SqsFabric;
+use crate::usage::UsageLedger;
 
 /// Logs go to stderr; `RUST_LOG` overrides the `info` default.
 pub fn init_tracing() {
@@ -68,6 +69,11 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
             .inference
             .generation_config(config.worker.generation_total_ceiling_ms),
     );
+    let usage = UsageLedger::redis(
+        redis.clone(),
+        &config.redis.key_prefix,
+        config.intake.seen_ttl_seconds,
+    );
     let drain = crate::drain::start(
         DrainParts {
             redis: redis.clone(),
@@ -76,10 +82,18 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
             outlet: Outlet::new(config.outlet.clone()),
             responder,
             default_route: config.inference.default_route.clone(),
+            store: store.clone(),
+            usage: Some(usage),
         },
         DrainKnobs::from_config(&config),
     );
-    let inlet = SqsInlet::new(redis.clone(), keys.clone(), fabric, store, InletKnobs::from(&config.intake));
+    let inlet = SqsInlet::new(
+        redis.clone(),
+        keys.clone(),
+        fabric,
+        store,
+        InletKnobs::from(&config.intake),
+    );
     let tasks = std::sync::Arc::new(crate::task::TaskRegistry::new(
         redis,
         keys,

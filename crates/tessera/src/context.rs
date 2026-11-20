@@ -262,8 +262,7 @@ mod tests {
     /// listens on port 1), so `Ok(false)` proves the outcome never touched
     /// the store.
     fn unreachable_store() -> ContextStore {
-        let client =
-            redis::Client::open("redis://127.0.0.1:1/").expect("a client always builds");
+        let client = redis::Client::open("redis://127.0.0.1:1/").expect("a client always builds");
         let manager = client
             .get_connection_manager_lazy(
                 redis::aio::ConnectionManagerConfig::new()

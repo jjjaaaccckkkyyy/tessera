@@ -5,6 +5,7 @@ use aws_config::SdkConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 
 /// The largest SQS message body; above it an envelope needs the claim-check.
 pub const SQS_INLINE_BYTES: usize = 1_048_576;
@@ -95,5 +96,45 @@ impl ClaimCheckStore {
             .send()
             .await?;
         Ok(())
+    }
+}
+/// How long the drain waits for one claim-check fetch before treating it as
+/// a transient failure and abandoning the message for redelivery.
+pub const CLAIM_CHECK_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The drain-side fetch failure: the object grew past the bound (`Oversize`,
+/// deleted) or anything else (`Transient`, abandoned for redelivery and
+/// poisoned past the delivery cap).
+#[derive(Debug, thiserror::Error)]
+pub enum ClaimCheckFetchError {
+    #[error("claim-check object exceeds its byte limit")]
+    Oversize,
+    #[error("claim-check fetch failed: {0}")]
+    Transient(String),
+}
+
+impl ClaimCheckStore {
+    /// Fetches `key`, refusing to buffer past `max_bytes`. A missing or
+    /// unreadable object is transient: the pointer is left for redelivery.
+    pub async fn get(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>, ClaimCheckFetchError> {
+        let out = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|error| ClaimCheckFetchError::Transient(format!("{error:?}")))?;
+        let mut stream = out.body;
+        let mut buf = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|error| ClaimCheckFetchError::Transient(format!("{error:?}")))?;
+            buf.extend_from_slice(&chunk);
+            if buf.len() > max_bytes {
+                return Err(ClaimCheckFetchError::Oversize);
+            }
+        }
+        Ok(buf)
     }
 }
