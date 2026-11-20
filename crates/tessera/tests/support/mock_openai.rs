@@ -1,0 +1,198 @@
+//! A hermetic OpenAI-compatible chat-completions server. It records every
+//! request and answers by the requested model id:
+//!
+//! - `mock/silent`: one reasoning delta, then holds the connection open.
+//! - `mock/keepalive`: one text delta, then SSE keepalive comments forever.
+//! - `mock/empty-frames`: one text delta, then empty-delta data frames forever.
+//! - `mock/tool-call-frames`: one text delta, then a new tool-call part every
+//!   50 ms forever (stream items, but never content or reasoning).
+//! - `mock/trickle`: text deltas spaced 150 ms apart with keepalive comments
+//!   between them, then a normal finish.
+//! - `mock/http-500`, `mock/http-400`: an error status instead of a stream.
+//! - anything else: reasoning "Let me think.", text "Hello world", usage, `[DONE]`.
+
+#![allow(dead_code)]
+
+use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use bytes::Bytes;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+pub const KEEPALIVE: &[u8] = b": OPENROUTER PROCESSING\n\n";
+
+#[derive(Clone, Default)]
+pub struct Recorded(Arc<Mutex<Vec<(HeaderMap, Value)>>>);
+
+impl Recorded {
+    pub async fn bodies(&self) -> Vec<Value> {
+        self.0.lock().await.iter().map(|(_, b)| b.clone()).collect()
+    }
+
+    pub async fn last(&self) -> (HeaderMap, Value) {
+        self.0
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("a request was recorded")
+    }
+}
+
+pub struct MockServer {
+    pub base_url: String,
+    pub recorded: Recorded,
+}
+
+pub async fn start() -> MockServer {
+    let recorded = Recorded::default();
+    let app = Router::new()
+        .route("/chat/completions", post(chat))
+        .with_state(recorded.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    MockServer {
+        base_url: format!("http://{addr}"),
+        recorded,
+    }
+}
+
+fn chunk(delta: Value, finish: Option<&str>) -> Bytes {
+    sse(&json!({
+        "id": "gen-mock-1",
+        "object": "chat.completion.chunk",
+        "created": 1_763_600_000,
+        "model": "mock",
+        "provider": "MockProvider",
+        "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+    }))
+}
+
+fn usage() -> Bytes {
+    sse(&json!({
+        "id": "gen-mock-1",
+        "object": "chat.completion.chunk",
+        "created": 1_763_600_000,
+        "model": "mock",
+        "provider": "MockProvider",
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49,
+            "completion_tokens_details": { "reasoning_tokens": 3 },
+            "cost": 0.000123
+        }
+    }))
+}
+
+fn sse(v: &Value) -> Bytes {
+    Bytes::from(format!("data: {v}\n\n"))
+}
+
+fn text(t: &str) -> Bytes {
+    chunk(json!({ "content": t }), None)
+}
+
+fn finish() -> Vec<Bytes> {
+    vec![
+        chunk(json!({}), Some("stop")),
+        usage(),
+        Bytes::from_static(b"data: [DONE]\n\n"),
+    ]
+}
+
+async fn chat(
+    State(rec): State<Recorded>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    rec.0.lock().await.push((headers, body.clone()));
+    let model = body["model"].as_str().unwrap_or_default().to_owned();
+    match model.as_str() {
+        "mock/http-500" => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "upstream exploded").into_response();
+        }
+        "mock/http-400" => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": "bad request", "code": 400}})),
+            )
+                .into_response();
+        }
+        _ => {}
+    }
+
+    let stream = async_stream::stream! {
+        match model.as_str() {
+            "mock/silent" => {
+                yield Ok::<Bytes, Infallible>(chunk(json!({"role":"assistant","content":"","reasoning":"hmm"}), None));
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+            "mock/keepalive" => {
+                yield Ok(text("Hel"));
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    yield Ok(Bytes::from_static(KEEPALIVE));
+                }
+            }
+            "mock/empty-frames" => {
+                yield Ok(text("Hel"));
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    yield Ok(chunk(json!({}), None));
+                }
+            }
+            "mock/tool-call-frames" => {
+                yield Ok(text("Hel"));
+                for i in 0.. {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    yield Ok(chunk(json!({"tool_calls":[{"index":i,"id":format!("call_{i}"),"type":"function","function":{"name":"lookup","arguments":""}}]}), None));
+                    yield Ok(chunk(json!({"tool_calls":[{"index":i,"function":{"arguments":"{}"}}]}), None));
+                }
+            }
+            "mock/trickle" => {
+                for t in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+                    yield Ok(text(t));
+                    for _ in 0..3 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        yield Ok(Bytes::from_static(KEEPALIVE));
+                    }
+                }
+                for f in finish() {
+                    yield Ok(f);
+                }
+            }
+            _ => {
+                let mut frames = vec![
+                    Bytes::from_static(KEEPALIVE),
+                    chunk(json!({"role":"assistant","content":"","reasoning":"Let me "}), None),
+                    chunk(json!({"content":"","reasoning":"think."}), None),
+                    text("Hello"),
+                    text(" world"),
+                ];
+                frames.extend(finish());
+                for f in frames {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    yield Ok(f);
+                }
+            }
+        }
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}

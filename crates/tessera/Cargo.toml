@@ -11,6 +11,7 @@ anyhow.workspace = true
 clap.workspace = true
 futures.workspace = true
 rig-core.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
@@ -18,4 +19,3 @@ tokio.workspace = true
 async-stream.workspace = true
 axum.workspace = true
 bytes.workspace = true
-serde_json.workspace = true

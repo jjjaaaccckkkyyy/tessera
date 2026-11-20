@@ -2,3 +2,4 @@
 //! integration tests drive the same code paths the binary runs.
 
 pub mod cli;
+pub mod generation;
