@@ -33,6 +33,7 @@ use crate::outlet::{CallbackBody, DELIVERY_CAP_EXCEEDED, Outlet, STALE_ENVELOPE_
 use crate::sqs::{Received, SqsFabric};
 use crate::usage::UsageLedger;
 
+pub use crate::compaction::{Compacted, Compactor};
 pub use hold::{Hold, HoldKnobs, HoldLoss, VisibilityError, VisibilityExtender};
 pub use pool::DispatchPool;
 pub use responder::{
@@ -104,6 +105,9 @@ pub struct DrainParts<R> {
     /// The billed-step ledger usage attaches to delivered outcomes. `None`
     /// settles without a `usage` field.
     pub usage: Option<UsageLedger>,
+    /// Compacts the Agent context after over-cap delivered settles. `None`
+    /// leaves the store to grow past the cap (compaction is T6's job).
+    pub compactor: Option<Compactor>,
 }
 
 struct Shared<R> {
@@ -116,6 +120,7 @@ struct Shared<R> {
     default_route: InferencePolicy,
     store: Option<ClaimCheckStore>,
     usage: Option<UsageLedger>,
+    compactor: Option<Compactor>,
     knobs: DrainKnobs,
     context: ContextStore,
     cancel: CancellationToken,
@@ -155,6 +160,7 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
         default_route: parts.default_route,
         store: parts.store,
         usage: parts.usage,
+        compactor: parts.compactor,
         context: ContextStore::new(parts.redis, parts.keys, knobs.context_idle_ttl_seconds),
         knobs,
         cancel: cancel.clone(),

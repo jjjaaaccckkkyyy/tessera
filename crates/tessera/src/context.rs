@@ -28,6 +28,16 @@ pub enum ContextRole {
     Ai,
 }
 
+impl ContextRole {
+    /// The assembler wire name this role serializes as.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Ai => "ai",
+        }
+    }
+}
+
 /// One replayable turn of Agent context.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextMessage {
@@ -88,6 +98,58 @@ clean[#clean + 1] = { role = 'ai', text = ARGV[2] }
 ctx['messages'] = clean
 redis.call('SET', KEYS[1], cjson.encode(ctx), 'EX', ARGV[3])
 return #clean
+"#;
+
+/// Rewrites the summary and drops the first `ARGV[1]` stored messages at
+/// `KEYS[1]`, refreshing the idle TTL to `ARGV[3]` — all atomically. A
+/// missing key reads as "nothing to compact" (`-1`): the value expired
+/// between the load and the rewrite, so there is nothing to trim. A value
+/// that is not our shape keeps its valid pairs (same rebuild as the append
+/// path) so concurrent appends landing mid-compaction are never lost: only
+/// the prefix read for the fold is dropped, never the freshly appended
+/// tail. Returns the message count kept.
+const COMPACT_REWRITE_LUA: &str = r#"
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return -1
+end
+local ok, decoded = pcall(cjson.decode, raw)
+local ctx = nil
+if ok and type(decoded) == 'table' then
+  ctx = decoded
+end
+if ctx == nil then
+  ctx = {}
+end
+if type(ctx['summary']) ~= 'string' then
+  ctx['summary'] = ''
+end
+local clean = {}
+local existing = ctx['messages']
+if type(existing) == 'table' then
+  for _, entry in ipairs(existing) do
+    if type(entry) == 'table'
+      and (entry['role'] == 'human' or entry['role'] == 'ai')
+      and type(entry['text']) == 'string' then
+      clean[#clean + 1] = entry
+    end
+  end
+end
+local drop = tonumber(ARGV[1])
+if drop == nil or drop < 0 then
+  drop = 0
+end
+if drop > #clean then
+  drop = #clean
+end
+local kept = {}
+for i = drop + 1, #clean do
+  kept[#kept + 1] = clean[i]
+end
+ctx['summary'] = ARGV[2]
+ctx['messages'] = kept
+redis.call('SET', KEYS[1], cjson.encode(ctx), 'EX', ARGV[3])
+return #kept
 "#;
 
 #[derive(Debug, thiserror::Error)]
@@ -175,6 +237,29 @@ impl ContextStore {
             .query_async(&mut con)
             .await?;
         Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Rewrites the summary and drops the first `drop_first` stored
+    /// messages, atomically. Returns the kept message count, or `None` when
+    /// the key is missing (expired between the load and the rewrite).
+    pub async fn compact_rewrite(
+        &self,
+        agent_id: &str,
+        interface_id: &str,
+        drop_first: u64,
+        summary: &str,
+    ) -> Result<Option<u64>, ContextError> {
+        let mut con = self.redis.clone();
+        let kept: i64 = redis::cmd("EVAL")
+            .arg(COMPACT_REWRITE_LUA)
+            .arg(1)
+            .arg(self.key_for(agent_id, interface_id))
+            .arg(drop_first.to_string())
+            .arg(summary)
+            .arg(self.idle_ttl_seconds)
+            .query_async(&mut con)
+            .await?;
+        Ok(u64::try_from(kept).ok())
     }
 }
 
