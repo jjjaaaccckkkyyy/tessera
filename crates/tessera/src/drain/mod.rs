@@ -26,6 +26,7 @@ use crate::claim_check::{
     SQS_INLINE_BYTES, claim_check_key,
 };
 use crate::config::RunConfig;
+use crate::context::ContextStore;
 use crate::envelope::{Envelope, InferencePolicy, validate_envelope};
 use crate::keys::Keys;
 use crate::outlet::{CallbackBody, DELIVERY_CAP_EXCEEDED, Outlet, STALE_ENVELOPE_DROPPED};
@@ -62,6 +63,7 @@ pub struct DrainKnobs {
     pub receive_wait_seconds: i32,
     pub stale_envelope_ms: u64,
     pub settled_ttl_seconds: u64,
+    pub context_idle_ttl_seconds: u64,
     pub error_backoff: Duration,
     pub shutdown_grace: Duration,
 }
@@ -77,6 +79,7 @@ impl DrainKnobs {
             receive_wait_seconds: SQS_RECEIVE_WAIT_SECONDS,
             stale_envelope_ms: config.worker.stale_envelope_ms,
             settled_ttl_seconds: config.worker.settled_ttl_seconds,
+            context_idle_ttl_seconds: config.worker.context_idle_ttl_seconds,
             error_backoff: DRAIN_ERROR_BACKOFF,
             shutdown_grace: Duration::from_millis(config.worker.shutdown_grace_ms),
         }
@@ -112,6 +115,7 @@ struct Shared<R> {
     store: Option<ClaimCheckStore>,
     usage: Option<UsageLedger>,
     knobs: DrainKnobs,
+    context: ContextStore,
     cancel: CancellationToken,
 }
 
@@ -140,8 +144,8 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
     let grace = knobs.shutdown_grace;
     let loops_count = knobs.loops.max(1);
     let shared = Arc::new(Shared {
-        redis: parts.redis,
-        keys: parts.keys,
+        redis: parts.redis.clone(),
+        keys: parts.keys.clone(),
         extender: Arc::new(parts.fabric.clone()),
         fabric: parts.fabric,
         outlet: parts.outlet,
@@ -149,6 +153,11 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
         default_route: parts.default_route,
         store: parts.store,
         usage: parts.usage,
+        context: ContextStore::new(
+            parts.redis,
+            parts.keys,
+            knobs.context_idle_ttl_seconds,
+        ),
         knobs,
         cancel: cancel.clone(),
     });

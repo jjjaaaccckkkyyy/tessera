@@ -68,6 +68,7 @@ pub fn fast_knobs() -> DrainKnobs {
         receive_wait_seconds: 1,
         stale_envelope_ms: 120_000,
         settled_ttl_seconds: 300,
+        context_idle_ttl_seconds: 2_592_000,
         error_backoff: Duration::from_millis(200),
         shutdown_grace: Duration::from_secs(10),
     }

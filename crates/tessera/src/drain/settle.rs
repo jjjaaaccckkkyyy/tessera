@@ -2,10 +2,13 @@
 //!
 //! 1. Outlet POST. An exhausted outlet logs "reply lost" and the settle goes
 //!    on: a duplicate generation is worse than a lost reply.
-//! 2. The marks `MULTI`: settled-mark, steering delete, task retirement, and
-//!    the done tombstone, atomically. Writes that must not repeat on a
-//!    redelivery (a delivered pair's context append) belong in this step.
-//! 3. SQS `DeleteMessage`, last, so a crash mid-settle redelivers to an
+//! 2. The context append, for delivered outcomes only: the human text plus
+//!    the AI reply, atomically, with a refreshed idle TTL. A failed append
+//!    leaves the message for redelivery; failed, stale, and cap-exceeded
+//!    settles skip this step and never touch the store.
+//! 3. The marks `MULTI`: settled-mark, steering delete, task retirement, and
+//!    the done tombstone, atomically.
+//! 4. SQS `DeleteMessage`, last, so a crash mid-settle redelivers to an
 //!    idempotent receiver instead of losing the outcome. Delivery-cap
 //!    settles skip it so the queue-side redrive moves the message to the DLQ.
 
@@ -105,6 +108,15 @@ pub(super) async fn settle<R: Responder>(
         .await
     {
         tracing::error!(outcome = ?body.outcome, %error, "outlet exhausted — reply lost");
+    }
+    // Only settled delivered pairs reach the store: the human text plus the
+    // AI reply, appended before the marks MULTI so a failed append leaves the
+    // message for redelivery instead of settling a history gap. Failed,
+    // stale, and cap-exceeded settles never touch the store.
+    if let Err(error) = crate::context::append_settled_pair(&shared.context, envelope, &body).await
+    {
+        tracing::error!(%error, "context append failed — message left for redelivery");
+        return;
     }
     let verdict = TaskDoneVerdict::of(&body);
     let marks = settle_marks(

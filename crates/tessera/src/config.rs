@@ -12,6 +12,7 @@ use crate::envelope::{
 };
 use crate::keys::DEFAULT_KEY_PREFIX;
 use crate::outlet::{CALLBACK_ATTEMPTS_MAX, OutletConfig};
+use crate::task::task_entry_ttl_floor;
 
 /// Db 24 on the shared dev server; dbs 0..=23 belong to other projects.
 pub const DEV_REDIS_URI: &str = "redis://:password@localhost:6382/24";
@@ -98,6 +99,23 @@ pub struct RunArgs {
     /// The hard ceiling on one generation; it also bounds the heartbeat hold.
     #[arg(long, env = "GENERATION_TOTAL_CEILING_MS", default_value_t = 115_000)]
     pub generation_total_ceiling_ms: u64,
+    /// Idle TTL for server-owned Agent context: every delivered append
+    /// refreshes it.
+    #[arg(long, env = "CONTEXT_IDLE_TTL_SECONDS", default_value_t = 2_592_000)]
+    pub context_idle_ttl_seconds: u64,
+    /// Redis task admission threshold: only estimates above this register.
+    #[arg(long, env = "TASK_REGISTER_MIN_TURNS", default_value_t = 3)]
+    pub task_register_min_turns: u64,
+    /// Ceiling for model-authored task descriptions, in UTF-8 bytes.
+    #[arg(long, env = "TASK_DESCRIPTION_MAX_BYTES", default_value_t = 512)]
+    pub task_description_max_bytes: usize,
+    /// The task entry's static TTL backstop; floor-clamped at boot to the
+    /// generation ceiling plus the settle margin when unset or lower.
+    #[arg(long, env = "TASK_ENTRY_TTL_SECONDS")]
+    pub task_entry_ttl_seconds: Option<u64>,
+    /// Maximum live tasks returned by the intake task list, newest first.
+    #[arg(long, env = "TASK_LIST_MAX", default_value_t = 10)]
+    pub task_list_max: usize,
     /// How long shutdown waits for in-flight attempts to settle; defaults to
     /// (and may not be below) the heartbeat hold's stop bound.
     #[arg(long, env = "SHUTDOWN_GRACE_MS")]
@@ -172,6 +190,11 @@ pub struct WorkerConfig {
     /// worst outlet ladder, and the reclaim margin.
     pub hold_deadline_ms: u64,
     pub shutdown_grace_ms: u64,
+    pub context_idle_ttl_seconds: u64,
+    pub task_register_min_turns: u64,
+    pub task_description_max_bytes: usize,
+    pub task_entry_ttl_seconds: u64,
+    pub task_list_max: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -231,6 +254,21 @@ impl RunConfig {
         if args.generation_total_ceiling_ms < 1_000 {
             return Err(invalid("GENERATION_TOTAL_CEILING_MS must be at least 1000"));
         }
+        if args.context_idle_ttl_seconds < 1 {
+            return Err(invalid("CONTEXT_IDLE_TTL_SECONDS must be at least 1"));
+        }
+        if args.task_register_min_turns < 1 {
+            return Err(invalid("TASK_REGISTER_MIN_TURNS must be at least 1"));
+        }
+        if args.task_description_max_bytes < 1 {
+            return Err(invalid("TASK_DESCRIPTION_MAX_BYTES must be at least 1"));
+        }
+        if args.task_list_max < 1 {
+            return Err(invalid("TASK_LIST_MAX must be at least 1"));
+        }
+        if args.task_entry_ttl_seconds.is_some_and(|ttl| ttl < 1) {
+            return Err(invalid("TASK_ENTRY_TTL_SECONDS must be at least 1"));
+        }
         let hold_deadline_ms = heartbeat_stop_bound_ms(args.generation_total_ceiling_ms, &outlet);
         let shutdown_grace_ms = args.shutdown_grace_ms.unwrap_or(hold_deadline_ms);
         if shutdown_grace_ms < hold_deadline_ms {
@@ -281,9 +319,24 @@ impl RunConfig {
                 generation_total_ceiling_ms: args.generation_total_ceiling_ms,
                 hold_deadline_ms,
                 shutdown_grace_ms,
+                context_idle_ttl_seconds: args.context_idle_ttl_seconds,
+                task_register_min_turns: args.task_register_min_turns,
+                task_description_max_bytes: args.task_description_max_bytes,
+                task_entry_ttl_seconds: task_entry_ttl(args),
+                task_list_max: args.task_list_max,
             },
         })
     }
+}
+
+/// The task entry TTL: the explicit knob wins when it covers the
+/// generation-ceiling floor, else the floor applies so a push never outlives
+/// its entry.
+fn task_entry_ttl(args: &RunArgs) -> u64 {
+    let floor = task_entry_ttl_floor(args.generation_total_ceiling_ms);
+    args.task_entry_ttl_seconds
+        .map(|explicit| explicit.max(floor))
+        .unwrap_or(floor)
 }
 
 /// The heartbeat hold's stop bound: the generation ceiling, then the worst
