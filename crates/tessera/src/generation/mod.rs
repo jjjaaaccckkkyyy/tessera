@@ -1,0 +1,143 @@
+//! Generation: the only module that talks to rig (ADR-0003).
+//!
+//! Everything outside this module sees plain Tessera types ([`GenSpec`],
+//! [`GenOutcome`], [`GenError`], [`Effort`]) so the inference leg can be
+//! swapped without touching intake, drain, outlet, or store code. The rig
+//! version is pinned exactly in the workspace manifest.
+
+mod effort;
+mod openrouter;
+mod watchdog;
+
+use std::time::Duration;
+
+pub use effort::{Effort, ParseEffortError};
+pub use openrouter::OpenRouterConfig;
+
+/// Who spoke a replayed turn of Agent context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+/// One replayed exchange message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub role: Role,
+    pub text: String,
+}
+
+impl Turn {
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            text: text.into(),
+        }
+    }
+
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::Assistant,
+            text: text.into(),
+        }
+    }
+}
+
+/// OpenRouter provider routing preferences; empty means "let OpenRouter pick".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderRouting {
+    pub order: Vec<String>,
+    pub allow_fallbacks: Option<bool>,
+}
+
+impl ProviderRouting {
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty() && self.allow_fallbacks.is_none()
+    }
+}
+
+/// Everything one generation needs, already resolved against operator
+/// defaults and ceilings.
+#[derive(Clone, Debug)]
+pub struct GenSpec {
+    /// OpenRouter model slug, e.g. `anthropic/claude-sonnet-4.5`.
+    pub model: String,
+    pub system: String,
+    pub history: Vec<Turn>,
+    /// The incoming human message; always sent last.
+    pub prompt: String,
+    pub temperature: f64,
+    pub max_output_tokens: u64,
+    /// `None` leaves reasoning to the model's default.
+    pub effort: Option<Effort>,
+    pub routing: ProviderRouting,
+    /// Idle watchdog window: the stream aborts when no content or reasoning
+    /// arrives for this long.
+    pub idle: Duration,
+}
+
+/// A streamed fragment, handed to the caller as it lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delta<'a> {
+    Text(&'a str),
+    Reasoning(&'a str),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GenOutcome {
+    pub text: String,
+    pub reasoning: String,
+    pub usage: Usage,
+    /// The upstream provider OpenRouter routed to, when it reports one.
+    pub upstream_provider: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GenError {
+    /// The idle watchdog fired: no content or reasoning for this long.
+    #[error("model stream idle for {0:?}")]
+    Idle(Duration),
+    #[error("provider failure (retryable: {retryable}): {message}")]
+    Provider { message: String, retryable: bool },
+}
+
+impl GenError {
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Idle(_) => true,
+            Self::Provider { retryable, .. } => *retryable,
+        }
+    }
+}
+
+/// A generation client. Cheap to share across workers.
+#[derive(Clone)]
+pub struct Generator {
+    inner: openrouter::Client,
+}
+
+impl Generator {
+    pub fn openrouter(config: OpenRouterConfig) -> Self {
+        Self {
+            inner: openrouter::Client::new(config),
+        }
+    }
+
+    /// Stream one completion for `spec`, handing every fragment to `on_delta`.
+    pub async fn generate(
+        &self,
+        spec: &GenSpec,
+        on_delta: impl FnMut(Delta<'_>),
+    ) -> Result<GenOutcome, GenError> {
+        self.inner.generate(spec, on_delta).await
+    }
+}
