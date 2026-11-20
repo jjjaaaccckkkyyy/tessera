@@ -62,8 +62,14 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         },
         DrainKnobs::from_config(&config),
     );
-    let inlet = SqsInlet::new(redis, keys, fabric, store, InletKnobs::from(&config.intake));
-    let door = Door::new(config.intake.clone(), config.inference.clone(), inlet);
+    let inlet = SqsInlet::new(redis.clone(), keys.clone(), fabric, store, InletKnobs::from(&config.intake));
+    let tasks = std::sync::Arc::new(crate::task::TaskRegistry::new(
+        redis,
+        keys,
+        crate::task::TaskKnobs::from_config(&config),
+    ));
+    let door = Door::new(config.intake.clone(), config.inference.clone(), inlet)
+        .with_tasks(tasks, config.worker.task_list_max);
 
     let listener = match TcpListener::bind(("0.0.0.0", config.intake.port)).await {
         Ok(listener) => listener,

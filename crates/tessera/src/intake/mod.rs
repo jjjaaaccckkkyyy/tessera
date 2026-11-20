@@ -1,14 +1,17 @@
 //! The intake door: `POST /v1/envelopes` authenticated by `x-api-key`,
-//! validated into a normalized Envelope, and handed to an [`Inlet`].
+//! validated into a normalized Envelope, and handed to an [`Inlet`], plus
+//! `GET /v1/tasks/:agentId` listing the agent's live tasks.
 //!
 //! Early rejects run before the body is read, in this order: draining 503,
 //! 404, 401, declared or streamed 413. They all answer `Connection: close`
 //! because the unread body makes the connection unusable for keep-alive.
-
+//! The tasks route never reads a body: after auth it lists (or answers an
+//! empty list when no task seam is wired).
 mod inlet;
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
@@ -26,10 +29,15 @@ use tokio::net::TcpListener;
 use crate::claim_check::{CLAIM_CHECK_MAX_BODY_BYTES, SQS_INLINE_BYTES};
 use crate::config::{InferenceConfig, IntakeConfig, IntakeKey};
 use crate::envelope::validate_envelope;
+use crate::task::TaskLister;
 
 pub use inlet::{Inlet, InletKnobs, InletOutcome, Push, SqsInlet, release_claim};
 
 pub const ENVELOPES_PATH: &str = "/v1/envelopes";
+/// The tasks route prefix; the agent id is the single segment after it.
+/// Unlike the source daemon (which 404s non-UUID mind ids), any non-empty
+/// decoded segment lists: Tessera agent ids are opaque, not UUIDs.
+pub const TASKS_PREFIX: &str = "/v1/tasks/";
 /// How far ahead of the door's clock a producer's `queuedAt` may be.
 pub const QUEUED_AT_MAX_SKEW_MS: i64 = 60_000;
 const INFLIGHT_RETRY_AFTER: &str = "1";
@@ -53,6 +61,16 @@ struct DoorInner<I> {
     inlet: I,
     key_digests: Vec<[u8; 32]>,
     draining: AtomicBool,
+    tasks: Mutex<Option<TasksSeam>>,
+}
+
+/// The door's task-list read seam: a lister plus the door-level cap. The
+/// registry already caps at its own limit; the door re-slices so scripted
+/// listers stay bounded too.
+#[derive(Clone)]
+struct TasksSeam {
+    lister: Arc<dyn TaskLister>,
+    max: usize,
 }
 
 fn digest(value: &[u8]) -> [u8; 32] {
@@ -73,8 +91,17 @@ impl<I: Inlet> Door<I> {
                 inlet,
                 key_digests,
                 draining: AtomicBool::new(false),
+                tasks: Mutex::new(None),
             }),
         }
+    }
+
+    /// Wires the task-list read seam: `GET /v1/tasks/:agentId` lists through
+    /// it (capped at `max`), and lister failures answer 503. Without a seam
+    /// the route answers an empty list.
+    pub fn with_tasks(&self, lister: Arc<dyn TaskLister>, max: usize) -> Self {
+        *self.inner.tasks.lock().expect("tasks seam lock") = Some(TasksSeam { lister, max });
+        self.clone()
     }
 
     pub fn router(&self) -> Router {
@@ -121,6 +148,9 @@ impl<I: Inlet> Door<I> {
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": "draining"}),
             );
+        }
+        if let Some(route) = tasks_route(request.uri()) {
+            return self.answer_tasks(route, request).await;
         }
         let uri = request.uri();
         if request.method() != Method::POST || uri.path() != ENVELOPES_PATH || uri.query().is_some()
@@ -266,10 +296,97 @@ impl<I: Inlet> Door<I> {
             }
         }
     }
+    /// Answers `GET /v1/tasks/:agentId`. Order mirrors the envelopes path:
+    /// malformed route and wrong method 404 before auth, unknown agents read
+    /// as empty, and a lister failure is a 503.
+    async fn answer_tasks(&self, route: TasksRoute, request: Request) -> Response {
+        let TasksRoute::Agent(agent_id) = route else {
+            return closing(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+        };
+        if request.method() != Method::GET {
+            return closing(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+        }
+        if self.authenticate(request.headers()).is_none() {
+            return closing(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        }
+        let Some(seam) = self.inner.tasks.lock().expect("tasks seam lock").clone() else {
+            return respond(StatusCode::OK, json!({"tasks": []}));
+        };
+        match seam.lister.list_live(agent_id).await {
+            Ok(mut items) => {
+                items.truncate(seam.max);
+                respond(StatusCode::OK, json!({"tasks": items}))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "task lister failed");
+                respond(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "inlet unreachable"}),
+                )
+            }
+        }
+    }
 }
 
 async fn handle<I: Inlet>(State(door): State<Door<I>>, request: Request) -> Response {
     door.answer(request).await
+}
+
+/// What the tasks path parsed to: one decoded agent id, or a route that can
+/// only 404 (malformed encoding, an empty id, a nested path, or a query).
+enum TasksRoute {
+    Agent(String),
+    Malformed,
+}
+
+/// Matches `/v1/tasks/:agentId` shapes: exactly one segment under the
+/// prefix, no query string. Anything else is not a tasks route at all and
+/// falls through to the envelopes 404.
+fn tasks_route(uri: &axum::http::Uri) -> Option<TasksRoute> {
+    let path = uri.path();
+    if path == "/v1/tasks" || path == "/v1/tasks/" {
+        return None;
+    }
+    let rest = path.strip_prefix(TASKS_PREFIX)?;
+    if rest.is_empty() || rest.contains('/') || uri.query().is_some() {
+        return Some(TasksRoute::Malformed);
+    }
+    match percent_decode(rest) {
+        Some(agent_id) if !agent_id.is_empty() => Some(TasksRoute::Agent(agent_id)),
+        _ => Some(TasksRoute::Malformed),
+    }
+}
+
+/// Percent-decodes one path segment; `+` stays literal (this is a path, not
+/// a query). Returns `None` on malformed encoding or non-UTF-8 bytes.
+fn percent_decode(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hi = hex_val(*bytes.get(i + 1)?)?;
+                let lo = hex_val(*bytes.get(i + 2)?)?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Serves the door until `shutdown` resolves, then drains: new requests on

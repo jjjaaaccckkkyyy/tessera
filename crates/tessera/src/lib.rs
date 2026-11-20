@@ -4,6 +4,7 @@
 pub mod claim_check;
 pub mod cli;
 pub mod config;
+pub mod context;
 pub mod daemon;
 pub mod digest_proof;
 pub mod drain;
@@ -13,4 +14,5 @@ pub mod intake;
 pub mod keys;
 pub mod outlet;
 pub mod redis_client;
+pub mod task;
 pub mod sqs;
