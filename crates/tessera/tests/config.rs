@@ -477,3 +477,48 @@ fn run_without_keys_refuses_to_boot() {
         "{stderr}"
     );
 }
+
+#[test]
+fn context_and_task_knob_defaults_apply() {
+    let config = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE]).unwrap();
+    assert_eq!(config.worker.context_idle_ttl_seconds, 2_592_000);
+    assert_eq!(config.worker.task_register_min_turns, 3);
+    assert_eq!(config.worker.task_description_max_bytes, 512);
+    assert_eq!(config.worker.task_entry_ttl_seconds, 160);
+    assert_eq!(config.worker.task_list_max, 10);
+}
+
+#[test]
+fn task_entry_ttl_floor_clamps_to_the_generation_ceiling() {
+    let base = ["--keys-json", KEYS, "--sqs-queue-url", QUEUE];
+    let floor = |args: &[&str]| {
+        let mut full: Vec<&str> = base.to_vec();
+        full.extend_from_slice(args);
+        run_config(&full).unwrap().worker.task_entry_ttl_seconds
+    };
+    // Default ceiling 115000 -> ceil(115) + 45 = 160.
+    assert_eq!(floor(&[]), 160);
+    // An explicit value under the floor clamps up; above wins.
+    assert_eq!(floor(&["--task-entry-ttl-seconds", "60"]), 160);
+    assert_eq!(floor(&["--task-entry-ttl-seconds", "600"]), 600);
+    // A tighter ceiling lowers the floor.
+    assert_eq!(
+        floor(&["--generation-total-ceiling-ms", "60000", "--task-entry-ttl-seconds", "60"]),
+        105
+    );
+}
+
+#[test]
+fn zero_knobs_refuse_with_the_env_name() {
+    for (flag, env) in [
+        ("--context-idle-ttl-seconds", "CONTEXT_IDLE_TTL_SECONDS"),
+        ("--task-register-min-turns", "TASK_REGISTER_MIN_TURNS"),
+        ("--task-description-max-bytes", "TASK_DESCRIPTION_MAX_BYTES"),
+        ("--task-entry-ttl-seconds", "TASK_ENTRY_TTL_SECONDS"),
+        ("--task-list-max", "TASK_LIST_MAX"),
+    ] {
+        let error = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE, flag, "0"])
+            .expect_err(&format!("{env} of 0 must refuse"));
+        assert!(error.contains(&format!("{env} must be at least 1")), "{error}");
+    }
+}
