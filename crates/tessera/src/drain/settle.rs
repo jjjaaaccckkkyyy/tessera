@@ -9,6 +9,7 @@
 //!    idempotent receiver instead of losing the outcome. Delivery-cap
 //!    settles skip it so the queue-side redrive moves the message to the DLQ.
 
+use super::Claim;
 use crate::envelope::Envelope;
 use crate::keys::Keys;
 use crate::outlet::{CallbackBody, Outcome};
@@ -96,6 +97,7 @@ pub(super) async fn settle<R: Responder>(
     body: CallbackBody,
     receipt: &str,
     disposition: Disposition,
+    claim: Option<&Claim>,
 ) {
     if let Err(error) = shared
         .outlet
@@ -124,6 +126,11 @@ pub(super) async fn settle<R: Responder>(
         }
     }
     if disposition == Disposition::Delete {
+        // The object goes before the SQS delete; the cap settle keeps both
+        // with the pointer for the DLQ audit copy.
+        if let Some(claim) = claim {
+            super::delete_claim(claim, envelope.message_id()).await;
+        }
         shared.delete(receipt).await;
     }
     tracing::info!(outcome = ?body.outcome, verdict = verdict.as_str(), ?disposition, "settled");

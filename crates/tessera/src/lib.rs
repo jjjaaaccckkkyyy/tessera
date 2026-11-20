@@ -14,3 +14,4 @@ pub mod keys;
 pub mod outlet;
 pub mod redis_client;
 pub mod sqs;
+pub mod usage;
