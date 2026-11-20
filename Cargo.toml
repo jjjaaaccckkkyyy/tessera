@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/tessera"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[workspace.dependencies]
+# rig is pre-1.0 and churns between minors: pin exactly, and move every rig
+# crate (rig-core, rig-agent, rig-rmcp) together. Only `tessera::generation`
+# may import it; `tests/rig_isolation.rs` enforces that.
+rig-core = { version = "=0.46.0", features = ["reqwest"] }
+
+anyhow = "1.0.104"
+async-stream = "0.3"
+axum = "0.8.9"
+bytes = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+futures = "0.3.34"
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54", features = ["full"] }
