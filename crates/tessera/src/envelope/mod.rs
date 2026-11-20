@@ -5,7 +5,7 @@
 //! and human ids, and a leftover `context` or `conversationId` gets a pointed
 //! 400 instead of being stripped.
 
-mod schema;
+pub(crate) mod schema;
 
 use std::sync::LazyLock;
 

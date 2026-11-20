@@ -92,6 +92,8 @@ impl Parsed {
 pub(crate) enum StrCheck {
     Min(usize, Option<&'static str>),
     Max(usize, Option<&'static str>),
+    /// The steering text bound: UTF-8 bytes, naming the live knob.
+    MaxBytes(usize),
     Custom(fn(&str) -> bool, String),
 }
 
@@ -271,6 +273,9 @@ fn run_str(checks: &[StrCheck], input: Option<&Value>) -> Parsed {
                     format!("Too big: expected string to have <={n} characters")
                 }))
             }
+            StrCheck::MaxBytes(n) if s.len() > *n => Some(format!(
+                "text exceeds the STEERING_MAX_TEXT_BYTES bound of {n} bytes"
+            )),
             StrCheck::Custom(ok, msg) if !ok(s) => Some(msg.clone()),
             _ => None,
         };
