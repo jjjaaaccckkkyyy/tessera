@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::context::ContextStore;
 use crate::envelope::Envelope;
 
 pub const STUB_REPLY_TEXT: &str = "Tessera received your message.";
@@ -95,12 +96,13 @@ impl Responder for StubResponder {
 /// envelope against the operator ceilings, runs the idle watchdog under the
 /// total deadline, and falls back across the inference policy on retryable
 /// failures. No tools are bound yet (T11/T12); the tool-guidance block stays
-/// off and the summary and exchanges ride empty until the store (T5/T6)
-/// hydrates them.
+/// off. With [`GenerationResponder::with_context`] the summary and exchanges
+/// hydrate from the store (T6); without it they ride empty.
 #[derive(Clone)]
 pub struct GenerationResponder {
     generator: crate::generation::Generator,
     config: crate::generation::GenerationConfig,
+    context: Option<ContextStore>,
     steering: Option<crate::steering::SteeringDeps>,
 }
 
@@ -109,6 +111,7 @@ impl std::fmt::Debug for GenerationResponder {
         f.debug_struct("GenerationResponder")
             .field("generator", &"<openrouter client>")
             .field("config", &self.config)
+            .field("context_hydrated", &self.context.is_some())
             .finish()
     }
 }
@@ -121,8 +124,18 @@ impl GenerationResponder {
         Self {
             generator,
             config,
+            context: None,
             steering: None,
         }
+    }
+
+    /// Hydrates the prompt stack from the Agent context store: the stored
+    /// summary rides as a system message, the stored turns replay in order,
+    /// and the incoming human message stays last — so multi-turn continuity
+    /// comes from the store alone.
+    pub fn with_context(mut self, context: ContextStore) -> Self {
+        self.context = Some(context);
+        self
     }
 
     /// Wires the steering start boundary: the attempt drains the push's set
@@ -201,8 +214,37 @@ impl Responder for GenerationResponder {
             "generation attempt started"
         );
 
-        // The assembled stack. Summary and exchanges come from the store
-        // (T5/T6); until then they ride empty.
+        // The assembled stack. With a store attached, the summary and
+        // exchanges hydrate from it; without one they ride empty. A store
+        // failure is retryable: generating blind would fork the continuity
+        // the next push expects.
+        let (summary, exchanges) = match &self.context {
+            None => (String::new(), Vec::new()),
+            Some(store) => {
+                match store
+                    .load(envelope.agent_id(), envelope.interface_id())
+                    .await
+                {
+                    Ok(context) => {
+                        let exchanges = context
+                            .messages
+                            .iter()
+                            .map(|message| (message.role.as_str().to_owned(), message.text.clone()))
+                            .collect::<Vec<_>>();
+                        (context.summary, exchanges)
+                    }
+                    Err(error) => {
+                        return Err(AttemptError::Retryable(format!(
+                            "context load failed: {error}"
+                        )));
+                    }
+                }
+            }
+        };
+        let exchange_refs = exchanges
+            .iter()
+            .map(|(role, text)| (role.as_str(), text.as_str()))
+            .collect::<Vec<_>>();
         let now = chrono::Utc::now();
         let core = prompts::BUNDLED_CORE_TEMPLATE;
         let persona = prompts::BUNDLED_PERSONA_TEMPLATE;
@@ -213,8 +255,8 @@ impl Responder for GenerationResponder {
             core,
             Some(persona),
             None,
-            "",
-            &[],
+            &summary,
+            &exchange_refs,
             &identity,
             &ambient,
             envelope.message_text(),
