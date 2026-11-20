@@ -24,15 +24,20 @@ bytes = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 futures = "0.3.34"
+hex = "0.4.3"
+# sha3 0.12 has no block-level core, so HMAC-SHA3-512 is `hmac::SimpleHmac`.
+hmac = "0.13.0"
 redis = { version = "1.8.2", features = ["tokio-comp", "connection-manager"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # preserve_order keeps the normalized Envelope in schema field order on the wire.
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11"
+sha3 = "0.12.0"
 subtle = "2.6"
 thiserror = "2.0.21"
 tokio = { version = "1.54", features = ["full"] }
+tokio-util = "0.7.20"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }

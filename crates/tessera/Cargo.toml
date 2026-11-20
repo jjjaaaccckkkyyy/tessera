@@ -22,14 +22,19 @@ axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures.workspace = true
+hex.workspace = true
+hmac.workspace = true
 redis.workspace = true
+reqwest.workspace = true
 rig-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sha3.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
@@ -38,5 +43,6 @@ uuid.workspace = true
 [dev-dependencies]
 async-stream.workspace = true
 bytes.workspace = true
-reqwest.workspace = true
+# Paused-clock tests of the heartbeat hold.
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true

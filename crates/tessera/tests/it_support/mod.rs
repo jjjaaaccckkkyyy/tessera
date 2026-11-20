@@ -6,13 +6,17 @@
 
 #![allow(dead_code)]
 
+pub mod loopback;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_config::SdkConfig;
 use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_sqs::types::QueueAttributeName;
 use redis::aio::ConnectionManager;
 use tessera::claim_check::ClaimCheckStore;
 use tessera::config::{InferenceConfig, IntakeConfig, IntakeKey};
+use tessera::drain::SQS_MAX_RECEIVE_COUNT;
 use tessera::envelope::InferenceRoute;
 use tessera::intake::{Door, InletKnobs, SqsInlet};
 use tessera::keys::Keys;
@@ -92,11 +96,23 @@ pub struct Infra {
     pub sqs: aws_sdk_sqs::Client,
     pub s3: aws_sdk_s3::Client,
     pub queue_url: String,
+    /// The dead-letter queue the main queue redrives to, when created with one.
+    pub dlq_url: Option<String>,
     pub bucket: Option<String>,
 }
 
 impl Infra {
     pub async fn new(with_bucket: bool) -> Self {
+        Self::build(with_bucket, None).await
+    }
+
+    /// A queue shaped like production: a DLQ, a RedrivePolicy at
+    /// `maxReceiveCount` = cap + 1, and the given default visibility.
+    pub async fn with_dlq(visibility_seconds: i32) -> Self {
+        Self::build(false, Some(visibility_seconds)).await
+    }
+
+    async fn build(with_bucket: bool, redrive_visibility: Option<i32>) -> Self {
         let redis = tessera::redis_client::connect(&redis_url())
             .await
             .expect("connect to test redis");
@@ -109,9 +125,43 @@ impl Infra {
                 .force_path_style(true)
                 .build(),
         );
-        let queue_url = sqs
+        let mut create = sqs
             .create_queue()
-            .queue_name(format!("tessera-it-{suffix}"))
+            .queue_name(format!("tessera-it-{suffix}"));
+        let mut dlq_url = None;
+        if let Some(visibility) = redrive_visibility {
+            let dlq = sqs
+                .create_queue()
+                .queue_name(format!("tessera-it-{suffix}-dlq"))
+                .attributes(QueueAttributeName::MessageRetentionPeriod, "1209600")
+                .send()
+                .await
+                .expect("create per-run dlq")
+                .queue_url
+                .expect("dlq url");
+            let arn = sqs
+                .get_queue_attributes()
+                .queue_url(&dlq)
+                .attribute_names(QueueAttributeName::QueueArn)
+                .send()
+                .await
+                .expect("dlq arn")
+                .attributes
+                .and_then(|a| a.get(&QueueAttributeName::QueueArn).cloned())
+                .expect("dlq arn attribute");
+            let redrive = serde_json::json!({
+                "deadLetterTargetArn": arn,
+                "maxReceiveCount": SQS_MAX_RECEIVE_COUNT.to_string(),
+            });
+            create = create
+                .attributes(QueueAttributeName::RedrivePolicy, redrive.to_string())
+                .attributes(
+                    QueueAttributeName::VisibilityTimeout,
+                    visibility.to_string(),
+                );
+            dlq_url = Some(dlq);
+        }
+        let queue_url = create
             .send()
             .await
             .expect("create per-run queue")
@@ -139,6 +189,7 @@ impl Infra {
             sqs,
             s3,
             queue_url,
+            dlq_url,
             bucket,
         }
     }
@@ -273,6 +324,9 @@ impl Infra {
             .queue_url(&self.queue_url)
             .send()
             .await;
+        if let Some(dlq) = &self.dlq_url {
+            let _ = self.sqs.delete_queue().queue_url(dlq).send().await;
+        }
         if let Some(bucket) = &self.bucket {
             if let Ok(list) = self.s3.list_objects_v2().bucket(bucket).send().await {
                 for object in list.contents.unwrap_or_default() {

@@ -9,7 +9,7 @@ mod it_support;
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
-use it_support::{Infra, KEY, inference, redis_url, run_suffix, sqs_endpoint};
+use it_support::{Infra, KEY, inference, redis_url};
 use serde_json::{Value, json};
 use tessera::claim_check::{CLAIM_CHECK_MAX_BODY_BYTES, SQS_INLINE_BYTES, claim_check_key};
 use tessera::envelope::validate_envelope;
@@ -366,71 +366,4 @@ async fn the_redis_floor_check_passes_on_the_test_server() {
         .unwrap();
     let version = tessera::redis_client::parse_redis_version(&info);
     tessera::redis_client::assert_redis_floor(version.as_deref()).unwrap();
-}
-
-#[tokio::test]
-async fn tessera_run_serves_the_intake_door() {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
-    let infra = Infra::new(false).await;
-    let keys = format!(r#"[{{"name":"it","key":"{KEY}"}}]"#);
-    // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
-    // https-or-loopback rule refuses; the path-style loopback form is the same queue.
-    let queue_name = infra.queue_url.rsplit('/').next().unwrap();
-    let queue_url = format!(
-        "{}/000000000000/{queue_name}",
-        sqs_endpoint().trim_end_matches('/')
-    );
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
-        .arg("run")
-        .env("INTAKE_PORT", "0")
-        .env("INTAKE_KEYS_JSON", keys)
-        .env("SQS_QUEUE_URL", &queue_url)
-        .env("SQS_ENDPOINT_URL", sqs_endpoint())
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_ACCESS_KEY_ID", "test")
-        .env("AWS_SECRET_ACCESS_KEY", "test")
-        .env("REDIS_URI", redis_url())
-        .env("REDIS_KEY_PREFIX", &infra.prefix)
-        .env("OPENROUTER_API_KEY", "sk-or-test")
-        .env("RUST_LOG", "info")
-        .env_remove("SQS_CLAIM_BUCKET")
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let port = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut seen = Vec::new();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("intake listening") {
-                let at = line.find("port=").expect("port field") + 5;
-                return line[at..]
-                    .split_whitespace()
-                    .next()
-                    .unwrap()
-                    .parse::<u16>()
-                    .unwrap();
-            }
-            seen.push(line);
-        }
-        panic!("tessera run exited before listening:\n{}", seen.join("\n"));
-    })
-    .await
-    .expect("intake listening within 30 s");
-
-    let id = format!("run-{}", run_suffix());
-    let wire = envelope(&id);
-    let response = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/v1/envelopes"))
-        .header("x-api-key", KEY)
-        .json(&wire)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 202);
-    assert_eq!(infra.queued_bodies().await, vec![normalized(&wire)]);
-    assert_eq!(infra.seen(&id).await.as_deref(), Some("1"));
-    child.kill().await.unwrap();
-    infra.teardown().await;
 }
