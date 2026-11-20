@@ -9,9 +9,7 @@ mod it_support;
 use std::time::Duration;
 
 use it_support::{redis_url, run_suffix};
-use tessera::context::{
-    AgentContext, ContextError, ContextStore, append_settled_pair,
-};
+use tessera::context::{AgentContext, ContextError, ContextStore, append_settled_pair};
 use tessera::envelope::{Envelope, validate_envelope};
 use tessera::keys::Keys;
 use tessera::outlet::CallbackBody;
@@ -124,9 +122,12 @@ async fn delivered_pairs_are_readable_on_the_next_push() {
     assert_eq!(loaded.messages[1].text, "hi back");
 
     let second = h.envelope("msg-2", "and then?");
-    let second_body =
-        CallbackBody::delivered(&second, "and then this".into(), Default::default());
-    assert!(append_settled_pair(&store, &second, &second_body).await.unwrap());
+    let second_body = CallbackBody::delivered(&second, "and then this".into(), Default::default());
+    assert!(
+        append_settled_pair(&store, &second, &second_body)
+            .await
+            .unwrap()
+    );
     let loaded = store.load(&h.agent, &h.interface).await.unwrap();
     assert_eq!(loaded.messages.len(), 4);
     assert_eq!(loaded.messages[2].text, "and then?");
@@ -147,13 +148,18 @@ async fn contexts_are_scoped_by_agent_and_interface() {
         AgentContext::empty()
     );
     assert_eq!(
-        store
-            .load("another-agent", &h.interface)
-            .await
-            .unwrap(),
+        store.load("another-agent", &h.interface).await.unwrap(),
         AgentContext::empty()
     );
-    assert_eq!(store.load(&h.agent, &h.interface).await.unwrap().messages.len(), 2);
+    assert_eq!(
+        store
+            .load(&h.agent, &h.interface)
+            .await
+            .unwrap()
+            .messages
+            .len(),
+        2
+    );
     h.teardown().await;
 }
 
@@ -262,7 +268,11 @@ async fn writes_never_trim() {
         assert_eq!(count, (i as u64 + 1) * 2);
     }
     let loaded = store.load(&h.agent, &h.interface).await.unwrap();
-    assert_eq!(loaded.messages.len(), 210, "past the 200 cap, nothing trimmed");
+    assert_eq!(
+        loaded.messages.len(),
+        210,
+        "past the 200 cap, nothing trimmed"
+    );
     assert_eq!(loaded.messages[0].text, "human 0");
     assert_eq!(loaded.messages[209].text, "ai 104");
     h.teardown().await;
@@ -283,7 +293,10 @@ async fn a_redis_failure_is_unavailable_never_a_new_conversation() {
         Keys::with_prefix(&format!("tessera-test-{}:", run_suffix())),
         60,
     );
-    let error = store.load("agent-7", "web").await.expect_err("nothing listens");
+    let error = store
+        .load("agent-7", "web")
+        .await
+        .expect_err("nothing listens");
     assert!(matches!(error, ContextError::Unavailable(_)));
     let error = store
         .append_delivered("agent-7", "web", "hi", "hello")

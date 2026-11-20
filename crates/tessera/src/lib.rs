@@ -14,6 +14,7 @@ pub mod intake;
 pub mod keys;
 pub mod outlet;
 pub mod redis_client;
-pub mod task;
 pub mod sqs;
 pub mod steering;
+pub mod task;
+pub mod usage;

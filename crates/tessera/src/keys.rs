@@ -58,6 +58,10 @@ impl Keys {
     pub fn task_done(&self, message_id: &str) -> String {
         format!("{}task:done:{message_id}", self.prefix)
     }
+    /// The per-message usage hash the ledger accrues billed model steps in.
+    pub fn usage(&self, message_id: &str) -> String {
+        format!("{}usage:{message_id}", self.prefix)
+    }
 
     /// Server-owned Agent context: one JSON `{summary, messages[]}` value
     /// per agent + interface, with a 30-day idle TTL refreshed on write.

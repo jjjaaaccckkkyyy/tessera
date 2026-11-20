@@ -148,7 +148,10 @@ pub fn bounded_description(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
-    let mut cut = max_bytes.saturating_sub(MARKER.len()).max(1).min(text.len());
+    let mut cut = max_bytes
+        .saturating_sub(MARKER.len())
+        .max(1)
+        .min(text.len());
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -275,10 +278,7 @@ impl TaskRegistry {
         let mut con = self.redis.clone();
         let index = self.keys.task_index(env.agent_id());
         let hash = self.keys.task_entry(env.agent_id(), env.message_id());
-        if self
-            .flag(self.keys.task_settling(env.message_id()))
-            .await?
-        {
+        if self.flag(self.keys.task_settling(env.message_id())).await? {
             return Ok(RegisterOutcome::AlreadySettling);
         }
         if self.flag(self.keys.task_done(env.message_id())).await? {
@@ -302,10 +302,7 @@ impl TaskRegistry {
             ("interfaceId".into(), env.interface_id().to_owned()),
             (
                 "description".into(),
-                bounded_description(
-                    &registration.description,
-                    self.knobs.description_max_bytes,
-                ),
+                bounded_description(&registration.description, self.knobs.description_max_bytes),
             ),
             (
                 "estimatedTurns".into(),
@@ -360,10 +357,7 @@ impl TaskRegistry {
             self.write(env, registration).await?;
             return Ok(());
         }
-        if self
-            .flag(self.keys.task_settling(env.message_id()))
-            .await?
-        {
+        if self.flag(self.keys.task_settling(env.message_id())).await? {
             return Ok(());
         }
         if self.flag(self.keys.task_done(env.message_id())).await? {
@@ -514,13 +508,20 @@ mod tests {
 
     #[test]
     fn short_descriptions_pass_through_untouched() {
-        assert_eq!(bounded_description("write the report", 512), "write the report");
+        assert_eq!(
+            bounded_description("write the report", 512),
+            "write the report"
+        );
     }
 
     #[test]
     fn overlong_descriptions_truncate_codepoint_safe_with_marker() {
         let out = bounded_description(&"🌉".repeat(1000), 512);
-        assert!(out.as_bytes().len() <= 512, "bytes: {}", out.as_bytes().len());
+        assert!(
+            out.as_bytes().len() <= 512,
+            "bytes: {}",
+            out.as_bytes().len()
+        );
         assert!(out.ends_with(" (descriptionTruncated)"));
         assert!(!out.contains('�'));
         assert!(out.starts_with(&"🌉".repeat(122)));
