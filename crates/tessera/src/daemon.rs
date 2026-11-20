@@ -52,6 +52,11 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .as_deref()
         .map(|bucket| ClaimCheckStore::new(&sdk, bucket, config.sqs.endpoint_url.is_some()));
     let keys = Keys::with_prefix(&config.redis.key_prefix);
+    let steering = crate::steering::SteeringDeps {
+        redis: redis.clone(),
+        keys: keys.clone(),
+        knobs: config.steering,
+    };
     let mut openrouter = crate::generation::OpenRouterConfig::new(
         config
             .inference
@@ -72,7 +77,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .inference
         .generation_config(config.worker.generation_total_ceiling_ms);
     let responder = GenerationResponder::new(generator.clone(), generation_config.clone())
-        .with_context(context_store.clone());
+        .with_context(context_store.clone())
+        .with_steering(steering.clone());
     let compactor = crate::compaction::Compactor::new(generator, generation_config, context_store);
     let usage = UsageLedger::redis(
         redis.clone(),
@@ -106,7 +112,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         crate::task::TaskKnobs::from_config(&config),
     ));
     let door = Door::new(config.intake.clone(), config.inference.clone(), inlet)
-        .with_tasks(tasks, config.worker.task_list_max);
+        .with_tasks(tasks, config.worker.task_list_max)
+        .with_steering(steering);
 
     let listener = match TcpListener::bind(("0.0.0.0", config.intake.port)).await {
         Ok(listener) => listener,
