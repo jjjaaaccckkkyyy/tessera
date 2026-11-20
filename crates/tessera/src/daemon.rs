@@ -1,4 +1,5 @@
-//! `tessera run`: boot validations, shared clients, and the intake door.
+//! `tessera run`: boot validations, shared clients, the intake door, and
+//! the drain that answers queued envelopes through the outlet.
 
 use std::io::IsTerminal;
 
@@ -8,8 +9,10 @@ use tracing_subscriber::EnvFilter;
 
 use crate::claim_check::ClaimCheckStore;
 use crate::config::{RunArgs, RunConfig, SqsConfig};
+use crate::drain::{DrainKnobs, DrainParts, StubResponder};
 use crate::intake::{Door, InletKnobs, SqsInlet, serve};
 use crate::keys::Keys;
+use crate::outlet::Outlet;
 use crate::sqs::SqsFabric;
 
 /// Logs go to stderr; `RUST_LOG` overrides the `info` default.
@@ -47,18 +50,29 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .claim_bucket
         .as_deref()
         .map(|bucket| ClaimCheckStore::new(&sdk, bucket, config.sqs.endpoint_url.is_some()));
-    let inlet = SqsInlet::new(
-        redis,
-        Keys::with_prefix(&config.redis.key_prefix),
-        fabric,
-        store,
-        InletKnobs::from(&config.intake),
+    let keys = Keys::with_prefix(&config.redis.key_prefix);
+    let drain = crate::drain::start(
+        DrainParts {
+            redis: redis.clone(),
+            keys: keys.clone(),
+            fabric: fabric.clone(),
+            outlet: Outlet::new(config.outlet.clone()),
+            responder: StubResponder::default(),
+            default_route: config.inference.default_route.clone(),
+        },
+        DrainKnobs::from_config(&config),
     );
+    let inlet = SqsInlet::new(redis, keys, fabric, store, InletKnobs::from(&config.intake));
     let door = Door::new(config.intake.clone(), config.inference.clone(), inlet);
 
-    let listener = TcpListener::bind(("0.0.0.0", config.intake.port))
-        .await
-        .with_context(|| format!("binding the intake port {}", config.intake.port))?;
+    let listener = match TcpListener::bind(("0.0.0.0", config.intake.port)).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            drain.shutdown().await;
+            return Err(error)
+                .with_context(|| format!("binding the intake port {}", config.intake.port));
+        }
+    };
     let port = listener.local_addr()?.port();
     tracing::info!(
         port,
@@ -66,11 +80,10 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         claim_check = config.sqs.claim_bucket.is_some(),
         "intake listening"
     );
-    serve(listener, door, shutdown_signal())
-        .await
-        .context("serving the intake door")?;
+    let served = serve(listener, door, shutdown_signal()).await;
     tracing::info!("intake stopped");
-    Ok(())
+    drain.shutdown().await;
+    served.context("serving the intake door")
 }
 
 async fn shutdown_signal() {
@@ -92,5 +105,5 @@ async fn shutdown_signal() {
         () = interrupt => {}
         () = terminate => {}
     }
-    tracing::info!("shutdown requested; draining intake");
+    tracing::info!("shutdown requested; draining intake, then the drain");
 }

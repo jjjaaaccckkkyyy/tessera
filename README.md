@@ -16,11 +16,16 @@ crates/tessera/
   src/lib.rs                  library root; one module per area
   src/cli.rs                  clap commands: run, postprocess, simulate
   src/config.rs               operator knobs (flag > env > default), boot validations
-  src/daemon.rs               `tessera run`: tracing, shared clients, intake door
+  src/daemon.rs               `tessera run`: tracing, shared clients, intake door, drain
   src/envelope/               v1 Envelope schema and normalization (zod-parity validator)
   src/intake/                 the door (POST /v1/envelopes) and the SQS inlet
+  src/drain/                  long-poll loops, Dispatch pool, Heartbeat hold, settle path
+    responder.rs              the Responder seam (StubResponder until generation lands)
+    settle.rs                 outlet POST, settled-marks, SQS delete
+  src/outlet.rs               callback POST with retries; CallbackBody
+  src/digest_proof.rs         HMAC-SHA3-512 timestamp + digest headers
   src/claim_check.rs          S3 claim-check keys, pointer, store
-  src/sqs.rs                  SQS fabric (send, depth)
+  src/sqs.rs                  SQS fabric (send, depth, receive, visibility, delete)
   src/redis_client.rs         shared Redis connection, version floor (>= 7.0)
   src/keys.rs                 Redis key layout under the `tessera:` prefix
   src/generation/             the only rig contact (ADR-0003)
@@ -62,14 +67,17 @@ The spike prints the reply on stdout and a usage summary on stderr. `--base-url`
 
 `.cargo/config.toml` points the service tiers at the shared dev servers (Redis `localhost:6382` db 25, LocalStack `localhost:4566`); a real environment variable overrides it. A selected tier fails, never skips, when its variable is missing. Service tests never flush a db or purge a queue: each test uses a unique `tessera-test-<run>:` key prefix and its own `tessera-it-<run>` queue and bucket, removed in teardown. Dbs 0..=24 belong to other projects and are refused.
 
-## Running the intake door locally
+## Running the daemon locally
 
 ```sh
 INTAKE_KEYS_JSON='[{"name":"local","key":"change-me-intake-key"}]' \
 SQS_QUEUE_URL=http://localhost:4566/000000000000/tessera-envelopes \
 SQS_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+CALLBACK_URL=http://localhost:8080/callback CALLBACK_SECRET=change-me-callback-secret \
 OPENROUTER_API_KEY=... cargo run --bin tessera -- run
 ```
+
+The drain answers every queued envelope with a stub reply (the Responder seam) and POSTs a digest-proofed outcome to `CALLBACK_URL`, or to the envelope's `replyTo` when present. Give the queue a RedrivePolicy with `maxReceiveCount` 9 and a dead-letter queue: the drain settles the 9th delivery as `delivery-cap-exceeded` and leaves the message for SQS to move to the DLQ. SIGTERM or Ctrl-C stops the door first, then the drain, which waits up to `SHUTDOWN_GRACE_MS` for in-flight attempts before releasing their messages back to the queue.
 
 `REDIS_URI` defaults to `redis://:password@localhost:6382/24`. `tessera run --help` lists every knob with its env twin. To regenerate the envelope 400 table after a schema change: `cd scripts/envelope-oracle && npm install && node run.ts` (zod 4.6.7; Node 23+ runs the `.ts` files directly).

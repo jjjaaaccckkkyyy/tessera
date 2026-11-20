@@ -2,15 +2,17 @@
 //! backlog ceiling, and the boot refusals for `tessera run`.
 
 use std::process::Command;
+use std::time::Duration;
 
 use clap::Parser;
 use tessera::cli::{Cli, Command as Sub};
 use tessera::config::{
-    DEV_REDIS_URI, IntakeKey, RunConfig, intake_max_backlog_default, parse_intake_keys,
+    DEV_REDIS_URI, IntakeKey, RunConfig, heartbeat_stop_bound_ms, intake_max_backlog_default,
+    parse_intake_keys,
 };
 use tessera::envelope::InferenceRoute;
 
-fn run_config(args: &[&str]) -> Result<RunConfig, String> {
+fn run_config_raw(args: &[&str]) -> Result<RunConfig, String> {
     let mut argv = vec!["tessera", "run"];
     argv.extend_from_slice(args);
     let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
@@ -20,8 +22,124 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
     RunConfig::from_args(&run).map_err(|e| e.to_string())
 }
 
+/// With a valid configured Outlet, so other refusals can be reached.
+fn run_config(args: &[&str]) -> Result<RunConfig, String> {
+    let mut argv = vec![
+        "--callback-url",
+        CALLBACK,
+        "--callback-secret",
+        CALLBACK_SECRET,
+    ];
+    argv.extend_from_slice(args);
+    run_config_raw(&argv)
+}
+
 const KEYS: &str = r#"[{"name":"local","key":"change-me-intake-key"}]"#;
 const QUEUE: &str = "http://localhost:4566/000000000000/tessera-envelopes";
+const CALLBACK: &str = "http://127.0.0.1:9/cb";
+const CALLBACK_SECRET: &str = "callback-secret-0123456789";
+
+#[test]
+fn outlet_and_drain_defaults_apply() {
+    let config = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE]).unwrap();
+    assert_eq!(config.outlet.callback_url, CALLBACK);
+    assert_eq!(config.outlet.callback_secret, CALLBACK_SECRET);
+    assert_eq!(config.outlet.attempts, 3);
+    assert_eq!(config.outlet.attempt_timeout, Duration::from_millis(5_000));
+    assert_eq!(config.outlet.backoff_base, Duration::from_millis(1_000));
+    assert_eq!(config.worker.settled_ttl_seconds, 300);
+    assert_eq!(config.worker.generation_total_ceiling_ms, 115_000);
+    // 115000 + (3 × 5000 + 1000 × (2² − 1)) + 5000
+    assert_eq!(config.worker.hold_deadline_ms, 138_000);
+    assert_eq!(config.worker.shutdown_grace_ms, 138_000);
+    assert_eq!(heartbeat_stop_bound_ms(115_000, &config.outlet), 138_000);
+    assert!(!format!("{:?}", config.outlet).contains(CALLBACK_SECRET));
+}
+
+#[test]
+fn run_refuses_a_missing_or_malformed_outlet() {
+    let base = ["--keys-json", KEYS, "--sqs-queue-url", QUEUE];
+    let err = run_config_raw(&base).unwrap_err();
+    assert!(
+        err.contains("missing required configuration: CALLBACK_URL"),
+        "{err}"
+    );
+    let mut args = base.to_vec();
+    args.extend([
+        "--callback-url",
+        "ftp://example/cb",
+        "--callback-secret",
+        CALLBACK_SECRET,
+    ]);
+    let err = run_config_raw(&args).unwrap_err();
+    assert!(err.contains("CALLBACK_URL must be an http(s) URL"), "{err}");
+    let mut args = base.to_vec();
+    args.extend(["--callback-url", CALLBACK]);
+    let err = run_config_raw(&args).unwrap_err();
+    assert!(
+        err.contains("missing required configuration: CALLBACK_SECRET"),
+        "{err}"
+    );
+    let mut args = base.to_vec();
+    args.extend([
+        "--callback-url",
+        CALLBACK,
+        "--callback-secret",
+        "fifteen-chars-x",
+    ]);
+    let err = run_config_raw(&args).unwrap_err();
+    assert!(
+        err.contains("CALLBACK_SECRET must be at least 16 characters"),
+        "{err}"
+    );
+
+    let refusals = [
+        (
+            ["--callback-attempts", "0"],
+            "CALLBACK_ATTEMPTS must be between 1 and 10",
+        ),
+        (
+            ["--callback-attempts", "11"],
+            "CALLBACK_ATTEMPTS must be between 1 and 10",
+        ),
+        (
+            ["--callback-timeout-ms", "99"],
+            "CALLBACK_TIMEOUT_MS must be at least 100",
+        ),
+        (
+            ["--retry-backoff-base-ms", "9"],
+            "RETRY_BACKOFF_BASE_MS must be at least 10",
+        ),
+        (
+            ["--steering-settled-ttl-seconds", "0"],
+            "STEERING_SETTLED_TTL_SECONDS must be at least 1",
+        ),
+        (
+            ["--generation-total-ceiling-ms", "999"],
+            "GENERATION_TOTAL_CEILING_MS must be at least 1000",
+        ),
+        (
+            ["--shutdown-grace-ms", "137999"],
+            "SHUTDOWN_GRACE_MS (137999) must be at least the heartbeat hold's stop bound (138000",
+        ),
+    ];
+    for (flags, want) in refusals {
+        let mut args = base.to_vec();
+        args.extend(flags);
+        let err = run_config(&args).unwrap_err();
+        assert!(err.contains(want), "{flags:?}: {err}");
+    }
+    let mut args = base.to_vec();
+    args.extend(["--shutdown-grace-ms", "200000"]);
+    let config = run_config(&args).unwrap();
+    assert_eq!(config.worker.shutdown_grace_ms, 200_000);
+    // Ten attempts widen the ladder: 115000 + 10 × 5000 + 1000 × (2⁹ − 1) + 5000.
+    let mut args = base.to_vec();
+    args.extend(["--callback-attempts", "10"]);
+    let config = run_config(&args).unwrap();
+    assert_eq!(config.worker.hold_deadline_ms, 681_000);
+    assert_eq!(config.worker.shutdown_grace_ms, 681_000);
+}
 
 #[test]
 fn keys_parse_with_actor_defaulting_to_false() {
@@ -314,6 +432,8 @@ fn tessera_run(env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
         "SQS_ENDPOINT_URL",
         "INTAKE_MAX_BACKLOG",
         "REDIS_URI",
+        "CALLBACK_URL",
+        "CALLBACK_SECRET",
     ] {
         command.env_remove(key);
     }

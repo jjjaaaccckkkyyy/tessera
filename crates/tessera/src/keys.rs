@@ -30,4 +30,32 @@ impl Keys {
     pub fn seen(&self, message_id: &str) -> String {
         format!("{}intake:seen:{message_id}", self.prefix)
     }
+
+    /// The Settled-mark: present while a settled push refuses steering.
+    pub fn settled(&self, message_id: &str) -> String {
+        format!("{}push:settled:{message_id}", self.prefix)
+    }
+
+    /// The per-message steering set.
+    pub fn steering(&self, message_id: &str) -> String {
+        format!("{}steering:{message_id}", self.prefix)
+    }
+
+    /// The per-agent Task registry index (a set of messageIds).
+    pub fn task_index(&self, agent_id: &str) -> String {
+        format!("{}task:{agent_id}", self.prefix)
+    }
+
+    pub fn task_entry(&self, agent_id: &str, message_id: &str) -> String {
+        format!("{}task:{agent_id}:{message_id}", self.prefix)
+    }
+
+    pub fn task_settling(&self, message_id: &str) -> String {
+        format!("{}task:settling:{message_id}", self.prefix)
+    }
+
+    /// The done tombstone: `accomplished`, `expired`, or `failed`.
+    pub fn task_done(&self, message_id: &str) -> String {
+        format!("{}task:done:{message_id}", self.prefix)
+    }
 }

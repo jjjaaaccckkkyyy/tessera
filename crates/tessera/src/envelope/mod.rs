@@ -71,6 +71,22 @@ impl InferenceRoute {
 /// Routes in fallback order; index 0 is tried first.
 pub type InferencePolicy = Vec<InferenceRoute>;
 
+/// An envelope's own outcome route and the secret keying its Digest proof.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReplyTo {
+    pub url: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for ReplyTo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplyTo")
+            .field("url", &self.url)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
 /// A validated, normalized Envelope: unknown keys stripped, `retries`
 /// defaulted, and legacy `model` folded into an explicit `inference` policy.
 #[derive(Clone, Debug)]
@@ -106,6 +122,23 @@ impl Envelope {
 
     pub fn queued_at(&self) -> &str {
         self.str_field("queuedAt")
+    }
+
+    pub fn message_text(&self) -> &str {
+        self.str_field("messageText")
+    }
+
+    pub fn agent_name(&self) -> Option<&str> {
+        self.json.get("agentName").and_then(Value::as_str)
+    }
+
+    /// The per-envelope outcome route, when the producer chose one.
+    pub fn reply_to(&self) -> Option<ReplyTo> {
+        let reply_to = self.json.get("replyTo")?;
+        Some(ReplyTo {
+            url: reply_to.get("url")?.as_str()?.to_owned(),
+            secret: reply_to.get("secret")?.as_str()?.to_owned(),
+        })
     }
 
     /// The first field that asserts an actor: `actor`, else the first inline

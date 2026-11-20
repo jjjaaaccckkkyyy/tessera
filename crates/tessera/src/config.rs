@@ -3,6 +3,7 @@
 //! boot validations clap cannot express and reports the env name that failed.
 
 use std::fmt;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -10,6 +11,7 @@ use crate::envelope::{
     InferencePolicy, InferenceRoute, https_or_loopback_http, parse_inference_policy,
 };
 use crate::keys::DEFAULT_KEY_PREFIX;
+use crate::outlet::{CALLBACK_ATTEMPTS_MAX, OutletConfig};
 
 /// Db 24 on the shared dev server; dbs 0..=23 belong to other projects.
 pub const DEV_REDIS_URI: &str = "redis://:password@localhost:6382/24";
@@ -18,6 +20,9 @@ pub const DEFAULT_INTAKE_PORT: u16 = 8090;
 /// The SQS visibility timeout plus the reclaim margin; a stale budget at or
 /// under it would expire envelopes that are still being worked.
 pub const STALE_ENVELOPE_FLOOR_MS: u64 = 35_000;
+/// Slack between the heartbeat hold's stop and a redelivery's reclaim.
+pub const RECLAIM_SAFETY_MARGIN_MS: u64 = 5_000;
+pub const CALLBACK_SECRET_MIN: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -72,6 +77,31 @@ pub struct RunArgs {
     /// The operator default inference policy, as an Envelope `inference` JSON array.
     #[arg(long, env = "INFERENCE_ROUTING")]
     pub inference_routing: Option<String>,
+    /// The configured Outlet: where outcomes go when an envelope has no replyTo.
+    #[arg(long, env = "CALLBACK_URL")]
+    pub callback_url: Option<String>,
+    /// Keys the outcome Digest proof on the configured Outlet; at least 16 characters.
+    #[arg(long, env = "CALLBACK_SECRET", hide_env_values = true)]
+    pub callback_secret: Option<String>,
+    /// Outlet attempts per outcome (1..=10).
+    #[arg(long, env = "CALLBACK_ATTEMPTS", default_value_t = 3)]
+    pub callback_attempts: u32,
+    /// Per-attempt outlet timeout.
+    #[arg(long, env = "CALLBACK_TIMEOUT_MS", default_value_t = 5_000)]
+    pub callback_timeout_ms: u64,
+    /// Outlet backoff base; attempt n waits base × 2^(n-1) before the next.
+    #[arg(long, env = "RETRY_BACKOFF_BASE_MS", default_value_t = 1_000)]
+    pub retry_backoff_base_ms: u64,
+    /// The Settled-mark TTL: how long steering answers 409 after a settle.
+    #[arg(long, env = "STEERING_SETTLED_TTL_SECONDS", default_value_t = 300)]
+    pub steering_settled_ttl_seconds: u64,
+    /// The hard ceiling on one generation; it also bounds the heartbeat hold.
+    #[arg(long, env = "GENERATION_TOTAL_CEILING_MS", default_value_t = 115_000)]
+    pub generation_total_ceiling_ms: u64,
+    /// How long shutdown waits for in-flight attempts to settle; defaults to
+    /// (and may not be below) the heartbeat hold's stop bound.
+    #[arg(long, env = "SHUTDOWN_GRACE_MS")]
+    pub shutdown_grace_ms: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -136,6 +166,12 @@ pub struct SqsConfig {
 pub struct WorkerConfig {
     pub concurrency: u64,
     pub stale_envelope_ms: u64,
+    pub settled_ttl_seconds: u64,
+    pub generation_total_ceiling_ms: u64,
+    /// How long a heartbeat hold keeps beating: the generation ceiling, the
+    /// worst outlet ladder, and the reclaim margin.
+    pub hold_deadline_ms: u64,
+    pub shutdown_grace_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +180,7 @@ pub struct RunConfig {
     pub redis: RedisConfig,
     pub sqs: SqsConfig,
     pub inference: InferenceConfig,
+    pub outlet: OutletConfig,
     pub worker: WorkerConfig,
 }
 
@@ -187,6 +224,20 @@ impl RunConfig {
                 "STALE_ENVELOPE_MS must be greater than {STALE_ENVELOPE_FLOOR_MS}"
             )));
         }
+        let outlet = parse_outlet(args)?;
+        if args.steering_settled_ttl_seconds < 1 {
+            return Err(invalid("STEERING_SETTLED_TTL_SECONDS must be at least 1"));
+        }
+        if args.generation_total_ceiling_ms < 1_000 {
+            return Err(invalid("GENERATION_TOTAL_CEILING_MS must be at least 1000"));
+        }
+        let hold_deadline_ms = heartbeat_stop_bound_ms(args.generation_total_ceiling_ms, &outlet);
+        let shutdown_grace_ms = args.shutdown_grace_ms.unwrap_or(hold_deadline_ms);
+        if shutdown_grace_ms < hold_deadline_ms {
+            return Err(invalid(format!(
+                "SHUTDOWN_GRACE_MS ({shutdown_grace_ms}) must be at least the heartbeat hold's stop bound ({hold_deadline_ms} = GENERATION_TOTAL_CEILING_MS + the worst outlet ladder + {RECLAIM_SAFETY_MARGIN_MS}); a shorter grace cancels attempts that could still settle"
+            )));
+        }
         let max_backlog = match args.max_backlog {
             Some(0) => return Err(invalid("INTAKE_MAX_BACKLOG must be at least 1")),
             Some(explicit) => explicit,
@@ -222,12 +273,65 @@ impl RunConfig {
                 openrouter_api_key: present(&args.openrouter_api_key).map(str::to_owned),
                 default_route,
             },
+            outlet,
             worker: WorkerConfig {
                 concurrency: args.worker_concurrency,
                 stale_envelope_ms: args.stale_envelope_ms,
+                settled_ttl_seconds: args.steering_settled_ttl_seconds,
+                generation_total_ceiling_ms: args.generation_total_ceiling_ms,
+                hold_deadline_ms,
+                shutdown_grace_ms,
             },
         })
     }
+}
+
+/// The heartbeat hold's stop bound: the generation ceiling, then the worst
+/// outlet ladder, then the reclaim margin.
+pub fn heartbeat_stop_bound_ms(generation_total_ceiling_ms: u64, outlet: &OutletConfig) -> u64 {
+    let ladder = u64::try_from(outlet.worst_case().as_millis()).unwrap_or(u64::MAX);
+    generation_total_ceiling_ms
+        .saturating_add(ladder)
+        .saturating_add(RECLAIM_SAFETY_MARGIN_MS)
+}
+
+fn parse_outlet(args: &RunArgs) -> Result<OutletConfig, ConfigError> {
+    let callback_url = present(&args.callback_url)
+        .ok_or_else(|| ConfigError::Missing("CALLBACK_URL".into()))?
+        .to_owned();
+    let parsed = url::Url::parse(&callback_url)
+        .map_err(|_| invalid("CALLBACK_URL must be an http(s) URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(invalid("CALLBACK_URL must be an http(s) URL"));
+    }
+    let callback_secret = args
+        .callback_secret
+        .clone()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ConfigError::Missing("CALLBACK_SECRET".into()))?;
+    if callback_secret.chars().count() < CALLBACK_SECRET_MIN {
+        return Err(invalid(format!(
+            "CALLBACK_SECRET must be at least {CALLBACK_SECRET_MIN} characters"
+        )));
+    }
+    if !(1..=CALLBACK_ATTEMPTS_MAX).contains(&args.callback_attempts) {
+        return Err(invalid(format!(
+            "CALLBACK_ATTEMPTS must be between 1 and {CALLBACK_ATTEMPTS_MAX}"
+        )));
+    }
+    if args.callback_timeout_ms < 100 {
+        return Err(invalid("CALLBACK_TIMEOUT_MS must be at least 100"));
+    }
+    if args.retry_backoff_base_ms < 10 {
+        return Err(invalid("RETRY_BACKOFF_BASE_MS must be at least 10"));
+    }
+    Ok(OutletConfig {
+        callback_url,
+        callback_secret,
+        attempts: args.callback_attempts,
+        attempt_timeout: Duration::from_millis(args.callback_timeout_ms),
+        backoff_base: Duration::from_millis(args.retry_backoff_base_ms),
+    })
 }
 
 fn parse_inference_routing(raw: &str) -> Result<InferencePolicy, ConfigError> {
