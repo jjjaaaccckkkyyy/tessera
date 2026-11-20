@@ -101,6 +101,30 @@ fn text(t: &str) -> Bytes {
     chunk(json!({ "content": t }), None)
 }
 
+/// One complete text turn plus finish and usage frames, for canned semantic
+/// outputs (compaction summaries).
+fn sse_text(t: &str) -> Response {
+    sse_string(t.to_owned())
+}
+
+/// Owned variant: the stream outlives the call.
+fn sse_string(t: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(async_stream::stream! {
+            yield Ok::<Bytes, Infallible>(text(&t));
+            for f in finish() {
+                yield Ok(f);
+            }
+        }),
+    )
+        .into_response()
+}
+
 fn finish() -> Vec<Bytes> {
     vec![
         chunk(json!({}), Some("stop")),
@@ -126,6 +150,14 @@ async fn chat(
                 Json(json!({"error": {"message": "bad request", "code": 400}})),
             )
                 .into_response();
+        }
+        "mock/compact-malformed" => {
+            return sse_text("the story so far, in plain prose with no JSON envelope");
+        }
+        "mock/compact" => {
+            return sse_text(
+                r#"{"summary": "the folded story so far: bridges, then more bridges"}"#,
+            );
         }
         _ => {}
     }

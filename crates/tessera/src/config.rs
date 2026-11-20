@@ -12,6 +12,7 @@ use crate::envelope::{
 };
 use crate::keys::DEFAULT_KEY_PREFIX;
 use crate::outlet::{CALLBACK_ATTEMPTS_MAX, OutletConfig};
+use crate::steering::SteeringKnobs;
 use crate::task::task_entry_ttl_floor;
 
 /// Db 24 on the shared dev server; dbs 0..=23 belong to other projects.
@@ -120,6 +121,13 @@ pub struct RunArgs {
     /// The Settled-mark TTL: how long steering answers 409 after a settle.
     #[arg(long, env = "STEERING_SETTLED_TTL_SECONDS", default_value_t = 300)]
     pub steering_settled_ttl_seconds: u64,
+    /// How long one accepted steer lives on its push's set; every accepted
+    /// append refreshes the window.
+    #[arg(long, env = "STEERING_TTL_SECONDS", default_value_t = 900)]
+    pub steering_ttl_seconds: u64,
+    /// The UTF-8 byte bound on one steering text.
+    #[arg(long, env = "STEERING_MAX_TEXT_BYTES", default_value_t = 8192)]
+    pub steering_max_text_bytes: usize,
     /// The hard ceiling on one generation; it also bounds the heartbeat hold.
     #[arg(long, env = "GENERATION_TOTAL_CEILING_MS", default_value_t = 115_000)]
     pub generation_total_ceiling_ms: u64,
@@ -304,6 +312,7 @@ pub struct RunConfig {
     pub outlet: OutletConfig,
     pub worker: WorkerConfig,
     pub mcp: crate::generation::mcp::McpConfig,
+    pub steering: SteeringKnobs,
 }
 
 fn present(value: &Option<String>) -> Option<&str> {
@@ -349,6 +358,12 @@ impl RunConfig {
         let outlet = parse_outlet(args)?;
         if args.steering_settled_ttl_seconds < 1 {
             return Err(invalid("STEERING_SETTLED_TTL_SECONDS must be at least 1"));
+        }
+        if args.steering_ttl_seconds < 1 {
+            return Err(invalid("STEERING_TTL_SECONDS must be at least 1"));
+        }
+        if args.steering_max_text_bytes < 1 {
+            return Err(invalid("STEERING_MAX_TEXT_BYTES must be at least 1"));
         }
         if args.generation_total_ceiling_ms < 1_000 {
             return Err(invalid("GENERATION_TOTAL_CEILING_MS must be at least 1000"));
@@ -447,6 +462,10 @@ impl RunConfig {
                 idle_timeout_ms: args.generation_idle_timeout_ms,
             },
             outlet,
+            steering: SteeringKnobs {
+                ttl_seconds: args.steering_ttl_seconds,
+                max_text_bytes: args.steering_max_text_bytes,
+            },
             worker: WorkerConfig {
                 concurrency: args.worker_concurrency,
                 stale_envelope_ms: args.stale_envelope_ms,
