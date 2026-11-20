@@ -6,9 +6,12 @@
 //! version is pinned exactly in the workspace manifest.
 
 mod effort;
+pub mod fetch;
 mod openrouter;
 pub mod prompts;
 mod resolve;
+pub mod search;
+pub mod search_providers;
 mod tools;
 mod watchdog;
 
@@ -19,7 +22,9 @@ pub use effort::{Effort, ParseEffortError};
 pub use openrouter::OpenRouterConfig;
 pub use resolve::{EffectiveBounds, GenerationConfig, Resolved, resolve};
 
-pub use tools::error_observation;
+pub use tools::{CallOutcome, error_observation};
+pub use fetch::FetchConfig;
+pub use search::SearchConfig;
 
 /// Who spoke one message of the assembled stack: a system level, or a
 /// replayed turn of Agent context.

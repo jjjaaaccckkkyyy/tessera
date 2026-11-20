@@ -13,6 +13,15 @@ pub fn error_observation(message: &str) -> String {
         .unwrap_or_else(|_| r#"{"error":"tool failed"}"#.to_owned())
 }
 
+/// One tool call's settled shape for the loop: an answered observation the
+/// model reads, or an expired attempt deadline the loop surfaces retryable.
+/// A tool failure never fails generation — it answers `{"error":"..."}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallOutcome {
+    Answered(String),
+    DeadlineExceeded,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
