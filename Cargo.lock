@@ -3192,6 +3192,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-sdk-sqs",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "clap",

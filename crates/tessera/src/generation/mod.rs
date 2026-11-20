@@ -7,6 +7,7 @@
 
 mod effort;
 pub mod fetch;
+pub mod mcp;
 mod openrouter;
 pub mod prompts;
 mod resolve;
@@ -22,7 +23,7 @@ pub use effort::{Effort, ParseEffortError};
 pub use openrouter::OpenRouterConfig;
 pub use resolve::{EffectiveBounds, GenerationConfig, Resolved, resolve};
 
-pub use tools::{CallOutcome, error_observation};
+pub use tools::{CallOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolSpec, error_observation};
 pub use fetch::FetchConfig;
 pub use search::SearchConfig;
 
@@ -147,5 +148,22 @@ impl Generator {
         on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
         self.inner.generate(spec, on_delta).await
+    }
+
+    /// Stream one tool-using completion: each turn offers `tools`, executes
+    /// the model's calls through `executor` (failures ride back as error
+    /// observations), and replays the results until the model answers with
+    /// text or `max_turns` tool turns run. With no tools this is `generate`.
+    pub async fn generate_with_tools(
+        &self,
+        spec: &GenSpec,
+        tools: &[ToolSpec],
+        executor: &impl ToolExecutor,
+        max_turns: u64,
+        mut on_delta: impl FnMut(Delta<'_>),
+    ) -> Result<GenOutcome, GenError> {
+        self.inner
+            .generate_loop(spec, tools, executor, max_turns, &mut on_delta)
+            .await
     }
 }

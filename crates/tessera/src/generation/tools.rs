@@ -22,6 +22,57 @@ pub enum CallOutcome {
     DeadlineExceeded,
 }
 
+/// A model-facing tool: name, description, and JSON Schema arguments. This
+/// is Tessera's own shape (rig sees only the converted definitions inside
+/// the generation loop), so tool providers stay swappable.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+/// One model-requested call: the provider's call id plus the parsed name
+/// and arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// What one execution hands back to the loop: model-visible text plus
+/// whether the call failed (failures ride as error observations, never as
+/// loop errors).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolOutcome {
+    pub text: String,
+    pub is_error: bool,
+}
+
+impl ToolOutcome {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            text: error_observation(&message.into()),
+            is_error: true,
+        }
+    }
+}
+
+/// Executes one model-requested call. Implementations open fresh
+/// connections per call and never fail generation: every failure becomes
+/// an [`error_observation`] inside the outcome.
+pub trait ToolExecutor: Send + Sync {
+    fn execute<'a>(&'a self, call: &'a ToolCall) -> impl Future<Output = ToolOutcome> + Send + 'a;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

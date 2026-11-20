@@ -68,6 +68,11 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         openrouter = openrouter.with_base_url(base_url.clone());
     }
     let generator = crate::generation::Generator::openrouter(openrouter);
+    let mcp = crate::generation::mcp::McpHandle::new(
+        config.mcp.clone(),
+        redis.clone(),
+        config.redis.key_prefix.clone(),
+    );
     let context_store = crate::context::ContextStore::new(
         redis.clone(),
         keys.clone(),
@@ -78,7 +83,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .generation_config(config.worker.generation_total_ceiling_ms);
     let responder = GenerationResponder::new(generator.clone(), generation_config.clone())
         .with_context(context_store.clone())
-        .with_steering(steering.clone());
+        .with_steering(steering.clone())
+        .with_mcp(mcp);
     let compactor = crate::compaction::Compactor::new(generator, generation_config, context_store);
     let usage = UsageLedger::redis(
         redis.clone(),

@@ -92,16 +92,17 @@ impl Responder for StubResponder {
     }
 }
 
-/// Real generation (T4): assembles the bundled prompt stack, resolves the
-/// envelope against the operator ceilings, runs the idle watchdog under the
-/// total deadline, and falls back across the inference policy on retryable
-/// failures. No tools are bound yet (T11/T12); the tool-guidance block stays
-/// off. With [`GenerationResponder::with_context`] the summary and exchanges
-/// hydrate from the store (T6); without it they ride empty.
+/// Real generation: assembles the bundled prompt stack, resolves the
+/// envelope against the operator ceilings, binds MCP tools for the push,
+/// runs the idle watchdog under the total deadline, and falls back across
+/// the inference policy on retryable failures.
+/// With [`GenerationResponder::with_context`] the summary and exchanges
+/// hydrate from the store; without it they ride empty.
 #[derive(Clone)]
 pub struct GenerationResponder {
     generator: crate::generation::Generator,
     config: crate::generation::GenerationConfig,
+    mcp: Option<std::sync::Arc<crate::generation::mcp::McpHandle>>,
     context: Option<ContextStore>,
     steering: Option<crate::steering::SteeringDeps>,
 }
@@ -111,6 +112,7 @@ impl std::fmt::Debug for GenerationResponder {
         f.debug_struct("GenerationResponder")
             .field("generator", &"<openrouter client>")
             .field("config", &self.config)
+            .field("mcp", &self.mcp.as_ref().map(|_| "<mcp handle>"))
             .field("context_hydrated", &self.context.is_some())
             .finish()
     }
@@ -124,9 +126,17 @@ impl GenerationResponder {
         Self {
             generator,
             config,
+            mcp: None,
             context: None,
             steering: None,
         }
+    }
+
+    /// Attach the MCP toolset ring: per-push binding plus fresh-connection
+    /// call execution. Without it the push proceeds MCP-free.
+    pub fn with_mcp(mut self, handle: crate::generation::mcp::McpHandle) -> Self {
+        self.mcp = Some(std::sync::Arc::new(handle));
+        self
     }
 
     /// Hydrates the prompt stack from the Agent context store: the stored
@@ -214,6 +224,21 @@ impl Responder for GenerationResponder {
             "generation attempt started"
         );
 
+        // The MCP binding for this push: registry refresh (catalog-backed),
+        // inline servers, and the filter chain. Unreachable or refused
+        // servers degrade to unbound tools with a WARN; the push proceeds.
+        let bound = match &self.mcp {
+            Some(handle) => handle.bind_for(envelope).await,
+            None => crate::generation::mcp::BoundTools::default(),
+        };
+        let tools = bound.definitions();
+        let max_turns = match &self.mcp {
+            Some(handle) => resolved
+                .asked
+                .max_turn
+                .unwrap_or(handle.config().tool_max_turns),
+            None => resolved.asked.max_turn.unwrap_or(6),
+        };
         // The assembled stack. With a store attached, the summary and
         // exchanges hydrate from it; without one they ride empty. A store
         // failure is retryable: generating blind would fork the continuity
@@ -260,7 +285,7 @@ impl Responder for GenerationResponder {
             &identity,
             &ambient,
             envelope.message_text(),
-            false,
+            !tools.is_empty(),
         );
         let mut messages: Vec<Turn> = stack
             .into_iter()
@@ -296,6 +321,10 @@ impl Responder for GenerationResponder {
                 requested_model = model,
                 "inference leg started"
             );
+            let executor = self
+                .mcp
+                .as_ref()
+                .map(|handle| handle.executor(bound.clone()));
             let outcome = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
@@ -303,7 +332,13 @@ impl Responder for GenerationResponder {
                 }
                 outcome = tokio::time::timeout_at(
                     deadline.into(),
-                    self.generator.generate(&spec, |_| {}),
+                    self.generator.generate_with_tools(
+                        &spec,
+                        &tools,
+                        &executor,
+                        max_turns,
+                        |_| {},
+                    ),
                 ) => outcome,
             };
             match outcome {
