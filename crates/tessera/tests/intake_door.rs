@@ -80,9 +80,16 @@ fn intake_config() -> IntakeConfig {
 fn inference() -> InferenceConfig {
     InferenceConfig {
         openrouter_api_key: Some("sk-or-test".into()),
+        openrouter_base_url: None,
         default_route: vec![InferenceRoute::openrouter(
             "deepseek/deepseek-v4.1-flash-1017",
         )],
+        effort_default: tessera::generation::Effort::High,
+        effort_max: tessera::generation::Effort::Max,
+        max_output_tokens: 3500,
+        temperature: 0.9,
+        timeout_ms: 60_000,
+        idle_timeout_ms: 35_000,
     }
 }
 

@@ -58,4 +58,10 @@ impl Keys {
     pub fn task_done(&self, message_id: &str) -> String {
         format!("{}task:done:{message_id}", self.prefix)
     }
+
+    /// Server-owned Agent context: one JSON `{summary, messages[]}` value
+    /// per agent + interface, with a 30-day idle TTL refreshed on write.
+    pub fn context(&self, agent_id: &str, interface_id: &str) -> String {
+        format!("{}context:{agent_id}:{interface_id}", self.prefix)
+    }
 }

@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::config::RunConfig;
+use crate::context::ContextStore;
 use crate::envelope::{Envelope, InferencePolicy, validate_envelope};
 use crate::keys::Keys;
 use crate::outlet::{CallbackBody, DELIVERY_CAP_EXCEEDED, Outlet, STALE_ENVELOPE_DROPPED};
@@ -29,7 +30,9 @@ use crate::sqs::{Received, SqsFabric};
 
 pub use hold::{Hold, HoldKnobs, HoldLoss, VisibilityError, VisibilityExtender};
 pub use pool::DispatchPool;
-pub use responder::{AttemptError, Reply, Responder, STUB_REPLY_TEXT, StubResponder};
+pub use responder::{
+    AttemptError, GenerationResponder, Reply, Responder, STUB_REPLY_TEXT, StubResponder,
+};
 pub use settle::{Disposition, TaskDoneVerdict, settle_marks};
 
 /// Deliveries up to the cap run; the next receive settles
@@ -57,6 +60,7 @@ pub struct DrainKnobs {
     pub receive_wait_seconds: i32,
     pub stale_envelope_ms: u64,
     pub settled_ttl_seconds: u64,
+    pub context_idle_ttl_seconds: u64,
     pub error_backoff: Duration,
     pub shutdown_grace: Duration,
 }
@@ -72,6 +76,7 @@ impl DrainKnobs {
             receive_wait_seconds: SQS_RECEIVE_WAIT_SECONDS,
             stale_envelope_ms: config.worker.stale_envelope_ms,
             settled_ttl_seconds: config.worker.settled_ttl_seconds,
+            context_idle_ttl_seconds: config.worker.context_idle_ttl_seconds,
             error_backoff: DRAIN_ERROR_BACKOFF,
             shutdown_grace: Duration::from_millis(config.worker.shutdown_grace_ms),
         }
@@ -98,6 +103,7 @@ struct Shared<R> {
     responder: R,
     default_route: InferencePolicy,
     knobs: DrainKnobs,
+    context: ContextStore,
     cancel: CancellationToken,
 }
 
@@ -126,13 +132,18 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
     let grace = knobs.shutdown_grace;
     let loops_count = knobs.loops.max(1);
     let shared = Arc::new(Shared {
-        redis: parts.redis,
-        keys: parts.keys,
+        redis: parts.redis.clone(),
+        keys: parts.keys.clone(),
         extender: Arc::new(parts.fabric.clone()),
         fabric: parts.fabric,
         outlet: parts.outlet,
         responder: parts.responder,
         default_route: parts.default_route,
+        context: ContextStore::new(
+            parts.redis,
+            parts.keys,
+            knobs.context_idle_ttl_seconds,
+        ),
         knobs,
         cancel: cancel.clone(),
     });

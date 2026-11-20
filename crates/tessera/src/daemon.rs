@@ -9,7 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::claim_check::ClaimCheckStore;
 use crate::config::{RunArgs, RunConfig, SqsConfig};
-use crate::drain::{DrainKnobs, DrainParts, StubResponder};
+use crate::drain::{DrainKnobs, DrainParts, GenerationResponder};
 use crate::intake::{Door, InletKnobs, SqsInlet, serve};
 use crate::keys::Keys;
 use crate::outlet::Outlet;
@@ -51,19 +51,42 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .as_deref()
         .map(|bucket| ClaimCheckStore::new(&sdk, bucket, config.sqs.endpoint_url.is_some()));
     let keys = Keys::with_prefix(&config.redis.key_prefix);
+    let mut openrouter = crate::generation::OpenRouterConfig::new(
+        config
+            .inference
+            .openrouter_api_key
+            .clone()
+            .unwrap_or_default(),
+    );
+    if let Some(base_url) = &config.inference.openrouter_base_url {
+        openrouter = openrouter.with_base_url(base_url.clone());
+    }
+    let generator = crate::generation::Generator::openrouter(openrouter);
+    let responder = GenerationResponder::new(
+        generator,
+        config
+            .inference
+            .generation_config(config.worker.generation_total_ceiling_ms),
+    );
     let drain = crate::drain::start(
         DrainParts {
             redis: redis.clone(),
             keys: keys.clone(),
             fabric: fabric.clone(),
             outlet: Outlet::new(config.outlet.clone()),
-            responder: StubResponder::default(),
+            responder,
             default_route: config.inference.default_route.clone(),
         },
         DrainKnobs::from_config(&config),
     );
-    let inlet = SqsInlet::new(redis, keys, fabric, store, InletKnobs::from(&config.intake));
-    let door = Door::new(config.intake.clone(), config.inference.clone(), inlet);
+    let inlet = SqsInlet::new(redis.clone(), keys.clone(), fabric, store, InletKnobs::from(&config.intake));
+    let tasks = std::sync::Arc::new(crate::task::TaskRegistry::new(
+        redis,
+        keys,
+        crate::task::TaskKnobs::from_config(&config),
+    ));
+    let door = Door::new(config.intake.clone(), config.inference.clone(), inlet)
+        .with_tasks(tasks, config.worker.task_list_max);
 
     let listener = match TcpListener::bind(("0.0.0.0", config.intake.port)).await {
         Ok(listener) => listener,
