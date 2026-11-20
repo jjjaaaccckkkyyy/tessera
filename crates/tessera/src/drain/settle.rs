@@ -11,7 +11,11 @@
 //! 4. SQS `DeleteMessage`, last, so a crash mid-settle redelivers to an
 //!    idempotent receiver instead of losing the outcome. Delivery-cap
 //!    settles skip it so the queue-side redrive moves the message to the DLQ.
+//! 5. Compaction, for delivered outcomes only: when the store grew past the
+//!    cap, one inference folds the dropped prefix into a fresh summary and
+//!    the rewrite trims the messages back under the cap.
 
+use super::Claim;
 use crate::envelope::Envelope;
 use crate::keys::Keys;
 use crate::outlet::{CallbackBody, Outcome};
@@ -99,6 +103,7 @@ pub(super) async fn settle<R: Responder>(
     body: CallbackBody,
     receipt: &str,
     disposition: Disposition,
+    claim: Option<&Claim>,
 ) {
     if let Err(error) = shared
         .outlet
@@ -136,7 +141,27 @@ pub(super) async fn settle<R: Responder>(
         }
     }
     if disposition == Disposition::Delete {
+        // The object goes before the SQS delete; the cap settle keeps both
+        // with the pointer for the DLQ audit copy.
+        if let Some(claim) = claim {
+            super::delete_claim(claim, envelope.message_id()).await;
+        }
         shared.delete(receipt).await;
+    }
+    // Compaction runs after the settle completed: the outcome is already
+    // durable, so a compaction failure only logs and the next over-cap
+    // settle retries. Only delivered outcomes can push the store over the
+    // cap; everything else skips inside the compactor.
+    if let Some(compactor) = &shared.compactor {
+        match compactor.compact_settled(envelope, &body).await {
+            Ok(crate::compaction::Compacted::Compacted { kept }) => {
+                tracing::info!(kept, "compacted Agent context after settle");
+            }
+            Ok(crate::compaction::Compacted::Skipped) => {}
+            Err(error) => {
+                tracing::warn!(%error, "compaction failed — store left for the next settle");
+            }
+        }
     }
     tracing::info!(outcome = ?body.outcome, verdict = verdict.as_str(), ?disposition, "settled");
 }

@@ -503,7 +503,14 @@ fn task_entry_ttl_floor_clamps_to_the_generation_ceiling() {
     assert_eq!(floor(&["--task-entry-ttl-seconds", "600"]), 600);
     // A tighter ceiling lowers the floor (timeout stays under the ceiling).
     assert_eq!(
-        floor(&["--generation-total-ceiling-ms", "60000", "--generation-timeout-ms", "30000", "--task-entry-ttl-seconds", "60"]),
+        floor(&[
+            "--generation-total-ceiling-ms",
+            "60000",
+            "--generation-timeout-ms",
+            "30000",
+            "--task-entry-ttl-seconds",
+            "60"
+        ]),
         105
     );
 }
@@ -519,6 +526,9 @@ fn zero_knobs_refuse_with_the_env_name() {
     ] {
         let error = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE, flag, "0"])
             .expect_err(&format!("{env} of 0 must refuse"));
-        assert!(error.contains(&format!("{env} must be at least 1")), "{error}");
+        assert!(
+            error.contains(&format!("{env} must be at least 1")),
+            "{error}"
+        );
     }
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::context::ContextStore;
 use crate::envelope::Envelope;
 
 pub const STUB_REPLY_TEXT: &str = "Tessera received your message.";
@@ -95,12 +96,14 @@ impl Responder for StubResponder {
 /// envelope against the operator ceilings, runs the idle watchdog under the
 /// total deadline, and falls back across the inference policy on retryable
 /// failures. No tools are bound yet (T11/T12); the tool-guidance block stays
-/// off and the summary and exchanges ride empty until the store (T5/T6)
-/// hydrates them.
+/// off. With [`GenerationResponder::with_context`] the summary and exchanges
+/// hydrate from the store (T6); without it they ride empty.
 #[derive(Clone)]
 pub struct GenerationResponder {
     generator: crate::generation::Generator,
     config: crate::generation::GenerationConfig,
+    context: Option<ContextStore>,
+    steering: Option<crate::steering::SteeringDeps>,
 }
 
 impl std::fmt::Debug for GenerationResponder {
@@ -108,6 +111,7 @@ impl std::fmt::Debug for GenerationResponder {
         f.debug_struct("GenerationResponder")
             .field("generator", &"<openrouter client>")
             .field("config", &self.config)
+            .field("context_hydrated", &self.context.is_some())
             .finish()
     }
 }
@@ -117,7 +121,57 @@ impl GenerationResponder {
         generator: crate::generation::Generator,
         config: crate::generation::GenerationConfig,
     ) -> Self {
-        Self { generator, config }
+        Self {
+            generator,
+            config,
+            context: None,
+            steering: None,
+        }
+    }
+
+    /// Hydrates the prompt stack from the Agent context store: the stored
+    /// summary rides as a system message, the stored turns replay in order,
+    /// and the incoming human message stays last — so multi-turn continuity
+    /// comes from the store alone.
+    pub fn with_context(mut self, context: ContextStore) -> Self {
+        self.context = Some(context);
+        self
+    }
+
+    /// Wires the steering start boundary: the attempt drains the push's set
+    /// once before the first model call and injects what it read. Without a
+    /// seam the attempt generates without steering.
+    pub fn with_steering(mut self, deps: crate::steering::SteeringDeps) -> Self {
+        self.steering = Some(deps);
+        self
+    }
+
+    /// The start-boundary drain: everything pending injects, malformed
+    /// members skip, an empty set is a silent no-op, and a Redis failure
+    /// fails open with one WARN so generation continues unread.
+    async fn drain_steering(
+        &self,
+        envelope: &Envelope,
+        session: &mut crate::steering::SteeringSession,
+    ) -> Vec<crate::generation::Turn> {
+        use crate::generation::Turn;
+        let Some(deps) = &self.steering else {
+            return Vec::new();
+        };
+        let read = match crate::steering::drain(
+            &mut deps.redis.clone(),
+            &deps.keys,
+            envelope.message_id(),
+        )
+        .await
+        {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, message_id = envelope.message_id(), "steer read failed; generation continues");
+                return Vec::new();
+            }
+        };
+        session.inject(&read).into_iter().map(Turn::user).collect()
     }
 }
 
@@ -160,8 +214,37 @@ impl Responder for GenerationResponder {
             "generation attempt started"
         );
 
-        // The assembled stack. Summary and exchanges come from the store
-        // (T5/T6); until then they ride empty.
+        // The assembled stack. With a store attached, the summary and
+        // exchanges hydrate from it; without one they ride empty. A store
+        // failure is retryable: generating blind would fork the continuity
+        // the next push expects.
+        let (summary, exchanges) = match &self.context {
+            None => (String::new(), Vec::new()),
+            Some(store) => {
+                match store
+                    .load(envelope.agent_id(), envelope.interface_id())
+                    .await
+                {
+                    Ok(context) => {
+                        let exchanges = context
+                            .messages
+                            .iter()
+                            .map(|message| (message.role.as_str().to_owned(), message.text.clone()))
+                            .collect::<Vec<_>>();
+                        (context.summary, exchanges)
+                    }
+                    Err(error) => {
+                        return Err(AttemptError::Retryable(format!(
+                            "context load failed: {error}"
+                        )));
+                    }
+                }
+            }
+        };
+        let exchange_refs = exchanges
+            .iter()
+            .map(|(role, text)| (role.as_str(), text.as_str()))
+            .collect::<Vec<_>>();
         let now = chrono::Utc::now();
         let core = prompts::BUNDLED_CORE_TEMPLATE;
         let persona = prompts::BUNDLED_PERSONA_TEMPLATE;
@@ -172,14 +255,14 @@ impl Responder for GenerationResponder {
             core,
             Some(persona),
             None,
-            "",
-            &[],
+            &summary,
+            &exchange_refs,
             &identity,
             &ambient,
             envelope.message_text(),
             false,
         );
-        let messages = stack
+        let mut messages: Vec<Turn> = stack
             .into_iter()
             .map(|message| Turn {
                 role: match message.role {
@@ -190,6 +273,8 @@ impl Responder for GenerationResponder {
                 text: message.text,
             })
             .collect::<Vec<_>>();
+        let mut session = crate::steering::SteeringSession::default();
+        messages.extend(self.drain_steering(envelope, &mut session).await);
 
         let deadline = std::time::Instant::now() + resolved.total;
         let mut last_error: Option<AttemptError> = None;
@@ -288,6 +373,9 @@ impl Responder for GenerationResponder {
                             "prompt".into(),
                             serde_json::json!({"name": selection.name, "version": 0}),
                         );
+                    }
+                    if let Some(applied) = session.applied_value() {
+                        extra.insert("steering".into(), applied);
                     }
                     tracing::debug!(
                         narrative = "attempt-outcome",

@@ -1,0 +1,431 @@
+//! T6 against real Redis: hydration continuity through the responder, and
+//! compaction keeping the cap with a covering summary.
+//! `cargo test --features it-redis` (needs TEST_REDIS_URL).
+
+#![cfg(feature = "it-redis")]
+
+mod it_support;
+mod support;
+
+use it_support::{inference, redis_url, run_suffix};
+use serde_json::{Map, json};
+use tessera::compaction::{COMPACTION_RETAIN_MESSAGES, Compacted, Compactor};
+use tessera::context::ContextStore;
+use tessera::drain::{GenerationResponder, Responder};
+use tessera::envelope::{Envelope, validate_envelope};
+use tessera::generation::{Effort, GenerationConfig};
+use tessera::keys::Keys;
+use tessera::outlet::CallbackBody;
+use tokio_util::sync::CancellationToken;
+
+fn config() -> GenerationConfig {
+    GenerationConfig {
+        effort_default: Effort::High,
+        effort_max: Effort::Max,
+        max_output_tokens: 3500,
+        temperature: 0.9,
+        timeout_ms: 60_000,
+        idle_timeout_ms: 35_000,
+        total_ceiling_ms: 115_000,
+        has_openrouter_key: true,
+    }
+}
+
+struct Harness {
+    redis: redis::aio::ConnectionManager,
+    keys: Keys,
+    agent: String,
+    interface: String,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let redis = tessera::redis_client::connect(&redis_url())
+            .await
+            .expect("connect to test redis");
+        let keys = Keys::with_prefix(&format!("tessera-test-{}:", run_suffix()));
+        let agent = format!("agent-{}", &run_suffix()[..8]);
+        Self {
+            redis,
+            keys,
+            agent,
+            interface: "web".into(),
+        }
+    }
+
+    fn store(&self) -> ContextStore {
+        ContextStore::new(self.redis.clone(), self.keys.clone(), 60)
+    }
+
+    fn responder(&self, base_url: &str) -> GenerationResponder {
+        GenerationResponder::new(
+            tessera::generation::Generator::openrouter(
+                tessera::generation::OpenRouterConfig::new("sk-or-test")
+                    .with_base_url(base_url.to_owned()),
+            ),
+            config(),
+        )
+        .with_context(self.store())
+    }
+
+    fn compactor(&self, base_url: &str) -> Compactor {
+        Compactor::new(
+            tessera::generation::Generator::openrouter(
+                tessera::generation::OpenRouterConfig::new("sk-or-test")
+                    .with_base_url(base_url.to_owned()),
+            ),
+            config(),
+            self.store(),
+        )
+    }
+
+    async fn teardown(self) {
+        let mut con = self.redis.clone();
+        let prefix = format!("{}*", self.keys.prefix());
+        let mut cursor: u64 = 0;
+        loop {
+            let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&prefix)
+                .arg("COUNT")
+                .arg(500)
+                .query_async(&mut con)
+                .await
+                .unwrap();
+            if !found.is_empty() {
+                let _: i64 = redis::cmd("UNLINK")
+                    .arg(&found)
+                    .query_async(&mut con)
+                    .await
+                    .unwrap();
+            }
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+    }
+
+    fn envelope(&self, message_id: &str, text: &str, model: &str) -> Envelope {
+        let wire = json!({
+            "v": 1,
+            "agentId": self.agent,
+            "agentName": "Atlas",
+            "interfaceId": self.interface,
+            "messageText": text,
+            "messageId": message_id,
+            "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+            "queuedAt": "2026-11-18T10:00:00.000Z",
+            "inference": [{"service": "openrouter", "model": model}],
+        });
+        validate_envelope(&wire, &inference().default_route).expect("the fixture is valid")
+    }
+}
+
+fn content_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => {
+            parts.iter().filter_map(|p| p["text"].as_str()).collect()
+        }
+        _ => String::new(),
+    }
+}
+
+fn texts(body: &serde_json::Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| content_text(&m["content"]))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_second_push_replays_the_first_pair_from_the_store_alone() {
+    let h = Harness::new().await;
+    let server = support::mock_openai::start().await;
+    let responder = h.responder(&server.base_url);
+    // The caller carries no history: only the store knows the first turn.
+    h.store()
+        .append_delivered(&h.agent, &h.interface, "first question", "first answer")
+        .await
+        .unwrap();
+
+    let reply = responder
+        .respond(
+            &h.envelope("msg-2", "second question", "mock/text"),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("generation succeeds");
+    assert_eq!(reply.reply_text, "Hello world");
+
+    let (_, body) = server.recorded.last().await;
+    let got = texts(&body);
+    let first = got.iter().position(|t| t == "first question").unwrap();
+    assert_eq!(got[first + 1], "first answer", "pairs replay in order");
+    assert_eq!(
+        got.last().unwrap(),
+        "second questionsecond question",
+        "the incoming text stays last (rig batches the duplicate prompt)"
+    );
+    assert!(
+        first > 0 && got[..first].iter().any(|t| t.starts_with("## Who you are")),
+        "the core prompt still leads"
+    );
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn a_stored_summary_rides_as_a_system_message() {
+    let h = Harness::new().await;
+    let server = support::mock_openai::start().await;
+    let responder = h.responder(&server.base_url);
+    let key = h.keys.context(&h.agent, &h.interface);
+    let _: () = redis::cmd("SET")
+        .arg(&key)
+        .arg(r#"{"summary":"bridges so far","messages":[]}"#)
+        .query_async(&mut h.redis.clone())
+        .await
+        .unwrap();
+
+    responder
+        .respond(
+            &h.envelope("msg-1", "hello", "mock/text"),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("generation succeeds");
+    let (_, body) = server.recorded.last().await;
+    let got = texts(&body);
+    let summary_at = got
+        .iter()
+        .position(|t| t.contains("bridges so far"))
+        .expect("the stored summary rides as a system message");
+    assert_eq!(got.last().unwrap(), "hellohello");
+    assert!(summary_at < got.len() - 1);
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn two_responds_chain_continuity_without_caller_state() {
+    let h = Harness::new().await;
+    let server = support::mock_openai::start().await;
+    let responder = h.responder(&server.base_url);
+    let store = h.store();
+
+    let first = h.envelope("msg-1", "hello", "mock/text");
+    responder
+        .respond(&first, CancellationToken::new())
+        .await
+        .expect("first turn generates");
+    // The settle path appends the delivered pair; the next push loads it.
+    let body = CallbackBody::delivered(&first, "Hello world".into(), Map::new());
+    tessera::context::append_settled_pair(&store, &first, &body)
+        .await
+        .unwrap();
+
+    responder
+        .respond(
+            &h.envelope("msg-2", "and then?", "mock/text"),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("second turn generates");
+    let bodies = server.recorded.bodies().await;
+    assert_eq!(bodies.len(), 2);
+    let second = texts(&bodies[1]);
+    let hello_at = second.iter().position(|t| t == "hello").unwrap();
+    assert_eq!(second[hello_at + 1], "Hello world");
+    assert_eq!(second.last().unwrap(), "and then?and then?");
+
+    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    assert_eq!(loaded.messages.len(), 2, "the responder never writes");
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn compaction_keeps_the_cap_with_a_covering_summary() {
+    let h = Harness::new().await;
+    let server = support::mock_openai::start().await;
+    let compactor = h.compactor(&server.base_url);
+    let store = h.store();
+    for i in 0..105 {
+        store
+            .append_delivered(
+                &h.agent,
+                &h.interface,
+                &format!("human {i}"),
+                &format!("ai {i}"),
+            )
+            .await
+            .unwrap();
+    }
+
+    let envelope = h.envelope("msg-cap", "one more", "mock/compact");
+    let body = CallbackBody::delivered(&envelope, "one more reply".into(), Map::new());
+    let outcome = compactor
+        .compact_settled(&envelope, &body)
+        .await
+        .expect("compaction runs");
+    assert_eq!(
+        outcome,
+        Compacted::Compacted {
+            kept: COMPACTION_RETAIN_MESSAGES as u64
+        }
+    );
+
+    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    assert_eq!(
+        loaded.summary, "the folded story so far: bridges, then more bridges",
+        "the fresh summary covers the dropped prefix"
+    );
+    assert_eq!(loaded.messages.len(), COMPACTION_RETAIN_MESSAGES);
+    assert_eq!(
+        loaded.messages[0].text, "human 30",
+        "only the read prefix drops"
+    );
+    assert_eq!(
+        loaded.messages[COMPACTION_RETAIN_MESSAGES - 1].text,
+        "ai 104"
+    );
+
+    // The fold saw the whole context plus this attempt's outcome echo.
+    let bodies = server.recorded.bodies().await;
+    assert_eq!(bodies.len(), 1);
+    let user_content = &bodies[0]["messages"][1]["content"];
+    let raw = match user_content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts[0]["text"].as_str().unwrap().to_owned(),
+        other => panic!("unexpected content shape: {other}"),
+    };
+    let user: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(user["exchanges"].as_array().unwrap().len(), 210);
+    assert_eq!(
+        user["outcome"],
+        json!({"outcome": "delivered", "replyText": "one more reply"})
+    );
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn under_cap_stores_skip_without_an_inference() {
+    let h = Harness::new().await;
+    let server = support::mock_openai::start().await;
+    let compactor = h.compactor(&server.base_url);
+    let store = h.store();
+    store
+        .append_delivered(&h.agent, &h.interface, "hi", "hello")
+        .await
+        .unwrap();
+
+    let envelope = h.envelope("msg-small", "again", "mock/compact");
+    let body = CallbackBody::delivered(&envelope, "again reply".into(), Map::new());
+    assert_eq!(
+        compactor.compact_settled(&envelope, &body).await.unwrap(),
+        Compacted::Skipped
+    );
+    assert!(
+        server.recorded.bodies().await.is_empty(),
+        "no inference under the cap"
+    );
+    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    assert_eq!(loaded.summary, "");
+    assert_eq!(loaded.messages.len(), 2);
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn malformed_compaction_output_leaves_the_store_untouched() {
+    let h = Harness::new().await;
+    let server = support::mock_openai::start().await;
+    let compactor = h.compactor(&server.base_url);
+    let store = h.store();
+    for i in 0..105 {
+        store
+            .append_delivered(
+                &h.agent,
+                &h.interface,
+                &format!("human {i}"),
+                &format!("ai {i}"),
+            )
+            .await
+            .unwrap();
+    }
+
+    let envelope = h.envelope("msg-bad", "one more", "mock/compact-malformed");
+    let body = CallbackBody::delivered(&envelope, "one more reply".into(), Map::new());
+    assert_eq!(
+        compactor.compact_settled(&envelope, &body).await.unwrap(),
+        Compacted::Skipped,
+        "a malformed semantic output is never retried"
+    );
+    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    assert_eq!(loaded.summary, "");
+    assert_eq!(loaded.messages.len(), 210, "nothing trimmed on a skip");
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn compact_rewrite_drops_only_the_read_prefix() {
+    // The CAS property: appends landing between the load and the rewrite are
+    // kept; only the folded prefix goes.
+    let h = Harness::new().await;
+    let store = h.store();
+    store
+        .append_delivered(&h.agent, &h.interface, "h0", "a0")
+        .await
+        .unwrap();
+    store
+        .append_delivered(&h.agent, &h.interface, "h1", "a1")
+        .await
+        .unwrap();
+    let read_len = store
+        .load(&h.agent, &h.interface)
+        .await
+        .unwrap()
+        .messages
+        .len();
+    assert_eq!(read_len, 4);
+    // A concurrent generation settles while the fold runs.
+    store
+        .append_delivered(&h.agent, &h.interface, "h2", "a2")
+        .await
+        .unwrap();
+
+    let kept = store
+        .compact_rewrite(&h.agent, &h.interface, 2, "folded h0/a0")
+        .await
+        .unwrap();
+    assert_eq!(kept, Some(4));
+    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    assert_eq!(loaded.summary, "folded h0/a0");
+    assert_eq!(
+        loaded
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["h1", "a1", "h2", "a2"],
+        "the fresh tail survives the rewrite"
+    );
+    assert_eq!(loaded.messages.len(), 4);
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn compact_rewrite_on_a_missing_key_skips() {
+    let h = Harness::new().await;
+    let store = h.store();
+    assert_eq!(
+        store
+            .compact_rewrite(&h.agent, &h.interface, 60, "nothing to fold")
+            .await
+            .unwrap(),
+        None,
+        "an expired key between load and rewrite is a skip, not an error"
+    );
+    h.teardown().await;
+}

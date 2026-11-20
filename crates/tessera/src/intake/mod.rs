@@ -1,6 +1,7 @@
 //! The intake door: `POST /v1/envelopes` authenticated by `x-api-key`,
 //! validated into a normalized Envelope, and handed to an [`Inlet`], plus
-//! `GET /v1/tasks/:agentId` listing the agent's live tasks.
+//! `GET /v1/tasks/:agentId` listing the agent's live tasks and
+//! `POST /v1/envelopes/:messageId/steering` storing caller steering sets.
 //!
 //! Early rejects run before the body is read, in this order: draining 503,
 //! 404, 401, declared or streamed 413. They all answer `Connection: close`
@@ -29,6 +30,7 @@ use tokio::net::TcpListener;
 use crate::claim_check::{CLAIM_CHECK_MAX_BODY_BYTES, SQS_INLINE_BYTES};
 use crate::config::{InferenceConfig, IntakeConfig, IntakeKey};
 use crate::envelope::validate_envelope;
+use crate::steering::{AppendOutcome, STEERING_CAP, SteeringDeps, validate_steering_body};
 use crate::task::TaskLister;
 
 pub use inlet::{Inlet, InletKnobs, InletOutcome, Push, SqsInlet, release_claim};
@@ -62,6 +64,7 @@ struct DoorInner<I> {
     key_digests: Vec<[u8; 32]>,
     draining: AtomicBool,
     tasks: Mutex<Option<TasksSeam>>,
+    steering: Mutex<Option<SteeringDeps>>,
 }
 
 /// The door's task-list read seam: a lister plus the door-level cap. The
@@ -92,6 +95,7 @@ impl<I: Inlet> Door<I> {
                 key_digests,
                 draining: AtomicBool::new(false),
                 tasks: Mutex::new(None),
+                steering: Mutex::new(None),
             }),
         }
     }
@@ -101,6 +105,13 @@ impl<I: Inlet> Door<I> {
     /// the route answers an empty list.
     pub fn with_tasks(&self, lister: Arc<dyn TaskLister>, max: usize) -> Self {
         *self.inner.tasks.lock().expect("tasks seam lock") = Some(TasksSeam { lister, max });
+        self.clone()
+    }
+
+    /// Wires the steering write seam: `POST /v1/envelopes/:messageId/steering`
+    /// appends through it. Without a seam the route fails closed with 503.
+    pub fn with_steering(&self, deps: SteeringDeps) -> Self {
+        *self.inner.steering.lock().expect("steering seam lock") = Some(deps);
         self.clone()
     }
 
@@ -148,6 +159,11 @@ impl<I: Inlet> Door<I> {
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": "draining"}),
             );
+        }
+        if request.method() == Method::POST && request.uri().query().is_none() {
+            if let Some(route) = steering_route(request.uri().path()) {
+                return self.answer_steering(route, request).await;
+            }
         }
         if let Some(route) = tasks_route(request.uri()) {
             return self.answer_tasks(route, request).await;
@@ -326,6 +342,95 @@ impl<I: Inlet> Door<I> {
             }
         }
     }
+
+    /// Answers `POST /v1/envelopes/:messageId/steering`. Order mirrors the
+    /// envelopes path: malformed route 404s and bad keys 401 before the body
+    /// is read; the 400 table, the settled/cap 409s, and the 202 accept ride
+    /// the same voices as the source door. The append and its expiry are one
+    /// Lua step, and anything Redis refuses fails closed with 503.
+    async fn answer_steering(&self, route: SteeringRoute, request: Request) -> Response {
+        let SteeringRoute::Message(message_id) = route else {
+            return closing(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+        };
+        let Some(caller) = self.authenticate(request.headers()) else {
+            return closing(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        };
+        let declared = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if declared.is_some_and(|len| len > SQS_INLINE_BYTES as u64) {
+            return closing(StatusCode::PAYLOAD_TOO_LARGE, steering_too_large());
+        }
+        let body = match read_capped(request.into_body(), SQS_INLINE_BYTES).await {
+            Ok(body) => body,
+            Err(BodyError::TooLarge) => {
+                return closing(StatusCode::PAYLOAD_TOO_LARGE, steering_too_large());
+            }
+            Err(BodyError::Broken(error)) => {
+                tracing::debug!(%error, "intake request body could not be read");
+                return closing(StatusCode::BAD_REQUEST, json!({"error": "bad request"}));
+            }
+        };
+        let threshold = self.inner.config.body_warn_bytes;
+        if body.len() > threshold {
+            tracing::warn!(bytes = body.len(), threshold, caller = %caller.name, "intake body exceeds warn threshold");
+        }
+        let wire: Value = match serde_json::from_slice(&body) {
+            Ok(wire) => wire,
+            Err(error) => return schema_error(&error.to_string()),
+        };
+        let Some(deps) = self
+            .inner
+            .steering
+            .lock()
+            .expect("steering seam lock")
+            .clone()
+        else {
+            tracing::error!("steering route has no write seam — failing closed");
+            return respond(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "inlet unreachable"}),
+            );
+        };
+        let entry = match validate_steering_body(&wire, deps.knobs.max_text_bytes) {
+            Ok(entry) => entry,
+            Err(detail) => return schema_error(&detail),
+        };
+        match crate::steering::append(
+            &mut deps.redis.clone(),
+            &deps.keys,
+            &message_id,
+            &entry,
+            &deps.knobs,
+        )
+        .await
+        {
+            Ok(AppendOutcome::Accepted) | Ok(AppendOutcome::Duplicate) => {
+                tracing::info!(message_id = %message_id, steering_id = %entry.steering_id, bytes = entry.text.len(), "intake accepted steering");
+                respond(StatusCode::ACCEPTED, json!({"accepted": true}))
+            }
+            Ok(AppendOutcome::Settled) => {
+                tracing::warn!(message_id = %message_id, steering_id = %entry.steering_id, "intake refused steering: push settled");
+                respond(StatusCode::CONFLICT, json!({"error": "settled"}))
+            }
+            Ok(AppendOutcome::Overflow) => {
+                tracing::warn!(message_id = %message_id, steering_id = %entry.steering_id, cap = STEERING_CAP, "steering set cap reached — rejecting steer");
+                respond(
+                    StatusCode::CONFLICT,
+                    json!({"error": "steering cap exceeded"}),
+                )
+            }
+            Err(error) => {
+                tracing::error!(%error, "intake could not reach the inlet");
+                respond(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "inlet unreachable"}),
+                )
+            }
+        }
+    }
 }
 
 async fn handle<I: Inlet>(State(door): State<Door<I>>, request: Request) -> Response {
@@ -355,6 +460,36 @@ fn tasks_route(uri: &axum::http::Uri) -> Option<TasksRoute> {
         Some(agent_id) if !agent_id.is_empty() => Some(TasksRoute::Agent(agent_id)),
         _ => Some(TasksRoute::Malformed),
     }
+}
+
+/// What the steering path parsed to: one decoded message id, or a route
+/// that can only 404 (malformed encoding, an empty id, or a nested path).
+/// Query strings never reach the matcher: they fall through to the
+/// envelopes 404.
+enum SteeringRoute {
+    Message(String),
+    Malformed,
+}
+
+/// Matches `POST /v1/envelopes/:messageId/steering` shapes on the raw path.
+/// Dots ride through without normalization; anything else is not a steering
+/// route at all and falls through to the envelopes 404.
+fn steering_route(path: &str) -> Option<SteeringRoute> {
+    let rest = path.strip_prefix("/v1/envelopes/")?;
+    let segment = rest.strip_suffix("/steering")?;
+    if segment.is_empty() || segment.contains('/') {
+        return None;
+    }
+    Some(match percent_decode(segment) {
+        Some(message_id) if !message_id.is_empty() => SteeringRoute::Message(message_id),
+        _ => SteeringRoute::Malformed,
+    })
+}
+
+fn steering_too_large() -> Value {
+    payload_too_large(&format!(
+        "request body exceeds maximum size of {SQS_INLINE_BYTES} bytes"
+    ))
 }
 
 /// Percent-decodes one path segment; `+` stays literal (this is a path, not

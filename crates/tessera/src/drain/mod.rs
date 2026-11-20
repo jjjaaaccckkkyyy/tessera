@@ -12,22 +12,28 @@ mod responder;
 mod settle;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use redis::aio::ConnectionManager;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::claim_check::{
+    CLAIM_CHECK_FETCH_TIMEOUT, CLAIM_CHECK_MAX_BODY_BYTES, ClaimCheckFetchError, ClaimCheckStore,
+    SQS_INLINE_BYTES, claim_check_key,
+};
 use crate::config::RunConfig;
 use crate::context::ContextStore;
 use crate::envelope::{Envelope, InferencePolicy, validate_envelope};
 use crate::keys::Keys;
 use crate::outlet::{CallbackBody, DELIVERY_CAP_EXCEEDED, Outlet, STALE_ENVELOPE_DROPPED};
 use crate::sqs::{Received, SqsFabric};
+use crate::usage::UsageLedger;
 
+pub use crate::compaction::{Compacted, Compactor};
 pub use hold::{Hold, HoldKnobs, HoldLoss, VisibilityError, VisibilityExtender};
 pub use pool::DispatchPool;
 pub use responder::{
@@ -92,6 +98,16 @@ pub struct DrainParts<R> {
     pub responder: R,
     /// Re-validating a queued envelope needs the same default the door used.
     pub default_route: InferencePolicy,
+    /// Rehydrates over-bound envelopes and deletes their objects on a
+    /// terminal settle. `None` disables the claim-check path: pointers are
+    /// abandoned for redelivery, as if the bucket were mismatched.
+    pub store: Option<ClaimCheckStore>,
+    /// The billed-step ledger usage attaches to delivered outcomes. `None`
+    /// settles without a `usage` field.
+    pub usage: Option<UsageLedger>,
+    /// Compacts the Agent context after over-cap delivered settles. `None`
+    /// leaves the store to grow past the cap (compaction is T6's job).
+    pub compactor: Option<Compactor>,
 }
 
 struct Shared<R> {
@@ -102,6 +118,9 @@ struct Shared<R> {
     outlet: Outlet,
     responder: R,
     default_route: InferencePolicy,
+    store: Option<ClaimCheckStore>,
+    usage: Option<UsageLedger>,
+    compactor: Option<Compactor>,
     knobs: DrainKnobs,
     context: ContextStore,
     cancel: CancellationToken,
@@ -139,11 +158,10 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
         outlet: parts.outlet,
         responder: parts.responder,
         default_route: parts.default_route,
-        context: ContextStore::new(
-            parts.redis,
-            parts.keys,
-            knobs.context_idle_ttl_seconds,
-        ),
+        store: parts.store,
+        usage: parts.usage,
+        compactor: parts.compactor,
+        context: ContextStore::new(parts.redis, parts.keys, knobs.context_idle_ttl_seconds),
         knobs,
         cancel: cancel.clone(),
     });
@@ -274,10 +292,7 @@ async fn process<R: Responder>(shared: &Shared<R>, message: Received) {
         }
     };
     if wire.get("claimCheck").is_some() {
-        tracing::error!(
-            delivery,
-            "claim-check pointer received but this drain cannot rehydrate it — abandoning for redelivery"
-        );
+        process_pointer(shared, &message, delivery, &wire).await;
         return;
     }
     let envelope = match validate_envelope(&wire, &shared.default_route) {
@@ -295,12 +310,297 @@ async fn process<R: Responder>(shared: &Shared<R>, message: Received) {
         interface_id = %envelope.interface_id(),
         delivery,
     );
-    attempt(shared, &envelope, &message, delivery)
+    attempt_inline(shared, &envelope, &message, delivery)
         .instrument(span)
         .await;
 }
 
-async fn attempt<R: Responder>(
+/// The S3 object a rehydrated envelope rode in on. A terminal settle deletes
+/// it before the SQS delete; the cap settle keeps it with the pointer for
+/// the DLQ audit copy.
+struct Claim {
+    store: ClaimCheckStore,
+    key: String,
+}
+
+/// The validated queue pointer standing in for an uploaded envelope.
+struct Pointer {
+    bucket: String,
+    key: String,
+    message_id: String,
+    agent_id: String,
+    interface_id: String,
+    bytes: usize,
+}
+
+/// The pointer schema the inlet writes: `v` 1, all ids non-empty, and bytes
+/// over the inline bound up to the claim-check cap. Strict, like the source:
+/// unknown keys fail the pointer.
+fn parse_pointer(wire: &Value) -> Option<Pointer> {
+    let obj = wire.as_object()?;
+    if obj.get("v")?.as_u64()? != 1 {
+        return None;
+    }
+    if obj.get("claimCheck")?.as_bool()? != true {
+        return None;
+    }
+    for key in obj.keys() {
+        if ![
+            "v",
+            "claimCheck",
+            "bucket",
+            "key",
+            "messageId",
+            "agentId",
+            "interfaceId",
+            "bytes",
+        ]
+        .contains(&key.as_str())
+        {
+            return None;
+        }
+    }
+    let nonempty = |name: &str| -> Option<&str> {
+        let value = obj.get(name)?.as_str()?;
+        (!value.is_empty()).then_some(value)
+    };
+    let bytes = obj.get("bytes")?.as_u64()?;
+    if bytes <= SQS_INLINE_BYTES as u64 || bytes > CLAIM_CHECK_MAX_BODY_BYTES as u64 {
+        return None;
+    }
+    Some(Pointer {
+        bucket: nonempty("bucket")?.to_owned(),
+        key: nonempty("key")?.to_owned(),
+        message_id: nonempty("messageId")?.to_owned(),
+        agent_id: nonempty("agentId")?.to_owned(),
+        interface_id: nonempty("interfaceId")?.to_owned(),
+        bytes: usize::try_from(bytes).ok()?,
+    })
+}
+
+/// Rehydrates one pointer: the cheap checks settle without a hold, while the
+/// S3 fetch and the generation share one heartbeat hold (started before the
+/// fetch, released once after the attempt).
+async fn process_pointer<R: Responder>(
+    shared: &Shared<R>,
+    message: &Received,
+    delivery: u32,
+    wire: &Value,
+) {
+    let receipt = message.receipt_handle.as_str();
+    let Some(pointer) = parse_pointer(wire) else {
+        tracing::error!(delivery, "invalid claim-check pointer — dropping");
+        shared.delete(receipt).await;
+        return;
+    };
+    let Some(store) = shared.store.clone() else {
+        tracing::error!(
+            message_id = pointer.message_id,
+            delivery,
+            "claim-check pointer received but no store is configured — abandoning for redelivery"
+        );
+        return;
+    };
+    if store.bucket() != pointer.bucket {
+        tracing::error!(
+            message_id = pointer.message_id,
+            bucket = pointer.bucket,
+            delivery,
+            "claim-check bucket mismatch — abandoning for redelivery"
+        );
+        return;
+    }
+    if pointer.key != claim_check_key(&pointer.message_id) {
+        tracing::error!(
+            message_id = pointer.message_id,
+            "claim-check key mismatch — dropping"
+        );
+        shared.delete(receipt).await;
+        return;
+    }
+    let claim = Claim {
+        store,
+        key: pointer.key.clone(),
+    };
+    let cancel = shared.cancel.child_token();
+    let hold = start_hold(shared, receipt, &cancel);
+    let started = Instant::now();
+    let fetched = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        fetched = fetch_pointer(&claim.store, &pointer) => Some(fetched),
+    };
+    let bytes = match fetched {
+        None => {
+            hold.release().await;
+            return;
+        }
+        Some(Ok(bytes)) => bytes,
+        Some(Err(ClaimCheckFetchError::Oversize)) => {
+            tracing::error!(
+                message_id = pointer.message_id,
+                "oversize claim-check object — dropping"
+            );
+            delete_claim(&claim, &pointer.message_id).await;
+            shared.delete(receipt).await;
+            hold.release().await;
+            return;
+        }
+        Some(Err(ClaimCheckFetchError::Transient(error))) => {
+            if cancel.is_cancelled() {
+                hold.release().await;
+                return;
+            }
+            if delivery > DELIVERY_CAP {
+                tracing::error!(
+                    message_id = pointer.message_id,
+                    %error,
+                    "claim-check fetch failed past the delivery cap — marking poison"
+                );
+                mark_poison(shared, &pointer.message_id).await;
+            } else {
+                tracing::warn!(
+                    message_id = pointer.message_id,
+                    %error,
+                    "claim-check fetch failed — abandoning for redelivery"
+                );
+            }
+            hold.release().await;
+            return;
+        }
+    };
+    if cancel.is_cancelled() {
+        hold.release().await;
+        return;
+    }
+    let Some(envelope) = hydrate(shared, &bytes, &pointer) else {
+        delete_claim(&claim, &pointer.message_id).await;
+        shared.delete(receipt).await;
+        hold.release().await;
+        return;
+    };
+    let span = tracing::info_span!(
+        "attempt",
+        message_id = %envelope.message_id(),
+        agent_id = %envelope.agent_id(),
+        interface_id = %envelope.interface_id(),
+        delivery,
+    );
+    attempt_claimed(
+        shared, &envelope, message, delivery, hold, cancel, claim, started,
+    )
+    .instrument(span)
+    .await;
+}
+
+/// One S3 fetch under the fetch timeout; the timeout counts as transient.
+async fn fetch_pointer(
+    store: &ClaimCheckStore,
+    pointer: &Pointer,
+) -> Result<Vec<u8>, ClaimCheckFetchError> {
+    match tokio::time::timeout(
+        CLAIM_CHECK_FETCH_TIMEOUT,
+        store.get(&pointer.key, CLAIM_CHECK_MAX_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(ClaimCheckFetchError::Transient(
+            "claim-check fetch timed out".into(),
+        )),
+    }
+}
+
+/// Validates the fetched bytes against the pointer and parses the envelope.
+/// `None` deletes the object and the message: oversize, corrupt, or a
+/// mismatched identity.
+fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Envelope> {
+    if bytes.len() != pointer.bytes || bytes.len() > CLAIM_CHECK_MAX_BODY_BYTES {
+        tracing::error!(
+            message_id = pointer.message_id,
+            "claim-check byte mismatch — dropping"
+        );
+        return None;
+    }
+    let wire: Value = match serde_json::from_slice(bytes) {
+        Ok(wire) => wire,
+        Err(error) => {
+            tracing::error!(
+                message_id = pointer.message_id,
+                %error,
+                "corrupt claim-check object — dropping"
+            );
+            return None;
+        }
+    };
+    let envelope = match validate_envelope(&wire, &shared.default_route) {
+        Ok(envelope) => envelope,
+        Err(detail) => {
+            tracing::error!(
+                message_id = pointer.message_id,
+                %detail,
+                "corrupt claim-check object — dropping"
+            );
+            return None;
+        }
+    };
+    if envelope.message_id() != pointer.message_id
+        || envelope.agent_id() != pointer.agent_id
+        || envelope.interface_id() != pointer.interface_id
+    {
+        tracing::error!(
+            message_id = pointer.message_id,
+            "claim-check identity mismatch — dropping"
+        );
+        return None;
+    }
+    Some(envelope)
+}
+
+/// A fetch that kept failing past the delivery cap: no outlet post, no SQS
+/// delete — only the settled-mark and the failed tombstone, leaving the
+/// pointer for the DLQ. A marks failure leaves the message for redelivery.
+async fn mark_poison<R>(shared: &Shared<R>, message_id: &str) {
+    let mut con = shared.redis.clone();
+    let result: redis::RedisResult<()> = redis::pipe()
+        .atomic()
+        .cmd("SET")
+        .arg(shared.keys.settled(message_id))
+        .arg("1")
+        .arg("EX")
+        .arg(shared.knobs.settled_ttl_seconds)
+        .ignore()
+        .cmd("SET")
+        .arg(shared.keys.task_done(message_id))
+        .arg("failed")
+        .arg("EX")
+        .arg(shared.knobs.settled_ttl_seconds)
+        .ignore()
+        .query_async(&mut con)
+        .await;
+    if let Err(error) = result {
+        tracing::error!(
+            %error,
+            message_id,
+            "poison marks MULTI failed — message left for redelivery"
+        );
+    }
+}
+
+/// Best-effort S3 delete after a settle or a poisoned object: a failure
+/// WARNs and the bucket lifecycle reaps the leftover.
+async fn delete_claim(claim: &Claim, message_id: &str) {
+    if let Err(error) = claim.store.delete(&claim.key).await {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            key = claim.key.as_str(),
+            message_id,
+            "claim-check S3 delete failed"
+        );
+    }
+}
+
+async fn attempt_inline<R: Responder>(
     shared: &Shared<R>,
     envelope: &Envelope,
     message: &Received,
@@ -315,7 +615,7 @@ async fn attempt<R: Responder>(
     ) {
         tracing::warn!(?bound, "stale envelope dropped");
         let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
-        settle::settle(shared, envelope, body, receipt, Disposition::Delete).await;
+        settle::settle(shared, envelope, body, receipt, Disposition::Delete, None).await;
         return;
     }
     if delivery > DELIVERY_CAP {
@@ -324,24 +624,117 @@ async fn attempt<R: Responder>(
             "message past the delivery cap — settled without generating; the queue-side redrive owns the DLQ audit copy"
         );
         let body = CallbackBody::failed(envelope, DELIVERY_CAP_EXCEEDED);
-        settle::settle(shared, envelope, body, receipt, Disposition::KeepForRedrive).await;
+        settle::settle(
+            shared,
+            envelope,
+            body,
+            receipt,
+            Disposition::KeepForRedrive,
+            None,
+        )
+        .await;
         return;
     }
     // A first delivery keeps steering that arrived before it; a redelivery
     // drops what the failed attempt left unread.
-    if delivery > 1 {
-        let cleared: redis::RedisResult<i64> = redis::cmd("DEL")
-            .arg(shared.keys.steering(envelope.message_id()))
-            .query_async(&mut shared.redis.clone())
-            .await;
-        if let Err(error) = cleared {
-            tracing::warn!(%error, "steering clear at claim failed — abandoning for redelivery");
-            return;
-        }
+    if delivery > 1 && clear_stale_steering(shared, envelope).await.is_err() {
+        return;
     }
 
     let cancel = shared.cancel.child_token();
-    let hold = Hold::start(
+    let hold = start_hold(shared, receipt, &cancel);
+    let started = Instant::now();
+    run_generation(shared, envelope, message, hold, cancel, None, started).await;
+}
+
+/// The claimed-envelope half of an attempt: the hold already covers the S3
+/// fetch, and the checks, generation, and settle run under it.
+async fn attempt_claimed<R: Responder>(
+    shared: &Shared<R>,
+    envelope: &Envelope,
+    message: &Received,
+    delivery: u32,
+    hold: Hold,
+    cancel: CancellationToken,
+    claim: Claim,
+    started: Instant,
+) {
+    let receipt = message.receipt_handle.as_str();
+    if let Some(bound) = stale_bound(
+        envelope.queued_at(),
+        message.sent_timestamp_ms,
+        shared.knobs.stale_envelope_ms,
+        Utc::now().timestamp_millis(),
+    ) {
+        tracing::warn!(?bound, "stale envelope dropped");
+        let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
+        settle::settle(
+            shared,
+            envelope,
+            body,
+            receipt,
+            Disposition::Delete,
+            Some(&claim),
+        )
+        .await;
+        hold.release().await;
+        return;
+    }
+    if delivery > DELIVERY_CAP {
+        tracing::warn!(
+            cap = DELIVERY_CAP,
+            "message past the delivery cap — settled without generating; the queue-side redrive owns the DLQ audit copy"
+        );
+        let body = CallbackBody::failed(envelope, DELIVERY_CAP_EXCEEDED);
+        settle::settle(
+            shared,
+            envelope,
+            body,
+            receipt,
+            Disposition::KeepForRedrive,
+            Some(&claim),
+        )
+        .await;
+        hold.release().await;
+        return;
+    }
+    // A first delivery keeps steering that arrived before it; a redelivery
+    // drops what the failed attempt left unread.
+    if delivery > 1 && clear_stale_steering(shared, envelope).await.is_err() {
+        hold.release().await;
+        return;
+    }
+    run_generation(
+        shared,
+        envelope,
+        message,
+        hold,
+        cancel,
+        Some(claim),
+        started,
+    )
+    .await;
+}
+
+/// Drops what a failed attempt left unread on a redelivery, keeping
+/// first-delivery steering that arrived before the push. `Err` abandons the
+/// message for redelivery.
+async fn clear_stale_steering<R>(shared: &Shared<R>, envelope: &Envelope) -> Result<(), ()> {
+    let cleared: redis::RedisResult<i64> = redis::cmd("DEL")
+        .arg(shared.keys.steering(envelope.message_id()))
+        .query_async(&mut shared.redis.clone())
+        .await;
+    if let Err(error) = cleared {
+        tracing::warn!(%error, "steering clear at claim failed — abandoning for redelivery");
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Starts the heartbeat hold that keeps one message invisible across
+/// hydration and generation. Losing it cancels `on_lost`.
+fn start_hold<R>(shared: &Shared<R>, receipt: &str, on_lost: &CancellationToken) -> Hold {
+    Hold::start(
         Arc::clone(&shared.extender),
         receipt.to_owned(),
         HoldKnobs {
@@ -349,9 +742,21 @@ async fn attempt<R: Responder>(
             visibility_seconds: shared.knobs.visibility_seconds,
             deadline: shared.knobs.hold_deadline,
         },
-        cancel.clone(),
-    );
-    let started = std::time::Instant::now();
+        on_lost.clone(),
+    )
+}
+
+/// Generates under the hold and settles, then releases the hold exactly once.
+async fn run_generation<R: Responder>(
+    shared: &Shared<R>,
+    envelope: &Envelope,
+    message: &Received,
+    hold: Hold,
+    cancel: CancellationToken,
+    claim: Option<Claim>,
+    started: Instant,
+) {
+    let receipt = message.receipt_handle.as_str();
     let answer = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
@@ -369,13 +774,29 @@ async fn attempt<R: Responder>(
         None => {}
         Some(Ok(reply)) => {
             tracing::info!(generation_ms, outcome = "delivered", "reply generated");
-            let body = CallbackBody::delivered(envelope, reply.reply_text, reply.extra);
-            settle::settle(shared, envelope, body, receipt, Disposition::Delete).await;
+            let body = delivered_with_usage(shared, envelope, reply).await;
+            settle::settle(
+                shared,
+                envelope,
+                body,
+                receipt,
+                Disposition::Delete,
+                claim.as_ref(),
+            )
+            .await;
         }
         Some(Err(AttemptError::Permanent(error))) => {
             tracing::warn!(%error, generation_ms, "deterministic agent failure");
             let body = CallbackBody::failed(envelope, error);
-            settle::settle(shared, envelope, body, receipt, Disposition::Delete).await;
+            settle::settle(
+                shared,
+                envelope,
+                body,
+                receipt,
+                Disposition::Delete,
+                claim.as_ref(),
+            )
+            .await;
         }
         Some(Err(AttemptError::Retryable(error))) => {
             tracing::warn!(
@@ -385,6 +806,13 @@ async fn attempt<R: Responder>(
             );
         }
     }
+    release_tail(shared, receipt, hold).await;
+}
+
+/// Stops the hold's beats and waits for an in-flight beat to land, so no
+/// extension can race the next visibility change. A daemon-cancelled attempt
+/// whose hold is intact releases its message at once for redelivery.
+async fn release_tail<R>(shared: &Shared<R>, receipt: &str, hold: Hold) {
     let lost = hold.loss();
     hold.release().await;
     if shared.cancel.is_cancelled()
@@ -393,4 +821,34 @@ async fn attempt<R: Responder>(
     {
         tracing::warn!(%error, "releasing a cancelled attempt's message failed; it reappears at visibility expiry");
     }
+}
+
+/// The delivered body with the settled usage total merged first, so the wire
+/// order matches the source (`usage` right after `replyText`). The ledger
+/// wins over a responder-provided field; without a total the responder's
+/// fields ride alone, and without a ledger the body carries no `usage`.
+async fn delivered_with_usage<R>(
+    shared: &Shared<R>,
+    envelope: &Envelope,
+    reply: Reply,
+) -> CallbackBody {
+    let mut extra = Map::new();
+    let total = match &shared.usage {
+        Some(ledger) => ledger.read_total(envelope.message_id()).await,
+        None => None,
+    };
+    if reply.extra.get("usage").is_none()
+        && let Some(total) = total
+    {
+        extra.insert(
+            "usage".to_owned(),
+            serde_json::to_value(total).expect("a usage total serializes"),
+        );
+    }
+    for (key, value) in reply.extra {
+        if !extra.contains_key(&key) {
+            extra.insert(key, value);
+        }
+    }
+    CallbackBody::delivered(envelope, reply.reply_text, extra)
 }
