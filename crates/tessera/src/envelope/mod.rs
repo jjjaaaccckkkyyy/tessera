@@ -97,6 +97,44 @@ pub struct AskedBounds {
     pub max_turn: Option<u64>,
     pub recursion_limit: Option<u64>,
 }
+/// One rung of a search provider preference: a single provider, or a merge
+/// tier the ring fuses with reciprocal rank fusion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchEntry {
+    Single(String),
+    Tier(Vec<String>),
+}
+
+/// The envelope's `content` ask: page bodies riding search results.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchContentAsk {
+    pub summaries: bool,
+    pub budget_tokens: Option<u64>,
+}
+
+/// The envelope's `search` field, when the push carried one. Operator
+/// allowlists and capability checks apply at generation bind time (T12).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchAsk {
+    pub provider: Option<Vec<SearchEntry>>,
+    pub content: Option<SearchContentAsk>,
+    pub since: Option<String>,
+    pub include_domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
+    pub snippets: bool,
+    pub native: Map<String, Value>,
+}
+
+/// The envelope's `fetch` field, when the push carried one. Operator method
+/// and limit caps apply at generation bind time (T12).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchAsk {
+    pub off: bool,
+    pub methods: Option<Vec<String>>,
+    pub timeout_ms: Option<u64>,
+    pub max_response_bytes: Option<u64>,
+    pub max_hops: Option<u64>,
+}
 
 /// The envelope's core prompt selection. Serving is T10's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +252,94 @@ impl Envelope {
                 recursion_limit: bounds.get("recursionLimit").and_then(Value::as_u64),
             },
         }
+    }
+    /// The envelope's `search` selection, when the push carried one.
+    pub fn search(&self) -> Option<SearchAsk> {
+        let search = self.json.get("search")?;
+        let provider = search
+            .get("provider")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Value::String(slug) => Some(SearchEntry::Single(slug.clone())),
+                        Value::Array(tier) => {
+                            let slugs: Vec<String> = tier
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                            if slugs.is_empty() {
+                                None
+                            } else {
+                                Some(SearchEntry::Tier(slugs))
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
+        let content = search.get("content").map(|content| SearchContentAsk {
+            summaries: content
+                .get("summaries")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            budget_tokens: content.get("budgetTokens").and_then(Value::as_u64),
+        });
+        let strings = |key: &str| {
+            search
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(SearchAsk {
+            provider,
+            content,
+            since: search
+                .get("since")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            include_domains: strings("includeDomains"),
+            exclude_domains: strings("excludeDomains"),
+            snippets: search
+                .get("snippets")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            native: search
+                .get("native")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+        })
+    }
+
+    /// The envelope's `fetch` selection, when the push carried one.
+    pub fn fetch(&self) -> Option<FetchAsk> {
+        let fetch = self.json.get("fetch")?;
+        Some(FetchAsk {
+            off: fetch.get("off").and_then(Value::as_bool).unwrap_or(false),
+            methods: fetch
+                .get("methods")
+                .and_then(Value::as_array)
+                .map(|methods| {
+                    methods
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                }),
+            max_hops: fetch.get("maxHops").and_then(Value::as_u64),
+            timeout_ms: fetch.get("timeoutMs").and_then(Value::as_u64),
+            max_response_bytes: fetch.get("maxResponseBytes").and_then(Value::as_u64),
+        })
     }
 
     /// The inference policy in fallback order: the envelope's own routes, or

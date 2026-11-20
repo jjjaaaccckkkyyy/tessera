@@ -102,6 +102,93 @@ pub struct RunArgs {
     /// tighten it.
     #[arg(long, env = "GENERATION_IDLE_TIMEOUT_MS", default_value_t = 35_000)]
     pub generation_idle_timeout_ms: u64,
+    /// Per-tool execution timeout for search providers (ms, >=100). A wedged
+    /// provider becomes an error observation at this bound.
+    #[arg(long, env = "SEARCH_TOOL_TIMEOUT_MS", default_value_t = 15_000)]
+    pub search_tool_timeout_ms: u64,
+    /// Result count sent to the model; caps a merge tier's fused list and
+    /// each flat provider query (>=1).
+    #[arg(long, env = "SEARCH_TOP_RESULT_COUNT", default_value_t = 5)]
+    pub search_top_result_count: u64,
+    /// Comma-separated search provider slugs a push's preference may use
+    /// (unset = the implemented set, in order).
+    #[arg(long, env = "SEARCH_PROVIDER_ALLOWLIST")]
+    pub search_provider_allowlist: Option<String>,
+    /// Content ask gate: on admits page bodies riding search results (off
+    /// by default; off drops every content ask with one WARN).
+    #[arg(long, env = "SEARCH_CONTENT_GATE", default_value = "off")]
+    pub search_content_gate: String,
+    /// Content token ceiling: a push's budgetTokens composes with this by
+    /// minimum (tokens, >=1 when set; unset = unbounded).
+    #[arg(long, env = "SEARCH_CONTENT_TOKEN_CEILING")]
+    pub search_content_token_ceiling: Option<u64>,
+    /// Brave Search subscription token (unset degrades to an error
+    /// observation, never a failed generation).
+    #[arg(long, env = "BRAVE_API_KEY", hide_env_values = true)]
+    pub brave_api_key: Option<String>,
+    /// Brave Search API base URL.
+    #[arg(long, env = "BRAVE_BASE_URL")]
+    pub brave_base_url: Option<String>,
+    /// Exa API key (unset degrades to an error observation).
+    #[arg(long, env = "EXA_API_KEY", hide_env_values = true)]
+    pub exa_api_key: Option<String>,
+    /// Exa search API base URL.
+    #[arg(long, env = "EXA_BASE_URL")]
+    pub exa_base_url: Option<String>,
+    /// Firecrawl API key (unset degrades to an error observation).
+    #[arg(long, env = "FIRECRAWL_API_KEY", hide_env_values = true)]
+    pub firecrawl_api_key: Option<String>,
+    /// Firecrawl search API base URL (the search rides /v2).
+    #[arg(long, env = "FIRECRAWL_BASE_URL")]
+    pub firecrawl_base_url: Option<String>,
+    /// Octen API key (unset degrades to an error observation).
+    #[arg(long, env = "OCTEN_API_KEY", hide_env_values = true)]
+    pub octen_api_key: Option<String>,
+    /// Octen search API base URL.
+    #[arg(long, env = "OCTEN_BASE_URL")]
+    pub octen_base_url: Option<String>,
+    /// Comma-separated authorized HTTP verbs over the always-bound GET/HEAD
+    /// floor (default POST,PUT,DELETE).
+    #[arg(long, env = "FETCH_METHODS")]
+    pub fetch_methods: Option<String>,
+    /// Bind fetch by default independently of MCP (on by default); off
+    /// suppresses implicit fetch while an explicit fetch field still binds.
+    #[arg(long, env = "FETCH_BUNDLE_ENABLED", default_value = "on")]
+    pub fetch_bundle_enabled: String,
+    /// Redirect-hop hard cap; every hop re-resolves and re-validates (>=0).
+    #[arg(long, env = "FETCH_MAX_HOPS", default_value_t = 8)]
+    pub fetch_max_hops: u64,
+    /// Per-request whole-chain HTTP timeout hard cap; must sit strictly
+    /// under the search tool timeout (ms, >=100).
+    #[arg(long, env = "FETCH_TIMEOUT_MS", default_value_t = 8_000)]
+    pub fetch_timeout_ms: u64,
+    /// Per-request response byte-cap hard cap (bytes, >=1024).
+    #[arg(long, env = "FETCH_MAX_RESPONSE_BYTES", default_value_t = 5_242_880)]
+    pub fetch_max_response_bytes: u64,
+    /// Comma-separated hostnames the engine denies before the chain runs.
+    #[arg(long, env = "FETCH_DOMAIN_BLOCKLIST")]
+    pub fetch_domain_blocklist: Option<String>,
+    /// Comma-separated hostnames allowlist mode permits (inert while the
+    /// mode is off).
+    #[arg(long, env = "FETCH_DOMAIN_ALLOWLIST")]
+    pub fetch_domain_allowlist: Option<String>,
+    /// Allowlist mode: on = only the allowlist's domains are fetchable.
+    #[arg(long, env = "FETCH_DOMAIN_ALLOWLIST_MODE", default_value = "off")]
+    pub fetch_domain_allowlist_mode: String,
+    /// Skip the SSRF checks for hosts the allowlist already bounds (inert
+    /// while allowlist mode is off).
+    #[arg(
+        long,
+        env = "FETCH_SKIP_SSRF_CHECK_FOR_ALLOWED_HOSTS",
+        default_value = "off"
+    )]
+    pub fetch_skip_ssrf_check_for_allowed_hosts: String,
+    /// The signer seam, reserved: only `none` boots; any other value refuses.
+    #[arg(long, env = "FETCH_SIGNER", default_value = "none")]
+    pub fetch_signer: String,
+    /// The reserved signer's key reference: accepted and inert.
+    #[arg(long, env = "FETCH_SIGNER_KEY_REF", hide_env_values = true)]
+    pub fetch_signer_key_ref: Option<String>,
     /// The configured Outlet: where outcomes go when an envelope has no replyTo.
     #[arg(long, env = "CALLBACK_URL")]
     pub callback_url: Option<String>,
@@ -255,6 +342,8 @@ pub struct RunConfig {
     pub redis: RedisConfig,
     pub sqs: SqsConfig,
     pub inference: InferenceConfig,
+    pub search: crate::generation::SearchConfig,
+    pub fetch: crate::generation::FetchConfig,
     pub outlet: OutletConfig,
     pub worker: WorkerConfig,
 }
@@ -341,6 +430,8 @@ impl RunConfig {
         {
             return Err(invalid("GENERATION_TEMPERATURE must be between 0 and 2"));
         }
+        let search = parse_search_config(args)?;
+        let fetch = parse_fetch_config(args, search.tool_timeout_ms)?;
         let hold_deadline_ms = heartbeat_stop_bound_ms(args.generation_total_ceiling_ms, &outlet);
         let shutdown_grace_ms = args.shutdown_grace_ms.unwrap_or(hold_deadline_ms);
         if shutdown_grace_ms < hold_deadline_ms {
@@ -399,6 +490,8 @@ impl RunConfig {
                 timeout_ms: args.generation_timeout_ms,
                 idle_timeout_ms: args.generation_idle_timeout_ms,
             },
+            search,
+            fetch,
             outlet,
             worker: WorkerConfig {
                 concurrency: args.worker_concurrency,
@@ -472,6 +565,184 @@ fn parse_outlet(args: &RunArgs) -> Result<OutletConfig, ConfigError> {
         attempts: args.callback_attempts,
         attempt_timeout: Duration::from_millis(args.callback_timeout_ms),
         backoff_base: Duration::from_millis(args.retry_backoff_base_ms),
+    })
+}
+
+/// The search provider base URLs the daemon talks to unless overridden.
+pub const DEFAULT_BRAVE_BASE_URL: &str = "https://api.search.brave.com";
+pub const DEFAULT_EXA_BASE_URL: &str = "https://api.exa.ai";
+pub const DEFAULT_FIRECRAWL_BASE_URL: &str = "https://api.firecrawl.dev";
+pub const DEFAULT_OCTEN_BASE_URL: &str = "https://api.octen.ai";
+
+fn parse_on_off(option: &str, raw: &str) -> Result<bool, ConfigError> {
+    match raw.trim() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(invalid(format!("{option} must be 'on' or 'off'"))),
+    }
+}
+
+/// Comma-separated non-empty identifiers; blank means the default.
+fn parse_identifier_list(
+    option: &str,
+    raw: Option<&str>,
+    default: &[&str],
+) -> Result<Vec<String>, ConfigError> {
+    let raw = raw.map(str::trim).filter(|entry| !entry.is_empty());
+    let Some(raw) = raw else {
+        return Ok(default.iter().map(|entry| (*entry).to_owned()).collect());
+    };
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(invalid(format!(
+                "{option} must be comma-separated non-empty identifiers"
+            )));
+        }
+        out.push(entry.to_owned());
+    }
+    Ok(out)
+}
+
+/// Comma-separated hostnames, normalized for exact match; blank means none.
+fn parse_hostname_list(option: &str, raw: Option<&str>) -> Result<Vec<String>, ConfigError> {
+    let raw = raw.map(str::trim).filter(|entry| !entry.is_empty());
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in raw.split(',') {
+        if entry.trim().is_empty() {
+            return Err(invalid(format!(
+                "{option} must be comma-separated non-empty hostnames"
+            )));
+        }
+        let normalized = crate::generation::fetch::normalize_hostname(entry);
+        if normalized.is_empty() {
+            return Err(invalid(format!(
+                "{option} entry '{entry}' normalizes to an empty hostname — remove the entry"
+            )));
+        }
+        out.push(normalized);
+    }
+    Ok(out)
+}
+
+fn parse_base_url(option: &str, raw: Option<&str>, default: &str) -> Result<String, ConfigError> {
+    let Some(url) = raw.map(str::trim).filter(|entry| !entry.is_empty()) else {
+        return Ok(default.to_owned());
+    };
+    if url::Url::parse(url).is_err() {
+        return Err(invalid(format!("{option} must be a URL")));
+    }
+    Ok(url.to_owned())
+}
+
+fn parse_search_config(args: &RunArgs) -> Result<crate::generation::SearchConfig, ConfigError> {
+    if args.search_tool_timeout_ms < 100 {
+        return Err(invalid("SEARCH_TOOL_TIMEOUT_MS must be at least 100"));
+    }
+    if args.search_top_result_count < 1 {
+        return Err(invalid("SEARCH_TOP_RESULT_COUNT must be at least 1"));
+    }
+    let provider_allowlist = parse_identifier_list(
+        "SEARCH_PROVIDER_ALLOWLIST",
+        args.search_provider_allowlist.as_deref(),
+        crate::generation::search::IMPLEMENTED_PROVIDERS,
+    )?;
+    let content_gate = parse_on_off("SEARCH_CONTENT_GATE", &args.search_content_gate)?;
+    if args
+        .search_content_token_ceiling
+        .is_some_and(|ceiling| ceiling < 1)
+    {
+        return Err(invalid("SEARCH_CONTENT_TOKEN_CEILING must be at least 1"));
+    }
+    Ok(crate::generation::SearchConfig {
+        tool_timeout_ms: args.search_tool_timeout_ms,
+        top_result_count: args.search_top_result_count as usize,
+        provider_allowlist,
+        content_gate,
+        content_token_ceiling: args.search_content_token_ceiling,
+        brave_api_key: present(&args.brave_api_key).map(str::to_owned),
+        brave_base_url: parse_base_url(
+            "BRAVE_BASE_URL",
+            args.brave_base_url.as_deref(),
+            DEFAULT_BRAVE_BASE_URL,
+        )?,
+        exa_api_key: present(&args.exa_api_key).map(str::to_owned),
+        exa_base_url: parse_base_url(
+            "EXA_BASE_URL",
+            args.exa_base_url.as_deref(),
+            DEFAULT_EXA_BASE_URL,
+        )?,
+        firecrawl_api_key: present(&args.firecrawl_api_key).map(str::to_owned),
+        firecrawl_base_url: parse_base_url(
+            "FIRECRAWL_BASE_URL",
+            args.firecrawl_base_url.as_deref(),
+            DEFAULT_FIRECRAWL_BASE_URL,
+        )?,
+        octen_api_key: present(&args.octen_api_key).map(str::to_owned),
+        octen_base_url: parse_base_url(
+            "OCTEN_BASE_URL",
+            args.octen_base_url.as_deref(),
+            DEFAULT_OCTEN_BASE_URL,
+        )?,
+    })
+}
+
+fn parse_fetch_config(
+    args: &RunArgs,
+    search_tool_timeout_ms: u64,
+) -> Result<crate::generation::FetchConfig, ConfigError> {
+    let bundle_enabled = parse_on_off("FETCH_BUNDLE_ENABLED", &args.fetch_bundle_enabled)?;
+    let methods = parse_identifier_list(
+        "FETCH_METHODS",
+        args.fetch_methods.as_deref(),
+        &["POST", "PUT", "DELETE"],
+    )?;
+    if args.fetch_timeout_ms < 100 {
+        return Err(invalid("FETCH_TIMEOUT_MS must be at least 100"));
+    }
+    if args.fetch_timeout_ms >= search_tool_timeout_ms {
+        return Err(invalid(format!(
+            "FETCH_TIMEOUT_MS ({}) must be under SEARCH_TOOL_TIMEOUT_MS ({search_tool_timeout_ms}) — an HTTP timeout lands as the request's own Error observation, never the tool watchdog's cut",
+            args.fetch_timeout_ms
+        )));
+    }
+    if args.fetch_max_response_bytes < 1024 {
+        return Err(invalid("FETCH_MAX_RESPONSE_BYTES must be at least 1024"));
+    }
+    if args.fetch_signer != "none" {
+        return Err(invalid(format!(
+            "FETCH_SIGNER '{}' — reserved, unimplemented in this build (the only value this build accepts is 'none')",
+            args.fetch_signer
+        )));
+    }
+    Ok(crate::generation::FetchConfig {
+        bundle_enabled,
+        methods,
+        max_hops: args.fetch_max_hops,
+        timeout_ms: args.fetch_timeout_ms,
+        max_response_bytes: args.fetch_max_response_bytes,
+        domain_blocklist: parse_hostname_list(
+            "FETCH_DOMAIN_BLOCKLIST",
+            args.fetch_domain_blocklist.as_deref(),
+        )?,
+        domain_allowlist: parse_hostname_list(
+            "FETCH_DOMAIN_ALLOWLIST",
+            args.fetch_domain_allowlist.as_deref(),
+        )?,
+        domain_allowlist_mode: parse_on_off(
+            "FETCH_DOMAIN_ALLOWLIST_MODE",
+            &args.fetch_domain_allowlist_mode,
+        )?,
+        skip_ssrf_check_for_allowed_hosts: parse_on_off(
+            "FETCH_SKIP_SSRF_CHECK_FOR_ALLOWED_HOSTS",
+            &args.fetch_skip_ssrf_check_for_allowed_hosts,
+        )?,
+        signer: args.fetch_signer.clone(),
+        signer_key_ref: present(&args.fetch_signer_key_ref).map(str::to_owned),
     })
 }
 
