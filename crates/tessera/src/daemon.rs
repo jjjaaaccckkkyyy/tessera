@@ -1,0 +1,96 @@
+//! `tessera run`: boot validations, shared clients, and the intake door.
+
+use std::io::IsTerminal;
+
+use anyhow::Context;
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+use crate::claim_check::ClaimCheckStore;
+use crate::config::{RunArgs, RunConfig, SqsConfig};
+use crate::intake::{Door, InletKnobs, SqsInlet, serve};
+use crate::keys::Keys;
+use crate::sqs::SqsFabric;
+
+/// Logs go to stderr; `RUST_LOG` overrides the `info` default.
+pub fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .try_init();
+}
+
+/// The AWS config shared by SQS and S3; `SQS_ENDPOINT_URL` points both at
+/// one endpoint (LocalStack in development).
+pub async fn aws_config(sqs: &SqsConfig) -> aws_config::SdkConfig {
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    if let Some(endpoint) = &sqs.endpoint_url {
+        loader = loader.endpoint_url(endpoint);
+    }
+    loader.load().await
+}
+
+pub async fn run(args: RunArgs) -> anyhow::Result<()> {
+    init_tracing();
+    let config = RunConfig::from_args(&args)?;
+    let mut redis = crate::redis_client::connect(&config.redis.uri)
+        .await
+        .context("connecting to Redis")?;
+    crate::redis_client::check_floor(&mut redis).await?;
+
+    let sdk = aws_config(&config.sqs).await;
+    let fabric = SqsFabric::new(&sdk, &config.sqs.queue_url);
+    let store = config
+        .sqs
+        .claim_bucket
+        .as_deref()
+        .map(|bucket| ClaimCheckStore::new(&sdk, bucket, config.sqs.endpoint_url.is_some()));
+    let inlet = SqsInlet::new(
+        redis,
+        Keys::with_prefix(&config.redis.key_prefix),
+        fabric,
+        store,
+        InletKnobs::from(&config.intake),
+    );
+    let door = Door::new(config.intake.clone(), config.inference.clone(), inlet);
+
+    let listener = TcpListener::bind(("0.0.0.0", config.intake.port))
+        .await
+        .with_context(|| format!("binding the intake port {}", config.intake.port))?;
+    let port = listener.local_addr()?.port();
+    tracing::info!(
+        port,
+        max_backlog = config.intake.max_backlog,
+        claim_check = config.sqs.claim_bucket.is_some(),
+        "intake listening"
+    );
+    serve(listener, door, shutdown_signal())
+        .await
+        .context("serving the intake door")?;
+    tracing::info!("intake stopped");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+    tracing::info!("shutdown requested; draining intake");
+}

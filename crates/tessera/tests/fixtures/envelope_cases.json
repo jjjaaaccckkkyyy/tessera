@@ -1,0 +1,1775 @@
+{
+  "generatedBy": "scripts/envelope-oracle (zod 4.6.7)",
+  "defaultRoute": [
+    {
+      "service": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1017"
+    }
+  ],
+  "cases": [
+    {
+      "name": "base envelope",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "agentName is optional",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "retries defaults to 0",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "array root",
+      "body": "[\"an array, not an object\"]",
+      "detail": "(root): Invalid input: expected object, received array"
+    },
+    {
+      "name": "null root",
+      "body": "null",
+      "detail": "(root): Invalid input: expected object, received null"
+    },
+    {
+      "name": "string root",
+      "body": "\"envelope\"",
+      "detail": "(root): Invalid input: expected object, received string"
+    },
+    {
+      "name": "retired identity keys are stripped",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mindId\":\"m\",\"humanId\":\"h\",\"alias\":\"a\",\"archetype\":null,\"mindName\":\"n\",\"extra\":1}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "context is a pointed 400",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"context\":{\"summary\":\"\",\"messages\":[]}}",
+      "detail": "context: was removed; Tessera loads Agent context from its store by agentId + interfaceId"
+    },
+    {
+      "name": "null context is still a pointed 400",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"context\":null}",
+      "detail": "context: was removed; Tessera loads Agent context from its store by agentId + interfaceId"
+    },
+    {
+      "name": "conversationId is a pointed 400",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"conversationId\":\"17df775a-2d5b-4fb3-903b-6115b80ef526\"}",
+      "detail": "conversationId: was removed; Agent context is keyed by agentId + interfaceId"
+    },
+    {
+      "name": "context reports before conversationId",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"conversationId\":\"c\",\"context\":{}}",
+      "detail": "context: was removed; Tessera loads Agent context from its store by agentId + interfaceId"
+    },
+    {
+      "name": "bundle was removed",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"bundle\":{\"off\":true}}",
+      "detail": "bundle: was removed; use fetch.off to opt out of fetch"
+    },
+    {
+      "name": "null provider was removed",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"provider\":null,\"openrouter_provider\":{\"order\":[\"a\"]}}",
+      "detail": "provider: was removed; use openrouter_provider"
+    },
+    {
+      "name": "persona was removed",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"persona\":\"x\"}",
+      "detail": "persona: was removed; use prompt"
+    },
+    {
+      "name": "removed keys report before field issues",
+      "body": "{\"v\":1,\"agentId\":\"\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"persona\":\"x\"}",
+      "detail": "persona: was removed; use prompt"
+    },
+    {
+      "name": "v must be 1",
+      "body": "{\"v\":2,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "v: Invalid input: expected 1"
+    },
+    {
+      "name": "v is required",
+      "body": "{\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "v: Invalid input: expected 1"
+    },
+    {
+      "name": "v is not a string",
+      "body": "{\"v\":\"1\",\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "v: Invalid input: expected 1"
+    },
+    {
+      "name": "agentId is required",
+      "body": "{\"v\":1,\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "agentId: Invalid input: expected string, received undefined"
+    },
+    {
+      "name": "agentId is non-empty",
+      "body": "{\"v\":1,\"agentId\":\"\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "agentId: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "agentId is length-limited",
+      "body": "{\"v\":1,\"agentId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "agentId: Too big: expected string to have <=256 characters"
+    },
+    {
+      "name": "agentId at the length limit",
+      "body": "{\"v\":1,\"agentId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "agentId is opaque, not a UUID",
+      "body": "{\"v\":1,\"agentId\":\"agents/atlas:7 é\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agents/atlas:7 é",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "agentId is a string",
+      "body": "{\"v\":1,\"agentId\":7,\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "agentId: Invalid input: expected string, received number"
+    },
+    {
+      "name": "agentName is non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "agentName: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "agentName is not null",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":null,\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "agentName: Invalid input: expected string, received null"
+    },
+    {
+      "name": "interfaceId is required",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "interfaceId: Invalid input: expected string, received undefined"
+    },
+    {
+      "name": "interfaceId is non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "interfaceId: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "messageText is required",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "messageText: Invalid input: expected string, received undefined"
+    },
+    {
+      "name": "messageText may be empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "messageText is a string",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":3,\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "messageText: Invalid input: expected string, received number"
+    },
+    {
+      "name": "messageId is required",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "messageId: Invalid input: expected string, received undefined"
+    },
+    {
+      "name": "messageId is non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "messageId: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "messageId accepts slashes and unicode",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"provider/id:é/..\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "provider/id:é/..",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "triage is required",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "triage: Invalid input: expected object, received undefined"
+    },
+    {
+      "name": "triage.confidence is a number",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":\"high\",\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "triage.confidence: Invalid input: expected number, received string"
+    },
+    {
+      "name": "triage.questions is an array",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":\"none\"},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "triage.questions: Invalid input: expected array, received string"
+    },
+    {
+      "name": "triage strips unknown keys",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[1,\"a\"],\"extra\":true},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": [
+            1,
+            "a"
+          ]
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "retries is non-negative",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":-1,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "retries: Too small: expected number to be >=0"
+    },
+    {
+      "name": "retries is an integer",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":1.5,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "retries: Invalid input: expected int, received number"
+    },
+    {
+      "name": "retries is a number",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":\"0\",\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "retries: Invalid input: expected number, received string"
+    },
+    {
+      "name": "retries 1.0 is an integer",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":1.0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 1,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "queuedAt is required",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0}",
+      "detail": "queuedAt: Invalid input: expected string, received undefined"
+    },
+    {
+      "name": "queuedAt is an ISO datetime",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"not a date\"}",
+      "detail": "queuedAt: Invalid ISO datetime"
+    },
+    {
+      "name": "queuedAt rejects offsets",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00+01:00\"}",
+      "detail": "queuedAt: Invalid ISO datetime"
+    },
+    {
+      "name": "queuedAt requires seconds",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00Z\"}",
+      "detail": "queuedAt: Invalid ISO datetime"
+    },
+    {
+      "name": "queuedAt without fraction",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "queuedAt rejects impossible dates",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-02-30T00:00:00Z\"}",
+      "detail": "queuedAt: Invalid ISO datetime"
+    },
+    {
+      "name": "queuedAt accepts leap days and long fractions",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2024-02-29T23:59:59.123456Z\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2024-02-29T23:59:59.123456Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "queuedAt rejects non-leap Feb 29",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-02-29T00:00:00Z\"}",
+      "detail": "queuedAt: Invalid ISO datetime"
+    },
+    {
+      "name": "queuedAt rejects hour 24",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T24:00:00Z\"}",
+      "detail": "queuedAt: Invalid ISO datetime"
+    },
+    {
+      "name": "replyTo secret is required",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"https://callbacks.example/hook\"}}",
+      "detail": "replyTo.secret: Invalid input: expected string, received undefined"
+    },
+    {
+      "name": "replyTo url must be https",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"http://callbacks.example/hook\",\"secret\":\"sixteen-chars-ok\"}}",
+      "detail": "replyTo.url: url must be https (loopback http allowed)"
+    },
+    {
+      "name": "replyTo secret is at least 16 characters",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"https://callbacks.example/hook\",\"secret\":\"xxxxxxxxxxxxxxx\"}}",
+      "detail": "replyTo.secret: secret must be at least 16 characters"
+    },
+    {
+      "name": "replyTo https",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"https://callbacks.example/hook\",\"secret\":\"sixteen-chars-ok\"}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "replyTo": {
+          "url": "https://callbacks.example/hook",
+          "secret": "sixteen-chars-ok"
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "replyTo loopback localhost http",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"http://localhost:8080/cb\",\"secret\":\"sixteen-chars-ok\"}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "replyTo": {
+          "url": "http://localhost:8080/cb",
+          "secret": "sixteen-chars-ok"
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "replyTo loopback 127/8 http",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"http://127.10.0.1/cb\",\"secret\":\"sixteen-chars-ok\"}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "replyTo": {
+          "url": "http://127.10.0.1/cb",
+          "secret": "sixteen-chars-ok"
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "replyTo lookalike loopback rejected",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"http://127.999.0.1/cb\",\"secret\":\"sixteen-chars-ok\"}}",
+      "detail": "replyTo.url: url must be https (loopback http allowed)"
+    },
+    {
+      "name": "replyTo loopback ipv6 http",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"http://[::1]:9000/cb\",\"secret\":\"sixteen-chars-ok\"}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "replyTo": {
+          "url": "http://[::1]:9000/cb",
+          "secret": "sixteen-chars-ok"
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "replyTo other schemes rejected",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"ftp://callbacks.example/hook\",\"secret\":\"sixteen-chars-ok\"}}",
+      "detail": "replyTo.url: url must be https (loopback http allowed)"
+    },
+    {
+      "name": "replyTo url must parse",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"nope\",\"secret\":\"sixteen-chars-ok\"}}",
+      "detail": "replyTo.url: url must be https (loopback http allowed)"
+    },
+    {
+      "name": "replyTo strips unknown keys",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"https://callbacks.example/hook\",\"secret\":\"sixteen-chars-ok\",\"extra\":1}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "replyTo": {
+          "url": "https://callbacks.example/hook",
+          "secret": "sixteen-chars-ok"
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "replyTo url issue reports before secret",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"replyTo\":{\"url\":\"nope\",\"secret\":\"short\"}}",
+      "detail": "replyTo.url: url must be https (loopback http allowed)"
+    },
+    {
+      "name": "reportPlan is boolean",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"reportPlan\":\"yes\"}",
+      "detail": "reportPlan: Invalid input: expected boolean, received string"
+    },
+    {
+      "name": "legacy model becomes an inference route",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":{\"slug\":\"openai/gpt-5.5\"}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "openai/gpt-5.5"
+          }
+        ]
+      }
+    },
+    {
+      "name": "legacy model variant rides the route",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":{\"slug\":\"openai/gpt-5.5\",\"variant\":\"nitro\"}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "openai/gpt-5.5",
+            "variant": "nitro"
+          }
+        ]
+      }
+    },
+    {
+      "name": "legacy model slug must not be blank",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":{\"slug\":\"   \"}}",
+      "detail": "model.slug: slug must not be empty"
+    },
+    {
+      "name": "legacy model slug is non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":{\"slug\":\"\"}}",
+      "detail": "model.slug: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "legacy model providers was removed",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":{\"slug\":\"a\",\"providers\":[\"x\"]}}",
+      "detail": "model.providers: was removed; use top-level openrouter_provider.order"
+    },
+    {
+      "name": "legacy model quantization was removed",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":{\"slug\":\"a\",\"quantization\":\"fp8\"}}",
+      "detail": "model.quantization: was removed; use top-level openrouter_provider.quantizations as an array"
+    },
+    {
+      "name": "legacy model is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":{\"slug\":\"a\",\"extra\":1}}",
+      "detail": "model: Unrecognized key: \"extra\""
+    },
+    {
+      "name": "legacy model variant vocabulary",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":{\"slug\":\"a\",\"variant\":\"turbo\"}}",
+      "detail": "model.variant: Invalid option: expected one of \"nitro\"|\"floor\""
+    },
+    {
+      "name": "model and inference conflict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":{\"slug\":\"a\"},\"inference\":[{\"service\":\"openrouter\",\"model\":\"b\"}]}",
+      "detail": "inference: cannot be combined with legacy model"
+    },
+    {
+      "name": "null model still conflicts with inference",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"model\":null,\"inference\":[{\"service\":\"openrouter\",\"model\":\"b\"}]}",
+      "detail": "inference: cannot be combined with legacy model"
+    },
+    {
+      "name": "inference array",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"openrouter\",\"model\":\"openai/gpt-5.5\"}]}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "openai/gpt-5.5"
+          }
+        ]
+      }
+    },
+    {
+      "name": "inference fallbacks in order",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"openrouter\",\"model\":\"a/one\"},{\"service\":\"openrouter\",\"model\":\"b/two\",\"variant\":\"floor\"}]}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "a/one"
+          },
+          {
+            "service": "openrouter",
+            "model": "b/two",
+            "variant": "floor"
+          }
+        ]
+      }
+    },
+    {
+      "name": "inference must be non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[]}",
+      "detail": "inference: Invalid input"
+    },
+    {
+      "name": "inference rejects isoquant routes",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"isoquant\",\"model\":\"glm-5.3-flash\"}]}",
+      "detail": "inference.0.service: isoquant routes are not supported; use openrouter"
+    },
+    {
+      "name": "inference fallback rejects isoquant",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"openrouter\",\"model\":\"a\"},{\"service\":\"isoquant\",\"model\":\"x\"}]}",
+      "detail": "inference.1.service: isoquant routes are not supported; use openrouter"
+    },
+    {
+      "name": "inference legacy object rejects isoquant primary",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":{\"primary\":{\"service\":\"isoquant\",\"model\":\"x\"},\"fallback\":{\"service\":\"openrouter\",\"model\":\"y\"}}}",
+      "detail": "inference.primary.service: isoquant routes are not supported; use openrouter"
+    },
+    {
+      "name": "inference route service is required",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"model\":\"x\"}]}",
+      "detail": "inference: Invalid input"
+    },
+    {
+      "name": "inference route variant vocabulary",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"openrouter\",\"model\":\"x\",\"variant\":\"turbo\"}]}",
+      "detail": "inference: Invalid input"
+    },
+    {
+      "name": "inference route model must not be blank",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"openrouter\",\"model\":\" \"}]}",
+      "detail": "inference.0.model: model must not be empty"
+    },
+    {
+      "name": "inference route model is required",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"openrouter\"}]}",
+      "detail": "inference: Invalid input"
+    },
+    {
+      "name": "inference route is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"openrouter\",\"model\":\"x\",\"extra\":1}]}",
+      "detail": "inference.0: Unrecognized key: \"extra\""
+    },
+    {
+      "name": "inference legacy object",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":{\"primary\":{\"service\":\"openrouter\",\"model\":\"x\"},\"fallback\":null}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "x"
+          }
+        ]
+      }
+    },
+    {
+      "name": "inference legacy object rejects fallbacks",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":{\"primary\":{\"service\":\"openrouter\",\"model\":\"x\"},\"fallback\":{\"service\":\"openrouter\",\"model\":\"y\"}}}",
+      "detail": "inference: Invalid input"
+    },
+    {
+      "name": "inference is not a string",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":\"openai/gpt-5.5\"}",
+      "detail": "inference: Invalid input"
+    },
+    {
+      "name": "openrouter_provider order",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"order\":[\"anthropic\"],\"allow_fallbacks\":false}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "openrouter_provider": {
+          "order": [
+            "anthropic"
+          ],
+          "allow_fallbacks": false
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "openrouter_provider is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"unknown\":1}}",
+      "detail": "openrouter_provider: Unrecognized key: \"unknown\""
+    },
+    {
+      "name": "openrouter_provider sort word",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"sort\":\"price\"}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "openrouter_provider": {
+          "sort": "price"
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "openrouter_provider sort object",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"sort\":{\"by\":\"latency\",\"partition\":\"none\"}}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "openrouter_provider": {
+          "sort": {
+            "by": "latency",
+            "partition": "none"
+          }
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "openrouter_provider sort vocabulary",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"sort\":\"fast\"}}",
+      "detail": "openrouter_provider.sort: Invalid input"
+    },
+    {
+      "name": "openrouter_provider sort object vocabulary",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"sort\":{\"by\":\"fast\"}}}",
+      "detail": "openrouter_provider.sort: Invalid input"
+    },
+    {
+      "name": "openrouter_provider data_collection vocabulary",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"data_collection\":\"maybe\"}}",
+      "detail": "openrouter_provider.data_collection: Invalid option: expected one of \"allow\"|\"deny\""
+    },
+    {
+      "name": "openrouter_provider max_price non-negative",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"max_price\":{\"prompt\":-1}}}",
+      "detail": "openrouter_provider.max_price.prompt: Too small: expected number to be >=0"
+    },
+    {
+      "name": "openrouter_provider latency percentiles",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"preferred_max_latency\":{\"p50\":1.5}}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "openrouter_provider": {
+          "preferred_max_latency": {
+            "p50": 1.5
+          }
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "openrouter_provider latency non-negative",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"preferred_max_latency\":-1}}",
+      "detail": "openrouter_provider.preferred_max_latency: Too small: expected number to be >=0"
+    },
+    {
+      "name": "openrouter_provider latency object is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"preferred_min_throughput\":{\"p51\":1}}}",
+      "detail": "openrouter_provider.preferred_min_throughput: Unrecognized key: \"p51\""
+    },
+    {
+      "name": "openrouter_provider rejects nulls",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"order\":null}}",
+      "detail": "openrouter_provider.order: Invalid input: expected array, received null"
+    },
+    {
+      "name": "openrouter_provider order entries non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"openrouter_provider\":{\"only\":[\"\"]}}",
+      "detail": "openrouter_provider.only.0: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "search maxRounds was removed",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"maxRounds\":1}}",
+      "detail": "search.maxRounds: was removed; use generation.maxTurn for the shared advisory turn suggestion"
+    },
+    {
+      "name": "search provider non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"provider\":[]}}",
+      "detail": "search.provider: Too small: expected array to have >=1 items"
+    },
+    {
+      "name": "search provider names",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"provider\":[\"brave\",[\"exa\",\"octen\"]]}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "search": {
+          "provider": [
+            "brave",
+            [
+              "exa",
+              "octen"
+            ]
+          ]
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "search provider tier non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"provider\":[[]]}}",
+      "detail": "search.provider.0: Too small: expected array to have >=1 items"
+    },
+    {
+      "name": "search provider entry non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"provider\":[\"\"]}}",
+      "detail": "search.provider.0: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "search content budget floor",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"content\":{\"budgetTokens\":0}}}",
+      "detail": "search.content.budgetTokens: Too small: expected number to be >=1"
+    },
+    {
+      "name": "search is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"unknown\":1}}",
+      "detail": "search: Unrecognized key: \"unknown\""
+    },
+    {
+      "name": "search native passthrough",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"native\":{\"brave\":{\"country\":\"HK\"}}}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "search": {
+          "native": {
+            "brave": {
+              "country": "HK"
+            }
+          }
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "search native keys non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"native\":{\"\":{}}}}",
+      "detail": "search.native.: Invalid key in record"
+    },
+    {
+      "name": "search native values are objects",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"native\":{\"brave\":1}}}",
+      "detail": "search.native.brave: Invalid input: expected object, received number"
+    },
+    {
+      "name": "fetch methods non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"fetch\":{\"methods\":[]}}",
+      "detail": "fetch.methods: Too small: expected array to have >=1 items"
+    },
+    {
+      "name": "fetch maxHops floor",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"fetch\":{\"maxHops\":-1}}",
+      "detail": "fetch.maxHops: Too small: expected number to be >=0"
+    },
+    {
+      "name": "fetch timeoutMs floor",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"fetch\":{\"timeoutMs\":99}}",
+      "detail": "fetch.timeoutMs: Too small: expected number to be >=100"
+    },
+    {
+      "name": "fetch maxResponseBytes floor",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"fetch\":{\"maxResponseBytes\":1023}}",
+      "detail": "fetch.maxResponseBytes: Too small: expected number to be >=1024"
+    },
+    {
+      "name": "fetch off",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"fetch\":{\"off\":true}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "fetch": {
+          "off": true
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "fetch maxRounds was removed",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"fetch\":{\"maxRounds\":0}}",
+      "detail": "fetch.maxRounds: was removed; use generation.maxTurn for the shared advisory turn suggestion"
+    },
+    {
+      "name": "fetch field issue reports before unknown keys",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"fetch\":{\"extra\":1,\"methods\":[]}}",
+      "detail": "fetch.methods: Too small: expected array to have >=1 items"
+    },
+    {
+      "name": "prompt name non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"prompt\":{\"name\":\"\"}}",
+      "detail": "prompt.name: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "prompt is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"prompt\":{\"name\":\"x\",\"extra\":1}}",
+      "detail": "prompt: Unrecognized key: \"extra\""
+    },
+    {
+      "name": "prompt with label",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"prompt\":{\"name\":\"tessera-core\",\"label\":\"production\"}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "prompt": {
+          "name": "tessera-core",
+          "label": "production"
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "dynamicPrompt non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"dynamicPrompt\":\"\"}",
+      "detail": "dynamicPrompt: must be a non-empty prompt name"
+    },
+    {
+      "name": "dynamicPrompt pattern",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"dynamicPrompt\":\"-bad\"}",
+      "detail": "dynamicPrompt: must start alphanumeric and carry only alphanumerics, dots, underscores, and hyphens"
+    },
+    {
+      "name": "dynamicPrompt length",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"dynamicPrompt\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+      "detail": "dynamicPrompt: must be at most 128 characters"
+    },
+    {
+      "name": "dynamicPrompt name",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"dynamicPrompt\":\"ok.name_1-2\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "dynamicPrompt": "ok.name_1-2",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "generation maxTurn floor",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"generation\":{\"maxTurn\":0}}",
+      "detail": "generation.maxTurn: Too small: expected number to be >=1"
+    },
+    {
+      "name": "generation totalMs floor",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"generation\":{\"totalMs\":999}}",
+      "detail": "generation.totalMs: Too small: expected number to be >=1000"
+    },
+    {
+      "name": "generation idleMs integer",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"generation\":{\"idleMs\":1000.5}}",
+      "detail": "generation.idleMs: Invalid input: expected int, received number"
+    },
+    {
+      "name": "generation maxRounds was removed",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"generation\":{\"maxRounds\":1}}",
+      "detail": "generation.maxRounds: was removed; use generation.maxTurn for the shared advisory turn suggestion"
+    },
+    {
+      "name": "generation recursionLimit",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"generation\":{\"recursionLimit\":1,\"totalMs\":1000,\"idleMs\":1000,\"maxTurn\":3}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "generation": {
+          "totalMs": 1000,
+          "idleMs": 1000,
+          "maxTurn": 3,
+          "recursionLimit": 1
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "generation is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"generation\":{\"unknown\":1}}",
+      "detail": "generation: Unrecognized key: \"unknown\""
+    },
+    {
+      "name": "mcp is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"unsupported\":2}}",
+      "detail": "mcp: Unrecognized key: \"unsupported\""
+    },
+    {
+      "name": "mcp servers non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[]}}",
+      "detail": "mcp.servers: Too small: expected array to have >=1 items"
+    },
+    {
+      "name": "mcp maxRounds was removed",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"maxRounds\":0}}",
+      "detail": "mcp.maxRounds: was removed; use generation.maxTurn for the shared advisory turn suggestion"
+    },
+    {
+      "name": "mcp inline tokenEnv is operator-only",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[\"reference\",{\"url\":\"https://mcp.example/mcp\",\"tokenEnv\":\"SECRET\"}]}}",
+      "detail": "mcp.servers.1.tokenEnv: tokenEnv is an operator-only key on an inline server entry"
+    },
+    {
+      "name": "mcp inline auth is operator-only",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[{\"url\":\"https://mcp.example/mcp\",\"auth\":{}}]}}",
+      "detail": "mcp.servers.0.auth: auth is an operator-only key on an inline server entry"
+    },
+    {
+      "name": "mcp servers cap",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[\"s0\",\"s1\",\"s2\",\"s3\",\"s4\",\"s5\",\"s6\",\"s7\",\"s8\",\"s9\",\"s10\",\"s11\",\"s12\",\"s13\",\"s14\",\"s15\",\"s16\"]}}",
+      "detail": "mcp.servers: Too big: expected array to have <=16 items"
+    },
+    {
+      "name": "mcp inline actor must be true",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[{\"url\":\"https://x\",\"actor\":false}]}}",
+      "detail": "mcp.servers.0: Invalid input"
+    },
+    {
+      "name": "mcp inline protocolVersion vocabulary",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[{\"url\":\"https://x\",\"protocolVersion\":\"1999-01-01\"}]}}",
+      "detail": "mcp.servers.0: Invalid input"
+    },
+    {
+      "name": "mcp server id non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[\"\"]}}",
+      "detail": "mcp.servers.0: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "mcp inline header values non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[{\"url\":\"https://x\",\"headers\":{\"a\":\"\"}}]}}",
+      "detail": "mcp.servers.0.headers.a: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "mcp inline is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[{\"url\":\"https://x\",\"extra\":1}]}}",
+      "detail": "mcp.servers.0: Unrecognized key: \"extra\""
+    },
+    {
+      "name": "mcp server entry type",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[3]}}",
+      "detail": "mcp.servers.0: Invalid input"
+    },
+    {
+      "name": "mcp selection",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"servers\":[\"ref\",{\"url\":\"https://x\",\"actor\":true,\"headers\":{\"h\":\"v\"}}],\"tools\":[\"a\"]}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "mcp": {
+          "servers": [
+            "ref",
+            {
+              "url": "https://x",
+              "headers": {
+                "h": "v"
+              },
+              "actor": true
+            }
+          ],
+          "tools": [
+            "a"
+          ]
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "mcp tools non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"mcp\":{\"tools\":[]}}",
+      "detail": "mcp.tools: Too small: expected array to have >=1 items"
+    },
+    {
+      "name": "actor is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"actor\":{\"assertion\":\"h.p.s\",\"subject\":\"sub-1\"}}",
+      "detail": "actor: Unrecognized key: \"subject\""
+    },
+    {
+      "name": "actor assertion is a string",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"actor\":{\"assertion\":42}}",
+      "detail": "actor.assertion: Invalid input: expected string, received number"
+    },
+    {
+      "name": "actor assertion byte cap",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"actor\":{\"assertion\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}",
+      "detail": "actor.assertion: assertion must be at most 8192 bytes"
+    },
+    {
+      "name": "actor assertion at the byte cap",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"actor\":{\"assertion\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "actor": {
+          "assertion": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "actor assertion cap counts UTF-8 bytes",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"actor\":{\"assertion\":\"ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\"}}",
+      "detail": "actor.assertion: assertion must be at most 8192 bytes"
+    },
+    {
+      "name": "effort vocabulary",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"effort\":\"turbo\"}",
+      "detail": "effort: Invalid option: expected one of \"max\"|\"xhigh\"|\"high\"|\"medium\"|\"low\"|\"minimal\"|\"none\""
+    },
+    {
+      "name": "effort max",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"effort\":\"max\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "effort": "max",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "effort is not null",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"effort\":null}",
+      "detail": "effort: Invalid option: expected one of \"max\"|\"xhigh\"|\"high\"|\"medium\"|\"low\"|\"minimal\"|\"none\""
+    },
+    {
+      "name": "temperature floor",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"temperature\":-0.1}",
+      "detail": "temperature: Too small: expected number to be >=0"
+    },
+    {
+      "name": "temperature ceiling",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"temperature\":2.1}",
+      "detail": "temperature: Too big: expected number to be <=2"
+    },
+    {
+      "name": "temperature zero survives",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"temperature\":0}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "temperature": 0,
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "temperature two",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"temperature\":2}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "temperature": 2,
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "temperature is a number",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"temperature\":\"1\"}",
+      "detail": "temperature: Invalid input: expected number, received string"
+    },
+    {
+      "name": "maxOutputTokens floor",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"maxOutputTokens\":0}",
+      "detail": "maxOutputTokens: Too small: expected number to be >=1"
+    },
+    {
+      "name": "maxOutputTokens integer",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"maxOutputTokens\":1.5}",
+      "detail": "maxOutputTokens: Invalid input: expected int, received number"
+    },
+    {
+      "name": "maxOutputTokens safe-integer ceiling",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"maxOutputTokens\":9007199254740992}",
+      "detail": "maxOutputTokens: Too big: expected int to be <=9007199254740991"
+    },
+    {
+      "name": "maxOutputTokens",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"maxOutputTokens\":3500}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "maxOutputTokens": 3500,
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "maxOutputTokens exponent form",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"maxOutputTokens\":1e3}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "maxOutputTokens": 1000,
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "ambient needs a fact",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"ambient\":{}}",
+      "detail": "ambient: must carry at least one fact (timezone, locale, or location)"
+    },
+    {
+      "name": "ambient timezone non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"ambient\":{\"timezone\":\"\"}}",
+      "detail": "ambient.timezone: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "ambient is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"ambient\":{\"x\":1}}",
+      "detail": "ambient: Unrecognized key: \"x\""
+    },
+    {
+      "name": "ambient location needs a member",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"ambient\":{\"location\":{}}}",
+      "detail": "ambient.location: must carry at least one member (city, country, region, or label)"
+    },
+    {
+      "name": "ambient location is strict",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"ambient\":{\"location\":{\"city\":\"x\",\"y\":1}}}",
+      "detail": "ambient.location: Unrecognized key: \"y\""
+    },
+    {
+      "name": "ambient facts",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"ambient\":{\"timezone\":\"Asia/Hong_Kong\",\"locale\":\"en-HK\",\"location\":{\"city\":\"Hong Kong\",\"country\":\"HK\"}}}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-1",
+        "triage": {
+          "confidence": 1,
+          "gate": 0.5,
+          "questions": []
+        },
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "ambient": {
+          "timezone": "Asia/Hong_Kong",
+          "locale": "en-HK",
+          "location": {
+            "city": "Hong Kong",
+            "country": "HK"
+          }
+        },
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
+      "name": "first issue follows field order",
+      "body": "{\"v\":1,\"agentId\":\"\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\"}",
+      "detail": "agentId: Too small: expected string to have >=1 characters"
+    },
+    {
+      "name": "multiple unknown keys in a strict object",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"prompt\":{\"name\":\"x\",\"a\":1,\"b\":2}}",
+      "detail": "prompt: Unrecognized keys: \"a\", \"b\""
+    }
+  ]
+}

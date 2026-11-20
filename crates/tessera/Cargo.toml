@@ -6,16 +6,37 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Service-backed test tiers. They need TEST_REDIS_URL (db 25..=31) and, for
+# it-sqs, TEST_SQS_ENDPOINT_URL; a selected tier fails rather than skips when
+# its service variable is missing. `.cargo/config.toml` supplies dev defaults.
+it-redis = []
+it-sqs = ["it-redis"]
+
 [dependencies]
 anyhow.workspace = true
+aws-config.workspace = true
+aws-sdk-s3.workspace = true
+aws-sdk-sqs.workspace = true
+axum.workspace = true
+chrono.workspace = true
 clap.workspace = true
 futures.workspace = true
+redis.workspace = true
 rig-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 async-stream.workspace = true
-axum.workspace = true
 bytes.workspace = true
+reqwest.workspace = true
+tower.workspace = true
