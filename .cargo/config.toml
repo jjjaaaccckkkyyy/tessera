@@ -1,0 +1,7 @@
+# Dev defaults for the service-backed test tiers (`--features it-redis` /
+# `--features it-sqs`). A real environment variable wins over these.
+# Redis dbs 0..=24 belong to other projects on the shared 6382 server; Tessera
+# tests stay in 25..=31 and the harness refuses any other db.
+[env]
+TEST_REDIS_URL = { value = "redis://:password@localhost:6382/25", force = false }
+TEST_SQS_ENDPOINT_URL = { value = "http://localhost:4566", force = false }

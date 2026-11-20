@@ -1,0 +1,742 @@
+//! The v1 Envelope: ids only (agent, interface, message) plus triage, retry
+//! metadata, and optional selections. Validation mirrors the source daemon's
+//! `EnvelopeV1` field for field, with Tessera's identity changes (ADR-0001,
+//! 0002, 0006, 0007): `agentId` / `agentName?` / `interfaceId` replace the mind
+//! and human ids, and a leftover `context` or `conversationId` gets a pointed
+//! 400 instead of being stripped.
+
+mod schema;
+
+use std::sync::LazyLock;
+
+use serde_json::{Map, Value, json};
+
+use schema::{
+    Issue, Keys, NumCheck, Presence, Schema, Seg, SizeCheck, StrCheck, canonical_numbers,
+};
+
+pub const AGENT_ID_MAX: usize = 256;
+pub const ACTOR_ASSERTION_CAP: usize = 8192;
+pub const MCP_SERVERS_CAP: usize = 16;
+pub const REPLY_TO_SECRET_MIN: usize = 16;
+pub const MODEL_VARIANTS: &[&str] = &["nitro", "floor"];
+pub const EFFORT_VOCABULARY: &[&str] =
+    &["max", "xhigh", "high", "medium", "low", "minimal", "none"];
+pub const MCP_PROTOCOL_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+const REMOVED_ROOT_KEYS: [(&str, &str); 5] = [
+    ("bundle", "was removed; use fetch.off to opt out of fetch"),
+    ("provider", "was removed; use openrouter_provider"),
+    ("persona", "was removed; use prompt"),
+    (
+        "context",
+        "was removed; Tessera loads Agent context from its store by agentId + interfaceId",
+    ),
+    (
+        "conversationId",
+        "was removed; Agent context is keyed by agentId + interfaceId",
+    ),
+];
+
+/// One OpenRouter route of an inference policy. Isoquant routes are deferred.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InferenceRoute {
+    pub model: String,
+    pub variant: Option<String>,
+}
+
+impl InferenceRoute {
+    pub fn openrouter(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            variant: None,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut route = json!({"service": "openrouter", "model": self.model});
+        if let Some(variant) = &self.variant {
+            route["variant"] = json!(variant);
+        }
+        route
+    }
+}
+
+/// Routes in fallback order; index 0 is tried first.
+pub type InferencePolicy = Vec<InferenceRoute>;
+
+/// A validated, normalized Envelope: unknown keys stripped, `retries`
+/// defaulted, and legacy `model` folded into an explicit `inference` policy.
+#[derive(Clone, Debug)]
+pub struct Envelope {
+    json: Value,
+}
+
+impl Envelope {
+    pub fn json(&self) -> &Value {
+        &self.json
+    }
+
+    /// The normalized bytes the inlet queues and the size bounds measure.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(&self.json).expect("a JSON value serializes")
+    }
+
+    fn str_field(&self, key: &str) -> &str {
+        self.json[key].as_str().unwrap_or_default()
+    }
+
+    pub fn message_id(&self) -> &str {
+        self.str_field("messageId")
+    }
+
+    pub fn agent_id(&self) -> &str {
+        self.str_field("agentId")
+    }
+
+    pub fn interface_id(&self) -> &str {
+        self.str_field("interfaceId")
+    }
+
+    pub fn queued_at(&self) -> &str {
+        self.str_field("queuedAt")
+    }
+
+    /// The first field that asserts an actor: `actor`, else the first inline
+    /// MCP server opting in with `actor: true`. Only actor-enabled callers may
+    /// send either.
+    pub fn actor_path(&self) -> Option<String> {
+        if self.json.get("actor").is_some() {
+            return Some("actor".into());
+        }
+        let servers = self.json.get("mcp")?.get("servers")?.as_array()?;
+        servers
+            .iter()
+            .position(|entry| entry.get("actor") == Some(&Value::Bool(true)))
+            .map(|i| format!("mcp.servers.{i}.actor"))
+    }
+}
+
+/// Validates a parsed request body. `Err` carries the 400 `detail` for the
+/// first issue, formatted as `<path>: <message>`.
+pub fn validate_envelope(
+    wire: &Value,
+    default_route: &[InferenceRoute],
+) -> Result<Envelope, String> {
+    let parsed = ENVELOPE.run(Some(wire));
+    if let Some(issue) = parsed.issues.first() {
+        return Err(issue.detail());
+    }
+    let Value::Object(mut map) = parsed.value else {
+        unreachable!("the envelope schema yields an object")
+    };
+    let model = map.shift_remove("model");
+    if !map.contains_key("inference") {
+        let policy = match model {
+            Some(model) => vec![InferenceRoute {
+                model: model["slug"].as_str().unwrap_or_default().to_owned(),
+                variant: model
+                    .get("variant")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }],
+            None => default_route.to_vec(),
+        };
+        map.insert(
+            "inference".into(),
+            Value::Array(policy.iter().map(InferenceRoute::to_value).collect()),
+        );
+    }
+    let mut json = Value::Object(map);
+    canonical_numbers(&mut json);
+    Ok(Envelope { json })
+}
+
+/// Parses an inference policy (an operator `INFERENCE_ROUTING` value or a
+/// reference default) with the Envelope's own `inference` rules.
+pub fn parse_inference_policy(value: &Value) -> Result<InferencePolicy, String> {
+    let parsed = INFERENCE.run(Some(value));
+    if let Some(issue) = parsed.issues.first() {
+        return Err(issue.detail());
+    }
+    Ok(policy_routes(&parsed.value))
+}
+
+fn policy_routes(value: &Value) -> InferencePolicy {
+    value
+        .as_array()
+        .map(|routes| {
+            routes
+                .iter()
+                .map(|route| InferenceRoute {
+                    model: route["model"].as_str().unwrap_or_default().to_owned(),
+                    variant: route
+                        .get("variant")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `https:`, or `http:` to a loopback host (`localhost`, `[::1]`, or
+/// `127.x.y.z` with every octet <= 255), parsed as WHATWG URLs.
+pub fn https_or_loopback_http(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            let host = url.host_str().unwrap_or_default();
+            if host == "localhost" || host == "[::1]" {
+                return true;
+            }
+            let Some(rest) = host.strip_prefix("127.") else {
+                return false;
+            };
+            let octets: Vec<&str> = rest.split('.').collect();
+            octets.len() == 3
+                && octets.iter().all(|o| {
+                    (1..=3).contains(&o.len())
+                        && o.bytes().all(|b| b.is_ascii_digit())
+                        && o.parse::<u16>().is_ok_and(|n| n <= 255)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// zod `z.iso.datetime()`: `YYYY-MM-DDTHH:MM:SS[.fraction]Z`, calendar-valid,
+/// no offset, seconds required.
+pub fn is_iso_datetime(value: &str) -> bool {
+    let b = value.as_bytes();
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let slice = b.get(range)?;
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(
+            slice
+                .iter()
+                .fold(0, |acc, d| acc * 10 + u32::from(d - b'0')),
+        )
+    };
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        digits(0..4),
+        digits(5..7),
+        digits(8..10),
+        digits(11..13),
+        digits(14..16),
+        digits(17..19),
+    ) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if day == 0 || day > days || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    match &b[19..] {
+        [b'Z'] => true,
+        [b'.', fraction @ .., b'Z'] => {
+            !fraction.is_empty() && fraction.iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+/// JavaScript `String.prototype.trim` also strips U+FEFF.
+fn js_trim(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+fn not_blank(value: &str) -> bool {
+    !js_trim(value).is_empty()
+}
+
+fn dynamic_prompt_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn object_keys(value: Option<&Value>) -> Option<&Map<String, Value>> {
+    value.and_then(Value::as_object)
+}
+
+fn removed_root_keys(value: Option<&Value>) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    let Some(map) = object_keys(value) else {
+        return issues;
+    };
+    for (key, message) in REMOVED_ROOT_KEYS {
+        if map.contains_key(key) {
+            issues.push(Issue::custom(vec![Seg::Key(key.into())], message));
+        }
+    }
+    if map.contains_key("model") && map.contains_key("inference") {
+        issues.push(Issue::custom(
+            vec![Seg::Key("inference".into())],
+            "cannot be combined with legacy model",
+        ));
+    }
+    issues
+}
+
+fn removed_model_keys(value: Option<&Value>) -> Vec<Issue> {
+    let Some(map) = object_keys(value) else {
+        return Vec::new();
+    };
+    [
+        ("providers", "openrouter_provider.order"),
+        (
+            "quantization",
+            "openrouter_provider.quantizations as an array",
+        ),
+        ("allowFallbacks", "openrouter_provider.allow_fallbacks"),
+    ]
+    .into_iter()
+    .filter(|(field, _)| map.contains_key(*field))
+    .map(|(field, replacement)| {
+        Issue::custom(
+            vec![Seg::Key(field.into())],
+            format!("was removed; use top-level {replacement}"),
+        )
+    })
+    .collect()
+}
+
+fn removed_max_rounds(value: Option<&Value>) -> Vec<Issue> {
+    match object_keys(value) {
+        Some(map) if map.contains_key("maxRounds") => vec![Issue::custom(
+            vec![Seg::Key("maxRounds".into())],
+            "was removed; use generation.maxTurn for the shared advisory turn suggestion",
+        )],
+        _ => Vec::new(),
+    }
+}
+
+fn isoquant_routes(value: Option<&Value>) -> Vec<Issue> {
+    let candidates: Vec<(Option<&Value>, Seg)> = match value {
+        Some(Value::Array(routes)) => routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (Some(r), Seg::Index(i)))
+            .collect(),
+        Some(Value::Object(map)) => vec![
+            (map.get("primary"), Seg::Key("primary".into())),
+            (map.get("fallback"), Seg::Key("fallback".into())),
+        ],
+        _ => Vec::new(),
+    };
+    candidates
+        .into_iter()
+        .filter(|(route, _)| {
+            route.and_then(|r| r.get("service")).and_then(Value::as_str) == Some("isoquant")
+        })
+        .map(|(_, seg)| {
+            Issue::custom(
+                vec![seg, Seg::Key("service".into())],
+                "isoquant routes are not supported; use openrouter",
+            )
+        })
+        .collect()
+}
+
+fn inline_operator_keys(value: Option<&Value>) -> Vec<Issue> {
+    let Some(map) = object_keys(value) else {
+        return Vec::new();
+    };
+    ["tokenEnv", "auth"]
+        .into_iter()
+        .find(|key| map.contains_key(*key))
+        .map(|key| {
+            vec![Issue::custom(
+                vec![Seg::Key(key.into())],
+                format!("{key} is an operator-only key on an inline server entry"),
+            )]
+        })
+        .unwrap_or_default()
+}
+
+fn legacy_policy_to_routes(value: Value) -> Value {
+    Value::Array(vec![value["primary"].clone()])
+}
+
+fn has_any(map: &Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter().any(|k| map.contains_key(*k))
+}
+
+fn ambient_has_fact(map: &Map<String, Value>) -> bool {
+    has_any(map, &["timezone", "locale", "location"])
+}
+
+fn location_has_member(map: &Map<String, Value>) -> bool {
+    has_any(map, &["city", "country", "region", "label"])
+}
+
+// Schema builders. Field order is the zod shape order, which decides which
+// issue is reported first.
+
+fn s(checks: Vec<StrCheck>) -> Schema {
+    Schema::Str(checks)
+}
+
+fn non_empty() -> Schema {
+    s(vec![StrCheck::Min(1, None)])
+}
+
+fn n(checks: Vec<NumCheck>) -> Schema {
+    Schema::Num(checks)
+}
+
+fn int_min(min: f64) -> Schema {
+    n(vec![NumCheck::Int, NumCheck::Min(min)])
+}
+
+fn array(item: Schema, checks: Vec<SizeCheck>) -> Schema {
+    Schema::Array(Box::new(item), checks)
+}
+
+fn req(key: &'static str, schema: Schema) -> (&'static str, Presence, Schema) {
+    (key, Presence::Required, schema)
+}
+
+fn opt(key: &'static str, schema: Schema) -> (&'static str, Presence, Schema) {
+    (key, Presence::Optional, schema)
+}
+
+fn strict(shape: Vec<(&'static str, Presence, Schema)>) -> Schema {
+    Schema::Object(shape, Keys::Strict, None)
+}
+
+fn pre(check: schema::Preprocess, inner: Schema) -> Schema {
+    Schema::Pre(check, Box::new(inner))
+}
+
+fn openrouter_route() -> Schema {
+    strict(vec![
+        req("service", Schema::Literal(json!("openrouter"))),
+        req(
+            "model",
+            s(vec![StrCheck::Custom(
+                not_blank,
+                "model must not be empty".into(),
+            )]),
+        ),
+        opt("variant", Schema::Enum(MODEL_VARIANTS)),
+    ])
+}
+
+fn inference_policy() -> Schema {
+    let route = || Schema::Discriminated("service", vec![("openrouter", openrouter_route())]);
+    let ordered = Schema::Tuple(vec![route()], Some(Box::new(route())));
+    let legacy = Schema::Map(
+        Box::new(strict(vec![
+            req("primary", openrouter_route()),
+            req("fallback", Schema::Null),
+        ])),
+        legacy_policy_to_routes,
+    );
+    pre(isoquant_routes, Schema::Union(vec![ordered, legacy]))
+}
+
+fn openrouter_provider() -> Schema {
+    let ids = || array(non_empty(), vec![]);
+    let nonnegative = || n(vec![NumCheck::Min(0.0)]);
+    let sort_by = || Schema::Enum(&["price", "throughput", "latency"]);
+    let performance = || {
+        Schema::Union(vec![
+            nonnegative(),
+            strict(vec![
+                opt("p50", nonnegative()),
+                opt("p75", nonnegative()),
+                opt("p90", nonnegative()),
+                opt("p99", nonnegative()),
+            ]),
+        ])
+    };
+    strict(vec![
+        opt("order", ids()),
+        opt("only", ids()),
+        opt("ignore", ids()),
+        opt("quantizations", ids()),
+        opt("allow_fallbacks", Schema::Bool),
+        opt("require_parameters", Schema::Bool),
+        opt("zdr", Schema::Bool),
+        opt("enforce_distillable_text", Schema::Bool),
+        opt("data_collection", Schema::Enum(&["allow", "deny"])),
+        opt(
+            "sort",
+            Schema::Union(vec![
+                sort_by(),
+                strict(vec![
+                    req("by", sort_by()),
+                    opt("partition", Schema::Enum(&["model", "none"])),
+                ]),
+            ]),
+        ),
+        opt("preferred_min_throughput", performance()),
+        opt("preferred_max_latency", performance()),
+        opt(
+            "max_price",
+            strict(vec![
+                opt("prompt", nonnegative()),
+                opt("completion", nonnegative()),
+                opt("request", nonnegative()),
+                opt("image", nonnegative()),
+            ]),
+        ),
+    ])
+}
+
+fn search() -> Schema {
+    let entry = Schema::Union(vec![
+        non_empty(),
+        array(non_empty(), vec![SizeCheck::Min(1)]),
+    ]);
+    pre(
+        removed_max_rounds,
+        strict(vec![
+            opt("provider", array(entry, vec![SizeCheck::Min(1)])),
+            opt(
+                "content",
+                strict(vec![
+                    opt("summaries", Schema::Bool),
+                    opt("budgetTokens", int_min(1.0)),
+                ]),
+            ),
+            opt("since", s(vec![])),
+            opt("includeDomains", array(non_empty(), vec![])),
+            opt("excludeDomains", array(non_empty(), vec![])),
+            opt("snippets", Schema::Bool),
+            opt(
+                "native",
+                Schema::Record(
+                    Box::new(non_empty()),
+                    Box::new(Schema::Object(vec![], Keys::Loose, None)),
+                ),
+            ),
+        ]),
+    )
+}
+
+fn fetch() -> Schema {
+    pre(
+        removed_max_rounds,
+        strict(vec![
+            opt("off", Schema::Bool),
+            opt("methods", array(non_empty(), vec![SizeCheck::Min(1)])),
+            opt("maxHops", int_min(0.0)),
+            opt("timeoutMs", int_min(100.0)),
+            opt("maxResponseBytes", int_min(1024.0)),
+        ]),
+    )
+}
+
+fn generation_bounds() -> Schema {
+    pre(
+        removed_max_rounds,
+        strict(vec![
+            opt("totalMs", int_min(1000.0)),
+            opt("idleMs", int_min(1000.0)),
+            opt("maxTurn", int_min(1.0)),
+            opt("recursionLimit", int_min(1.0)),
+        ]),
+    )
+}
+
+fn mcp() -> Schema {
+    let inline = strict(vec![
+        req("url", non_empty()),
+        opt("protocolVersion", Schema::Enum(MCP_PROTOCOL_VERSIONS)),
+        opt(
+            "headers",
+            Schema::Record(Box::new(non_empty()), Box::new(non_empty())),
+        ),
+        opt("actor", Schema::Literal(Value::Bool(true))),
+    ]);
+    let entry = pre(
+        inline_operator_keys,
+        Schema::Union(vec![non_empty(), inline]),
+    );
+    pre(
+        removed_max_rounds,
+        strict(vec![
+            opt(
+                "servers",
+                array(
+                    entry,
+                    vec![SizeCheck::Min(1), SizeCheck::Max(MCP_SERVERS_CAP)],
+                ),
+            ),
+            opt("tools", array(non_empty(), vec![SizeCheck::Min(1)])),
+        ]),
+    )
+}
+
+fn ambient() -> Schema {
+    let location = Schema::Object(
+        vec![
+            opt("city", non_empty()),
+            opt("country", non_empty()),
+            opt("region", non_empty()),
+            opt("label", non_empty()),
+        ],
+        Keys::Strict,
+        Some((
+            location_has_member,
+            "must carry at least one member (city, country, region, or label)",
+        )),
+    );
+    Schema::Object(
+        vec![
+            opt("timezone", non_empty()),
+            opt("locale", non_empty()),
+            opt("location", location),
+        ],
+        Keys::Strict,
+        Some((
+            ambient_has_fact,
+            "must carry at least one fact (timezone, locale, or location)",
+        )),
+    )
+}
+
+fn envelope_schema() -> Schema {
+    let triage = Schema::Object(
+        vec![
+            req("confidence", n(vec![])),
+            req("gate", n(vec![])),
+            req("questions", array(Schema::Unknown, vec![])),
+        ],
+        Keys::Strip,
+        None,
+    );
+    let reply_to = Schema::Object(
+        vec![
+            req(
+                "url",
+                s(vec![StrCheck::Custom(
+                    https_or_loopback_http,
+                    "url must be https (loopback http allowed)".into(),
+                )]),
+            ),
+            req(
+                "secret",
+                s(vec![StrCheck::Min(
+                    REPLY_TO_SECRET_MIN,
+                    Some("secret must be at least 16 characters"),
+                )]),
+            ),
+        ],
+        Keys::Strip,
+        None,
+    );
+    let model = pre(
+        removed_model_keys,
+        strict(vec![
+            req(
+                "slug",
+                s(vec![
+                    StrCheck::Min(1, None),
+                    StrCheck::Custom(not_blank, "slug must not be empty".into()),
+                ]),
+            ),
+            opt("variant", Schema::Enum(MODEL_VARIANTS)),
+        ]),
+    );
+    let prompt = strict(vec![req("name", non_empty()), opt("label", non_empty())]);
+    let dynamic_prompt = s(vec![
+        StrCheck::Min(1, Some("must be a non-empty prompt name")),
+        StrCheck::Max(128, Some("must be at most 128 characters")),
+        StrCheck::Custom(
+            dynamic_prompt_name,
+            "must start alphanumeric and carry only alphanumerics, dots, underscores, and hyphens"
+                .into(),
+        ),
+    ]);
+    let actor = strict(vec![req(
+        "assertion",
+        s(vec![StrCheck::Custom(
+            |a| a.len() <= ACTOR_ASSERTION_CAP,
+            format!("assertion must be at most {ACTOR_ASSERTION_CAP} bytes"),
+        )]),
+    )]);
+    let shape = vec![
+        req("v", Schema::Literal(json!(1))),
+        req(
+            "agentId",
+            s(vec![
+                StrCheck::Min(1, None),
+                StrCheck::Max(AGENT_ID_MAX, None),
+            ]),
+        ),
+        opt("agentName", non_empty()),
+        req("interfaceId", non_empty()),
+        req("messageText", s(vec![])),
+        req("messageId", non_empty()),
+        req("triage", triage),
+        ("retries", Presence::Default(json!(0)), int_min(0.0)),
+        req(
+            "queuedAt",
+            s(vec![StrCheck::Custom(
+                is_iso_datetime,
+                "Invalid ISO datetime".into(),
+            )]),
+        ),
+        opt("replyTo", reply_to),
+        opt("reportPlan", Schema::Bool),
+        opt("model", model),
+        opt("inference", inference_policy()),
+        opt("openrouter_provider", openrouter_provider()),
+        opt("search", search()),
+        opt("fetch", fetch()),
+        opt("prompt", prompt),
+        opt("dynamicPrompt", dynamic_prompt),
+        opt("generation", generation_bounds()),
+        opt("mcp", mcp()),
+        opt("actor", actor),
+        opt("effort", Schema::Enum(EFFORT_VOCABULARY)),
+        opt(
+            "temperature",
+            n(vec![NumCheck::Min(0.0), NumCheck::Max(2.0)]),
+        ),
+        opt(
+            "maxOutputTokens",
+            n(vec![
+                NumCheck::Int,
+                NumCheck::Min(1.0),
+                NumCheck::Max(9_007_199_254_740_991.0),
+            ]),
+        ),
+        opt("ambient", ambient()),
+    ];
+    pre(removed_root_keys, Schema::Object(shape, Keys::Strip, None))
+}
+
+static ENVELOPE: LazyLock<Schema> = LazyLock::new(envelope_schema);
+static INFERENCE: LazyLock<Schema> = LazyLock::new(inference_policy);

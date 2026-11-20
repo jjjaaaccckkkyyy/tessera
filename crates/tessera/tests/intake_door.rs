@@ -1,0 +1,549 @@
+//! The intake door over a recording fake inlet: auth, routing, byte caps, the
+//! 400 table, actor permission, the queuedAt skew bound, and the mapping of
+//! every inlet outcome onto a status. Nothing here touches Redis or SQS.
+
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode};
+use chrono::{Duration, SecondsFormat, Utc};
+use serde_json::{Value, json};
+use tessera::claim_check::{CLAIM_CHECK_MAX_BODY_BYTES, SQS_INLINE_BYTES};
+use tessera::config::{InferenceConfig, IntakeConfig, IntakeKey};
+use tessera::envelope::{InferenceRoute, parse_inference_policy, validate_envelope};
+use tessera::intake::{Door, Inlet, InletOutcome, Push};
+use tower::ServiceExt;
+
+const KEY: &str = "producer-key-0001";
+const ACTOR_KEY: &str = "actor-key-0000002";
+
+#[derive(Clone)]
+struct FakeInlet {
+    claim_check: bool,
+    outcome: Arc<Mutex<InletOutcome>>,
+    pushes: Arc<Mutex<Vec<Push>>>,
+}
+
+impl FakeInlet {
+    fn new(claim_check: bool) -> Self {
+        Self {
+            claim_check,
+            outcome: Arc::new(Mutex::new(InletOutcome::Accepted {
+                promote_failed: false,
+            })),
+            pushes: Arc::default(),
+        }
+    }
+
+    fn answer(&self, outcome: InletOutcome) {
+        *self.outcome.lock().unwrap() = outcome;
+    }
+
+    fn pushes(&self) -> Vec<Push> {
+        self.pushes.lock().unwrap().clone()
+    }
+}
+
+impl Inlet for FakeInlet {
+    fn claim_check_enabled(&self) -> bool {
+        self.claim_check
+    }
+
+    async fn push(&self, push: Push) -> InletOutcome {
+        self.pushes.lock().unwrap().push(push);
+        self.outcome.lock().unwrap().clone()
+    }
+}
+
+fn intake_config() -> IntakeConfig {
+    IntakeConfig {
+        port: 0,
+        keys: vec![
+            IntakeKey {
+                name: "producer".into(),
+                key: KEY.into(),
+                actor: false,
+            },
+            IntakeKey {
+                name: "actor-caller".into(),
+                key: ACTOR_KEY.into(),
+                actor: true,
+            },
+        ],
+        body_warn_bytes: 1_048_576,
+        seen_ttl_seconds: 3600,
+        max_backlog: 16,
+    }
+}
+
+fn inference() -> InferenceConfig {
+    InferenceConfig {
+        openrouter_api_key: Some("sk-or-test".into()),
+        default_route: vec![InferenceRoute::openrouter(
+            "deepseek/deepseek-v4.1-flash-1017",
+        )],
+    }
+}
+
+struct Harness {
+    door: Door<FakeInlet>,
+    inlet: FakeInlet,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with(intake_config(), inference(), false)
+    }
+
+    fn with(config: IntakeConfig, inference: InferenceConfig, claim_check: bool) -> Self {
+        let inlet = FakeInlet::new(claim_check);
+        Self {
+            door: Door::new(config, inference, inlet.clone()),
+            inlet,
+        }
+    }
+
+    fn router(&self) -> Router {
+        self.door.router()
+    }
+
+    async fn send(&self, request: Request<Body>) -> (StatusCode, HeaderMap, Value) {
+        let response = self.router().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, headers, body)
+    }
+
+    async fn post(
+        &self,
+        key: Option<&str>,
+        body: impl Into<Body>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut request = Request::post("/v1/envelopes").header("content-type", "application/json");
+        if let Some(key) = key {
+            request = request.header("x-api-key", key);
+        }
+        self.send(request.body(body.into()).unwrap()).await
+    }
+
+    async fn post_json(&self, envelope: &Value) -> (StatusCode, HeaderMap, Value) {
+        self.post(Some(KEY), serde_json::to_vec(envelope).unwrap())
+            .await
+    }
+}
+
+fn now_iso(offset: Duration) -> String {
+    (Utc::now() + offset).to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn envelope() -> Value {
+    json!({
+        "v": 1,
+        "agentId": "agent-7",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": "hello there",
+        "messageId": "msg-door-1",
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "retries": 0,
+        "queuedAt": now_iso(Duration::zero())
+    })
+}
+
+fn schema_400(detail: &str) -> Value {
+    json!({"error": "schema", "detail": detail})
+}
+
+#[tokio::test]
+async fn a_valid_envelope_is_pushed_once_as_normalized_json() {
+    let h = Harness::new();
+    let wire = envelope();
+    let (status, headers, body) = h.post_json(&wire).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body, json!({"duplicate": false}));
+    assert_eq!(headers["content-type"], "application/json");
+    let pushes = h.inlet.pushes();
+    assert_eq!(pushes.len(), 1);
+    let push = &pushes[0];
+    assert_eq!(push.message_id, "msg-door-1");
+    assert_eq!(push.agent_id, "agent-7");
+    assert_eq!(push.interface_id, "web");
+    let want = validate_envelope(&wire, &inference().default_route)
+        .unwrap()
+        .to_json();
+    assert_eq!(push.envelope_json, want);
+}
+
+#[tokio::test]
+async fn every_schema_failure_in_the_reference_table_is_a_400_with_nothing_pushed() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/envelope_cases.json")).unwrap();
+    let route = parse_inference_policy(&fixture["defaultRoute"]).unwrap();
+    let h = Harness::with(
+        intake_config(),
+        InferenceConfig {
+            default_route: route,
+            ..inference()
+        },
+        false,
+    );
+    let mut rows = 0;
+    for case in fixture["cases"].as_array().unwrap() {
+        let Some(detail) = case["detail"].as_str() else {
+            continue;
+        };
+        rows += 1;
+        let body = case["body"].as_str().unwrap().to_owned();
+        let (status, _, got) = h.post(Some(KEY), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}", case["name"]);
+        assert_eq!(got, schema_400(detail), "{}", case["name"]);
+    }
+    assert!(rows > 100, "only {rows} rejection rows");
+    assert!(
+        h.inlet.pushes().is_empty(),
+        "a rejected envelope reached the inlet"
+    );
+}
+
+#[tokio::test]
+async fn unparseable_json_is_a_400_with_the_parser_detail() {
+    let h = Harness::new();
+    let (status, headers, body) = h.post(Some(KEY), "definitely not json").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "schema");
+    assert_eq!(body["detail"], "expected value at line 1 column 1");
+    assert!(headers.get("connection").is_none());
+    let (status, _, body) = h.post(Some(KEY), "").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["detail"],
+        "EOF while parsing a value at line 1 column 0"
+    );
+    assert!(h.inlet.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn retired_context_keys_get_pointed_400s() {
+    let h = Harness::new();
+    let mut wire = envelope();
+    wire["context"] = json!({"summary": "", "messages": []});
+    let (status, _, body) = h.post_json(&wire).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        schema_400(
+            "context: was removed; Tessera loads Agent context from its store by agentId + interfaceId"
+        )
+    );
+    let mut wire = envelope();
+    wire["conversationId"] = json!("17df775a-2d5b-4fb3-903b-6115b80ef526");
+    let (_, _, body) = h.post_json(&wire).await;
+    assert_eq!(
+        body,
+        schema_400("conversationId: was removed; Agent context is keyed by agentId + interfaceId")
+    );
+    assert!(h.inlet.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn missing_wrong_empty_or_repeated_keys_are_401_before_the_body_is_read() {
+    let h = Harness::new();
+    for key in [
+        None,
+        Some(""),
+        Some("producer-key-0002"),
+        Some("producer-key-000"),
+        Some("producer-key-00011"),
+    ] {
+        let (status, headers, body) = h.post(key, "definitely not json").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "key {key:?}");
+        assert_eq!(body, json!({"error": "unauthorized"}));
+        assert_eq!(headers["connection"], "close");
+    }
+    let request = Request::post("/v1/envelopes")
+        .header("x-api-key", KEY)
+        .header("x-api-key", KEY)
+        .body(Body::from(serde_json::to_vec(&envelope()).unwrap()))
+        .unwrap();
+    let (status, _, _) = h.send(request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let request = Request::post("/v1/envelopes")
+        .header("authorization", format!("Bearer {KEY}"))
+        .body(Body::from(serde_json::to_vec(&envelope()).unwrap()))
+        .unwrap();
+    assert_eq!(h.send(request).await.0, StatusCode::UNAUTHORIZED);
+    assert!(h.inlet.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn other_paths_and_methods_are_404_before_auth() {
+    let h = Harness::new();
+    for (method, uri) in [
+        ("GET", "/v1/envelopes"),
+        ("PUT", "/v1/envelopes"),
+        ("POST", "/v1/envelopes/"),
+        ("POST", "/v1/envelopes?x=1"),
+        ("POST", "/v1/envelope"),
+        ("POST", "/health"),
+        ("GET", "/"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::from("{}"))
+            .unwrap();
+        let (status, headers, body) = h.send(request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(body, json!({"error": "not found"}), "{method} {uri}");
+        assert_eq!(headers["connection"], "close");
+    }
+}
+
+#[tokio::test]
+async fn a_draining_door_answers_503_before_routing() {
+    let h = Harness::new();
+    h.door.start_draining();
+    for uri in ["/v1/envelopes", "/nowhere"] {
+        let request = Request::post(uri)
+            .header("x-api-key", KEY)
+            .body(Body::from("{}"))
+            .unwrap();
+        let (status, headers, body) = h.send(request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, json!({"error": "draining"}));
+        assert_eq!(headers["connection"], "close");
+        assert!(headers.get("retry-after").is_none());
+    }
+    assert!(h.inlet.pushes().is_empty());
+}
+
+fn inline_bound_413() -> Value {
+    json!({
+        "error": "payload too large",
+        "detail": "envelope exceeds the SQS inline bound of 1048576 bytes — configure a claim-check store"
+    })
+}
+
+#[tokio::test]
+async fn a_declared_length_over_the_inline_bound_is_413_without_a_claim_check_store() {
+    let h = Harness::new();
+    let request = Request::post("/v1/envelopes")
+        .header("x-api-key", KEY)
+        .header("content-length", (SQS_INLINE_BYTES + 1).to_string())
+        .body(Body::from(vec![b' '; SQS_INLINE_BYTES + 1]))
+        .unwrap();
+    let (status, headers, body) = h.send(request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, inline_bound_413());
+    assert_eq!(headers["connection"], "close");
+}
+
+#[tokio::test]
+async fn auth_is_checked_before_the_declared_length() {
+    let h = Harness::new();
+    let request = Request::post("/v1/envelopes")
+        .header("content-length", (SQS_INLINE_BYTES + 1).to_string())
+        .body(Body::from(vec![b' '; SQS_INLINE_BYTES + 1]))
+        .unwrap();
+    assert_eq!(h.send(request).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_streamed_body_over_the_cap_is_413_even_without_a_declared_length() {
+    let h = Harness::new();
+    let chunks =
+        (0..17).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 * 1024])));
+    let request = Request::post("/v1/envelopes")
+        .header("x-api-key", KEY)
+        .body(Body::from_stream(futures::stream::iter(chunks)))
+        .unwrap();
+    let (status, headers, body) = h.send(request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, inline_bound_413());
+    assert_eq!(headers["connection"], "close");
+    assert!(h.inlet.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn with_a_claim_check_store_the_cap_is_sixteen_mebibytes() {
+    let h = Harness::with(intake_config(), inference(), true);
+    let request = Request::post("/v1/envelopes")
+        .header("x-api-key", KEY)
+        .header(
+            "content-length",
+            (CLAIM_CHECK_MAX_BODY_BYTES + 1).to_string(),
+        )
+        .body(Body::from(vec![b' '; CLAIM_CHECK_MAX_BODY_BYTES + 1]))
+        .unwrap();
+    let (status, _, body) = h.send(request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        body,
+        json!({"error": "payload too large", "detail": "request body exceeds maximum size of 16777216 bytes"})
+    );
+
+    let mut wire = envelope();
+    wire["messageText"] = json!("x".repeat(SQS_INLINE_BYTES + 10));
+    let (status, _, body) = h.post_json(&wire).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(h.inlet.pushes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_normalized_envelope_over_sixteen_mebibytes_is_413_before_the_inlet() {
+    let h = Harness::with(intake_config(), inference(), true);
+    let mut wire = envelope();
+    wire["messageText"] = json!("");
+    let skeleton = serde_json::to_vec(&wire).unwrap().len();
+    // The raw body sits exactly at the cap; normalization adds the inference route.
+    wire["messageText"] = json!("x".repeat(CLAIM_CHECK_MAX_BODY_BYTES - skeleton));
+    let raw = serde_json::to_vec(&wire).unwrap();
+    assert_eq!(raw.len(), CLAIM_CHECK_MAX_BODY_BYTES);
+    let (status, _, body) = h.post(Some(KEY), raw).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        body,
+        json!({"error": "payload too large", "detail": "normalized envelope exceeds maximum size of 16777216 bytes"})
+    );
+    assert!(h.inlet.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn queued_at_more_than_sixty_seconds_ahead_is_400_and_the_past_is_accepted() {
+    let h = Harness::new();
+    let mut wire = envelope();
+    wire["queuedAt"] = json!(now_iso(Duration::seconds(65)));
+    let (status, _, body) = h.post_json(&wire).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        schema_400("queuedAt: queuedAt must be at most 60 seconds in the future")
+    );
+    assert!(h.inlet.pushes().is_empty());
+
+    for offset in [Duration::seconds(55), Duration::days(-400)] {
+        let mut wire = envelope();
+        wire["queuedAt"] = json!(now_iso(offset));
+        assert_eq!(h.post_json(&wire).await.0, StatusCode::ACCEPTED);
+    }
+    assert_eq!(h.inlet.pushes().len(), 2);
+}
+
+#[tokio::test]
+async fn actor_fields_need_an_actor_enabled_caller() {
+    let h = Harness::new();
+    let mut wire = envelope();
+    wire["actor"] = json!({"assertion": "h.p.s"});
+    let (status, _, body) = h.post_json(&wire).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        schema_400("actor: caller 'producer' is not actor-enabled")
+    );
+
+    let mut inline = envelope();
+    inline["mcp"] =
+        json!({"servers": ["reference", {"url": "https://mcp.example/mcp", "actor": true}]});
+    let (status, _, body) = h.post_json(&inline).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        schema_400("mcp.servers.1.actor: caller 'producer' is not actor-enabled")
+    );
+    assert!(h.inlet.pushes().is_empty());
+
+    for wire in [&wire, &inline] {
+        let (status, _, _) = h
+            .post(Some(ACTOR_KEY), serde_json::to_vec(wire).unwrap())
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    assert_eq!(h.inlet.pushes().len(), 2);
+}
+
+#[tokio::test]
+async fn a_missing_openrouter_credential_is_a_400_before_the_inlet() {
+    let h = Harness::with(
+        intake_config(),
+        InferenceConfig {
+            openrouter_api_key: Some("  ".into()),
+            ..inference()
+        },
+        false,
+    );
+    let (status, _, body) = h.post_json(&envelope()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        schema_400("inference: OPENROUTER_API_KEY is required by the inference policy")
+    );
+    assert!(h.inlet.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn inlet_outcomes_map_onto_statuses_and_retry_after() {
+    let cases = [
+        (
+            InletOutcome::Accepted {
+                promote_failed: true,
+            },
+            202,
+            json!({"duplicate": false}),
+            None,
+        ),
+        (
+            InletOutcome::Duplicate,
+            202,
+            json!({"duplicate": true}),
+            None,
+        ),
+        (
+            InletOutcome::Inflight,
+            503,
+            json!({"error": "inlet unreachable"}),
+            Some("1"),
+        ),
+        (
+            InletOutcome::Saturated { depth: 16 },
+            503,
+            json!({"error": "backlog saturated"}),
+            Some("5"),
+        ),
+        (InletOutcome::Oversize, 413, inline_bound_413(), None),
+        (
+            InletOutcome::Unreachable {
+                rollback_failed_key: None,
+            },
+            503,
+            json!({"error": "inlet unreachable"}),
+            None,
+        ),
+        (
+            InletOutcome::Unreachable {
+                rollback_failed_key: Some("tessera-envelopes/x.json".into()),
+            },
+            503,
+            json!({"error": "inlet unreachable"}),
+            None,
+        ),
+    ];
+    for (outcome, status, body, retry_after) in cases {
+        let h = Harness::new();
+        h.inlet.answer(outcome.clone());
+        let (got_status, headers, got_body) = h.post_json(&envelope()).await;
+        assert_eq!(got_status.as_u16(), status, "{outcome:?}");
+        assert_eq!(got_body, body, "{outcome:?}");
+        assert_eq!(
+            headers.get("retry-after").map(|v| v.to_str().unwrap()),
+            retry_after,
+            "{outcome:?}"
+        );
+        assert!(headers.get("connection").is_none(), "{outcome:?}");
+    }
+}

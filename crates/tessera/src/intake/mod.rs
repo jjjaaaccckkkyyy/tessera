@@ -1,0 +1,351 @@
+//! The intake door: `POST /v1/envelopes` authenticated by `x-api-key`,
+//! validated into a normalized Envelope, and handed to an [`Inlet`].
+//!
+//! Early rejects run before the body is read, in this order: draining 503,
+//! 404, 401, declared or streamed 413. They all answer `Connection: close`
+//! because the unread body makes the connection unusable for keep-alive.
+
+mod inlet;
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+
+use crate::claim_check::{CLAIM_CHECK_MAX_BODY_BYTES, SQS_INLINE_BYTES};
+use crate::config::{InferenceConfig, IntakeConfig, IntakeKey};
+use crate::envelope::validate_envelope;
+
+pub use inlet::{Inlet, InletKnobs, InletOutcome, Push, SqsInlet, release_claim};
+
+pub const ENVELOPES_PATH: &str = "/v1/envelopes";
+/// How far ahead of the door's clock a producer's `queuedAt` may be.
+pub const QUEUED_AT_MAX_SKEW_MS: i64 = 60_000;
+const INFLIGHT_RETRY_AFTER: &str = "1";
+const SATURATED_RETRY_AFTER: &str = "5";
+
+pub struct Door<I> {
+    inner: Arc<DoorInner<I>>,
+}
+
+impl<I> Clone for Door<I> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct DoorInner<I> {
+    config: IntakeConfig,
+    inference: InferenceConfig,
+    inlet: I,
+    key_digests: Vec<[u8; 32]>,
+    draining: AtomicBool,
+}
+
+fn digest(value: &[u8]) -> [u8; 32] {
+    Sha256::digest(value).into()
+}
+
+impl<I: Inlet> Door<I> {
+    pub fn new(config: IntakeConfig, inference: InferenceConfig, inlet: I) -> Self {
+        let key_digests = config
+            .keys
+            .iter()
+            .map(|k| digest(k.key.as_bytes()))
+            .collect();
+        Self {
+            inner: Arc::new(DoorInner {
+                config,
+                inference,
+                inlet,
+                key_digests,
+                draining: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub fn router(&self) -> Router {
+        Router::new().fallback(handle::<I>).with_state(self.clone())
+    }
+
+    /// From now on every request answers `503 draining`.
+    pub fn start_draining(&self) {
+        self.inner.draining.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.inner.draining.load(Ordering::SeqCst)
+    }
+
+    fn body_cap(&self) -> usize {
+        if self.inner.inlet.claim_check_enabled() {
+            CLAIM_CHECK_MAX_BODY_BYTES
+        } else {
+            SQS_INLINE_BYTES
+        }
+    }
+
+    /// Exactly one `x-api-key`, compared by digest in constant time against
+    /// every registered key so neither the match nor its index leaks.
+    fn authenticate(&self, headers: &HeaderMap) -> Option<&IntakeKey> {
+        let mut presented = headers.get_all("x-api-key").iter();
+        let (Some(value), None) = (presented.next(), presented.next()) else {
+            return None;
+        };
+        let presented = digest(value.as_bytes());
+        let mut found = None;
+        for (i, key) in self.inner.key_digests.iter().enumerate() {
+            if bool::from(key.ct_eq(&presented)) {
+                found = Some(i);
+            }
+        }
+        found.map(|i| &self.inner.config.keys[i])
+    }
+
+    async fn answer(&self, request: Request) -> Response {
+        if self.is_draining() {
+            return closing(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "draining"}),
+            );
+        }
+        let uri = request.uri();
+        if request.method() != Method::POST || uri.path() != ENVELOPES_PATH || uri.query().is_some()
+        {
+            return closing(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+        }
+        let Some(caller) = self.authenticate(request.headers()) else {
+            return closing(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        };
+        let cap = self.body_cap();
+        let declared = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if declared.is_some_and(|len| len > cap as u64) {
+            return closing(StatusCode::PAYLOAD_TOO_LARGE, self.body_cap_detail());
+        }
+        let body = match read_capped(request.into_body(), cap).await {
+            Ok(body) => body,
+            Err(BodyError::TooLarge) => {
+                return closing(StatusCode::PAYLOAD_TOO_LARGE, self.body_cap_detail());
+            }
+            Err(BodyError::Broken(error)) => {
+                tracing::debug!(%error, "intake request body could not be read");
+                return closing(StatusCode::BAD_REQUEST, json!({"error": "bad request"}));
+            }
+        };
+        let threshold = self.inner.config.body_warn_bytes;
+        if body.len() > threshold {
+            tracing::warn!(bytes = body.len(), threshold, caller = %caller.name, "intake body exceeds warn threshold");
+        }
+        self.admit(caller, &body).await
+    }
+
+    fn body_cap_detail(&self) -> Value {
+        if self.inner.inlet.claim_check_enabled() {
+            payload_too_large(&format!(
+                "request body exceeds maximum size of {CLAIM_CHECK_MAX_BODY_BYTES} bytes"
+            ))
+        } else {
+            inline_bound_detail()
+        }
+    }
+
+    async fn admit(&self, caller: &IntakeKey, body: &[u8]) -> Response {
+        let wire: Value = match serde_json::from_slice(body) {
+            Ok(wire) => wire,
+            Err(error) => return schema_error(&error.to_string()),
+        };
+        let envelope = match validate_envelope(&wire, &self.inner.inference.default_route) {
+            Ok(envelope) => envelope,
+            Err(detail) => return schema_error(&detail),
+        };
+        if let Some(path) = envelope.actor_path()
+            && !caller.actor
+        {
+            return schema_error(&format!(
+                "{path}: caller '{}' is not actor-enabled",
+                caller.name
+            ));
+        }
+        if queued_in_future(envelope.queued_at(), Utc::now()) {
+            return schema_error("queuedAt: queuedAt must be at most 60 seconds in the future");
+        }
+        let has_credential = self
+            .inner
+            .inference
+            .openrouter_api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty());
+        if !has_credential {
+            return schema_error(
+                "inference: OPENROUTER_API_KEY is required by the inference policy",
+            );
+        }
+        let envelope_json = envelope.to_json();
+        let bytes = envelope_json.len();
+        if self.inner.inlet.claim_check_enabled() && bytes > CLAIM_CHECK_MAX_BODY_BYTES {
+            return respond(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                payload_too_large(&format!(
+                    "normalized envelope exceeds maximum size of {CLAIM_CHECK_MAX_BODY_BYTES} bytes"
+                )),
+            );
+        }
+        let push = Push {
+            message_id: envelope.message_id().to_owned(),
+            agent_id: envelope.agent_id().to_owned(),
+            interface_id: envelope.interface_id().to_owned(),
+            envelope_json,
+        };
+        let (message_id, agent_id, interface_id) = (
+            push.message_id.clone(),
+            push.agent_id.clone(),
+            push.interface_id.clone(),
+        );
+        let outcome = self.inner.inlet.push(push).await;
+        let span = tracing::info_span!("intake", %message_id, %agent_id, %interface_id, bytes);
+        let _entered = span.enter();
+        match outcome {
+            InletOutcome::Accepted { promote_failed } => {
+                if promote_failed {
+                    tracing::warn!(
+                        "intake seen-mark promote failed; retries inside the claim lease answer inflight"
+                    );
+                }
+                tracing::info!(caller = %caller.name, "intake accepted envelope");
+                respond(StatusCode::ACCEPTED, json!({"duplicate": false}))
+            }
+            InletOutcome::Duplicate => {
+                tracing::info!(caller = %caller.name, "intake absorbed duplicate envelope");
+                respond(StatusCode::ACCEPTED, json!({"duplicate": true}))
+            }
+            InletOutcome::Inflight => retry_after(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "inlet unreachable"}),
+                INFLIGHT_RETRY_AFTER,
+            ),
+            InletOutcome::Saturated { depth } => {
+                tracing::warn!(
+                    depth,
+                    max_backlog = self.inner.config.max_backlog,
+                    "intake backlog saturated"
+                );
+                retry_after(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "backlog saturated"}),
+                    SATURATED_RETRY_AFTER,
+                )
+            }
+            InletOutcome::Oversize => respond(StatusCode::PAYLOAD_TOO_LARGE, inline_bound_detail()),
+            InletOutcome::Unreachable {
+                rollback_failed_key,
+            } => {
+                if let Some(key) = rollback_failed_key {
+                    tracing::warn!(%key, "intake claim-check rollback failed; the object is orphaned");
+                }
+                respond(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "inlet unreachable"}),
+                )
+            }
+        }
+    }
+}
+
+async fn handle<I: Inlet>(State(door): State<Door<I>>, request: Request) -> Response {
+    door.answer(request).await
+}
+
+/// Serves the door until `shutdown` resolves, then drains: new requests on
+/// open connections answer 503 while in-flight ones finish.
+pub async fn serve<I: Inlet>(
+    listener: TcpListener,
+    door: Door<I>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let draining = door.clone();
+    axum::serve(listener, door.router())
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            draining.start_draining();
+        })
+        .await
+}
+
+/// True when `queued_at` is more than 60 s ahead of `now`. An unparseable
+/// value has already passed the schema's ISO check, so it is not refused here.
+fn queued_in_future(queued_at: &str, now: DateTime<Utc>) -> bool {
+    DateTime::parse_from_rfc3339(queued_at)
+        .is_ok_and(|at| (at.with_timezone(&Utc) - now).num_milliseconds() > QUEUED_AT_MAX_SKEW_MS)
+}
+
+enum BodyError {
+    TooLarge,
+    Broken(axum::Error),
+}
+
+async fn read_capped(body: Body, cap: usize) -> Result<Vec<u8>, BodyError> {
+    let mut stream = body.into_data_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(BodyError::Broken)?;
+        if out.len() + chunk.len() > cap {
+            return Err(BodyError::TooLarge);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn payload_too_large(detail: &str) -> Value {
+    json!({"error": "payload too large", "detail": detail})
+}
+
+fn inline_bound_detail() -> Value {
+    payload_too_large(&format!(
+        "envelope exceeds the SQS inline bound of {SQS_INLINE_BYTES} bytes — configure a claim-check store"
+    ))
+}
+
+fn schema_error(detail: &str) -> Response {
+    respond(
+        StatusCode::BAD_REQUEST,
+        json!({"error": "schema", "detail": detail}),
+    )
+}
+
+fn respond(status: StatusCode, body: Value) -> Response {
+    (status, axum::Json(body)).into_response()
+}
+
+fn retry_after(status: StatusCode, body: Value, seconds: &'static str) -> Response {
+    let mut response = respond(status, body);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static(seconds));
+    response
+}
+
+fn closing(status: StatusCode, body: Value) -> Response {
+    let mut response = respond(status, body);
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}

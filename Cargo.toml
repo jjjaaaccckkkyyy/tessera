@@ -16,10 +16,25 @@ rig-core = { version = "=0.46.0", features = ["reqwest"] }
 
 anyhow = "1.0.104"
 async-stream = "0.3"
+aws-config = { version = "1.13.3", features = ["behavior-version-latest"] }
+aws-sdk-s3 = "1.161.0"
+aws-sdk-sqs = "1.122.0"
 axum = "0.8.9"
 bytes = "1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 futures = "0.3.34"
-serde_json = "1.0.154"
+redis = { version = "1.8.2", features = ["tokio-comp", "connection-manager"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+serde = { version = "1.0.229", features = ["derive"] }
+# preserve_order keeps the normalized Envelope in schema field order on the wire.
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.11"
+subtle = "2.6"
 thiserror = "2.0.21"
 tokio = { version = "1.54", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+url = "2.5.8"
+uuid = { version = "1.29", features = ["v4"] }

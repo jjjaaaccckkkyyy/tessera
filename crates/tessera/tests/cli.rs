@@ -24,7 +24,7 @@ fn help_lists_run_postprocess_and_simulate() {
 fn each_subcommand_parses() {
     assert!(matches!(
         Cli::try_parse_from(["tessera", "run"]).unwrap().command,
-        Sub::Run
+        Sub::Run(_)
     ));
     assert!(matches!(
         Cli::try_parse_from(["tessera", "postprocess"])
@@ -54,7 +54,7 @@ fn an_unknown_subcommand_is_rejected() {
 
 #[test]
 fn unimplemented_commands_refuse_loudly_with_a_nonzero_exit() {
-    for command in ["run", "postprocess", "simulate"] {
+    for command in ["postprocess", "simulate"] {
         let out = tessera(&[command]);
         assert!(!out.status.success(), "`{command}` exited zero");
         let stderr = String::from_utf8_lossy(&out.stderr);
