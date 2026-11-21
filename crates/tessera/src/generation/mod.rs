@@ -133,6 +133,12 @@ impl GenError {
         }
     }
 }
+/// Injected context between tool-loop turns: drained steering rides the next
+/// model request. The loop calls it after every executed tool round; an
+/// empty return is a silent no-op, and the single-shot path never calls it.
+pub trait BetweenTurns: Send {
+    fn between_turns(&mut self) -> impl Future<Output = Vec<Turn>> + Send;
+}
 
 /// A generation client. Cheap to share across workers.
 #[derive(Clone)]
@@ -156,20 +162,23 @@ impl Generator {
         self.inner.generate(spec, on_delta).await
     }
 
-    /// Stream one tool-using completion: each turn offers `tools`, executes
-    /// the model's calls through `executor` (failures ride back as error
-    /// observations), and replays the results until the model answers with
-    /// text or `max_turns` tool turns run. With no tools this is `generate`.
+    /// Stream one tool-using completion: each turn offers the bound tools,
+    /// executes the model's calls through `executor` (failures ride back as
+    /// error observations), drains `boundary` after every tool round so its
+    /// turns ride the next request, and replays until the model answers with
+    /// text or `max_turns` tool turns run. With no tools this is `generate`
+    /// and the boundary never runs.
     pub async fn generate_with_tools(
         &self,
         spec: &GenSpec,
         tools: &[ToolSpec],
         executor: &impl ToolExecutor,
         max_turns: u64,
+        boundary: Option<&mut impl BetweenTurns>,
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
         self.inner
-            .generate_loop(spec, tools, executor, max_turns, &mut on_delta)
+            .generate_loop(spec, tools, executor, max_turns, boundary, &mut on_delta)
             .await
     }
 }
