@@ -54,7 +54,7 @@ fn date_body_len(rest: &str) -> Option<usize> {
         || !year.bytes().all(|b| b.is_ascii_digit())
         || !month.bytes().all(|b| b.is_ascii_digit())
         || !day.bytes().all(|b| b.is_ascii_digit())
-        || dot != "."
+        || !dot.starts_with('.')
     {
         return None;
     }
@@ -88,7 +88,10 @@ fn trusted_hint_prefix(after_date: &str) -> &str {
     let Some((_, used)) = hint_count(turns) else {
         return "";
     };
-    let Some(total) = turns.get(used..).and_then(|rest| rest.strip_prefix(HINT_MIDDLE)) else {
+    let Some(total) = turns
+        .get(used..)
+        .and_then(|rest| rest.strip_prefix(HINT_MIDDLE))
+    else {
         return "";
     };
     // The suggested total is one-based: `0` is never composed.
@@ -146,7 +149,10 @@ fn mask_fact_members(parenthetical: &str) -> String {
 /// Whether `text` is exactly one composed fact parenthetical:
 /// `(timezone: X; locale: Y)` with known members only.
 fn is_fact_parenthetical(text: &str) -> bool {
-    let Some(body) = text.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else {
+    let Some(body) = text
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
         return false;
     };
     for member in body.split("; ") {
@@ -255,7 +261,11 @@ fn mask_export_value(value: &Value, parent_key: Option<&str>) -> Value {
                     masked
                 })
                 .collect();
-            if changed { Value::Array(next) } else { value.clone() }
+            if changed {
+                Value::Array(next)
+            } else {
+                value.clone()
+            }
         }
         Value::Object(members) => {
             let mut changed = false;
@@ -292,7 +302,10 @@ fn mask_export_value(value: &Value, parent_key: Option<&str>) -> Value {
 
 /// Whether the encoded lane declares a JSON structure that failed to parse.
 fn declares_structure(encoded: &str) -> bool {
-    encoded.bytes().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| b == b'{' || b == b'[')
+    encoded
+        .bytes()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| b == b'{' || b == b'[')
 }
 
 /// Mask one observation attribute value. Returns `None` when the value rides

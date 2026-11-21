@@ -58,9 +58,8 @@ impl TaskLister for ScriptedLister {
     fn list_live(
         &self,
         agent_id: String,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<Vec<TaskListItem>, TaskError>> + Send + '_>,
-    > {
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<TaskListItem>, TaskError>> + Send + '_>>
+    {
         let calls = Arc::clone(&self.calls);
         let answer = self.answer.lock().unwrap().clone();
         Box::pin(async move {
@@ -122,8 +121,8 @@ struct Harness {
 impl Harness {
     fn with(answer: ScriptedLister, max: usize) -> Self {
         let lister = answer.clone();
-        let door = Door::new(intake_config(), inference(), FakeInlet)
-            .with_tasks(Arc::new(answer), max);
+        let door =
+            Door::new(intake_config(), inference(), FakeInlet).with_tasks(Arc::new(answer), max);
         Self { door, lister }
     }
 

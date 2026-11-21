@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::context::ContextStore;
 use crate::envelope::Envelope;
 
 pub const STUB_REPLY_TEXT: &str = "Tessera received your message.";
@@ -91,20 +92,25 @@ impl Responder for StubResponder {
     }
 }
 
-/// Real generation (T4) with prompt serving and attempt traces (T10):
-/// resolves the envelope against the operator ceilings, serves the prompt
-/// stack (envelope selection, environment default, bundled fallback), traces
-/// the attempt with prompt provenance plus settlement metadata, runs the
-/// idle watchdog under the total deadline, and falls back across the
-/// inference policy on retryable failures. No tools are bound yet (T11/T12);
-/// the tool-guidance block stays off and the summary and exchanges ride
-/// empty until the store (T5/T6) hydrates them.
+/// Real generation with prompt serving and attempt traces (T10): resolves
+/// the envelope against the operator ceilings, serves the prompt stack
+/// (envelope selection, environment default, bundled fallback), traces the
+/// attempt with prompt provenance plus settlement metadata, binds MCP tools
+/// for the push, hydrates the summary and exchanges from the store, injects
+/// steered turns at the start boundary, runs the idle watchdog under the
+/// total deadline, and falls back across the inference policy on retryable
+/// failures.
+/// With [`GenerationResponder::with_context`] the summary and exchanges
+/// hydrate from the store; without it they ride empty.
 #[derive(Clone)]
 pub struct GenerationResponder {
     generator: crate::generation::Generator,
     config: crate::generation::GenerationConfig,
     prompts: crate::generation::PromptSource,
     tracer: crate::observability::Tracer,
+    mcp: Option<std::sync::Arc<crate::generation::mcp::McpHandle>>,
+    context: Option<ContextStore>,
+    steering: Option<crate::steering::SteeringDeps>,
 }
 
 impl std::fmt::Debug for GenerationResponder {
@@ -112,6 +118,8 @@ impl std::fmt::Debug for GenerationResponder {
         f.debug_struct("GenerationResponder")
             .field("generator", &"<openrouter client>")
             .field("config", &self.config)
+            .field("mcp", &self.mcp.as_ref().map(|_| "<mcp handle>"))
+            .field("context_hydrated", &self.context.is_some())
             .finish()
     }
 }
@@ -126,6 +134,9 @@ impl GenerationResponder {
             config,
             prompts: crate::generation::PromptSource::bundled(),
             tracer: crate::observability::Tracer::disabled(),
+            mcp: None,
+            context: None,
+            steering: None,
         }
     }
 
@@ -140,6 +151,58 @@ impl GenerationResponder {
     pub fn with_tracer(mut self, tracer: crate::observability::Tracer) -> Self {
         self.tracer = tracer;
         self
+    }
+
+    /// Attach the MCP toolset ring: per-push binding plus fresh-connection
+    /// call execution. Without it the push proceeds MCP-free.
+    pub fn with_mcp(mut self, handle: crate::generation::mcp::McpHandle) -> Self {
+        self.mcp = Some(std::sync::Arc::new(handle));
+        self
+    }
+
+    /// Hydrates the prompt stack from the Agent context store: the stored
+    /// summary rides as a system message, the stored turns replay in order,
+    /// and the incoming human message stays last — so multi-turn continuity
+    /// comes from the store alone.
+    pub fn with_context(mut self, context: ContextStore) -> Self {
+        self.context = Some(context);
+        self
+    }
+
+    /// Wires the steering start boundary: the attempt drains the push's set
+    /// once before the first model call and injects what it read. Without a
+    /// seam the attempt generates without steering.
+    pub fn with_steering(mut self, deps: crate::steering::SteeringDeps) -> Self {
+        self.steering = Some(deps);
+        self
+    }
+
+    /// The start-boundary drain: everything pending injects, malformed
+    /// members skip, an empty set is a silent no-op, and a Redis failure
+    /// fails open with one WARN so generation continues unread.
+    async fn drain_steering(
+        &self,
+        envelope: &Envelope,
+        session: &mut crate::steering::SteeringSession,
+    ) -> Vec<crate::generation::Turn> {
+        use crate::generation::Turn;
+        let Some(deps) = &self.steering else {
+            return Vec::new();
+        };
+        let read = match crate::steering::drain(
+            &mut deps.redis.clone(),
+            &deps.keys,
+            envelope.message_id(),
+        )
+        .await
+        {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, message_id = envelope.message_id(), "steer read failed; generation continues");
+                return Vec::new();
+            }
+        };
+        session.inject(&read).into_iter().map(Turn::user).collect()
     }
 }
 
@@ -192,22 +255,69 @@ impl Responder for GenerationResponder {
                 }))
             }
         };
-        let attempt = self.tracer.begin_attempt(&crate::observability::AttemptStart {
-            agent_id: envelope.agent_id(),
-            interface_id: envelope.interface_id(),
-            agent_name: envelope.agent_name(),
-            message_id: envelope.message_id(),
-            message_text: envelope.message_text(),
-            ambient: envelope.ambient(),
-            model: &resolved.models[0],
-            routing,
-            inference: Some(serde_json::json!(resolved.models)),
-            attempt: attempt_index,
-        });
+        let attempt = self
+            .tracer
+            .begin_attempt(&crate::observability::AttemptStart {
+                agent_id: envelope.agent_id(),
+                interface_id: envelope.interface_id(),
+                agent_name: envelope.agent_name(),
+                message_id: envelope.message_id(),
+                message_text: envelope.message_text(),
+                ambient: envelope.ambient(),
+                model: &resolved.models[0],
+                routing,
+                inference: Some(serde_json::json!(resolved.models)),
+                attempt: attempt_index,
+            });
 
-        // The served stack. Summary and exchanges come from the store
-        // (T5/T6); until then they ride empty. The date stays fixed for the
-        // attempt: ambient is unconditional and mid-array by construction.
+        // The MCP binding for this push: registry refresh (catalog-backed),
+        // inline servers, and the filter chain. Unreachable or refused
+        // servers degrade to unbound tools with a WARN; the push proceeds.
+        let bound = match &self.mcp {
+            Some(handle) => handle.bind_for(envelope).await,
+            None => crate::generation::mcp::BoundTools::default(),
+        };
+        let tools = bound.definitions();
+        let max_turns = match &self.mcp {
+            Some(handle) => resolved
+                .asked
+                .max_turn
+                .unwrap_or(handle.config().tool_max_turns),
+            None => resolved.asked.max_turn.unwrap_or(6),
+        };
+        // The assembled stack. With a store attached, the summary and
+        // exchanges hydrate from it; without one they ride empty. A store
+        // failure is retryable: generating blind would fork the continuity
+        // the next push expects.
+        let (summary, exchanges) = match &self.context {
+            None => (String::new(), Vec::new()),
+            Some(store) => {
+                match store
+                    .load(envelope.agent_id(), envelope.interface_id())
+                    .await
+                {
+                    Ok(context) => {
+                        let exchanges = context
+                            .messages
+                            .iter()
+                            .map(|message| (message.role.as_str().to_owned(), message.text.clone()))
+                            .collect::<Vec<_>>();
+                        (context.summary, exchanges)
+                    }
+                    Err(error) => {
+                        return Err(AttemptError::Retryable(format!(
+                            "context load failed: {error}"
+                        )));
+                    }
+                }
+            }
+        };
+        let exchange_refs = exchanges
+            .iter()
+            .map(|(role, text)| (role.as_str(), text.as_str()))
+            .collect::<Vec<_>>();
+        // The served stack. The date stays fixed for the attempt: ambient is
+        // unconditional and mid-array by construction.
         let served = self
             .prompts
             .resolve(
@@ -226,14 +336,14 @@ impl Responder for GenerationResponder {
                 .as_ref()
                 .filter(|dynamic| !dynamic.body.trim().is_empty())
                 .map(|dynamic| dynamic.body.as_str()),
-            "",
-            &[],
+            &summary,
+            &exchange_refs,
             &served.identity.body,
             &ambient,
             envelope.message_text(),
-            false,
+            !tools.is_empty(),
         );
-        let messages = stack
+        let mut messages: Vec<Turn> = stack
             .into_iter()
             .map(|message| Turn {
                 role: match message.role {
@@ -244,6 +354,8 @@ impl Responder for GenerationResponder {
                 text: message.text,
             })
             .collect::<Vec<_>>();
+        let mut session = crate::steering::SteeringSession::default();
+        messages.extend(self.drain_steering(envelope, &mut session).await);
         let stack_json = serde_json::to_string(
             &messages
                 .iter()
@@ -305,6 +417,10 @@ impl Responder for GenerationResponder {
                 requested_model = model,
                 "inference leg started"
             );
+            let executor = self
+                .mcp
+                .as_ref()
+                .map(|handle| handle.executor(bound.clone()));
             let outcome = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
@@ -313,16 +429,23 @@ impl Responder for GenerationResponder {
                 }
                 outcome = tokio::time::timeout_at(
                     deadline.into(),
-                    self.generator.generate(&spec, |_| {
-                        if leg_first_chunk.is_none() {
-                            leg_first_chunk = Some(std::time::Instant::now());
-                        }
-                        attempt.mark_first_chunk();
-                    }),
+                    self.generator.generate_with_tools(
+                        &spec,
+                        &tools,
+                        &executor,
+                        max_turns,
+                        |_| {
+                            if leg_first_chunk.is_none() {
+                                leg_first_chunk = Some(std::time::Instant::now());
+                            }
+                            attempt.mark_first_chunk();
+                        },
+                    ),
                 ) => outcome,
             };
             let leg_ttft_ms = leg_first_chunk.map(|at| {
-                u64::try_from(at.saturating_duration_since(leg_start).as_millis()).unwrap_or(u64::MAX)
+                u64::try_from(at.saturating_duration_since(leg_start).as_millis())
+                    .unwrap_or(u64::MAX)
             });
             match outcome {
                 Err(_) => {
@@ -442,6 +565,9 @@ impl Responder for GenerationResponder {
                             serde_json::json!({"name": served.core.name, "version": served.core.version}),
                         );
                     }
+                    if let Some(applied) = session.applied_value() {
+                        extra.insert("steering".into(), applied);
+                    }
                     attempt.settle(provenance.delivered(&bounds_json, legs, &reply_text));
                     tracing::debug!(
                         narrative = "attempt-outcome",
@@ -459,7 +585,8 @@ impl Responder for GenerationResponder {
         }
         // Every route failed retryably: the message stays for visibility
         // expiry, and the attempt still settles so the trace names it.
-        let error = last_error.unwrap_or_else(|| AttemptError::Retryable("generation failed".into()));
+        let error =
+            last_error.unwrap_or_else(|| AttemptError::Retryable("generation failed".into()));
         let message = error.to_string();
         attempt.settle(provenance.failed(&bounds_json, legs, &message));
         tracing::debug!(
@@ -505,10 +632,7 @@ impl Provenance {
             } else {
                 Some(served.persona.provenance())
             },
-            dynamic: served
-                .dynamic
-                .as_ref()
-                .map(|dynamic| dynamic.provenance()),
+            dynamic: served.dynamic.as_ref().map(|dynamic| dynamic.provenance()),
         }
     }
 

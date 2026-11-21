@@ -72,8 +72,8 @@ fn meta(span: &SpanData, key: &str) -> Value {
 
 fn own_meta(span: &SpanData, key: &str) -> Value {
     let name = format!("langfuse.observation.metadata.{key}");
-    let found = attr(span, &name)
-        .unwrap_or_else(|| panic!("observation metadata {key} is present"));
+    let found =
+        attr(span, &name).unwrap_or_else(|| panic!("observation metadata {key} is present"));
     let Attr::String(encoded) = found else {
         panic!("observation metadata {key} rides JSON-encoded");
     };
@@ -142,9 +142,7 @@ fn one_trace_per_attempt_with_user_identity_and_settlement_metadata() {
     assert_eq!(meta(root, "attempt"), json!(1));
     let consumer = meta(root, "consumer");
     assert!(
-        consumer
-            .as_str()
-            .is_some_and(|c| c.starts_with("daemon-")),
+        consumer.as_str().is_some_and(|c| c.starts_with("daemon-")),
         "the consumer names the daemon worker"
     );
     assert!(
@@ -275,7 +273,8 @@ fn without_the_key_pair_there_is_no_tracer_and_no_spans() {
 fn the_mask_off_posture_exports_ambient_values_verbatim() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), false, None);
-    let ambient = json!({"timezone": "Europe/Paris", "locale": "fr-FR", "location": {"city": "Paris"}});
+    let ambient =
+        json!({"timezone": "Europe/Paris", "locale": "fr-FR", "location": {"city": "Paris"}});
     let attempt = tracer.begin_attempt(&AttemptStart {
         ambient: Some(&ambient),
         message_text: "ambient hello",
@@ -302,7 +301,8 @@ fn the_mask_off_posture_exports_ambient_values_verbatim() {
 fn the_mask_on_posture_redacts_values_with_member_names_surviving() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
-    let ambient = json!({"timezone": "Europe/Paris", "locale": "fr-FR", "location": {"city": "Paris"}});
+    let ambient =
+        json!({"timezone": "Europe/Paris", "locale": "fr-FR", "location": {"city": "Paris"}});
     let attempt = tracer.begin_attempt(&AttemptStart {
         ambient: Some(&ambient),
         ..start("agent-6")

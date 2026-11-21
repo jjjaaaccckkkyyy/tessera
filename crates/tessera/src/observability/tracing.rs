@@ -10,17 +10,16 @@
 
 use super::mask::mask_attribute_value;
 
-
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use base64::Engine as _;
 use opentelemetry::trace::{Span as _, TraceContextExt, Tracer as _};
 use opentelemetry::{Context, KeyValue};
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanExporter, SpanProcessor};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanExporter, SpanProcessor};
 use serde_json::Value;
 
 use crate::config::LangfuseConfig;
@@ -225,7 +224,9 @@ pub struct Tracer {
 
 impl std::fmt::Debug for Tracer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tracer").field("enabled", &self.enabled()).finish()
+        f.debug_struct("Tracer")
+            .field("enabled", &self.enabled())
+            .finish()
     }
 }
 
@@ -252,8 +253,10 @@ impl Tracer {
             "{}/api/public/otel/v1/traces",
             config.base_url.trim_end_matches('/')
         );
-        let basic = base64::engine::general_purpose::STANDARD
-            .encode(format!("{}:{}", credentials.public_key, credentials.secret_key));
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            credentials.public_key, credentials.secret_key
+        ));
         let exporter = match opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .with_endpoint(endpoint)
@@ -345,8 +348,14 @@ impl Tracer {
                 "langfuse.trace.metadata.interfaceId",
                 &Value::String(start.interface_id.into()),
             ),
-            json_attr("langfuse.trace.metadata.model", &Value::String(start.model.into())),
-            json_attr("langfuse.trace.metadata.attempt", &Value::from(start.attempt)),
+            json_attr(
+                "langfuse.trace.metadata.model",
+                &Value::String(start.model.into()),
+            ),
+            json_attr(
+                "langfuse.trace.metadata.attempt",
+                &Value::from(start.attempt),
+            ),
             json_attr(
                 "langfuse.trace.metadata.consumer",
                 &Value::String(inner.consumer.clone()),
@@ -397,8 +406,8 @@ impl Tracer {
 }
 
 fn resource(config: &LangfuseConfig) -> Resource {
-    let mut builder = Resource::builder()
-        .with_attribute(KeyValue::new("service.name", SERVICE_NAME));
+    let mut builder =
+        Resource::builder().with_attribute(KeyValue::new("service.name", SERVICE_NAME));
     if let Some(environment) = &config.environment {
         builder = builder.with_attribute(KeyValue::new(
             "deployment.environment.name",
@@ -492,34 +501,36 @@ impl Attempt {
     /// export runs on the batch processor; its failure never surfaces.
     /// Settling twice is a no-op; the first settle takes the root span.
     pub fn settle(&self, settlement: AttemptSettlement) {
-        let Some(inner) = self.inner.as_ref() else { return };
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
         if std::mem::replace(&mut *inner.settled.lock().unwrap(), true) {
             return;
         }
         let span = inner.root_context.span();
         let mut metadata: Vec<KeyValue> = Vec::new();
-        let mut provenance = |prefix: &str, provenance: &PromptProvenance| {
+        let mut provenance = |part: &str, provenance: &PromptProvenance| {
             metadata.push(json_attr(
-                &format!("langfuse.observation.metadata.{prefix}PromptName"),
+                &format!("langfuse.observation.metadata.{part}Name"),
                 &Value::String(provenance.name.clone()),
             ));
             metadata.push(json_attr(
-                &format!("langfuse.observation.metadata.{prefix}PromptVersion"),
+                &format!("langfuse.observation.metadata.{part}Version"),
                 &Value::from(provenance.version),
             ));
             metadata.push(json_attr(
-                &format!("langfuse.observation.metadata.{prefix}PromptSource"),
+                &format!("langfuse.observation.metadata.{part}Source"),
                 &Value::String(provenance.source.as_str().into()),
             ));
         };
         if let Some(prompt) = &settlement.prompt {
-            provenance("", prompt);
+            provenance("prompt", prompt);
         }
         if let Some(identity) = &settlement.identity {
-            provenance("identity", identity);
+            provenance("identityPrompt", identity);
         }
         if let Some(persona) = &settlement.persona {
-            provenance("persona", persona);
+            provenance("personaPrompt", persona);
         }
         if let Some(dynamic) = &settlement.dynamic {
             metadata.push(json_attr(
@@ -626,7 +637,10 @@ impl GenerationSpan {
                 usage.insert("output".into(), Value::from(output));
             }
             if !usage.is_empty() {
-                span.set_attribute(KeyValue::new(USAGE_DETAILS, Value::Object(usage).to_string()));
+                span.set_attribute(KeyValue::new(
+                    USAGE_DETAILS,
+                    Value::Object(usage).to_string(),
+                ));
             }
             span.end();
         }

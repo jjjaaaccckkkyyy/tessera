@@ -6,26 +6,32 @@
 //! version is pinned exactly in the workspace manifest.
 
 mod effort;
+pub mod fetch;
+pub mod mcp;
 mod openrouter;
 mod prompt_source;
 pub mod prompts;
 mod resolve;
+pub mod search;
+pub mod search_providers;
 mod tools;
 mod watchdog;
 
 use std::time::Duration;
 
 pub use crate::envelope::ProviderRouting;
+pub use crate::observability::PromptSourceKind;
 pub use effort::{Effort, ParseEffortError};
 pub use openrouter::OpenRouterConfig;
 pub use prompt_source::{
     PromptServingConfig, PromptSource, ResolvedCore, ResolvedDynamic, ResolvedIdentity,
     ResolvedPersona, ResolvedPrompts,
 };
-pub use crate::observability::PromptSourceKind;
 pub use resolve::{EffectiveBounds, GenerationConfig, Resolved, resolve};
 
-pub use tools::error_observation;
+pub use fetch::FetchConfig;
+pub use search::SearchConfig;
+pub use tools::{CallOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolSpec, error_observation};
 
 /// Who spoke one message of the assembled stack: a system level, or a
 /// replayed turn of Agent context.
@@ -148,5 +154,22 @@ impl Generator {
         on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
         self.inner.generate(spec, on_delta).await
+    }
+
+    /// Stream one tool-using completion: each turn offers `tools`, executes
+    /// the model's calls through `executor` (failures ride back as error
+    /// observations), and replays the results until the model answers with
+    /// text or `max_turns` tool turns run. With no tools this is `generate`.
+    pub async fn generate_with_tools(
+        &self,
+        spec: &GenSpec,
+        tools: &[ToolSpec],
+        executor: &impl ToolExecutor,
+        max_turns: u64,
+        mut on_delta: impl FnMut(Delta<'_>),
+    ) -> Result<GenOutcome, GenError> {
+        self.inner
+            .generate_loop(spec, tools, executor, max_turns, &mut on_delta)
+            .await
     }
 }

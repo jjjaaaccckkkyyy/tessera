@@ -14,6 +14,7 @@ use crate::intake::{Door, InletKnobs, SqsInlet, serve};
 use crate::keys::Keys;
 use crate::outlet::Outlet;
 use crate::sqs::SqsFabric;
+use crate::usage::UsageLedger;
 
 /// Logs go to stderr; `RUST_LOG` overrides the `info` default.
 pub fn init_tracing() {
@@ -51,6 +52,11 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .as_deref()
         .map(|bucket| ClaimCheckStore::new(&sdk, bucket, config.sqs.endpoint_url.is_some()));
     let keys = Keys::with_prefix(&config.redis.key_prefix);
+    let steering = crate::steering::SteeringDeps {
+        redis: redis.clone(),
+        keys: keys.clone(),
+        knobs: config.steering,
+    };
     let mut openrouter = crate::generation::OpenRouterConfig::new(
         config
             .inference
@@ -70,14 +76,31 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         let prompts = prompts.clone();
         async move { prompts.warm().await }
     });
-    let responder = GenerationResponder::new(
-        generator,
-        config
-            .inference
-            .generation_config(config.worker.generation_total_ceiling_ms),
-    )
-    .with_prompts(prompts)
-    .with_tracer(tracer.clone());
+    let mcp = crate::generation::mcp::McpHandle::new(
+        config.mcp.clone(),
+        redis.clone(),
+        config.redis.key_prefix.clone(),
+    );
+    let context_store = crate::context::ContextStore::new(
+        redis.clone(),
+        keys.clone(),
+        config.worker.context_idle_ttl_seconds,
+    );
+    let generation_config = config
+        .inference
+        .generation_config(config.worker.generation_total_ceiling_ms);
+    let responder = GenerationResponder::new(generator.clone(), generation_config.clone())
+        .with_context(context_store.clone())
+        .with_steering(steering.clone())
+        .with_mcp(mcp)
+        .with_prompts(prompts)
+        .with_tracer(tracer.clone());
+    let compactor = crate::compaction::Compactor::new(generator, generation_config, context_store);
+    let usage = UsageLedger::redis(
+        redis.clone(),
+        &config.redis.key_prefix,
+        config.intake.seen_ttl_seconds,
+    );
     let drain = crate::drain::start(
         DrainParts {
             redis: redis.clone(),
@@ -86,17 +109,27 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
             outlet: Outlet::new(config.outlet.clone()),
             responder,
             default_route: config.inference.default_route.clone(),
+            store: store.clone(),
+            usage: Some(usage),
+            compactor: Some(compactor),
         },
         DrainKnobs::from_config(&config),
     );
-    let inlet = SqsInlet::new(redis.clone(), keys.clone(), fabric, store, InletKnobs::from(&config.intake));
+    let inlet = SqsInlet::new(
+        redis.clone(),
+        keys.clone(),
+        fabric,
+        store,
+        InletKnobs::from(&config.intake),
+    );
     let tasks = std::sync::Arc::new(crate::task::TaskRegistry::new(
         redis,
         keys,
         crate::task::TaskKnobs::from_config(&config),
     ));
     let door = Door::new(config.intake.clone(), config.inference.clone(), inlet)
-        .with_tasks(tasks, config.worker.task_list_max);
+        .with_tasks(tasks, config.worker.task_list_max)
+        .with_steering(steering);
 
     let listener = match TcpListener::bind(("0.0.0.0", config.intake.port)).await {
         Ok(listener) => listener,

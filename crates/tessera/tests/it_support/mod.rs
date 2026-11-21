@@ -112,6 +112,25 @@ impl Infra {
         Self::build(false, Some(visibility_seconds)).await
     }
 
+    /// A queue shaped like production (DLQ + redrive, short visibility for
+    /// fast redelivery) plus a claim-check bucket.
+    pub async fn with_dlq_and_bucket(visibility_seconds: i32) -> Self {
+        let mut infra = Self::build(false, Some(visibility_seconds)).await;
+        let name = format!(
+            "tessera-it-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        infra
+            .s3
+            .create_bucket()
+            .bucket(&name)
+            .send()
+            .await
+            .expect("create per-run bucket");
+        infra.bucket = Some(name);
+        infra
+    }
+
     async fn build(with_bucket: bool, redrive_visibility: Option<i32>) -> Self {
         let redis = tessera::redis_client::connect(&redis_url())
             .await

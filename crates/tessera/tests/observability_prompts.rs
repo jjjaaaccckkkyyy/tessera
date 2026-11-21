@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use support::{mock_langfuse, mock_openai};
 use tessera::drain::{GenerationResponder, Responder};
 use tessera::envelope::{InferenceRoute, PromptSelection, validate_envelope};
-use tessera::generation::{Effort, GenerationConfig, PromptSource, PromptServingConfig};
+use tessera::generation::{Effort, GenerationConfig, PromptServingConfig, PromptSource};
 use tokio_util::sync::CancellationToken;
 
 fn serving_config(base_url: String) -> PromptServingConfig {
@@ -66,8 +66,14 @@ fn with(wire: Value, key: &str, value: Value) -> Value {
 async fn serving_off_serves_the_bundled_core_and_identity() {
     let source = PromptSource::bundled();
     let resolved = source.resolve(Some("Atlas"), None, None).await;
-    assert_eq!(resolved.core.body, tessera::generation::prompts::BUNDLED_CORE_TEMPLATE);
-    assert_eq!(resolved.core.source, tessera::generation::PromptSourceKind::Bundled);
+    assert_eq!(
+        resolved.core.body,
+        tessera::generation::prompts::BUNDLED_CORE_TEMPLATE
+    );
+    assert_eq!(
+        resolved.core.source,
+        tessera::generation::PromptSourceKind::Bundled
+    );
     assert_eq!(resolved.core.version, 0);
     assert_eq!(resolved.persona.body, "");
     assert_eq!(
@@ -79,26 +85,28 @@ async fn serving_off_serves_the_bundled_core_and_identity() {
 #[tokio::test]
 async fn serving_off_omits_a_dynamic_level_behind_a_warn() {
     let source = PromptSource::bundled();
-    let resolved = source
-        .resolve(Some("Atlas"), None, Some("ghost-dyn"))
-        .await;
-    assert!(resolved.dynamic.is_none(), "a miss omits the level, never an error");
+    let resolved = source.resolve(Some("Atlas"), None, Some("ghost-dyn")).await;
+    assert!(
+        resolved.dynamic.is_none(),
+        "a miss omits the level, never an error"
+    );
 }
 
 #[tokio::test]
 async fn envelope_selection_serves_at_its_label_verbatim() {
     let langfuse = mock_langfuse::start().await;
     langfuse
-        .set("materialized-x", mock_langfuse::ServedPrompt::text(5, "Served core five."))
+        .set(
+            "materialized-x",
+            mock_langfuse::ServedPrompt::text(5, "Served core five."),
+        )
         .await;
     let source = PromptSource::new(serving_config(langfuse.base_url.clone()));
     let selection = PromptSelection {
         name: "materialized-x".into(),
         label: Some("v2".into()),
     };
-    let resolved = source
-        .resolve(Some("Atlas"), Some(&selection), None)
-        .await;
+    let resolved = source.resolve(Some("Atlas"), Some(&selection), None).await;
     assert_eq!(resolved.core.body, "Served core five.");
     assert_eq!(resolved.core.name, "materialized-x");
     assert_eq!(resolved.core.version, 5);
@@ -111,7 +119,10 @@ async fn envelope_selection_serves_at_its_label_verbatim() {
         .iter()
         .find(|(name, _, _)| name == "materialized-x")
         .expect("the envelope hop fetches the selection");
-    assert_eq!(core_call.1, "v2", "the envelope label rides the core hop only");
+    assert_eq!(
+        core_call.1, "v2",
+        "the envelope label rides the core hop only"
+    );
     let auth = core_call
         .2
         .get(axum::http::header::AUTHORIZATION)
@@ -127,16 +138,17 @@ async fn envelope_selection_serves_at_its_label_verbatim() {
 async fn a_missed_envelope_hop_falls_to_the_env_default() {
     let langfuse = mock_langfuse::start().await;
     langfuse
-        .set("tessera-core", mock_langfuse::ServedPrompt::text(3, "Served core body."))
+        .set(
+            "tessera-core",
+            mock_langfuse::ServedPrompt::text(3, "Served core body."),
+        )
         .await;
     let source = PromptSource::new(serving_config(langfuse.base_url.clone()));
     let selection = PromptSelection {
         name: "materialized-mind".into(),
         label: Some("v2".into()),
     };
-    let resolved = source
-        .resolve(Some("Atlas"), Some(&selection), None)
-        .await;
+    let resolved = source.resolve(Some("Atlas"), Some(&selection), None).await;
     assert_eq!(resolved.core.body, "Served core body.");
     assert_eq!(resolved.core.name, "tessera-core");
     assert_eq!(resolved.core.version, 3);
@@ -154,10 +166,11 @@ async fn both_hops_missing_serves_the_bundled_template() {
         name: "materialized-mind".into(),
         label: None,
     };
-    let resolved = source
-        .resolve(Some("Atlas"), Some(&selection), None)
-        .await;
-    assert_eq!(resolved.core.body, tessera::generation::prompts::BUNDLED_CORE_TEMPLATE);
+    let resolved = source.resolve(Some("Atlas"), Some(&selection), None).await;
+    assert_eq!(
+        resolved.core.body,
+        tessera::generation::prompts::BUNDLED_CORE_TEMPLATE
+    );
     assert_eq!(
         resolved.core.source,
         tessera::generation::PromptSourceKind::Bundled
@@ -184,7 +197,10 @@ async fn identity_renders_the_served_body_and_persona_serves_verbatim() {
     let resolved = source.resolve(Some("Atlas"), None, None).await;
     assert_eq!(resolved.identity.body, "Identity keeps Atlas.");
     assert_eq!(resolved.identity.version, 2);
-    assert_eq!(resolved.persona.body, "Persona body with {{placeholders}} literal.");
+    assert_eq!(
+        resolved.persona.body,
+        "Persona body with {{placeholders}} literal."
+    );
     assert_eq!(resolved.persona.version, 6);
 }
 
@@ -196,7 +212,8 @@ async fn an_expired_budget_serves_bundled_and_never_stalls_a_reply() {
     config.budget = Duration::from_millis(100);
     let responder = GenerationResponder::new(
         tessera::generation::Generator::openrouter(
-            tessera::generation::OpenRouterConfig::new("sk-or-test").with_base_url(openai.base_url.clone()),
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(openai.base_url.clone()),
         ),
         generation_config(),
     )
@@ -216,17 +233,25 @@ async fn an_expired_budget_serves_bundled_and_never_stalls_a_reply() {
 async fn the_outcome_echoes_the_served_version_for_an_envelope_selection() {
     let langfuse = mock_langfuse::start().await;
     langfuse
-        .set("materialized-x", mock_langfuse::ServedPrompt::text(5, "Served core five."))
+        .set(
+            "materialized-x",
+            mock_langfuse::ServedPrompt::text(5, "Served core five."),
+        )
         .await;
     let openai = mock_openai::start().await;
     let responder = GenerationResponder::new(
         tessera::generation::Generator::openrouter(
-            tessera::generation::OpenRouterConfig::new("sk-or-test").with_base_url(openai.base_url.clone()),
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(openai.base_url.clone()),
         ),
         generation_config(),
     )
     .with_prompts(PromptSource::new(serving_config(langfuse.base_url.clone())));
-    let wire = with(base("m-served"), "prompt", json!({"name": "materialized-x"}));
+    let wire = with(
+        base("m-served"),
+        "prompt",
+        json!({"name": "materialized-x"}),
+    );
     let reply = responder
         .respond(&envelope(wire), CancellationToken::new())
         .await
@@ -238,6 +263,13 @@ async fn the_outcome_echoes_the_served_version_for_an_envelope_selection() {
         "the outcome echoes the served version, not the T4 placeholder"
     );
     let (_, body) = openai.recorded.last().await;
-    let core = body["messages"].as_array().unwrap()[0]["content"].as_str().unwrap();
-    assert_eq!(core, "Served core five.", "the served body reaches the model");
+    let core = body["messages"].as_array().unwrap()[0]["content"]
+        .as_array()
+        .unwrap()[0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        core, "Served core five.",
+        "the served body reaches the model"
+    );
 }

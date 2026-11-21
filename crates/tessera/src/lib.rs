@@ -3,6 +3,7 @@
 
 pub mod claim_check;
 pub mod cli;
+pub mod compaction;
 pub mod config;
 pub mod context;
 pub mod daemon;
@@ -15,5 +16,7 @@ pub mod keys;
 pub mod observability;
 pub mod outlet;
 pub mod redis_client;
-pub mod task;
 pub mod sqs;
+pub mod steering;
+pub mod task;
+pub mod usage;

@@ -25,7 +25,6 @@ use super::prompts::{
     BUNDLED_CORE_TEMPLATE, BUNDLED_IDENTITY_TEMPLATE, BUNDLED_PERSONA_TEMPLATE, render_identity,
 };
 
-
 /// How long a fetched prompt stays cached, like the source 60 s TTL.
 const CACHE_TTL: Duration = Duration::from_secs(60);
 /// How long a dynamic miss stays cached, capped at 256 entries.
@@ -382,13 +381,15 @@ fn cache_key(name: &str, label: &str) -> String {
 /// `GET /api/public/v2/prompts/{name}?label={label}` with the key pair as
 /// basic auth. A non-string body (a chat prompt's message array) is a miss:
 /// Tessera's levels are text bodies, and a miss degrades to bundled.
-async fn fetch_once(inner: &LiveInner, name: &str, label: &str) -> Result<FetchedPrompt, FetchError> {
-    let mut url = url::Url::parse(
-        &format!(
-            "{}/api/public/v2/prompts/{name}",
-            inner.config.base_url.trim_end_matches('/')
-        ),
-    )
+async fn fetch_once(
+    inner: &LiveInner,
+    name: &str,
+    label: &str,
+) -> Result<FetchedPrompt, FetchError> {
+    let mut url = url::Url::parse(&format!(
+        "{}/api/public/v2/prompts/{name}",
+        inner.config.base_url.trim_end_matches('/')
+    ))
     .map_err(|error| FetchError::Failed(format!("the prompt base URL is not a URL ({error})")))?;
     url.query_pairs_mut().append_pair("label", label);
     let response = inner
@@ -454,7 +455,10 @@ async fn walk_core(
         Some(selection) => vec![
             (
                 selection.name.as_str(),
-                selection.label.as_deref().unwrap_or(inner.config.label.as_str()),
+                selection
+                    .label
+                    .as_deref()
+                    .unwrap_or(inner.config.label.as_str()),
                 PromptSourceKind::Envelope,
             ),
             (

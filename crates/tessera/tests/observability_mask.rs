@@ -109,7 +109,9 @@ fn mask_fails_closed_on_blocks_the_shared_anchors_do_not_recognize() {
         "[masked]"
     );
     assert_eq!(
-        mask_ambient_block_text("Today is Saturday, 2026-11-07. (note: hi; timezone: Europe/Paris)"),
+        mask_ambient_block_text(
+            "Today is Saturday, 2026-11-07. (note: hi; timezone: Europe/Paris)"
+        ),
         "[masked]"
     );
     assert_eq!(
