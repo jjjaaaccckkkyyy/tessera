@@ -111,6 +111,7 @@ pub struct GenerationResponder {
     mcp: Option<std::sync::Arc<crate::generation::mcp::McpHandle>>,
     context: Option<ContextStore>,
     steering: Option<crate::steering::SteeringDeps>,
+    tasks: Option<crate::task::TaskRegistry>,
 }
 
 impl std::fmt::Debug for GenerationResponder {
@@ -137,6 +138,7 @@ impl GenerationResponder {
             mcp: None,
             context: None,
             steering: None,
+            tasks: None,
         }
     }
 
@@ -177,6 +179,14 @@ impl GenerationResponder {
         self
     }
 
+    /// Offers the built-in `register_task` tool and executes its calls
+    /// against the registry: the first batch registers a long generation,
+    /// short ones stay unregistered. Without a seam the tool is not offered.
+    pub fn with_tasks(mut self, registry: crate::task::TaskRegistry) -> Self {
+        self.tasks = Some(registry);
+        self
+    }
+
     /// The start-boundary drain: everything pending injects, malformed
     /// members skip, an empty set is a silent no-op, and a Redis failure
     /// fails open with one WARN so generation continues unread.
@@ -203,6 +213,30 @@ impl GenerationResponder {
             }
         };
         session.inject(&read).into_iter().map(Turn::user).collect()
+    }
+}
+
+/// Routes one model-requested call: `register_task` to the task seam,
+/// everything else to the bound MCP tools. Without a tasks seam the tool is
+/// never offered, so its calls can only arrive from a forged history and are
+/// refused; without MCP tools the sibling arm answers unbound.
+#[derive(Clone)]
+struct CombinedExecutor {
+    task: Option<crate::task::TaskToolExecutor>,
+    mcp: Option<crate::generation::mcp::McpExecutor>,
+}
+
+impl crate::generation::ToolExecutor for CombinedExecutor {
+    async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        if call.name == crate::task::REGISTER_TASK_TOOL_NAME {
+            return match &self.task {
+                Some(executor) => executor.execute(call).await,
+                None => crate::generation::ToolOutcome::error(
+                    "register_task is not bound for this push",
+                ),
+            };
+        }
+        self.mcp.execute(call).await
     }
 }
 
@@ -277,7 +311,17 @@ impl Responder for GenerationResponder {
             Some(handle) => handle.bind_for(envelope).await,
             None => crate::generation::mcp::BoundTools::default(),
         };
-        let tools = bound.definitions();
+        // The working-lines tool rides first so the model registers its
+        // first batch before any other work; without the tasks seam it is
+        // not offered at all.
+        let mut tools = bound.definitions();
+        let task = self
+            .tasks
+            .as_ref()
+            .map(|registry| crate::task::TaskToolExecutor::new(registry.clone(), envelope));
+        if task.is_some() {
+            tools.insert(0, crate::task::register_task_tool_spec());
+        }
         let max_turns = match &self.mcp {
             Some(handle) => resolved
                 .asked
@@ -417,10 +461,13 @@ impl Responder for GenerationResponder {
                 requested_model = model,
                 "inference leg started"
             );
-            let executor = self
-                .mcp
-                .as_ref()
-                .map(|handle| handle.executor(bound.clone()));
+            let executor = CombinedExecutor {
+                task: task.clone(),
+                mcp: self
+                    .mcp
+                    .as_ref()
+                    .map(|handle| handle.executor(bound.clone())),
+            };
             let outcome = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {

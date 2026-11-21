@@ -161,6 +161,48 @@ async fn chat(
         }
         _ => {}
     }
+    if model == "mock/register-then-answer" {
+        // A long generation in miniature: the first request emits a
+        // `register_task` first batch, every later request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Done, everything triaged.");
+        }
+        let arguments = serde_json::json!({
+            "description": "triage the inbox, then report back",
+            "estimatedTurns": 6,
+        })
+        .to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "register_task", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+
     if model == "mock/empty-reply" {
         // A completed turn with no usable text: usage only, then done.
         return (
