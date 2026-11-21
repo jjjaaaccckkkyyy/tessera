@@ -144,6 +144,44 @@ pub struct RunArgs {
     /// (and may not be below) the heartbeat hold's stop bound.
     #[arg(long, env = "SHUTDOWN_GRACE_MS")]
     pub shutdown_grace_ms: Option<u64>,
+    /// Langfuse public key: tracing and prompt serving stay off while the
+    /// key pair is absent.
+    #[arg(long, env = "LANGFUSE_PUBLIC_KEY", hide_env_values = true)]
+    pub langfuse_public_key: Option<String>,
+    /// Langfuse secret key: must be set together with the public key.
+    #[arg(long, env = "LANGFUSE_SECRET_KEY", hide_env_values = true)]
+    pub langfuse_secret_key: Option<String>,
+    /// Langfuse instance traces export to and prompts serve from.
+    #[arg(long, env = "LANGFUSE_BASE_URL")]
+    pub langfuse_base_url: Option<String>,
+    /// Environment label attached to exported traces.
+    #[arg(long, env = "LANGFUSE_ENVIRONMENT")]
+    pub langfuse_environment: Option<String>,
+    /// Ambient-facts mask over the whole export: `on` (the default) redacts
+    /// trace inputs and ambient blocks to `[masked]`; `off` exports values
+    /// verbatim as the operator's explicit choice.
+    #[arg(long, env = "LANGFUSE_MASK_AMBIENT", default_value = "on")]
+    pub langfuse_mask_ambient: String,
+    /// The Langfuse prompt serving the core body; the envelope selection
+    /// overrides it per push.
+    #[arg(long, env = "LANGFUSE_PROMPT_NAME")]
+    pub langfuse_prompt_name: Option<String>,
+    /// The Langfuse prompt serving the identity body.
+    #[arg(long, env = "LANGFUSE_IDENTITY_PROMPT_NAME")]
+    pub langfuse_identity_prompt_name: Option<String>,
+    /// The Langfuse prompt serving the persona body; an empty served body
+    /// omits the message.
+    #[arg(long, env = "LANGFUSE_PERSONA_PROMPT_NAME")]
+    pub langfuse_persona_prompt_name: Option<String>,
+    /// The Langfuse label every resolution asks for; an envelope selection
+    /// label overrides it for the core hop.
+    #[arg(long, env = "LANGFUSE_PROMPT_LABEL")]
+    pub langfuse_prompt_label: Option<String>,
+    /// Hard budget for one Langfuse prompt fetch: boot and cold resolutions
+    /// race it, and expiry serves the bundled template — never a boot
+    /// refusal, never a stalled reply.
+    #[arg(long, env = "PROMPT_FETCH_BUDGET_MS", default_value_t = 5_000)]
+    pub prompt_fetch_budget_ms: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -249,6 +287,91 @@ pub struct WorkerConfig {
     pub task_list_max: usize,
 }
 
+/// The Langfuse key pair gating tracing and prompt serving. Without both
+/// keys every T10 path degrades: no tracer, and the bundled prompts serve.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LangfuseCredentials {
+    pub public_key: String,
+    pub secret_key: String,
+}
+
+impl fmt::Debug for LangfuseCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LangfuseCredentials")
+            .field("public_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Operator knobs for attempt traces and prompt serving (T10). Tracing and
+/// serving are on only while `credentials` is set; the names, label, and
+/// budget still resolve so tests can build serving configs directly.
+#[derive(Clone)]
+pub struct LangfuseConfig {
+    pub credentials: Option<LangfuseCredentials>,
+    pub base_url: String,
+    pub environment: Option<String>,
+    /// The default `on` posture redacts the whole export; `off` exports
+    /// ambient values verbatim as the operator's explicit choice.
+    pub mask_ambient: bool,
+    pub core_name: String,
+    pub identity_name: String,
+    pub persona_name: String,
+    pub prompt_label: String,
+    pub fetch_budget: Duration,
+}
+
+impl fmt::Debug for LangfuseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LangfuseConfig")
+            .field("credentials", &self.credentials.as_ref().map(|_| "<redacted>"))
+            .field("base_url", &self.base_url)
+            .field("environment", &self.environment)
+            .field("mask_ambient", &self.mask_ambient)
+            .field("core_name", &self.core_name)
+            .field("identity_name", &self.identity_name)
+            .field("persona_name", &self.persona_name)
+            .field("prompt_label", &self.prompt_label)
+            .field("fetch_budget", &self.fetch_budget)
+            .finish()
+    }
+}
+
+impl LangfuseConfig {
+    /// Tracing is on only with the key pair; prompt serving follows the
+    /// same gate.
+    pub fn tracing_enabled(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    /// An empty config for hermetic seams that build their own exporter.
+    pub fn empty() -> Self {
+        Self {
+            credentials: None,
+            base_url: DEFAULT_LANGFUSE_BASE_URL.into(),
+            environment: None,
+            mask_ambient: true,
+            core_name: DEFAULT_CORE_PROMPT_NAME.into(),
+            identity_name: DEFAULT_IDENTITY_PROMPT_NAME.into(),
+            persona_name: DEFAULT_PERSONA_PROMPT_NAME.into(),
+            prompt_label: DEFAULT_PROMPT_LABEL.into(),
+            fetch_budget: Duration::from_millis(DEFAULT_FETCH_BUDGET_MS),
+        }
+    }
+}
+
+/// The Langfuse cloud: the default base for the OTel export path and the
+/// prompt API. The operator points it at a self-hosted instance instead.
+pub const DEFAULT_LANGFUSE_BASE_URL: &str = "https://cloud.langfuse.com";
+/// Tessera owns its prompts under its own names so an existing Gordon
+/// project keeps serving untouched.
+pub const DEFAULT_CORE_PROMPT_NAME: &str = "tessera-core";
+pub const DEFAULT_IDENTITY_PROMPT_NAME: &str = "tessera-identity";
+pub const DEFAULT_PERSONA_PROMPT_NAME: &str = "tessera-persona";
+pub const DEFAULT_PROMPT_LABEL: &str = "production";
+pub const DEFAULT_FETCH_BUDGET_MS: u64 = 5_000;
+
 #[derive(Clone, Debug)]
 pub struct RunConfig {
     pub intake: IntakeConfig,
@@ -257,6 +380,7 @@ pub struct RunConfig {
     pub inference: InferenceConfig,
     pub outlet: OutletConfig,
     pub worker: WorkerConfig,
+    pub langfuse: LangfuseConfig,
 }
 
 fn present(value: &Option<String>) -> Option<&str> {
@@ -400,6 +524,7 @@ impl RunConfig {
                 idle_timeout_ms: args.generation_idle_timeout_ms,
             },
             outlet,
+            langfuse: parse_langfuse(args)?,
             worker: WorkerConfig {
                 concurrency: args.worker_concurrency,
                 stale_envelope_ms: args.stale_envelope_ms,
@@ -472,6 +597,94 @@ fn parse_outlet(args: &RunArgs) -> Result<OutletConfig, ConfigError> {
         attempts: args.callback_attempts,
         attempt_timeout: Duration::from_millis(args.callback_timeout_ms),
         backoff_base: Duration::from_millis(args.retry_backoff_base_ms),
+    })
+}
+
+/// Resolve the Langfuse knobs: the key pair gates tracing and serving
+/// together, the mask defaults to `on`, and the prompt names and label
+/// default while the pair is set. An explicit name or label without the pair
+/// refuses boot, like the source.
+fn parse_langfuse(args: &RunArgs) -> Result<LangfuseConfig, ConfigError> {
+    let public_key = present(&args.langfuse_public_key).map(str::to_owned);
+    let secret_key = present(&args.langfuse_secret_key).map(str::to_owned);
+    if public_key.is_some() != secret_key.is_some() {
+        return Err(invalid(
+            "LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY must be set together (tracing stays off while both are absent)",
+        ));
+    }
+    let credentials = match (public_key, secret_key) {
+        (Some(public_key), Some(secret_key)) => Some(LangfuseCredentials {
+            public_key,
+            secret_key,
+        }),
+        _ => None,
+    };
+    let base_url = match present(&args.langfuse_base_url) {
+        Some(url) => {
+            if url::Url::parse(url).is_err() {
+                return Err(invalid("LANGFUSE_BASE_URL must be a URL"));
+            }
+            url.to_owned()
+        }
+        None => DEFAULT_LANGFUSE_BASE_URL.into(),
+    };
+    let mask_ambient = match args.langfuse_mask_ambient.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => {
+            return Err(invalid(
+                "LANGFUSE_MASK_AMBIENT must be on or off",
+            ));
+        }
+    };
+    let prompt_name = |raw: &Option<String>, env: &str, fallback: &str| -> Result<String, ConfigError> {
+        match present(raw) {
+            Some(name) => {
+                if credentials.is_none() {
+                    return Err(invalid(format!(
+                        "{env} requires LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY (prompt serving shares the tracing credentials)"
+                    )));
+                }
+                Ok(name.to_owned())
+            }
+            None => Ok(fallback.to_owned()),
+        }
+    };
+    let core_name = prompt_name(&args.langfuse_prompt_name, "LANGFUSE_PROMPT_NAME", DEFAULT_CORE_PROMPT_NAME)?;
+    let identity_name = prompt_name(
+        &args.langfuse_identity_prompt_name,
+        "LANGFUSE_IDENTITY_PROMPT_NAME",
+        DEFAULT_IDENTITY_PROMPT_NAME,
+    )?;
+    let persona_name = prompt_name(
+        &args.langfuse_persona_prompt_name,
+        "LANGFUSE_PERSONA_PROMPT_NAME",
+        DEFAULT_PERSONA_PROMPT_NAME,
+    )?;
+    let prompt_label = match present(&args.langfuse_prompt_label) {
+        Some(label) => {
+            if credentials.is_none() {
+                return Err(invalid(
+                    "LANGFUSE_PROMPT_LABEL requires LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY (prompt serving shares the tracing credentials)",
+                ));
+            }
+            label.to_owned()
+        }
+        None => DEFAULT_PROMPT_LABEL.into(),
+    };
+    if args.prompt_fetch_budget_ms < 100 {
+        return Err(invalid("PROMPT_FETCH_BUDGET_MS must be at least 100"));
+    }
+    Ok(LangfuseConfig {
+        credentials,
+        base_url,
+        environment: present(&args.langfuse_environment).map(str::to_owned),
+        mask_ambient,
+        core_name,
+        identity_name,
+        persona_name,
+        prompt_label,
+        fetch_budget: Duration::from_millis(args.prompt_fetch_budget_ms),
     })
 }
 

@@ -62,12 +62,22 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         openrouter = openrouter.with_base_url(base_url.clone());
     }
     let generator = crate::generation::Generator::openrouter(openrouter);
+    let prompts = crate::generation::PromptSource::from_langfuse(&config.langfuse);
+    let tracer = crate::observability::Tracer::new(&config.langfuse);
+    // Boot-warm the served prompts behind their own budgets; a degraded
+    // fetch only logs, and warming never refuses boot.
+    tokio::spawn({
+        let prompts = prompts.clone();
+        async move { prompts.warm().await }
+    });
     let responder = GenerationResponder::new(
         generator,
         config
             .inference
             .generation_config(config.worker.generation_total_ceiling_ms),
-    );
+    )
+    .with_prompts(prompts)
+    .with_tracer(tracer.clone());
     let drain = crate::drain::start(
         DrainParts {
             redis: redis.clone(),
@@ -106,6 +116,9 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     let served = serve(listener, door, shutdown_signal()).await;
     tracing::info!("intake stopped");
     drain.shutdown().await;
+    // Flush attempt traces after the daemon stops: outcomes already
+    // settled, and an exporter outage never fails shutdown.
+    tracer.flush();
     served.context("serving the intake door")
 }
 

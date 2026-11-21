@@ -7,6 +7,7 @@
 
 mod effort;
 mod openrouter;
+mod prompt_source;
 pub mod prompts;
 mod resolve;
 mod tools;
@@ -17,6 +18,11 @@ use std::time::Duration;
 pub use crate::envelope::ProviderRouting;
 pub use effort::{Effort, ParseEffortError};
 pub use openrouter::OpenRouterConfig;
+pub use prompt_source::{
+    PromptServingConfig, PromptSource, ResolvedCore, ResolvedDynamic, ResolvedIdentity,
+    ResolvedPersona, ResolvedPrompts,
+};
+pub use crate::observability::PromptSourceKind;
 pub use resolve::{EffectiveBounds, GenerationConfig, Resolved, resolve};
 
 pub use tools::error_observation;
