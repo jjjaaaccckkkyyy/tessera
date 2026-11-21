@@ -23,7 +23,7 @@ use rig_core::providers::openrouter::extension::{
 use serde_json::json;
 
 use super::tools::{ToolCall, ToolExecutor, ToolOutcome, ToolSpec};
-use super::{Delta, GenError, GenOutcome, GenSpec, Role, Usage, watchdog};
+use super::{BetweenTurns, Delta, GenError, GenOutcome, GenSpec, Role, Usage, watchdog};
 
 /// rig's own stall timer. SSE keepalive comments reset it, so it is only a
 /// last-resort backstop; [`GenSpec::idle`] is the real watchdog.
@@ -104,13 +104,16 @@ impl Client {
     }
 
     /// Multi-turn tool loop over fresh requests per turn. `history` replays
-    /// the assembled stack plus every answered tool round.
+    /// the assembled stack plus every answered tool round, and `boundary`
+    /// drains after every executed tool round so its turns ride the next
+    /// request. With no tools this is `generate` and the boundary never runs.
     pub(super) async fn generate_loop(
         &self,
         spec: &GenSpec,
         tools: &[ToolSpec],
         executor: &impl ToolExecutor,
         max_turns: u64,
+        mut boundary: Option<&mut impl BetweenTurns>,
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
         if tools.is_empty() {
@@ -186,6 +189,18 @@ impl Client {
             history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
             for (id, name, text) in results {
                 history.push(Message::tool_result(id, name, text));
+            }
+            // The mid-generation boundary: freshly drained turns join the
+            // history so the next request carries them. An empty drain is a
+            // silent no-op; without a boundary the loop runs unchanged.
+            if let Some(boundary) = boundary.as_mut() {
+                for turn in boundary.between_turns().await {
+                    history.push(match turn.role {
+                        Role::System => Message::system(turn.text),
+                        Role::User => Message::user(turn.text),
+                        Role::Assistant => Message::assistant(turn.text),
+                    });
+                }
             }
         }
     }

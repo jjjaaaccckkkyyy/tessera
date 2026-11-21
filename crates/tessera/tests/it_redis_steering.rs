@@ -22,6 +22,7 @@ use tessera::generation::{GenerationConfig, Generator, OpenRouterConfig};
 use tessera::intake::{Door, Inlet, InletOutcome, Push, serve};
 use tessera::keys::Keys;
 use tessera::steering::{AppendOutcome, STEERING_CAP, SteeringDeps, SteeringKnobs, append, drain};
+use tessera::task::{TaskKnobs, TaskRegistry};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -1044,4 +1045,97 @@ impl DoorHarness {
             .await
             .unwrap()
     }
+}
+
+fn envelope_wire_for(message_id: &str, model: &str) -> Value {
+    let mut wire = envelope_wire(message_id);
+    wire["inference"] = json!([{"service": "openrouter", "model": model}]);
+    wire
+}
+
+#[tokio::test]
+async fn mid_generation_steer_reaches_the_next_model_turn() {
+    // The production path: the real `GenerationResponder` over the real
+    // tool loop. The first model turn holds its tool call in flight; a
+    // steer posted in that window must ride the next model request and
+    // join the outcome's `steering.applied` alongside the start drain.
+    let harness = DoorHarness::standard().await;
+    let server = mock_openai::start().await;
+    let message_id = id("genmid");
+    let (status, _) = harness
+        .steer(&message_id, &steer_body("s-first", "answer now"))
+        .await;
+    assert_eq!(status, 202);
+    let envelope = validate_envelope(
+        &envelope_wire_for(&message_id, "mock/steer-then-answer"),
+        &inference().default_route,
+    )
+    .unwrap();
+    let responder = GenerationResponder::new(
+        Generator::openrouter(
+            OpenRouterConfig::new("sk-or-test").with_base_url(server.base_url.clone()),
+        ),
+        generation_config(),
+    )
+    .with_tasks(TaskRegistry::new(
+        harness.redis.clone(),
+        harness.keys.clone(),
+        TaskKnobs {
+            register_min_turns: 3,
+            description_max_bytes: 512,
+            entry_ttl_seconds: 160,
+            list_max: 10,
+        },
+    ))
+    .with_steering(SteeringDeps {
+        redis: harness.redis.clone(),
+        keys: harness.keys.clone(),
+        knobs: SteeringKnobs {
+            ttl_seconds: 900,
+            max_text_bytes: 8192,
+        },
+    });
+    let responding =
+        tokio::spawn(async move { responder.respond(&envelope, CancellationToken::new()).await });
+    // The first turn holds its tool call in flight: steer through that
+    // window, after the start drain and before the next model request.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.recorded.bodies().await.len() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first model turn starts");
+    let (status, body) = harness
+        .steer(&message_id, &steer_body("s-mid", "steer the turn"))
+        .await;
+    assert_eq!(status, 202);
+    assert_eq!(body, json!({"accepted": true}));
+    let reply = tokio::time::timeout(Duration::from_secs(30), responding)
+        .await
+        .expect("generation finishes")
+        .expect("the responder task stays alive")
+        .expect("generation succeeds");
+    assert_eq!(reply.reply_text, "Steered and done.");
+    assert_eq!(
+        reply.extra.get("steering"),
+        Some(&json!({"applied": ["s-first", "s-mid"]})),
+        "both boundaries fold into one applied list"
+    );
+    let bodies = server.recorded.bodies().await;
+    assert!(
+        bodies.len() >= 2,
+        "the tool round ran a second model turn: {bodies:?}"
+    );
+    let messages = bodies[1]["messages"]
+        .as_array()
+        .expect("the second turn replays history");
+    assert!(
+        messages.iter().any(|message| {
+            !message["content"].is_null()
+                && content_text(&message["content"]).contains("[caller steering] steer the turn")
+        }),
+        "the mid-generation steer rode the next model request: {messages:?}"
+    );
+    harness.teardown().await;
 }

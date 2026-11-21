@@ -112,6 +112,7 @@ pub struct GenerationResponder {
     context: Option<ContextStore>,
     steering: Option<crate::steering::SteeringDeps>,
     tasks: Option<crate::task::TaskRegistry>,
+    usage: Option<crate::usage::UsageLedger>,
 }
 
 impl std::fmt::Debug for GenerationResponder {
@@ -139,6 +140,7 @@ impl GenerationResponder {
             context: None,
             steering: None,
             tasks: None,
+            usage: None,
         }
     }
 
@@ -187,6 +189,23 @@ impl GenerationResponder {
         self
     }
 
+    /// Records every executed leg on the ledger: the terminal-turn frame
+    /// rides, and a frameless leg taints the push total instead of recording
+    /// a partial sum. Without a ledger generation still delivers, and the
+    /// settled outcome carries no `usage`.
+    pub fn with_usage(mut self, usage: crate::usage::UsageLedger) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    /// Records one executed leg: without a ledger this is a no-op, and the
+    /// ledger itself fails open, so recording never fails generation.
+    async fn record_step(&self, message_id: &str, step: Option<crate::usage::UsageFrame>) {
+        if let Some(ledger) = &self.usage {
+            ledger.record_step(message_id, step).await;
+        }
+    }
+
     /// The start-boundary drain: everything pending injects, malformed
     /// members skip, an empty set is a silent no-op, and a Redis failure
     /// fails open with one WARN so generation continues unread.
@@ -199,21 +218,64 @@ impl GenerationResponder {
         let Some(deps) = &self.steering else {
             return Vec::new();
         };
-        let read = match crate::steering::drain(
-            &mut deps.redis.clone(),
-            &deps.keys,
-            envelope.message_id(),
-        )
-        .await
-        {
-            Ok(read) => read,
-            Err(error) => {
-                tracing::warn!(%error, message_id = envelope.message_id(), "steer read failed; generation continues");
-                return Vec::new();
-            }
-        };
+        let read = drain_boundary(&mut deps.redis.clone(), &deps.keys, envelope.message_id()).await;
         session.inject(&read).into_iter().map(Turn::user).collect()
     }
+}
+
+/// One steering boundary drain: the push's pending set, or empty on a Redis
+/// failure — fail open with one WARN so generation continues unread.
+async fn drain_boundary(
+    redis: &mut redis::aio::ConnectionManager,
+    keys: &crate::keys::Keys,
+    message_id: &str,
+) -> crate::steering::SteeringRead {
+    match crate::steering::drain(redis, keys, message_id).await {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::warn!(%error, message_id, "steer read failed; generation continues unread");
+            crate::steering::SteeringRead::default()
+        }
+    }
+}
+
+/// The mid-generation steering boundary: the tool loop drains the push's set
+/// after every executed tool round, and what it reads rides the next model
+/// request. Ids fold into the attempt's session, so `applied` still reports
+/// every steer.
+struct MidTurnSteering<'a> {
+    redis: redis::aio::ConnectionManager,
+    keys: crate::keys::Keys,
+    message_id: String,
+    session: &'a mut crate::steering::SteeringSession,
+}
+
+impl crate::generation::BetweenTurns for MidTurnSteering<'_> {
+    async fn between_turns(&mut self) -> Vec<crate::generation::Turn> {
+        let read = drain_boundary(&mut self.redis, &self.keys, &self.message_id).await;
+        self.session
+            .inject(&read)
+            .into_iter()
+            .map(crate::generation::Turn::user)
+            .collect()
+    }
+}
+
+/// The billed-step frame for one executed leg: the terminal turn's reported
+/// tokens ride as one step; a leg that reported no usable frame taints the
+/// push total instead of recording a partial sum.
+fn usage_frame(usage: &crate::generation::Usage) -> Option<crate::usage::UsageFrame> {
+    let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) else {
+        return None;
+    };
+    Some(crate::usage::UsageFrame {
+        input_tokens: input as i64,
+        output_tokens: output as i64,
+        total_tokens: (input as i64).saturating_add(output as i64),
+        cost_usd: usage.cost_usd,
+        cached_input_tokens: None,
+        cost_estimated: false,
+    })
 }
 
 /// Routes one model-requested call: `register_task` to the task seam,
@@ -400,6 +462,15 @@ impl Responder for GenerationResponder {
             .collect::<Vec<_>>();
         let mut session = crate::steering::SteeringSession::default();
         messages.extend(self.drain_steering(envelope, &mut session).await);
+        // The mid-generation boundary: after every executed tool round the
+        // loop drains the push's set again, so steering posted mid-flight
+        // rides the next model request.
+        let mut boundary = self.steering.as_ref().map(|deps| MidTurnSteering {
+            redis: deps.redis.clone(),
+            keys: deps.keys.clone(),
+            message_id: envelope.message_id().to_owned(),
+            session: &mut session,
+        });
         let stack_json = serde_json::to_string(
             &messages
                 .iter()
@@ -481,6 +552,7 @@ impl Responder for GenerationResponder {
                         &tools,
                         &executor,
                         max_turns,
+                        boundary.as_mut(),
                         |_| {
                             if leg_first_chunk.is_none() {
                                 leg_first_chunk = Some(std::time::Instant::now());
@@ -507,6 +579,7 @@ impl Responder for GenerationResponder {
                         input_tokens: None,
                         output_tokens: None,
                     });
+                    self.record_step(envelope.message_id(), None).await;
                     attempt.settle(provenance.failed(&bounds_json, legs, message));
                     tracing::debug!(
                         narrative = "attempt-outcome",
@@ -538,6 +611,7 @@ impl Responder for GenerationResponder {
                         input_tokens: None,
                         output_tokens: None,
                     });
+                    self.record_step(envelope.message_id(), None).await;
                     last_error = Some(map_generation_error(error));
                 }
                 Ok(Err(error)) => {
@@ -553,6 +627,7 @@ impl Responder for GenerationResponder {
                         input_tokens: None,
                         output_tokens: None,
                     });
+                    self.record_step(envelope.message_id(), None).await;
                     attempt.settle(provenance.failed(&bounds_json, legs, &message));
                     tracing::debug!(
                         narrative = "attempt-outcome",
@@ -577,6 +652,8 @@ impl Responder for GenerationResponder {
                             input_tokens: generated.usage.input_tokens,
                             output_tokens: generated.usage.output_tokens,
                         });
+                        self.record_step(envelope.message_id(), usage_frame(&generated.usage))
+                            .await;
                         attempt.settle(provenance.failed(&bounds_json, legs, message));
                         tracing::debug!(
                             narrative = "attempt-outcome",
@@ -602,6 +679,8 @@ impl Responder for GenerationResponder {
                         input_tokens: generated.usage.input_tokens,
                         output_tokens: generated.usage.output_tokens,
                     });
+                    self.record_step(envelope.message_id(), usage_frame(&generated.usage))
+                        .await;
                     let mut extra = Map::new();
                     if let Some(bounds) = &bounds_json {
                         extra.insert("generation".into(), bounds.clone());
