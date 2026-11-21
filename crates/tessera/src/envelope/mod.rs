@@ -238,6 +238,15 @@ impl Envelope {
         self.json.get("maxOutputTokens").and_then(Value::as_u64)
     }
 
+    /// The envelope's redelivery count, defaulting to 0. Attempts are
+    /// one-based: the trace attempt index is retries plus one.
+    pub fn retries(&self) -> u64 {
+        self.json
+            .get("retries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    }
+
     /// The asked `generation` bounds: whether the envelope carried the field
     /// at all plus each member. The store (T5/T6) owns context; prompts
     /// (T10) own `prompt` serving.
@@ -348,8 +357,8 @@ impl Envelope {
         policy_routes(self.json.get("inference").unwrap_or(&Value::Null))
     }
 
-    /// The core prompt selection, when the envelope carried one. Serving is
-    /// T10's; until then the name rides the callback with bundled version 0.
+    /// The core prompt selection, when the envelope carried one. T10 resolves
+    /// it through the prompt source; the outcome echoes the served version.
     pub fn prompt_selection(&self) -> Option<PromptSelection> {
         let prompt = self.json.get("prompt")?;
         Some(PromptSelection {

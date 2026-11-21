@@ -92,16 +92,22 @@ impl Responder for StubResponder {
     }
 }
 
-/// Real generation: assembles the bundled prompt stack, resolves the
-/// envelope against the operator ceilings, binds MCP tools for the push,
-/// runs the idle watchdog under the total deadline, and falls back across
-/// the inference policy on retryable failures.
+/// Real generation with prompt serving and attempt traces (T10): resolves
+/// the envelope against the operator ceilings, serves the prompt stack
+/// (envelope selection, environment default, bundled fallback), traces the
+/// attempt with prompt provenance plus settlement metadata, binds MCP tools
+/// for the push, hydrates the summary and exchanges from the store, injects
+/// steered turns at the start boundary, runs the idle watchdog under the
+/// total deadline, and falls back across the inference policy on retryable
+/// failures.
 /// With [`GenerationResponder::with_context`] the summary and exchanges
 /// hydrate from the store; without it they ride empty.
 #[derive(Clone)]
 pub struct GenerationResponder {
     generator: crate::generation::Generator,
     config: crate::generation::GenerationConfig,
+    prompts: crate::generation::PromptSource,
+    tracer: crate::observability::Tracer,
     mcp: Option<std::sync::Arc<crate::generation::mcp::McpHandle>>,
     context: Option<ContextStore>,
     steering: Option<crate::steering::SteeringDeps>,
@@ -126,10 +132,25 @@ impl GenerationResponder {
         Self {
             generator,
             config,
+            prompts: crate::generation::PromptSource::bundled(),
+            tracer: crate::observability::Tracer::disabled(),
             mcp: None,
             context: None,
             steering: None,
         }
+    }
+
+    /// Serve prompts through `prompts`; without this the bundled bodies
+    /// serve.
+    pub fn with_prompts(mut self, prompts: crate::generation::PromptSource) -> Self {
+        self.prompts = prompts;
+        self
+    }
+
+    /// Trace attempts through `tracer`; without this attempts run untraced.
+    pub fn with_tracer(mut self, tracer: crate::observability::Tracer) -> Self {
+        self.tracer = tracer;
+        self
     }
 
     /// Attach the MCP toolset ring: per-push binding plus fresh-connection
@@ -192,6 +213,7 @@ impl Responder for GenerationResponder {
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
         use crate::generation::{Turn, prompts};
+        use crate::observability::{InferenceLeg, LegOutcome};
 
         let resolved = crate::generation::resolve(envelope, &self.config);
         if !self.config.has_openrouter_key && !resolved.models.is_empty() {
@@ -204,17 +226,13 @@ impl Responder for GenerationResponder {
         if resolved.models.is_empty() {
             return Err(AttemptError::Permanent("no inference routes".into()));
         }
-        if let Some(dynamic) = envelope.dynamic_prompt() {
-            tracing::warn!(
-                promptName = dynamic,
-                miss = "not-found",
-                "dynamic prompt '{dynamic}' miss (not-found): prompt serving is off, omitting the level"
-            );
-        }
+        let attempt_index = envelope.retries() + 1;
         tracing::debug!(
             narrative = "attempt-start",
             message_id = envelope.message_id(),
             agent_id = envelope.agent_id(),
+            interface_id = envelope.interface_id(),
+            attempt = attempt_index,
             model = resolved.models[0],
             effort = resolved
                 .effort
@@ -223,6 +241,34 @@ impl Responder for GenerationResponder {
             temperature = resolved.temperature,
             "generation attempt started"
         );
+
+        // The trace opens before prompt setup so first-chunk latency
+        // excludes it; the input is the push the attempt answers.
+        let routing = {
+            let routing = envelope.provider_routing();
+            if routing.order.is_empty() && routing.allow_fallbacks.is_none() {
+                None
+            } else {
+                Some(serde_json::json!({
+                    "order": routing.order,
+                    "allowFallbacks": routing.allow_fallbacks,
+                }))
+            }
+        };
+        let attempt = self
+            .tracer
+            .begin_attempt(&crate::observability::AttemptStart {
+                agent_id: envelope.agent_id(),
+                interface_id: envelope.interface_id(),
+                agent_name: envelope.agent_name(),
+                message_id: envelope.message_id(),
+                message_text: envelope.message_text(),
+                ambient: envelope.ambient(),
+                model: &resolved.models[0],
+                routing,
+                inference: Some(serde_json::json!(resolved.models)),
+                attempt: attempt_index,
+            });
 
         // The MCP binding for this push: registry refresh (catalog-backed),
         // inline servers, and the filter chain. Unreachable or refused
@@ -270,19 +316,29 @@ impl Responder for GenerationResponder {
             .iter()
             .map(|(role, text)| (role.as_str(), text.as_str()))
             .collect::<Vec<_>>();
+        // The served stack. The date stays fixed for the attempt: ambient is
+        // unconditional and mid-array by construction.
+        let served = self
+            .prompts
+            .resolve(
+                envelope.agent_name(),
+                envelope.prompt_selection().as_ref(),
+                envelope.dynamic_prompt(),
+            )
+            .await;
         let now = chrono::Utc::now();
-        let core = prompts::BUNDLED_CORE_TEMPLATE;
-        let persona = prompts::BUNDLED_PERSONA_TEMPLATE;
-        let identity =
-            prompts::render_identity(prompts::BUNDLED_IDENTITY_TEMPLATE, envelope.agent_name());
         let ambient = prompts::ambient_block(now, envelope.ambient());
         let stack = prompts::assemble(
-            core,
-            Some(persona),
-            None,
+            &served.core.body,
+            Some(served.persona.body.as_str()),
+            served
+                .dynamic
+                .as_ref()
+                .filter(|dynamic| !dynamic.body.trim().is_empty())
+                .map(|dynamic| dynamic.body.as_str()),
             &summary,
             &exchange_refs,
-            &identity,
+            &served.identity.body,
             &ambient,
             envelope.message_text(),
             !tools.is_empty(),
@@ -300,10 +356,50 @@ impl Responder for GenerationResponder {
             .collect::<Vec<_>>();
         let mut session = crate::steering::SteeringSession::default();
         messages.extend(self.drain_steering(envelope, &mut session).await);
+        let stack_json = serde_json::to_string(
+            &messages
+                .iter()
+                .map(|message| {
+                    serde_json::json!({
+                        "role": match message.role {
+                            crate::generation::Role::System => "system",
+                            crate::generation::Role::User => "user",
+                            crate::generation::Role::Assistant => "assistant",
+                        },
+                        "content": message.text,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_else(|_| "[]".into());
+
+        // The effective bounds ride every delivered callback and every
+        // failed trace; only an asked field set produces them.
+        let bounds_json = resolved.bounds.map(|bounds| {
+            let mut generation = Map::new();
+            generation.insert("totalMs".into(), Value::Number(bounds.total_ms.into()));
+            generation.insert("idleMs".into(), Value::Number(bounds.idle_ms.into()));
+            if let Some(max_turn) = bounds.max_turn {
+                generation.insert("maxTurn".into(), Value::Number(max_turn.into()));
+            }
+            if let Some(recursion_limit) = bounds.recursion_limit {
+                generation.insert(
+                    "recursionLimit".into(),
+                    Value::Number(recursion_limit.into()),
+                );
+            }
+            Value::Object(generation)
+        });
+        let provenance = Provenance::from_resolved(&served);
 
         let deadline = std::time::Instant::now() + resolved.total;
+        let mut legs: Vec<InferenceLeg> = Vec::new();
         let mut last_error: Option<AttemptError> = None;
-        for (index, model) in resolved.models.iter().enumerate() {
+        for model in &resolved.models {
+            attempt.mark_model_start();
+            let leg_start = std::time::Instant::now();
+            let mut leg_first_chunk: Option<std::time::Instant> = None;
+            let generation_span = attempt.start_generation(model, &stack_json);
             let spec = crate::generation::GenSpec {
                 model: model.clone(),
                 messages: messages.clone(),
@@ -317,7 +413,7 @@ impl Responder for GenerationResponder {
             tracing::debug!(
                 narrative = "inference-leg",
                 message_id = envelope.message_id(),
-                attempt = index + 1,
+                attempt = attempt_index,
                 requested_model = model,
                 "inference leg started"
             );
@@ -328,6 +424,7 @@ impl Responder for GenerationResponder {
             let outcome = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
+                    attempt.abandon();
                     return Err(AttemptError::Retryable("attempt cancelled".into()));
                 }
                 outcome = tokio::time::timeout_at(
@@ -337,98 +434,169 @@ impl Responder for GenerationResponder {
                         &tools,
                         &executor,
                         max_turns,
-                        |_| {},
+                        |_| {
+                            if leg_first_chunk.is_none() {
+                                leg_first_chunk = Some(std::time::Instant::now());
+                            }
+                            attempt.mark_first_chunk();
+                        },
                     ),
                 ) => outcome,
             };
+            let leg_ttft_ms = leg_first_chunk.map(|at| {
+                u64::try_from(at.saturating_duration_since(leg_start).as_millis())
+                    .unwrap_or(u64::MAX)
+            });
             match outcome {
                 Err(_) => {
-                    let error =
-                        AttemptError::Retryable("generation total deadline exceeded".into());
+                    let message = "generation total deadline exceeded";
+                    generation_span.finish_failure(message);
+                    legs.push(InferenceLeg {
+                        requested_model: model.clone(),
+                        served_provider: None,
+                        outcome: LegOutcome::FailedRetryable,
+                        reason: Some(message.into()),
+                        ttft_ms: leg_ttft_ms,
+                        input_tokens: None,
+                        output_tokens: None,
+                    });
+                    attempt.settle(provenance.failed(&bounds_json, legs, message));
                     tracing::debug!(
                         narrative = "attempt-outcome",
                         message_id = envelope.message_id(),
+                        attempt = attempt_index,
                         outcome = "failed-retryable",
                         "generation attempt settled, retryable failure"
                     );
-                    return Err(error);
+                    return Err(AttemptError::Retryable(message.into()));
                 }
                 Ok(Err(error)) if error.is_retryable() => {
+                    let message = error.to_string();
+                    generation_span.finish_failure(&message);
                     tracing::debug!(
                         narrative = "inference-leg",
                         message_id = envelope.message_id(),
-                        attempt = index + 1,
+                        attempt = attempt_index,
                         requested_model = model,
                         outcome = "failed-retryable",
-                        reason = %format!("{error}"),
+                        reason = %message,
                         "inference leg failed, trying the next route"
                     );
+                    legs.push(InferenceLeg {
+                        requested_model: model.clone(),
+                        served_provider: None,
+                        outcome: LegOutcome::FailedRetryable,
+                        reason: Some(message),
+                        ttft_ms: leg_ttft_ms,
+                        input_tokens: None,
+                        output_tokens: None,
+                    });
                     last_error = Some(map_generation_error(error));
                 }
                 Ok(Err(error)) => {
+                    let mapped = map_generation_error(error);
+                    let message = mapped.to_string();
+                    generation_span.finish_failure(&message);
+                    legs.push(InferenceLeg {
+                        requested_model: model.clone(),
+                        served_provider: None,
+                        outcome: LegOutcome::FailedDeterministic,
+                        reason: Some(message.clone()),
+                        ttft_ms: leg_ttft_ms,
+                        input_tokens: None,
+                        output_tokens: None,
+                    });
+                    attempt.settle(provenance.failed(&bounds_json, legs, &message));
                     tracing::debug!(
                         narrative = "attempt-outcome",
                         message_id = envelope.message_id(),
+                        attempt = attempt_index,
                         outcome = "failed-deterministic",
                         "generation attempt settled, deterministic failure"
                     );
-                    return Err(map_generation_error(error));
+                    return Err(mapped);
                 }
                 Ok(Ok(generated)) => {
                     let reply_text = generated.text.trim().to_owned();
                     if reply_text.is_empty() {
+                        let message = "generation response has no usable replyText";
+                        generation_span.finish_failure(message);
+                        legs.push(InferenceLeg {
+                            requested_model: model.clone(),
+                            served_provider: generated.upstream_provider.clone(),
+                            outcome: LegOutcome::FailedDeterministic,
+                            reason: Some(message.into()),
+                            ttft_ms: leg_ttft_ms,
+                            input_tokens: generated.usage.input_tokens,
+                            output_tokens: generated.usage.output_tokens,
+                        });
+                        attempt.settle(provenance.failed(&bounds_json, legs, message));
                         tracing::debug!(
                             narrative = "attempt-outcome",
                             message_id = envelope.message_id(),
+                            attempt = attempt_index,
                             outcome = "failed-deterministic",
                             "generation attempt settled, deterministic failure"
                         );
-                        return Err(AttemptError::Permanent(
-                            "generation response has no usable replyText".into(),
-                        ));
+                        return Err(AttemptError::Permanent(message.into()));
                     }
+                    generation_span.finish_success(
+                        &reply_text,
+                        generated.usage.input_tokens,
+                        generated.usage.output_tokens,
+                    );
+                    let served_provider = generated.upstream_provider.clone();
+                    legs.push(InferenceLeg {
+                        requested_model: model.clone(),
+                        served_provider: served_provider.clone(),
+                        outcome: LegOutcome::Completed,
+                        reason: None,
+                        ttft_ms: leg_ttft_ms,
+                        input_tokens: generated.usage.input_tokens,
+                        output_tokens: generated.usage.output_tokens,
+                    });
                     let mut extra = Map::new();
-                    if let Some(bounds) = resolved.bounds {
-                        let mut generation = Map::new();
-                        generation.insert("totalMs".into(), Value::Number(bounds.total_ms.into()));
-                        generation.insert("idleMs".into(), Value::Number(bounds.idle_ms.into()));
-                        if let Some(max_turn) = bounds.max_turn {
-                            generation.insert("maxTurn".into(), Value::Number(max_turn.into()));
-                        }
-                        if let Some(recursion_limit) = bounds.recursion_limit {
-                            generation.insert(
-                                "recursionLimit".into(),
-                                Value::Number(recursion_limit.into()),
-                            );
-                        }
-                        extra.insert("generation".into(), Value::Object(generation));
+                    if let Some(bounds) = &bounds_json {
+                        extra.insert("generation".into(), bounds.clone());
                     }
-                    if let Some(selection) = envelope.prompt_selection() {
+                    if envelope.prompt_selection().is_some() {
                         extra.insert(
                             "prompt".into(),
-                            serde_json::json!({"name": selection.name, "version": 0}),
+                            serde_json::json!({"name": served.core.name, "version": served.core.version}),
                         );
                     }
                     if let Some(applied) = session.applied_value() {
                         extra.insert("steering".into(), applied);
                     }
+                    attempt.settle(provenance.delivered(&bounds_json, legs, &reply_text));
                     tracing::debug!(
                         narrative = "attempt-outcome",
                         message_id = envelope.message_id(),
+                        attempt = attempt_index,
                         outcome = "delivered",
+                        prompt_name = served.core.name,
+                        prompt_version = served.core.version,
+                        prompt_source = served.core.source.as_str(),
                         "generation attempt settled, reply delivered"
                     );
                     return Ok(Reply { reply_text, extra });
                 }
             }
         }
+        // Every route failed retryably: the message stays for visibility
+        // expiry, and the attempt still settles so the trace names it.
+        let error =
+            last_error.unwrap_or_else(|| AttemptError::Retryable("generation failed".into()));
+        let message = error.to_string();
+        attempt.settle(provenance.failed(&bounds_json, legs, &message));
         tracing::debug!(
             narrative = "attempt-outcome",
             message_id = envelope.message_id(),
+            attempt = attempt_index,
             outcome = "failed-retryable",
             "generation attempt settled, retryable failure"
         );
-        Err(last_error.unwrap_or_else(|| AttemptError::Retryable("generation failed".into())))
+        Err(error)
     }
 }
 
@@ -440,5 +608,69 @@ fn map_generation_error(error: crate::generation::GenError) -> AttemptError {
         }
         GenError::Provider { message, retryable } if retryable => AttemptError::Retryable(message),
         GenError::Provider { message, .. } => AttemptError::Permanent(message),
+    }
+}
+
+/// The settled trace's prompt provenance, read off the served levels. The
+/// persona triple rides only when the persona message emitted; the dynamic
+/// triple rides whenever the level resolved, with the empty marker when the
+/// served body was trimmed-empty and the message never emitted.
+struct Provenance {
+    prompt: Option<crate::observability::PromptProvenance>,
+    identity: Option<crate::observability::PromptProvenance>,
+    persona: Option<crate::observability::PromptProvenance>,
+    dynamic: Option<crate::observability::DynamicProvenance>,
+}
+
+impl Provenance {
+    fn from_resolved(served: &crate::generation::ResolvedPrompts) -> Self {
+        Self {
+            prompt: Some(served.core.provenance()),
+            identity: Some(served.identity.provenance()),
+            persona: if served.persona.body.trim().is_empty() {
+                None
+            } else {
+                Some(served.persona.provenance())
+            },
+            dynamic: served.dynamic.as_ref().map(|dynamic| dynamic.provenance()),
+        }
+    }
+
+    fn delivered(
+        &self,
+        bounds: &Option<Value>,
+        legs: Vec<crate::observability::InferenceLeg>,
+        reply_text: &str,
+    ) -> crate::observability::AttemptSettlement {
+        crate::observability::AttemptSettlement {
+            outcome: crate::observability::SettledOutcome::Delivered {
+                reply_text: reply_text.into(),
+            },
+            prompt: self.prompt.clone(),
+            identity: self.identity.clone(),
+            persona: self.persona.clone(),
+            dynamic: self.dynamic.clone(),
+            bounds: bounds.clone(),
+            legs,
+        }
+    }
+
+    fn failed(
+        &self,
+        bounds: &Option<Value>,
+        legs: Vec<crate::observability::InferenceLeg>,
+        error: &str,
+    ) -> crate::observability::AttemptSettlement {
+        crate::observability::AttemptSettlement {
+            outcome: crate::observability::SettledOutcome::Failed {
+                error: error.into(),
+            },
+            prompt: self.prompt.clone(),
+            identity: self.identity.clone(),
+            persona: self.persona.clone(),
+            dynamic: self.dynamic.clone(),
+            bounds: bounds.clone(),
+            legs,
+        }
     }
 }

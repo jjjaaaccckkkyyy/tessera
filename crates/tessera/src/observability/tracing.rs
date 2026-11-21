@@ -1,0 +1,657 @@
+//! Attempt traces to Langfuse over OTLP (T10).
+//!
+//! One trace per generation attempt: the root span `tessera.generation`
+//! carries the push as its input and the settled outcome as its metadata,
+//! and one child generation span per inference leg carries the assembled
+//! messages the model actually saw. Tracing is on only while the Langfuse
+//! key pair is set; without it every call here is a no-op. Export failures
+//! never fail a reply: the batch processor owns the only export path, and
+//! [`Tracer::flush`] swallows its result.
+
+use super::mask::mask_attribute_value;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
+
+use base64::Engine as _;
+use opentelemetry::trace::{Span as _, TraceContextExt, Tracer as _};
+use opentelemetry::{Context, KeyValue};
+use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanExporter, SpanProcessor};
+use serde_json::Value;
+
+use crate::config::LangfuseConfig;
+
+/// The root span name. The source names it `gordon.generation`; Tessera owns
+/// its traces under its own name (ADR-0002/0006 renames).
+pub const SPAN_NAME: &str = "tessera.generation";
+/// One child span per inference leg, carrying the assembled messages.
+pub const INFERENCE_SPAN_NAME: &str = "tessera.generation.inference";
+/// The trace tag. The source tags `gordon`; Tessera tags itself.
+pub const TRACE_TAG: &str = "tessera";
+/// The Langfuse service name these spans export under.
+pub const SERVICE_NAME: &str = "tessera";
+
+const INPUT: &str = "langfuse.observation.input";
+const OUTPUT: &str = "langfuse.observation.output";
+const OBSERVATION_TYPE: &str = "langfuse.observation.type";
+const LEVEL: &str = "langfuse.observation.level";
+const STATUS_MESSAGE: &str = "langfuse.observation.status_message";
+const MODEL_NAME: &str = "langfuse.observation.model.name";
+const USAGE_DETAILS: &str = "langfuse.observation.usage_details";
+
+/// Where one prompt body served from: the envelope's own selection, the
+/// operator's environment default, or the bundled in-repo template.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptSourceKind {
+    Envelope,
+    Env,
+    Bundled,
+}
+
+impl PromptSourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Envelope => "envelope",
+            Self::Env => "env",
+            Self::Bundled => "bundled",
+        }
+    }
+}
+
+/// What served one prompt level: the resolved name, version, and source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptProvenance {
+    pub name: String,
+    pub version: u64,
+    pub source: PromptSourceKind,
+}
+
+/// The dynamic level's provenance, plus whether the served body was
+/// trimmed-empty (in which case the message never emitted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicProvenance {
+    pub name: String,
+    pub version: u64,
+    pub empty: bool,
+}
+
+/// How one inference leg ended, for the settled trace metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegOutcome {
+    Completed,
+    FailedRetryable,
+    FailedDeterministic,
+}
+
+impl LegOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::FailedRetryable => "failed-retryable",
+            Self::FailedDeterministic => "failed-deterministic",
+        }
+    }
+}
+
+/// One inference leg of an attempt: the provider identity the trace pins
+/// beside the attempt outcome, so a reply reconstructs without Langfuse.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InferenceLeg {
+    pub requested_model: String,
+    pub served_provider: Option<String>,
+    pub outcome: LegOutcome,
+    pub reason: Option<String>,
+    pub ttft_ms: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+/// How an attempt settled: delivered with its reply text, or failed with the
+/// error that classified it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettledOutcome {
+    Delivered { reply_text: String },
+    Failed { error: String },
+}
+
+/// Everything the settled trace records about one attempt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttemptSettlement {
+    pub outcome: SettledOutcome,
+    pub prompt: Option<PromptProvenance>,
+    pub identity: Option<PromptProvenance>,
+    pub persona: Option<PromptProvenance>,
+    pub dynamic: Option<DynamicProvenance>,
+    /// The effective generation bounds, when the envelope asked any.
+    pub bounds: Option<Value>,
+    pub legs: Vec<InferenceLeg>,
+}
+
+/// Everything a trace records about the push the attempt answers.
+pub struct AttemptStart<'a> {
+    pub agent_id: &'a str,
+    pub interface_id: &'a str,
+    pub agent_name: Option<&'a str>,
+    pub message_id: &'a str,
+    pub message_text: &'a str,
+    pub ambient: Option<&'a Value>,
+    pub model: &'a str,
+    /// The effective provider routing, when the envelope carried any.
+    pub routing: Option<Value>,
+    /// The resolved inference policy in fallback order.
+    pub inference: Option<Value>,
+    /// One-based: the envelope's retries plus one.
+    pub attempt: u64,
+}
+
+fn json_attr(key: &str, value: &Value) -> KeyValue {
+    KeyValue::new(
+        key.to_owned(),
+        serde_json::to_string(value).unwrap_or_else(|_| "null".into()),
+    )
+}
+
+/// The ambient mask as a span processor: it rewrites the observation
+/// input/output attributes before export, and never touches anything else.
+/// It wraps the terminal processor, so the mask runs before export on every
+/// span, including child spans. With the knob off it forwards untouched:
+/// the operator's explicit verbatim choice.
+#[derive(Debug)]
+pub struct MaskingProcessor<P> {
+    inner: P,
+    enabled: bool,
+}
+
+impl<P> MaskingProcessor<P> {
+    pub fn new(inner: P, enabled: bool) -> Self {
+        Self { inner, enabled }
+    }
+}
+
+impl<P: SpanProcessor> SpanProcessor for MaskingProcessor<P> {
+    fn on_start(&self, span: &mut opentelemetry_sdk::trace::Span, cx: &Context) {
+        self.inner.on_start(span, cx);
+    }
+
+    fn on_end(&self, span: opentelemetry_sdk::trace::SpanData) {
+        if !self.enabled {
+            self.inner.on_end(span);
+            return;
+        }
+        let mut span = span;
+        for kv in span.attributes.iter_mut() {
+            if (kv.key.as_str() == INPUT || kv.key.as_str() == OUTPUT)
+                && let Some(masked) = mask_attribute_value(&kv.value)
+            {
+                kv.value = masked;
+            }
+        }
+        self.inner.on_end(span);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn shutdown(&self) -> OTelSdkResult {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: std::time::Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
+struct Inner {
+    provider: SdkTracerProvider,
+    tracer: SdkTracer,
+    consumer: String,
+}
+
+/// The attempt tracer. Disabled without the key pair: every method is a
+/// no-op and [`Tracer::enabled`] is false.
+#[derive(Clone)]
+pub struct Tracer {
+    inner: Option<Arc<Inner>>,
+}
+
+impl std::fmt::Debug for Tracer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tracer")
+            .field("enabled", &self.enabled())
+            .finish()
+    }
+}
+
+impl Tracer {
+    /// No keys, no tracer: attempts run untraced and flush resolves at once.
+    pub fn disabled() -> Self {
+        Self { inner: None }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Build the production tracer: a batch processor behind the ambient
+    /// mask, exporting OTLP protobuf to the Langfuse OTel endpoint with the
+    /// key pair as basic auth. An unusable endpoint degrades to disabled
+    /// with a WARN rather than refusing boot: tracing must never gate a
+    /// reply.
+    pub fn new(config: &LangfuseConfig) -> Self {
+        let Some(credentials) = config.credentials.as_ref() else {
+            return Self::disabled();
+        };
+        let endpoint = format!(
+            "{}/api/public/otel/v1/traces",
+            config.base_url.trim_end_matches('/')
+        );
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            credentials.public_key, credentials.secret_key
+        ));
+        let exporter = match opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_endpoint(endpoint)
+            .with_headers(std::collections::HashMap::from([(
+                "Authorization".to_string(),
+                format!("Basic {basic}"),
+            )]))
+            .build()
+        {
+            Ok(exporter) => exporter,
+            Err(error) => {
+                tracing::warn!(%error, "tracing degraded to off (the export endpoint is unusable)");
+                return Self::disabled();
+            }
+        };
+        let processor = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter).build();
+        let provider = SdkTracerProvider::builder()
+            .with_span_processor(MaskingProcessor::new(processor, config.mask_ambient))
+            .with_resource(resource(config))
+            .build();
+        Self::with_provider(provider)
+    }
+
+    /// The hermetic seam: traces run through `exporter` synchronously with
+    /// the mask applied first, so tests read exactly what production would
+    /// export. The `mask_ambient` flag mirrors the operator knob.
+    pub fn with_exporter(
+        exporter: impl SpanExporter + 'static,
+        mask_ambient: bool,
+        environment: Option<String>,
+    ) -> Self {
+        use opentelemetry_sdk::trace::SimpleSpanProcessor;
+        let provider = SdkTracerProvider::builder()
+            .with_span_processor(MaskingProcessor::new(
+                SimpleSpanProcessor::new(exporter),
+                mask_ambient,
+            ))
+            .with_resource(resource(&LangfuseConfig {
+                environment,
+                ..LangfuseConfig::empty()
+            }))
+            .build();
+        Self::with_provider(provider)
+    }
+
+    fn with_provider(provider: SdkTracerProvider) -> Self {
+        use opentelemetry::trace::TracerProvider as _;
+        let tracer = provider.tracer(SERVICE_NAME);
+        let simple = uuid::Uuid::new_v4().simple().to_string();
+        let consumer = format!("daemon-{}", &simple[..8]);
+        Self {
+            inner: Some(Arc::new(Inner {
+                provider,
+                tracer,
+                consumer,
+            })),
+        }
+    }
+
+    /// Begin one attempt's trace: the root span opens at the attempt start
+    /// with the push as its input. A disabled tracer returns a no-op.
+    pub fn begin_attempt(&self, start: &AttemptStart<'_>) -> Attempt {
+        let Some(inner) = self.inner.clone() else {
+            return Attempt { inner: None };
+        };
+        let mut input = serde_json::Map::new();
+        input.insert("message".into(), Value::String(start.message_text.into()));
+        if let Some(ambient) = start.ambient {
+            input.insert("ambient".into(), ambient.clone());
+        }
+        let session = format!("{}:{}", start.agent_id, start.interface_id);
+        let mut attributes = vec![
+            KeyValue::new("session.id", session.clone()),
+            KeyValue::new("user.id", start.agent_id.to_owned()),
+            KeyValue::new(
+                "langfuse.tags",
+                serde_json::to_string(&[TRACE_TAG]).unwrap_or_default(),
+            ),
+            KeyValue::new(INPUT, Value::Object(input).to_string()),
+            json_attr(
+                "langfuse.trace.metadata.messageId",
+                &Value::String(start.message_id.into()),
+            ),
+            json_attr(
+                "langfuse.trace.metadata.agentId",
+                &Value::String(start.agent_id.into()),
+            ),
+            json_attr(
+                "langfuse.trace.metadata.interfaceId",
+                &Value::String(start.interface_id.into()),
+            ),
+            json_attr(
+                "langfuse.trace.metadata.model",
+                &Value::String(start.model.into()),
+            ),
+            json_attr(
+                "langfuse.trace.metadata.attempt",
+                &Value::from(start.attempt),
+            ),
+            json_attr(
+                "langfuse.trace.metadata.consumer",
+                &Value::String(inner.consumer.clone()),
+            ),
+        ];
+        if let Some(agent_name) = start.agent_name {
+            attributes.push(json_attr(
+                "langfuse.trace.metadata.agentName",
+                &Value::String(agent_name.into()),
+            ));
+        }
+        if let Some(routing) = &start.routing {
+            attributes.push(json_attr("langfuse.trace.metadata.routing", routing));
+        }
+        if let Some(inference) = &start.inference {
+            attributes.push(json_attr("langfuse.trace.metadata.inference", inference));
+        }
+        let root = inner
+            .tracer
+            .span_builder(SPAN_NAME)
+            .with_start_time(SystemTime::now())
+            .with_attributes(attributes)
+            .start(&inner.tracer);
+        let root_context = Context::current_with_span(root);
+        Attempt {
+            inner: Some(AttemptInner {
+                tracer: inner,
+                root_context,
+                session,
+                user: start.agent_id.to_owned(),
+                settled: Mutex::new(false),
+                started_at: Instant::now(),
+                model_started_at: Mutex::new(None),
+                first_chunk_at: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Flush the export pipeline. Swallowed by design: an exporter outage
+    /// must never fail a reply or refuse shutdown.
+    pub fn flush(&self) {
+        if let Some(inner) = &self.inner
+            && let Err(error) = inner.provider.force_flush()
+        {
+            tracing::warn!(%error, "trace export flush failed — the reply already settled");
+        }
+    }
+}
+
+fn resource(config: &LangfuseConfig) -> Resource {
+    let mut builder =
+        Resource::builder().with_attribute(KeyValue::new("service.name", SERVICE_NAME));
+    if let Some(environment) = &config.environment {
+        builder = builder.with_attribute(KeyValue::new(
+            "deployment.environment.name",
+            environment.clone(),
+        ));
+    }
+    builder.build()
+}
+
+struct AttemptInner {
+    tracer: Arc<Inner>,
+    /// Owns the root span: the context holds its shared handle, so settling
+    /// works through a borrow and children parent onto it.
+    root_context: Context,
+    session: String,
+    user: String,
+    settled: Mutex<bool>,
+    started_at: Instant,
+    model_started_at: Mutex<Option<Instant>>,
+    first_chunk_at: Mutex<Option<Instant>>,
+}
+
+/// One open attempt. A disabled tracer's attempt records nothing.
+pub struct Attempt {
+    inner: Option<AttemptInner>,
+}
+
+impl Attempt {
+    /// The model invocation started: first-chunk latency measures from the
+    /// first leg's invocation, excluding prompt setup.
+    pub fn mark_model_start(&self) {
+        if let Some(inner) = &self.inner
+            && inner.model_started_at.lock().unwrap().is_none()
+        {
+            *inner.model_started_at.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
+    /// The first streamed chunk arrived.
+    pub fn mark_first_chunk(&self) {
+        if let Some(inner) = &self.inner
+            && inner.first_chunk_at.lock().unwrap().is_none()
+        {
+            *inner.first_chunk_at.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
+    fn ttft_ms(&self) -> Option<u64> {
+        let inner = self.inner.as_ref()?;
+        let first = (*inner.first_chunk_at.lock().unwrap())?;
+        let model_started = (*inner.model_started_at.lock().unwrap()).unwrap_or(inner.started_at);
+        Some(first.saturating_duration_since(model_started).as_millis() as u64)
+    }
+
+    /// Open one inference leg's child span carrying the assembled messages
+    /// the model actually saw. A disabled tracer returns a no-op.
+    pub fn start_generation(&self, model: &str, input_json: &str) -> GenerationSpan {
+        let Some(inner) = &self.inner else {
+            return GenerationSpan { span: None };
+        };
+        let builder = inner
+            .tracer
+            .tracer
+            .span_builder(INFERENCE_SPAN_NAME)
+            .with_start_time(SystemTime::now())
+            .with_attributes(vec![
+                KeyValue::new("session.id", inner.session.clone()),
+                KeyValue::new("user.id", self.user_id()),
+                KeyValue::new(OBSERVATION_TYPE, "generation"),
+                KeyValue::new(MODEL_NAME, model.to_owned()),
+                KeyValue::new(INPUT, input_json.to_owned()),
+            ]);
+        let span = inner
+            .tracer
+            .tracer
+            .build_with_context(builder, &inner.root_context);
+        GenerationSpan { span: Some(span) }
+    }
+
+    fn user_id(&self) -> String {
+        // The child repeats the identity so a hermetic export reads without
+        // joining on the parent.
+        self.inner
+            .as_ref()
+            .map(|inner| inner.user.clone())
+            .unwrap_or_default()
+    }
+
+    /// Settle the attempt: the root span takes the reply (or the error),
+    /// the prompt provenance, and the settlement metadata, then ends. The
+    /// export runs on the batch processor; its failure never surfaces.
+    /// Settling twice is a no-op; the first settle takes the root span.
+    pub fn settle(&self, settlement: AttemptSettlement) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        if std::mem::replace(&mut *inner.settled.lock().unwrap(), true) {
+            return;
+        }
+        let span = inner.root_context.span();
+        let mut metadata: Vec<KeyValue> = Vec::new();
+        let mut provenance = |part: &str, provenance: &PromptProvenance| {
+            metadata.push(json_attr(
+                &format!("langfuse.observation.metadata.{part}Name"),
+                &Value::String(provenance.name.clone()),
+            ));
+            metadata.push(json_attr(
+                &format!("langfuse.observation.metadata.{part}Version"),
+                &Value::from(provenance.version),
+            ));
+            metadata.push(json_attr(
+                &format!("langfuse.observation.metadata.{part}Source"),
+                &Value::String(provenance.source.as_str().into()),
+            ));
+        };
+        if let Some(prompt) = &settlement.prompt {
+            provenance("prompt", prompt);
+        }
+        if let Some(identity) = &settlement.identity {
+            provenance("identityPrompt", identity);
+        }
+        if let Some(persona) = &settlement.persona {
+            provenance("personaPrompt", persona);
+        }
+        if let Some(dynamic) = &settlement.dynamic {
+            metadata.push(json_attr(
+                "langfuse.observation.metadata.dynamicPromptName",
+                &Value::String(dynamic.name.clone()),
+            ));
+            metadata.push(json_attr(
+                "langfuse.observation.metadata.dynamicPromptVersion",
+                &Value::from(dynamic.version),
+            ));
+            if dynamic.empty {
+                metadata.push(json_attr(
+                    "langfuse.observation.metadata.dynamicPromptEmpty",
+                    &Value::Bool(true),
+                ));
+            }
+        }
+        if !settlement.legs.is_empty() {
+            metadata.push(json_attr(
+                "langfuse.observation.metadata.inferenceLegs",
+                &Value::Array(settlement.legs.iter().map(leg_json).collect()),
+            ));
+        }
+        if let Some(ttft_ms) = self.ttft_ms() {
+            metadata.push(json_attr(
+                "langfuse.observation.metadata.ttftMs",
+                &Value::from(ttft_ms),
+            ));
+        }
+        match &settlement.outcome {
+            SettledOutcome::Delivered { reply_text } => {
+                span.set_attribute(KeyValue::new(OUTPUT, reply_text.clone()));
+            }
+            SettledOutcome::Failed { error } => {
+                span.set_attribute(KeyValue::new(LEVEL, "ERROR"));
+                span.set_attribute(KeyValue::new(STATUS_MESSAGE, error.clone()));
+                if let Some(bounds) = &settlement.bounds {
+                    metadata.push(json_attr(
+                        "langfuse.observation.metadata.generationBounds",
+                        bounds,
+                    ));
+                }
+            }
+        }
+        for attribute in metadata {
+            span.set_attribute(attribute);
+        }
+        span.end();
+    }
+
+    /// Drop the attempt without settling: a cancelled attempt exports
+    /// nothing, and un-ended spans never reach the exporter.
+    pub fn abandon(&self) {}
+}
+
+fn leg_json(leg: &InferenceLeg) -> Value {
+    let mut leg_json = serde_json::Map::new();
+    leg_json.insert(
+        "requestedModel".into(),
+        Value::String(leg.requested_model.clone()),
+    );
+    if let Some(provider) = &leg.served_provider {
+        leg_json.insert("servedProvider".into(), Value::String(provider.clone()));
+    }
+    leg_json.insert("outcome".into(), Value::String(leg.outcome.as_str().into()));
+    if let Some(reason) = &leg.reason {
+        leg_json.insert("reason".into(), Value::String(reason.clone()));
+    }
+    if let Some(ttft_ms) = leg.ttft_ms {
+        leg_json.insert("ttftMs".into(), Value::from(ttft_ms));
+    }
+    if let Some(input_tokens) = leg.input_tokens {
+        leg_json.insert("inputTokens".into(), Value::from(input_tokens));
+    }
+    if let Some(output_tokens) = leg.output_tokens {
+        leg_json.insert("outputTokens".into(), Value::from(output_tokens));
+    }
+    Value::Object(leg_json)
+}
+
+/// One open inference leg. The consuming finishers end the span; dropping
+/// without finishing exports nothing.
+pub struct GenerationSpan {
+    span: Option<Span>,
+}
+
+impl GenerationSpan {
+    /// End the leg with the reply and the usage the provider reported.
+    /// Token counts ride only when the provider reported them: usage is
+    /// never zero-filled.
+    pub fn finish_success(
+        mut self,
+        reply_text: &str,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    ) {
+        if let Some(mut span) = self.span.take() {
+            span.set_attribute(KeyValue::new(OUTPUT, reply_text.to_owned()));
+            let mut usage = serde_json::Map::new();
+            if let Some(input) = input_tokens {
+                usage.insert("input".into(), Value::from(input));
+            }
+            if let Some(output) = output_tokens {
+                usage.insert("output".into(), Value::from(output));
+            }
+            if !usage.is_empty() {
+                span.set_attribute(KeyValue::new(
+                    USAGE_DETAILS,
+                    Value::Object(usage).to_string(),
+                ));
+            }
+            span.end();
+        }
+    }
+
+    /// End the leg as failed; the root carries the error detail.
+    pub fn finish_failure(mut self, error: &str) {
+        if let Some(mut span) = self.span.take() {
+            span.set_attribute(KeyValue::new(LEVEL, "ERROR"));
+            span.set_attribute(KeyValue::new(STATUS_MESSAGE, error.to_owned()));
+            span.end();
+        }
+    }
+}

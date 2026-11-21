@@ -532,3 +532,101 @@ fn zero_knobs_refuse_with_the_env_name() {
         );
     }
 }
+
+#[test]
+fn langfuse_stays_off_without_the_key_pair_and_resolves_defaults() {
+    let config = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE]).unwrap();
+    assert!(config.langfuse.credentials.is_none());
+    assert!(!config.langfuse.tracing_enabled());
+    assert!(config.langfuse.mask_ambient);
+    assert_eq!(config.langfuse.core_name, "tessera-core");
+    assert_eq!(config.langfuse.prompt_label, "production");
+    assert_eq!(
+        config.langfuse.fetch_budget,
+        Duration::from_millis(5_000)
+    );
+}
+
+#[test]
+fn langfuse_serving_knobs_need_the_key_pair() {
+    let base = [
+        "--keys-json",
+        KEYS,
+        "--sqs-queue-url",
+        QUEUE,
+        "--langfuse-public-key",
+        "pk-test",
+    ];
+    let err = run_config(&base).unwrap_err();
+    assert!(
+        err.contains("LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY must be set together"),
+        "{err}"
+    );
+    let named = [
+        "--keys-json",
+        KEYS,
+        "--sqs-queue-url",
+        QUEUE,
+        "--langfuse-prompt-name",
+        "custom-core",
+    ];
+    let err = run_config(&named).unwrap_err();
+    assert!(
+        err.contains("LANGFUSE_PROMPT_NAME requires LANGFUSE_PUBLIC_KEY"),
+        "{err}"
+    );
+}
+
+#[test]
+fn langfuse_resolves_names_label_mask_and_budget_with_the_pair() {
+    let config = run_config(&[
+        "--keys-json",
+        KEYS,
+        "--sqs-queue-url",
+        QUEUE,
+        "--langfuse-public-key",
+        "pk-test",
+        "--langfuse-secret-key",
+        "sk-test",
+        "--langfuse-prompt-name",
+        "custom-core",
+        "--langfuse-prompt-label",
+        "staging",
+        "--langfuse-mask-ambient",
+        "off",
+        "--prompt-fetch-budget-ms",
+        "500",
+    ])
+    .unwrap();
+    assert!(config.langfuse.tracing_enabled());
+    assert_eq!(config.langfuse.core_name, "custom-core");
+    assert_eq!(config.langfuse.prompt_label, "staging");
+    assert!(!config.langfuse.mask_ambient);
+    assert_eq!(config.langfuse.fetch_budget, Duration::from_millis(500));
+    assert!(
+        !format!("{:?}", config.langfuse).contains("sk-test"),
+        "the secret never renders in Debug"
+    );
+}
+
+#[test]
+fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
+    let base = [
+        "--keys-json",
+        KEYS,
+        "--sqs-queue-url",
+        QUEUE,
+        "--langfuse-public-key",
+        "pk-test",
+        "--langfuse-secret-key",
+        "sk-test",
+    ];
+    let mut bad_url: Vec<&str> = base.to_vec();
+    bad_url.extend(["--langfuse-base-url", "not a url"]);
+    let err = run_config(&bad_url).unwrap_err();
+    assert!(err.contains("LANGFUSE_BASE_URL must be a URL"), "{err}");
+    let mut bad_mask: Vec<&str> = base.to_vec();
+    bad_mask.extend(["--langfuse-mask-ambient", "sometimes"]);
+    let err = run_config(&bad_mask).unwrap_err();
+    assert!(err.contains("LANGFUSE_MASK_AMBIENT must be on or off"), "{err}");
+}

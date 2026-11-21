@@ -9,6 +9,7 @@ mod effort;
 pub mod fetch;
 pub mod mcp;
 mod openrouter;
+mod prompt_source;
 pub mod prompts;
 mod resolve;
 pub mod search;
@@ -19,13 +20,18 @@ mod watchdog;
 use std::time::Duration;
 
 pub use crate::envelope::ProviderRouting;
+pub use crate::observability::PromptSourceKind;
 pub use effort::{Effort, ParseEffortError};
 pub use openrouter::OpenRouterConfig;
+pub use prompt_source::{
+    PromptServingConfig, PromptSource, ResolvedCore, ResolvedDynamic, ResolvedIdentity,
+    ResolvedPersona, ResolvedPrompts,
+};
 pub use resolve::{EffectiveBounds, GenerationConfig, Resolved, resolve};
 
-pub use tools::{CallOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolSpec, error_observation};
 pub use fetch::FetchConfig;
 pub use search::SearchConfig;
+pub use tools::{CallOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolSpec, error_observation};
 
 /// Who spoke one message of the assembled stack: a system level, or a
 /// replayed turn of Agent context.
