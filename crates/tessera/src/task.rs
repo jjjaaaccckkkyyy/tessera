@@ -256,6 +256,11 @@ impl TaskRegistry {
         Self { redis, keys, knobs }
     }
 
+    /// The admission knobs this registry was built with.
+    pub fn knobs(&self) -> &TaskKnobs {
+        &self.knobs
+    }
+
     fn registered_at_now() -> String {
         Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
     }
@@ -478,6 +483,137 @@ impl TaskLister for TaskRegistry {
                 .map(TaskListItem::from)
                 .collect())
         })
+    }
+}
+
+/// The built-in working-lines tool: the only writer to the task registry
+/// during generation. MCP servers may not bind this name (the catalog
+/// rejects it); the responder offers it whenever the tasks seam is wired.
+/// The posture is mandatory first-batch: the description tells the model to
+/// call it in its first tool batch for multi-step work, while one-shot
+/// answers stay unregistered without calling.
+pub const REGISTER_TASK_TOOL_NAME: &str = "register_task";
+
+/// The model-facing definition: the first-batch instruction rides the
+/// description so it is always accurate — the tool is only offered when the
+/// tasks seam is wired.
+pub fn register_task_tool_spec() -> crate::generation::ToolSpec {
+    crate::generation::ToolSpec {
+        name: REGISTER_TASK_TOOL_NAME.into(),
+        description: "Register the push's working line before doing multi-step work. Call this in your first batch of tool calls when the request needs several tool calls or a long generation, with a short user-facing description of what you are doing and your estimated turn count. One-shot answers that need no tools stay unregistered: do not call this for them.".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string",
+                    "description": "Short user-facing description of the planned work, in the Conversation language. Describe the work, not private reasoning, secrets, or the final answer.",
+                },
+                "estimatedTurns": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Your estimated count of further tool turns to finish the work.",
+                },
+            },
+            "required": ["description", "estimatedTurns"],
+            "additionalProperties": false,
+        }),
+    }
+}
+
+/// Validates one `register_task` call's arguments. The daemon always stamps
+/// the model as the estimate source; the admission threshold applies at
+/// execution, so short estimates parse and then stay unregistered.
+pub fn parse_register_task_arguments(args: &serde_json::Value) -> Result<TaskRegistration, String> {
+    let description = args
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "description: expected a string".to_owned())?;
+    if description.trim().is_empty() {
+        return Err("description: must be nonempty text".to_owned());
+    }
+    let estimated_turns = args
+        .get("estimatedTurns")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|turns| *turns >= 1)
+        .ok_or_else(|| "estimatedTurns: expected an integer of at least 1".to_owned())?;
+    Ok(TaskRegistration {
+        description: description.to_owned(),
+        estimated_turns,
+        estimate_source: EstimateSource::Model,
+    })
+}
+
+/// Executes `register_task` calls against the registry inside the tool loop.
+/// The first call of the attempt writes (registering a long generation or
+/// confirming a short one stays unregistered); later calls revise. A Redis
+/// failure rides an error observation — generation continues, like every
+/// other tool failure.
+#[derive(Clone)]
+pub struct TaskToolExecutor {
+    registry: TaskRegistry,
+    envelope: Envelope,
+    registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TaskToolExecutor {
+    pub fn new(registry: TaskRegistry, envelope: &Envelope) -> Self {
+        Self {
+            registry,
+            envelope: envelope.clone(),
+            registered: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn short(&self, turns: u64) -> bool {
+        turns <= self.registry.knobs().register_min_turns
+    }
+}
+
+impl crate::generation::ToolExecutor for TaskToolExecutor {
+    async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        use std::sync::atomic::Ordering;
+
+        if call.name != REGISTER_TASK_TOOL_NAME {
+            return crate::generation::ToolOutcome::error(format!(
+                "task tool '{name}' is not bound for this push",
+                name = call.name,
+            ));
+        }
+        let registration = match parse_register_task_arguments(&call.arguments) {
+            Ok(registration) => registration,
+            Err(detail) => {
+                return crate::generation::ToolOutcome::error(format!(
+                    "invalid register_task arguments: {detail}"
+                ));
+            }
+        };
+        let short = self.short(registration.estimated_turns);
+        let first = !self.registered.swap(true, Ordering::SeqCst);
+        let stored = if first {
+            self.registry
+                .write(&self.envelope, &registration)
+                .await
+                .map(|_| ())
+        } else {
+            self.registry.update(&self.envelope, &registration).await
+        };
+        if let Err(error) = stored {
+            return crate::generation::ToolOutcome::error(format!(
+                "task registry unavailable: {error}"
+            ));
+        }
+        if short {
+            crate::generation::ToolOutcome::ok(
+                "{\"registered\":false,\"reason\":\"short generation stays unregistered\"}",
+            )
+        } else {
+            crate::generation::ToolOutcome::ok(format!(
+                "{{\"registered\":true,\"messageId\":{message_id},\"estimatedTurns\":{turns}}}",
+                message_id = serde_json::to_string(self.envelope.message_id())
+                    .unwrap_or_else(|_| "\"\"".into()),
+                turns = registration.estimated_turns,
+            ))
+        }
     }
 }
 

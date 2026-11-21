@@ -89,12 +89,18 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     let generation_config = config
         .inference
         .generation_config(config.worker.generation_total_ceiling_ms);
+    let tasks = crate::task::TaskRegistry::new(
+        redis.clone(),
+        keys.clone(),
+        crate::task::TaskKnobs::from_config(&config),
+    );
     let responder = GenerationResponder::new(generator.clone(), generation_config.clone())
         .with_context(context_store.clone())
         .with_steering(steering.clone())
         .with_mcp(mcp)
         .with_prompts(prompts)
-        .with_tracer(tracer.clone());
+        .with_tracer(tracer.clone())
+        .with_tasks(tasks.clone());
     let compactor = crate::compaction::Compactor::new(generator, generation_config, context_store);
     let usage = UsageLedger::redis(
         redis.clone(),
@@ -122,13 +128,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         store,
         InletKnobs::from(&config.intake),
     );
-    let tasks = std::sync::Arc::new(crate::task::TaskRegistry::new(
-        redis,
-        keys,
-        crate::task::TaskKnobs::from_config(&config),
-    ));
     let door = Door::new(config.intake.clone(), config.inference.clone(), inlet)
-        .with_tasks(tasks, config.worker.task_list_max)
+        .with_tasks(std::sync::Arc::new(tasks), config.worker.task_list_max)
         .with_steering(steering);
 
     let listener = match TcpListener::bind(("0.0.0.0", config.intake.port)).await {

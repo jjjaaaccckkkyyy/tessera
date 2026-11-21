@@ -16,6 +16,7 @@ pub mod keys;
 pub mod observability;
 pub mod outlet;
 pub mod redis_client;
+pub mod simulate;
 pub mod sqs;
 pub mod steering;
 pub mod task;
