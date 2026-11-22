@@ -90,6 +90,7 @@ fn inference() -> InferenceConfig {
         temperature: 0.9,
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
+        recursion_limit: 17,
     }
 }
 

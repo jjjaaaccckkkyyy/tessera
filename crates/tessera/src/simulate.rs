@@ -304,6 +304,7 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
             total_ceiling_ms: args.timeout_ms.saturating_add(30_000),
+            recursion_limit: 17,
             has_openrouter_key: true,
         },
     );
@@ -354,6 +355,7 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
             temperature: 0.9,
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
+            recursion_limit: 17,
         },
         inlet,
     );

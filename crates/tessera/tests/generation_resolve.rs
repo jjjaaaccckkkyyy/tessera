@@ -22,6 +22,7 @@ fn config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
+        recursion_limit: 17,
         has_openrouter_key: true,
     }
 }
@@ -113,14 +114,73 @@ fn bounds_inside_the_ceiling_ride_exactly_and_idle_folds_under_total() {
     let wire = with(
         base("m-exact"),
         "generation",
-        json!({"totalMs": 20_000, "idleMs": 30_000, "maxTurn": 4, "recursionLimit": 20}),
+        json!({"totalMs": 20_000, "idleMs": 30_000, "maxTurn": 4, "recursionLimit": 12}),
     );
     let resolved = resolve(&envelope(wire), &config());
     let bounds = resolved.bounds.expect("the push carried generation");
     assert_eq!(bounds.total_ms, 20_000);
     assert_eq!(bounds.idle_ms, 20_000, "idle folds under the push total");
     assert_eq!(bounds.max_turn, Some(4));
-    assert_eq!(bounds.recursion_limit, Some(20));
+    assert_eq!(bounds.recursion_limit, Some(12));
+}
+
+/// U7: an over-ceiling recursionLimit clamps to the operator ceiling and the
+/// callback echoes the effective value, not the raw ask.
+#[test]
+fn over_recursion_ask_clamps_and_echoes_the_effective_value() {
+    let wire = with(
+        base("m-recursion-clamp"),
+        "generation",
+        json!({"totalMs": 20_000, "idleMs": 20_000, "recursionLimit": 50}),
+    );
+    let resolved = resolve(&envelope(wire), &config());
+    let bounds = resolved.bounds.expect("the push carried generation");
+    assert_eq!(
+        bounds.recursion_limit,
+        Some(17),
+        "an over-ask clamps to the operator recursion ceiling"
+    );
+    assert_eq!(
+        resolved.asked.recursion_limit,
+        Some(50),
+        "the raw ask rides alongside for advisory knobs"
+    );
+}
+
+/// U7: the delivered callback echoes the clamped recursionLimit, not the ask.
+#[tokio::test]
+async fn a_clamped_recursion_ask_delivers_the_ceiling_value() {
+    let server = mock_openai::start().await;
+    let responder = GenerationResponder::new(
+        tessera::generation::Generator::openrouter(
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(server.base_url.clone()),
+        ),
+        config(),
+    );
+    let wire = with(
+        base("m-recursion-callback"),
+        "generation",
+        json!({"totalMs": 20_000, "idleMs": 20_000, "recursionLimit": 50}),
+    );
+    let wire = with(
+        wire,
+        "inference",
+        json!([{"service": "openrouter", "model": "mock/text"}]),
+    );
+    let reply = responder
+        .respond(&envelope(wire), CancellationToken::new())
+        .await
+        .expect("a clamped recursion ask still delivers");
+    assert_eq!(
+        reply
+            .extra
+            .get("generation")
+            .and_then(|generation| generation.get("recursionLimit")),
+        Some(&json!(17)),
+        "the callback echoes the effective recursion limit: {:?}",
+        reply.extra
+    );
 }
 
 #[test]

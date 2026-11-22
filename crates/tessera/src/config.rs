@@ -103,6 +103,10 @@ pub struct RunArgs {
     /// tighten it.
     #[arg(long, env = "GENERATION_IDLE_TIMEOUT_MS", default_value_t = 35_000)]
     pub generation_idle_timeout_ms: u64,
+    /// Ceiling on an explicit `generation.recursionLimit` ask; over-asks
+    /// clamp to it with a WARN (default 17, floor 17).
+    #[arg(long, env = "GENERATION_RECURSION_LIMIT", default_value_t = 17)]
+    pub generation_recursion_limit: u64,
     /// Per-tool execution timeout for search providers (ms, >=100). A wedged
     /// provider becomes an error observation at this bound.
     #[arg(long, env = "SEARCH_TOOL_TIMEOUT_MS", default_value_t = 15_000)]
@@ -364,6 +368,7 @@ pub struct InferenceConfig {
     pub temperature: f64,
     pub timeout_ms: u64,
     pub idle_timeout_ms: u64,
+    pub recursion_limit: u64,
 }
 
 impl InferenceConfig {
@@ -376,6 +381,7 @@ impl InferenceConfig {
             temperature: self.temperature,
             timeout_ms: self.timeout_ms,
             idle_timeout_ms: self.idle_timeout_ms,
+            recursion_limit: self.recursion_limit,
             total_ceiling_ms,
             has_openrouter_key: self
                 .openrouter_api_key
@@ -611,6 +617,9 @@ impl RunConfig {
         if args.generation_idle_timeout_ms < 1_000 {
             return Err(invalid("GENERATION_IDLE_TIMEOUT_MS must be at least 1000"));
         }
+        if args.generation_recursion_limit < 17 {
+            return Err(invalid("GENERATION_RECURSION_LIMIT must be at least 17"));
+        }
         if args.generation_max_output_tokens < 1 {
             return Err(invalid("GENERATION_MAX_OUTPUT_TOKENS must be at least 1"));
         }
@@ -678,6 +687,7 @@ impl RunConfig {
                 temperature: args.generation_temperature,
                 timeout_ms: args.generation_timeout_ms,
                 idle_timeout_ms: args.generation_idle_timeout_ms,
+                recursion_limit: args.generation_recursion_limit,
             },
             search,
             fetch,

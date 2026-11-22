@@ -53,10 +53,12 @@ fn generation_defaults_match_the_source_tier() {
     assert_eq!(config.inference.temperature, 0.9);
     assert_eq!(config.inference.timeout_ms, 60_000);
     assert_eq!(config.inference.idle_timeout_ms, 35_000);
+    assert_eq!(config.inference.recursion_limit, 17);
     let resolved = config
         .inference
         .generation_config(config.worker.generation_total_ceiling_ms);
     assert_eq!(resolved.total_ceiling_ms, 115_000);
+    assert_eq!(resolved.recursion_limit, 17);
     assert!(!resolved.has_openrouter_key);
 }
 
@@ -66,6 +68,14 @@ fn an_explicit_effort_vocab_parses() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let config = run_config(&args).unwrap();
     assert_eq!(config.inference.effort_default, Effort::Low);
+}
+
+#[test]
+fn an_explicit_recursion_ceiling_parses() {
+    let args = with(&["--generation-recursion-limit", "25"]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let config = run_config(&args).unwrap();
+    assert_eq!(config.inference.recursion_limit, 25);
 }
 
 #[test]
@@ -100,6 +110,11 @@ fn generation_knobs_refuse_out_of_band_values() {
             "--generation-temperature",
             "nan",
             "GENERATION_TEMPERATURE must be between 0 and 2",
+        ),
+        (
+            "--generation-recursion-limit",
+            "16",
+            "GENERATION_RECURSION_LIMIT must be at least 17",
         ),
     ] {
         let args = with(&[flag, value]);
