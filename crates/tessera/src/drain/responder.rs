@@ -449,6 +449,16 @@ impl crate::generation::ToolExecutor for CombinedExecutor {
                 ),
             };
         }
+        // The first-batch gate: with the tasks seam wired, no substantive
+        // tool work runs before one registration is accepted. Direct answers
+        // never reach this gate — it guards tool calls only.
+        if let Some(task) = &self.task
+            && !task.accepted()
+        {
+            return crate::generation::ToolOutcome::error(
+                "register_task first: the push's working line must be accepted before any other tool work",
+            );
+        }
         // The tool names ride the ring definitions below; a renamed tool
         // would miss both arms and fall to the MCP sibling, which refuses it
         // as unbound.

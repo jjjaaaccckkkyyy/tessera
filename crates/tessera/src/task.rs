@@ -574,15 +574,19 @@ pub fn parse_register_task_arguments(args: &serde_json::Value) -> Result<TaskReg
 }
 
 /// Executes `register_task` calls against the registry inside the tool loop.
-/// The first call of the attempt writes (registering a long generation or
-/// confirming a short one stays unregistered); later calls revise. A Redis
-/// failure rides an error observation — generation continues, like every
-/// other tool failure.
+/// The first valid call of the attempt writes (registering a long generation
+/// or confirming a short one stays unregistered) and opens the responder's
+/// first-batch gate; replays are rejected without touching the registry, so
+/// no revision mutates the entry and no steers bump lands. A Redis failure
+/// keeps the registration and rides an error observation — generation
+/// continues, like every other tool failure. A loss to the settling flag or
+/// the done tombstone rides an error observation and leaves the gate closed.
 #[derive(Clone)]
 pub struct TaskToolExecutor {
     registry: TaskRegistry,
     envelope: Envelope,
     registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TaskToolExecutor {
@@ -591,11 +595,20 @@ impl TaskToolExecutor {
             registry,
             envelope: envelope.clone(),
             registered: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            accepted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     fn short(&self, turns: u64) -> bool {
         turns <= self.registry.knobs().register_min_turns
+    }
+
+    /// Whether one registration was accepted for this attempt: the responder
+    /// refuses every other tool's work until this turns true.
+    pub fn accepted(&self) -> bool {
+        use std::sync::atomic::Ordering;
+
+        self.accepted.load(Ordering::SeqCst)
     }
 }
 
@@ -618,19 +631,33 @@ impl crate::generation::ToolExecutor for TaskToolExecutor {
             }
         };
         let short = self.short(registration.estimated_turns);
-        let first = !self.registered.swap(true, Ordering::SeqCst);
-        let stored = if first {
-            self.registry
-                .write(&self.envelope, &registration)
-                .await
-                .map(|_| ())
-        } else {
-            self.registry.update(&self.envelope, &registration).await
-        };
-        if let Err(error) = stored {
-            return crate::generation::ToolOutcome::error(format!(
-                "task registry unavailable: {error}"
-            ));
+        if self.registered.swap(true, Ordering::SeqCst) {
+            return crate::generation::ToolOutcome::error(
+                "register_task is a first-batch tool: the replay is rejected without touching the task",
+            );
+        }
+        match self.registry.write(&self.envelope, &registration).await {
+            Ok(RegisterOutcome::Fresh) => {
+                self.accepted.store(true, Ordering::SeqCst);
+            }
+            Ok(RegisterOutcome::AlreadySettling) => {
+                return crate::generation::ToolOutcome::error(
+                    "register_task lost: the push is settling, so the working line stays unregistered",
+                );
+            }
+            Ok(RegisterOutcome::AlreadyDone) => {
+                return crate::generation::ToolOutcome::error(
+                    "register_task lost: the push already settled, so the working line stays unregistered",
+                );
+            }
+            Err(error) => {
+                // The source keeps the registration on a failed write and
+                // reports it: the gate opens, generation continues.
+                self.accepted.store(true, Ordering::SeqCst);
+                return crate::generation::ToolOutcome::error(format!(
+                    "task registry unavailable: {error}"
+                ));
+            }
         }
         if short {
             crate::generation::ToolOutcome::ok(

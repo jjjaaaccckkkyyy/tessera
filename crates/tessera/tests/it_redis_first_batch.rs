@@ -111,7 +111,7 @@ fn registration(turns: u64) -> TaskRegistration {
 }
 
 #[tokio::test]
-async fn the_executor_registers_on_the_first_call_and_revises_after() {
+async fn the_executor_registers_on_the_first_call_and_rejects_replays() {
     let keys = keys();
     let registry = TaskRegistry::new(redis().await, keys.clone(), knobs());
     let first = TaskToolExecutor::new(registry.clone(), &task_envelope("msg-first-batch"));
@@ -126,6 +126,7 @@ async fn the_executor_registers_on_the_first_call_and_revises_after() {
         })
         .await;
     assert!(!outcome.is_error, "first batch registers: {}", outcome.text);
+    assert!(first.accepted(), "an accepted registration opens the gate");
     let hash: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
         .arg(keys.task_entry("agent-task", "msg-first-batch"))
         .query_async(&mut redis().await)
@@ -144,18 +145,30 @@ async fn the_executor_registers_on_the_first_call_and_revises_after() {
             }),
         })
         .await;
-    assert!(!outcome.is_error, "later batches revise: {}", outcome.text);
+    assert!(
+        outcome.is_error,
+        "a re-call is refused without mutation: {}",
+        outcome.text
+    );
     let hash: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
         .arg(keys.task_entry("agent-task", "msg-first-batch"))
         .query_async(&mut redis().await)
         .await
         .unwrap();
-    assert_eq!(hash.get("estimatedTurns").map(String::as_str), Some("8"));
+    assert_eq!(
+        hash.get("estimatedTurns").map(String::as_str),
+        Some("5"),
+        "the replay neither revises nor bumps steers"
+    );
     assert_eq!(
         hash.get("registeredAt").map(String::as_str),
         Some(registered_at.as_str())
     );
-    assert_eq!(hash.get("steers").map(String::as_str), Some("1"));
+    assert_eq!(
+        hash.get("steers").map(String::as_str),
+        Some("0"),
+        "no steers bump on a rejected replay"
+    );
     teardown(&keys).await;
 }
 
@@ -307,6 +320,128 @@ async fn one_agents_list_never_joins_anothers_entries() {
             .collect::<Vec<_>>(),
         vec!["msg-a"],
         "no cross-agent join"
+    );
+    teardown(&keys).await;
+}
+
+/// Keyless search for the gate tests: the ring binds (static capability
+/// checks are config-free) and every execution degrades to an error
+/// observation without touching the network.
+fn keyless_search() -> tessera::generation::SearchConfig {
+    tessera::generation::SearchConfig {
+        tool_timeout_ms: 1_000,
+        top_result_count: 5,
+        provider_allowlist: vec!["brave".into()],
+        content_gate: false,
+        content_token_ceiling: None,
+        brave_api_key: None,
+        brave_base_url: "https://api.search.brave.com".into(),
+        exa_api_key: None,
+        exa_base_url: "https://api.exa.ai".into(),
+        firecrawl_api_key: None,
+        firecrawl_base_url: "https://api.firecrawl.dev".into(),
+        octen_api_key: None,
+        octen_base_url: "https://api.octen.ai".into(),
+    }
+}
+
+fn search_envelope(message_id: &str, model: &str) -> tessera::envelope::Envelope {
+    let wire = serde_json::json!({
+        "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
+        "messageText": "search before registering",
+        "messageId": message_id,
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": "2026-11-20T00:00:00.000Z",
+        "search": {"provider": ["brave"]},
+        "inference": [{"service": "openrouter", "model": model}],
+    });
+    validate_envelope(&wire, &inference().default_route).expect("the fixture is valid")
+}
+
+/// U4: on the real loop, tool work without an accepted registration is
+/// blocked. The model searches before registering; the call is refused with
+/// the first-batch error, no task is stored, and the push still delivers.
+#[tokio::test]
+async fn unregistered_tool_work_is_blocked_before_the_first_batch() {
+    let mock = support::mock_openai::start().await;
+    let keys = keys();
+    let registry = TaskRegistry::new(redis().await, keys.clone(), knobs());
+    let responder = GenerationResponder::new(
+        Generator::openrouter(
+            OpenRouterConfig::new("sk-or-test").with_base_url(mock.base_url.clone()),
+        ),
+        generation_config(),
+    )
+    .with_tasks(registry)
+    .with_search(keyless_search());
+    let reply = responder
+        .respond(
+            &search_envelope("msg-gated", "mock/search-then-answer"),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("a gated push still delivers");
+    assert_eq!(reply.reply_text, "Searched and done.");
+    let bodies = mock.recorded.bodies().await;
+    assert_eq!(bodies.len(), 2, "one gated round, then the answer");
+    let second = bodies[1].to_string();
+    assert!(
+        second.contains("register_task first"),
+        "the search call is refused until the working line registers: {second}"
+    );
+    let hash: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
+        .arg(keys.task_entry("agent-task", "msg-gated"))
+        .query_async(&mut redis().await)
+        .await
+        .unwrap();
+    assert!(hash.is_empty(), "blocked work stores nothing: {hash:?}");
+    teardown(&keys).await;
+}
+
+/// U4: registration is sent before same-batch work. The first batch carries
+/// both calls; the register lands first, the gate opens, and the search
+/// executes (keyless: an error observation, not a gate refusal).
+#[tokio::test]
+async fn registration_is_sent_before_same_batch_work() {
+    let mock = support::mock_openai::start().await;
+    let keys = keys();
+    let registry = TaskRegistry::new(redis().await, keys.clone(), knobs());
+    let responder = GenerationResponder::new(
+        Generator::openrouter(
+            OpenRouterConfig::new("sk-or-test").with_base_url(mock.base_url.clone()),
+        ),
+        generation_config(),
+    )
+    .with_tasks(registry)
+    .with_search(keyless_search());
+    let reply = responder
+        .respond(
+            &search_envelope("msg-ordered", "mock/register-and-search-then-answer"),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the ordered batch delivers");
+    assert_eq!(reply.reply_text, "Registered, searched, and done.");
+    let bodies = mock.recorded.bodies().await;
+    assert_eq!(bodies.len(), 2, "one batch round, then the answer");
+    let second = bodies[1].to_string();
+    assert!(
+        !second.contains("register_task first"),
+        "the gate opened for same-batch work: {second}"
+    );
+    assert!(
+        second.contains("BRAVE_API_KEY"),
+        "the search executed through the ring: {second}"
+    );
+    let hash: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
+        .arg(keys.task_entry("agent-task", "msg-ordered"))
+        .query_async(&mut redis().await)
+        .await
+        .unwrap();
+    assert_eq!(
+        hash.get("estimatedTurns").map(String::as_str),
+        Some("6"),
+        "the first batch registered: {hash:?}"
     );
     teardown(&keys).await;
 }
