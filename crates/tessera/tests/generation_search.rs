@@ -2,7 +2,9 @@
 //! content-ask gate, the min-composition budget, and whole-result admission.
 //! Failing first: `bind_search`, ladder/ask resolution, fusion, and budget.
 
+mod support;
 use serde_json::{Map, Value, json};
+
 use tessera::envelope::{InferenceRoute, SearchAsk, SearchEntry, validate_envelope};
 use tessera::generation::search::{
     ContentAsk, LadderEntry, SearchConfig, apply_content_budget, bind_search, fuse_tier_results,
@@ -440,4 +442,104 @@ fn content_ask_composes_with_the_ceiling_by_minimum() {
         .effective_budget(None),
         None
     );
+}
+
+/// U1: the production path binds the push's search ask. Keyless so execution
+/// degrades to an error observation without touching the network.
+mod production {
+    use super::{SearchConfig, base, envelope};
+    use serde_json::{Value, json};
+    use tessera::drain::{GenerationResponder, Responder};
+    use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig};
+
+    fn keyless_config() -> SearchConfig {
+        SearchConfig {
+            tool_timeout_ms: 1_000,
+            top_result_count: 5,
+            provider_allowlist: vec!["brave".into()],
+            content_gate: false,
+            content_token_ceiling: None,
+            brave_api_key: None,
+            brave_base_url: "https://api.search.brave.com".into(),
+            exa_api_key: None,
+            exa_base_url: "https://api.exa.ai".into(),
+            firecrawl_api_key: None,
+            firecrawl_base_url: "https://api.firecrawl.dev".into(),
+            octen_api_key: None,
+            octen_base_url: "https://api.octen.ai".into(),
+        }
+    }
+
+    fn generation_config() -> GenerationConfig {
+        GenerationConfig {
+            effort_default: Effort::High,
+            effort_max: Effort::Max,
+            max_output_tokens: 3500,
+            temperature: 0.9,
+            timeout_ms: 60_000,
+            idle_timeout_ms: 35_000,
+            total_ceiling_ms: 115_000,
+            has_openrouter_key: true,
+        }
+    }
+
+    fn search_push(message_id: &str) -> tessera::envelope::Envelope {
+        let mut wire = base(message_id);
+        wire["search"] = json!({"provider": ["brave"]});
+        wire["inference"] = json!([{"service": "openrouter", "model": "mock/search-then-answer"}]);
+        envelope(wire)
+    }
+
+    fn tool_names(body: &Value) -> Vec<String> {
+        body.get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| {
+                        tool.get("function")?
+                            .get("name")?
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_search_ask_gets_web_search_on_the_production_path() {
+        let server = super::support::mock_openai::start().await;
+        let responder = GenerationResponder::new(
+            Generator::openrouter(
+                OpenRouterConfig::new("sk-or-test").with_base_url(server.base_url.clone()),
+            ),
+            generation_config(),
+        )
+        .with_search(keyless_config());
+        let reply = responder
+            .respond(
+                &search_push("m-prod-search"),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("a search push delivers");
+        assert_eq!(reply.reply_text, "Searched and done.");
+        let bodies = server.recorded.bodies().await;
+        assert_eq!(
+            bodies.len(),
+            2,
+            "one tool round, then the answer: {bodies:?}"
+        );
+        assert!(
+            tool_names(&bodies[0]).contains(&"web_search".to_owned()),
+            "the push's search ask binds web_search: {}",
+            bodies[0]
+        );
+        assert!(
+            tool_names(&bodies[1]).contains(&"web_search".to_owned()),
+            "the tool stays bound on the next turn: {}",
+            bodies[1]
+        );
+    }
 }

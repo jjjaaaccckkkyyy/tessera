@@ -112,7 +112,25 @@ pub struct GenerationResponder {
     context: Option<ContextStore>,
     steering: Option<crate::steering::SteeringDeps>,
     tasks: Option<crate::task::TaskRegistry>,
+    search: Option<SearchState>,
+    fetch: Option<FetchState>,
     usage: Option<crate::usage::UsageLedger>,
+}
+
+/// The search seam: the operator config a push binds against, plus the HTTP
+/// client the providers call through.
+#[derive(Clone)]
+struct SearchState {
+    config: crate::generation::SearchConfig,
+    http: reqwest::Client,
+}
+
+/// The fetch seam: the operator config a push binds against, plus the HTTP
+/// client the guarded engine reads through.
+#[derive(Clone)]
+struct FetchState {
+    config: crate::generation::FetchConfig,
+    http: reqwest::Client,
 }
 
 impl std::fmt::Debug for GenerationResponder {
@@ -140,6 +158,8 @@ impl GenerationResponder {
             context: None,
             steering: None,
             tasks: None,
+            search: None,
+            fetch: None,
             usage: None,
         }
     }
@@ -186,6 +206,28 @@ impl GenerationResponder {
     /// short ones stay unregistered. Without a seam the tool is not offered.
     pub fn with_tasks(mut self, registry: crate::task::TaskRegistry) -> Self {
         self.tasks = Some(registry);
+        self
+    }
+
+    /// Binds the `web_search` tool for pushes that ask for it: the ladder,
+    /// the content gate, and per-entry capability checks resolve per push.
+    /// Without a seam no search tool is offered.
+    pub fn with_search(mut self, config: crate::generation::SearchConfig) -> Self {
+        self.search = Some(SearchState {
+            config,
+            http: reqwest::Client::new(),
+        });
+        self
+    }
+
+    /// Binds the `web_fetch` tool for pushes that ask for it: unset fields
+    /// follow the bundle default, `off` unbinds. Without a seam no fetch
+    /// tool is offered.
+    pub fn with_fetch(mut self, config: crate::generation::FetchConfig) -> Self {
+        self.fetch = Some(FetchState {
+            config,
+            http: reqwest::Client::new(),
+        });
         self
     }
 
@@ -279,13 +321,122 @@ fn usage_frame(usage: &crate::generation::Usage) -> Option<crate::usage::UsageFr
 }
 
 /// Routes one model-requested call: `register_task` to the task seam,
-/// everything else to the bound MCP tools. Without a tasks seam the tool is
-/// never offered, so its calls can only arrive from a forged history and are
-/// refused; without MCP tools the sibling arm answers unbound.
+/// `web_search` and `web_fetch` to the bound rings, everything else to the
+/// bound MCP tools. Without a tasks seam the working-lines tool is never
+/// offered, so its calls can only arrive from a forged history and are
+/// refused; unbound search, fetch, and MCP siblings answer unbound the same
+/// way.
 #[derive(Clone)]
 struct CombinedExecutor {
     task: Option<crate::task::TaskToolExecutor>,
+    search: Option<SearchExecutor>,
+    fetch: Option<FetchExecutor>,
     mcp: Option<crate::generation::mcp::McpExecutor>,
+}
+
+/// One bound `web_search` call: the resolved ladder plus the registry the
+/// providers call through. Failures ride error observations, never loop
+/// errors, like every other tool.
+#[derive(Clone)]
+struct SearchExecutor {
+    bound: crate::generation::search::BoundSearch,
+    registry: crate::generation::search_providers::ProviderRegistry,
+    config: crate::generation::SearchConfig,
+    cancel: CancellationToken,
+}
+
+impl crate::generation::ToolExecutor for SearchExecutor {
+    async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        let query = call
+            .arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (outcome, warnings) = crate::generation::search::execute_search(
+            query,
+            &self.bound,
+            &self.registry,
+            &self.config,
+            &self.cancel,
+        )
+        .await;
+        crate::generation::search::log_bind_warnings(&warnings);
+        call_outcome_to_tool_outcome(outcome)
+    }
+}
+
+/// One bound `web_fetch` call: the narrowed methods and clamped limits plus
+/// the guarded engine. Transport failures and refusals ride error
+/// observations, never loop errors, like every other tool.
+#[derive(Clone)]
+struct FetchExecutor {
+    bound: crate::generation::fetch::BoundFetch,
+    config: crate::generation::FetchConfig,
+    http: reqwest::Client,
+    cancel: CancellationToken,
+}
+
+impl crate::generation::ToolExecutor for FetchExecutor {
+    async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        let Some(args) = call.arguments.as_object() else {
+            return crate::generation::ToolOutcome::error(
+                "invalid tool arguments: a web_fetch call names method and url at the call's top level",
+            );
+        };
+        let engine = crate::generation::fetch::GuardedFetch::new(&self.config, &self.http);
+        let outcome =
+            crate::generation::fetch::execute_fetch_call(args, &self.bound, &engine, &self.cancel)
+                .await;
+        call_outcome_to_tool_outcome(outcome)
+    }
+}
+
+/// Bridges the ring outcome into the tool loop: answered text rides as-is,
+/// and an `{"error": ...}` observation keeps its error mark so the report
+/// stays honest. An expired attempt deadline ends the call the same way the
+/// outer total deadline would: retryable — here as an error observation, and
+/// the attempt timeout still fires.
+fn call_outcome_to_tool_outcome(
+    outcome: crate::generation::CallOutcome,
+) -> crate::generation::ToolOutcome {
+    match outcome {
+        crate::generation::CallOutcome::Answered(text) if is_error_observation(&text) => {
+            crate::generation::ToolOutcome {
+                text,
+                is_error: true,
+            }
+        }
+        crate::generation::CallOutcome::Answered(text) => crate::generation::ToolOutcome {
+            text,
+            is_error: false,
+        },
+        crate::generation::CallOutcome::DeadlineExceeded => {
+            crate::generation::ToolOutcome::error("the attempt deadline expired during the call")
+        }
+    }
+}
+
+/// Whether answered text is an error observation: exactly `{"error": ...}`.
+/// Success shapes never match: search answers ride arrays, fetch answers
+/// ride multi-key envelopes.
+fn is_error_observation(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|value| {
+        value.as_object().is_some_and(|object| {
+            object.len() == 1 && object.get("error").is_some_and(Value::is_string)
+        })
+    })
+}
+
+/// Converts one ring definition (`{"type": "function", "function": {...}}`)
+/// into the loop's tool shape. The rings author the model-facing contract as
+/// MCP wire JSON; the loop offers [`ToolSpec`].
+fn tool_spec_from_definition(definition: &Value) -> Option<crate::generation::ToolSpec> {
+    let function = definition.get("function")?;
+    Some(crate::generation::ToolSpec {
+        name: function.get("name")?.as_str()?.to_owned(),
+        description: function.get("description")?.as_str()?.to_owned(),
+        parameters: function.get("parameters")?.clone(),
+    })
 }
 
 impl crate::generation::ToolExecutor for CombinedExecutor {
@@ -296,6 +447,25 @@ impl crate::generation::ToolExecutor for CombinedExecutor {
                 None => crate::generation::ToolOutcome::error(
                     "register_task is not bound for this push",
                 ),
+            };
+        }
+        // The tool names ride the ring definitions below; a renamed tool
+        // would miss both arms and fall to the MCP sibling, which refuses it
+        // as unbound.
+        if call.name == "web_search" {
+            return match &self.search {
+                Some(executor) => executor.execute(call).await,
+                None => {
+                    crate::generation::ToolOutcome::error("web_search is not bound for this push")
+                }
+            };
+        }
+        if call.name == "web_fetch" {
+            return match &self.fetch {
+                Some(executor) => executor.execute(call).await,
+                None => {
+                    crate::generation::ToolOutcome::error("web_fetch is not bound for this push")
+                }
             };
         }
         self.mcp.execute(call).await
@@ -373,6 +543,24 @@ impl Responder for GenerationResponder {
             Some(handle) => handle.bind_for(envelope).await,
             None => crate::generation::mcp::BoundTools::default(),
         };
+        // The search binding for this push: allowlist filtering, ask
+        // resolution, the content gate, and per-entry capability checks.
+        // Soft-unbinds degrade to no search tool with a WARN; the push
+        // proceeds.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (bound_search, search_warnings) = match &self.search {
+            Some(state) => crate::generation::search::bind_search(&state.config, envelope, now_ms),
+            None => (None, Vec::new()),
+        };
+        crate::generation::search::log_bind_warnings(&search_warnings);
+        // The fetch binding for this push: `off` unbinds, unset fields follow
+        // the bundle default, methods narrow and over-cap limits clamp with a
+        // WARN each.
+        let (bound_fetch, fetch_warnings) = match &self.fetch {
+            Some(state) => crate::generation::fetch::bind_fetch(&state.config, envelope),
+            None => (None, Vec::new()),
+        };
+        crate::generation::search::log_bind_warnings(&fetch_warnings);
         // The working-lines tool rides first so the model registers its
         // first batch before any other work; without the tasks seam it is
         // not offered at all.
@@ -383,6 +571,26 @@ impl Responder for GenerationResponder {
             .map(|registry| crate::task::TaskToolExecutor::new(registry.clone(), envelope));
         if task.is_some() {
             tools.insert(0, crate::task::register_task_tool_spec());
+        }
+        if let Some(bound) = bound_search.as_ref() {
+            let definition = crate::generation::search::search_tool_definition(bound.with_content);
+            match tool_spec_from_definition(&definition) {
+                Some(spec) => tools.push(spec),
+                None => tracing::warn!(
+                    message_id = envelope.message_id(),
+                    "search tool definition unparseable — the push proceeds without web_search"
+                ),
+            }
+        }
+        if bound_fetch.is_some() {
+            let definition = crate::generation::fetch::fetch_tool_definition();
+            match tool_spec_from_definition(&definition) {
+                Some(spec) => tools.push(spec),
+                None => tracing::warn!(
+                    message_id = envelope.message_id(),
+                    "fetch tool definition unparseable — the push proceeds without web_fetch"
+                ),
+            }
         }
         let max_turns = match &self.mcp {
             Some(handle) => resolved
@@ -534,6 +742,25 @@ impl Responder for GenerationResponder {
             );
             let executor = CombinedExecutor {
                 task: task.clone(),
+                search: bound_search.clone().and_then(|bound| {
+                    self.search.as_ref().map(|state| SearchExecutor {
+                        bound,
+                        registry: crate::generation::search_providers::provider_registry(
+                            &state.config,
+                            &state.http,
+                        ),
+                        config: state.config.clone(),
+                        cancel: cancel.clone(),
+                    })
+                }),
+                fetch: bound_fetch.clone().and_then(|bound| {
+                    self.fetch.as_ref().map(|state| FetchExecutor {
+                        bound,
+                        config: state.config.clone(),
+                        http: state.http.clone(),
+                        cancel: cancel.clone(),
+                    })
+                }),
                 mcp: self
                     .mcp
                     .as_ref()

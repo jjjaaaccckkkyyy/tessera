@@ -2,6 +2,8 @@
 //! default, methods narrow with a WARN, and over-cap asks clamp with one WARN.
 //! Failing first: `bind_fetch`, limits, HTML extraction, and the engine.
 
+mod support;
+
 use serde_json::{Value, json};
 use tessera::envelope::{InferenceRoute, validate_envelope};
 use tessera::generation::fetch::{
@@ -196,4 +198,102 @@ fn search_tool_definitions_flip_on_the_content_ask() {
         snippet["function"]["description"], content["function"]["description"],
         "the content variant teaches page bodies"
     );
+}
+
+/// U1: the production path binds the push's fetch ask and executes through
+/// the guarded engine. Loopback targets refuse at the SSRF chain, so no
+/// request touches the network.
+mod production {
+    use super::{FetchConfig, base, envelope};
+    use serde_json::{Value, json};
+    use tessera::drain::{GenerationResponder, Responder};
+    use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig};
+
+    fn test_fetch_config() -> FetchConfig {
+        FetchConfig {
+            bundle_enabled: true,
+            methods: vec!["GET".into(), "HEAD".into()],
+            max_hops: 3,
+            timeout_ms: 2_000,
+            max_response_bytes: 65_536,
+            domain_blocklist: vec![],
+            domain_allowlist: vec![],
+            domain_allowlist_mode: false,
+            skip_ssrf_check_for_allowed_hosts: false,
+            signer: "none".into(),
+            signer_key_ref: None,
+        }
+    }
+
+    fn generation_config() -> GenerationConfig {
+        GenerationConfig {
+            effort_default: Effort::High,
+            effort_max: Effort::Max,
+            max_output_tokens: 3500,
+            temperature: 0.9,
+            timeout_ms: 60_000,
+            idle_timeout_ms: 35_000,
+            total_ceiling_ms: 115_000,
+            has_openrouter_key: true,
+        }
+    }
+
+    fn fetch_push(message_id: &str) -> tessera::envelope::Envelope {
+        let mut wire = base(message_id);
+        wire["fetch"] = json!({});
+        wire["inference"] = json!([{"service": "openrouter", "model": "mock/fetch-then-answer"}]);
+        envelope(wire)
+    }
+
+    #[tokio::test]
+    async fn a_fetch_ask_gets_web_fetch_on_the_production_path() {
+        let server = super::support::mock_openai::start().await;
+        let responder = GenerationResponder::new(
+            Generator::openrouter(
+                OpenRouterConfig::new("sk-or-test").with_base_url(server.base_url.clone()),
+            ),
+            generation_config(),
+        )
+        .with_fetch(test_fetch_config());
+        let reply = responder
+            .respond(
+                &fetch_push("m-prod-fetch"),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("a fetch push delivers");
+        assert_eq!(reply.reply_text, "Fetched and done.");
+        let bodies = server.recorded.bodies().await;
+        assert_eq!(
+            bodies.len(),
+            2,
+            "one tool round, then the answer: {bodies:?}"
+        );
+        for (index, body) in bodies.iter().enumerate() {
+            let names: Vec<String> = body
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| {
+                            tool.get("function")?
+                                .get("name")?
+                                .as_str()
+                                .map(str::to_owned)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(
+                names.contains(&"web_fetch".to_owned()),
+                "turn {index} offers web_fetch: {body}"
+            );
+        }
+        let second = bodies[1].to_string();
+        assert!(
+            second.contains("127.0.0.1"),
+            "the refused fetch rides the next turn as an observation: {second}"
+        );
+    }
 }
