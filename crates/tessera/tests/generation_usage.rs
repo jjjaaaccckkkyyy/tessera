@@ -90,3 +90,88 @@ async fn without_a_ledger_nothing_records_and_generation_still_delivers() {
         "the responder never fabricates a usage field: {reply:?}"
     );
 }
+
+fn failing(message_id: &str, model: &str) -> Value {
+    json!({
+        "v": 1, "agentId": "agent-t8", "agentName": "Atlas", "interfaceId": "web",
+        "messageText": "hello there", "messageId": message_id,
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": "2026-11-20T00:00:00.000Z",
+        "inference": [{"service": "openrouter", "model": model}],
+    })
+}
+
+/// U5: a failed leg is a step that reported no frame, so its tokens stay out
+/// of the ledger. The empty reply carries usage frames on the wire, but the
+/// generation failed; recording its token fields would let a total with no
+/// reply behind it slip onto a delivered callback.
+#[tokio::test]
+async fn a_frameless_failed_leg_counts_as_missing_not_billed() {
+    let server = mock_openai::start().await;
+    let ledger = UsageLedger::memory();
+    let responder = GenerationResponder::new(
+        tessera::generation::Generator::openrouter(
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(server.base_url.clone()),
+        ),
+        config(),
+    )
+    .with_usage(ledger.clone());
+    let Err(error) = responder
+        .respond(
+            &envelope(failing("m-empty", "mock/empty-reply")),
+            CancellationToken::new(),
+        )
+        .await
+    else {
+        panic!("an empty reply fails the attempt");
+    };
+    assert!(
+        !error.is_retryable(),
+        "an empty reply is deterministic: {error:?}"
+    );
+    assert_eq!(
+        ledger.read_total("m-empty").await,
+        None,
+        "the failed leg stays unreportable instead of billing its wire frames"
+    );
+}
+
+/// U5: a mid-attempt fallback counts its failed leg as missing. The 500 leg
+/// records no frame and the fallback leg records its own; with one missing
+/// step the presence rule omits the total, so the delivered outcome carries
+/// the surviving leg's tokens nowhere.
+#[tokio::test]
+async fn a_mid_attempt_fallback_counts_its_failed_leg_as_missing() {
+    let server = mock_openai::start().await;
+    let ledger = UsageLedger::memory();
+    let responder = GenerationResponder::new(
+        tessera::generation::Generator::openrouter(
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(server.base_url.clone()),
+        ),
+        config(),
+    )
+    .with_usage(ledger.clone());
+    let wire = json!({
+        "v": 1, "agentId": "agent-t8", "agentName": "Atlas", "interfaceId": "web",
+        "messageText": "hello there", "messageId": "m-fallback",
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": "2026-11-20T00:00:00.000Z",
+        "inference": [{"service": "openrouter", "model": "mock/http-500"}, {"service": "openrouter", "model": "mock/direct"}]
+    });
+    let reply = responder
+        .respond(&envelope(wire), CancellationToken::new())
+        .await
+        .expect("the fallback leg delivers");
+    assert_eq!(reply.reply_text, "Hello world");
+    assert_eq!(
+        ledger.read_total("m-fallback").await,
+        None,
+        "the failed leg counts as missing, so the total stays omitted"
+    );
+    assert!(
+        !reply.extra.contains_key("usage"),
+        "a missing step keeps usage off the delivered callback: {reply:?}"
+    );
+}

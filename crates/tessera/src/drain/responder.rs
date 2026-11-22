@@ -889,8 +889,11 @@ impl Responder for GenerationResponder {
                             input_tokens: generated.usage.input_tokens,
                             output_tokens: generated.usage.output_tokens,
                         });
-                        self.record_step(envelope.message_id(), usage_frame(&generated.usage))
-                            .await;
+                        // A failed leg is a step that reported no frame: the
+                        // trace keeps the wire tokens above, but the ledger
+                        // counts the step as missing with no token fields, so
+                        // no total with no reply behind it can deliver.
+                        self.record_step(envelope.message_id(), None).await;
                         attempt.settle(provenance.failed(&bounds_json, legs, message));
                         tracing::debug!(
                             narrative = "attempt-outcome",
