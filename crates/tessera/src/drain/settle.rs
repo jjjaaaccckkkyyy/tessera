@@ -105,6 +105,16 @@ pub(super) async fn settle<R: Responder>(
     disposition: Disposition,
     claim: Option<&Claim>,
 ) {
+    // The settling flag goes before the outlet ladder: a redelivery that
+    // lands while the outlet, the context append, or the marks MULTI is
+    // still running loses its register to the task guards instead of
+    // reviving the entry. The marks MULTI below deletes the flag.
+    crate::task::mark_task_settling(
+        &mut shared.redis.clone(),
+        &shared.keys,
+        envelope.message_id(),
+    )
+    .await;
     if let Err(error) = shared
         .outlet
         .post(&body, envelope.reply_to().as_ref())

@@ -34,8 +34,38 @@ pub const TASK_LIST_MAX_DEFAULT: usize = 10;
 /// floor clamp up at boot.
 pub const TASK_SETTLE_MARGIN_SECONDS: u64 = 45;
 
+/// How long the settling flag survives: a redelivery inside the settle
+/// window loses to it, and the settle MULTI deletes it.
+pub const TASK_SETTLING_TTL_SECONDS: u64 = 15;
+
 pub fn task_entry_ttl_floor(generation_total_ceiling_ms: u64) -> u64 {
     generation_total_ceiling_ms.div_ceil(1000) + TASK_SETTLE_MARGIN_SECONDS
+}
+
+/// Writes the settling flag before the outlet ladder: a redelivery that
+/// lands inside the settle window loses its register to the guards (and
+/// skips the list) instead of reviving the entry. Fail-open like every
+/// other settle step: a write failure only WARNs and the settle proceeds.
+/// The settle MULTI deletes the flag alongside the entry.
+pub async fn mark_task_settling(
+    redis: &mut ConnectionManager,
+    keys: &Keys,
+    message_id: &str,
+) {
+    let result: redis::RedisResult<()> = redis::cmd("SET")
+        .arg(keys.task_settling(message_id))
+        .arg("1")
+        .arg("EX")
+        .arg(TASK_SETTLING_TTL_SECONDS)
+        .query_async(redis)
+        .await;
+    if let Err(error) = result {
+        tracing::warn!(
+            %error,
+            message_id,
+            "settling flag write failed — a redelivery inside the settle window may register"
+        );
+    }
 }
 
 /// Who supplied the turns estimate.

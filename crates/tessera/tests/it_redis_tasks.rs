@@ -617,3 +617,39 @@ async fn entries_without_agent_name_list_with_none() {
     assert_eq!(listed[0].interface_id, "web");
     h.teardown().await;
 }
+
+/// U3: the settle handshake's own flag write absorbs a redelivery inside
+/// the settle window — registers lose to it, revisions are no-ops, and the
+/// lister skips the entry — with the production TTL.
+#[tokio::test]
+async fn the_settle_handshake_flag_absorbs_redelivery_registers() {
+    use tessera::task::{TASK_SETTLING_TTL_SECONDS, mark_task_settling};
+    let h = Harness::new().await;
+    let registry = h.registry(TaskKnobs::defaults());
+    let env = h.envelope("msg-settle-window", Some("Atlas"));
+    registry.write(&env, &registration(None)).await.unwrap();
+    let mut con = h.redis.clone();
+    mark_task_settling(&mut con, &h.keys, env.message_id()).await;
+    let ttl = h.ttl(&h.keys.task_settling(env.message_id())).await;
+    assert_eq!(ttl, TASK_SETTLING_TTL_SECONDS as i64);
+    assert_eq!(
+        registry
+            .write(&env, &registration(None))
+            .await
+            .unwrap(),
+        RegisterOutcome::AlreadySettling,
+        "a redelivery inside the settle window is absorbed, not registered"
+    );
+    let before = h.hash("agent-7", env.message_id()).await;
+    registry.update(&env, &reg("late steer", 7)).await.unwrap();
+    assert_eq!(
+        h.hash("agent-7", env.message_id()).await,
+        before,
+        "a redelivery revision neither mutates nor bumps steers"
+    );
+    assert!(
+        registry.list(&env).await.unwrap().is_empty(),
+        "a settling entry is not listed"
+    );
+    h.teardown().await;
+}
