@@ -242,6 +242,46 @@ async fn per_envelope_overrides_reach_the_request_within_ceilings() {
     );
 }
 
+/// U6: every accepted provider pref rides the wire verbatim — pinning,
+/// exclusion, and price/privacy prefs, not just order and fallbacks.
+#[tokio::test]
+async fn every_accepted_provider_pref_reaches_the_wire_verbatim() {
+    let server = mock_openai::start().await;
+    let responder = GenerationResponder::new(
+        tessera::generation::Generator::openrouter(
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(server.base_url.clone()),
+        ),
+        config(),
+    );
+    let prefs = json!({
+        "order": ["openai"],
+        "allow_fallbacks": false,
+        "only": ["openai"],
+        "ignore": ["deepseek"],
+        "quantizations": ["fp8"],
+        "require_parameters": true,
+        "zdr": true,
+        "enforce_distillable_text": true,
+        "data_collection": "deny",
+        "sort": {"by": "throughput", "partition": "model"},
+        "preferred_min_throughput": {"p50": 20, "p90": 10},
+        "preferred_max_latency": 1.5,
+        "max_price": {"prompt": 2, "completion": 8, "request": 0.001, "image": 0.05}
+    });
+    let wire = with(base("m-prefs"), "openrouter_provider", prefs.clone());
+    responder
+        .respond(&envelope(wire), CancellationToken::new())
+        .await
+        .expect("a pref-pinned push generates");
+
+    let (_, body) = server.recorded.last().await;
+    assert_eq!(
+        body["provider"], prefs,
+        "pinning, exclusion, and price prefs ride the provider object"
+    );
+}
+
 #[tokio::test]
 async fn a_clamped_ask_still_generates_with_the_ceiling_value() {
     let server = mock_openai::start().await;

@@ -144,15 +144,19 @@ pub struct PromptSelection {
 }
 
 /// OpenRouter provider routing preferences; empty means "let OpenRouter pick".
+/// `order` and `allow_fallbacks` ride typed; every other accepted
+/// `openrouter_provider` key rides `extra` verbatim, so pinning, exclusion,
+/// and price prefs reach the wire without per-field plumbing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProviderRouting {
     pub order: Vec<String>,
     pub allow_fallbacks: Option<bool>,
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl ProviderRouting {
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty() && self.allow_fallbacks.is_none()
+        self.order.is_empty() && self.allow_fallbacks.is_none() && self.extra.is_empty()
     }
 }
 
@@ -381,7 +385,9 @@ impl Envelope {
     }
 
     /// OpenRouter routing preferences: the envelope's `openrouter_provider`
-    /// `order` and `allow_fallbacks`, when it carried them.
+    /// object. `order` and `allow_fallbacks` ride typed; every other carried
+    /// key rides `extra` verbatim. The envelope schema admits only known
+    /// provider keys, so `extra` holds validated prefs, nothing arbitrary.
     pub fn provider_routing(&self) -> ProviderRouting {
         let provider = self.json.get("openrouter_provider");
         ProviderRouting {
@@ -399,6 +405,18 @@ impl Envelope {
             allow_fallbacks: provider
                 .and_then(|p| p.get("allow_fallbacks"))
                 .and_then(Value::as_bool),
+            extra: provider
+                .and_then(Value::as_object)
+                .map(|object| {
+                    object
+                        .iter()
+                        .filter(|(key, _)| {
+                            key.as_str() != "order" && key.as_str() != "allow_fallbacks"
+                        })
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }

@@ -522,13 +522,19 @@ impl Responder for GenerationResponder {
         // excludes it; the input is the push the attempt answers.
         let routing = {
             let routing = envelope.provider_routing();
-            if routing.order.is_empty() && routing.allow_fallbacks.is_none() {
+            if routing.is_empty() {
                 None
             } else {
-                Some(serde_json::json!({
-                    "order": routing.order,
-                    "allowFallbacks": routing.allow_fallbacks,
-                }))
+                let mut snapshot = serde_json::Map::with_capacity(routing.extra.len() + 2);
+                snapshot.insert("order".into(), serde_json::json!(routing.order));
+                snapshot.insert(
+                    "allowFallbacks".into(),
+                    serde_json::json!(routing.allow_fallbacks),
+                );
+                for (key, value) in &routing.extra {
+                    snapshot.insert(key.clone(), value.clone());
+                }
+                Some(serde_json::Value::Object(snapshot))
             }
         };
         let attempt = self

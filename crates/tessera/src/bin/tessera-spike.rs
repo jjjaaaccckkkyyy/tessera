@@ -54,6 +54,7 @@ fn canned(args: &Args) -> GenSpec {
         routing: ProviderRouting {
             order: args.provider_order.clone(),
             allow_fallbacks: args.allow_fallbacks,
+            extra: Default::default(),
         },
         idle: Duration::from_millis(args.idle_ms),
     }
