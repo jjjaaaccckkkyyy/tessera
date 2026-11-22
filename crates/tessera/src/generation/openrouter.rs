@@ -100,6 +100,9 @@ impl Client {
                 cost_usd: usage.cost.as_ref().map(|c| c.total),
             },
             upstream_provider: response.extras_lossy::<OpenRouterExt>().provider,
+            tool_turns: 0,
+            tool_calls: Vec::new(),
+            generation_id: response.origin.response_id,
         })
     }
 
@@ -122,6 +125,7 @@ impl Client {
         let mut history: Vec<Message> = Vec::new();
         let mut reasoning_all = String::new();
         let mut tool_turns = 0u64;
+        let mut tool_calls: Vec<super::ToolCallReport> = Vec::new();
         loop {
             let request = request(spec, tools, &history);
             let mut stream = self.model(spec).stream(request)?;
@@ -137,6 +141,7 @@ impl Client {
                 cost_usd: response.usage.cost.as_ref().map(|c| c.total),
             };
             let provider = response.extras_lossy::<OpenRouterExt>().provider;
+            let generation_id = response.origin.response_id.clone();
             let mut calls: Vec<(RigToolCall, Option<String>)> = Vec::new();
             for content in response.choice {
                 if let AssistantContent::ToolCall(call) = content {
@@ -150,6 +155,9 @@ impl Client {
                     reasoning: reasoning_all,
                     usage,
                     upstream_provider: provider,
+                    tool_turns,
+                    tool_calls,
+                    generation_id,
                 });
             }
             // The advisory turn bound: unexecuted calls drop and the text
@@ -161,6 +169,9 @@ impl Client {
                     reasoning: reasoning_all,
                     usage,
                     upstream_provider: provider,
+                    tool_turns,
+                    tool_calls,
+                    generation_id,
                 });
             }
             let mut assistant_blocks: Vec<AssistantContent> = Vec::new();
@@ -184,6 +195,10 @@ impl Client {
                             .await
                     }
                 };
+                tool_calls.push(super::ToolCallReport {
+                    name: call.function.name.as_str().to_owned(),
+                    is_error: outcome.is_error,
+                });
                 results.push((call.id.clone(), call.function.name.clone(), outcome.text));
             }
             history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));

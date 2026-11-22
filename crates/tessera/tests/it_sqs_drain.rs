@@ -562,6 +562,15 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
     let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
     let mut expected = delivered_body(&message_id);
     expected["replyText"] = serde_json::json!("Hello world");
+    expected["usage"] = serde_json::json!({
+        "inputTokens": 42,
+        "outputTokens": 7,
+        "totalTokens": 49,
+        "costUsd": 0.000123,
+    });
+    expected["tools"] = serde_json::json!([]);
+    expected["toolTurns"] = serde_json::json!(0);
+    expected["generationId"] = serde_json::json!("gen-mock-1");
     assert_eq!(only(&callbacks).body, expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(infra.seen(&message_id).await.as_deref(), Some("1"));
@@ -688,6 +697,15 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
     let mut expected = delivered_body(&message_id);
     expected["replyText"] = serde_json::json!("abcdefgh");
+    expected["usage"] = serde_json::json!({
+        "inputTokens": 42,
+        "outputTokens": 7,
+        "totalTokens": 49,
+        "costUsd": 0.000123,
+    });
+    expected["tools"] = serde_json::json!([]);
+    expected["toolTurns"] = serde_json::json!(0);
+    expected["generationId"] = serde_json::json!("gen-mock-1");
     assert_eq!(only(&callbacks).body, expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(
@@ -746,6 +764,9 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
             "messageId": message_id,
             "outcome": "delivered",
             "replyText": "Hello world",
+            "tools": [],
+            "toolTurns": 0,
+            "generationId": "gen-mock-1",
         })
     );
     let (_, body) = mock.recorded.last().await;

@@ -921,6 +921,26 @@ impl Responder for GenerationResponder {
                     if let Some(applied) = session.applied_value() {
                         extra.insert("steering".into(), applied);
                     }
+                    // The tool report rides every delivered outcome: the
+                    // per-tool outcomes in turn order, the tool turn count,
+                    // and the terminal turn's provider generation id. A
+                    // tool-free delivery reports an empty list and zero turns.
+                    extra.insert(
+                        "tools".into(),
+                        Value::Array(
+                            generated
+                                .tool_calls
+                                .iter()
+                                .map(|call| {
+                                    serde_json::json!({"name": call.name, "ok": !call.is_error})
+                                })
+                                .collect(),
+                        ),
+                    );
+                    extra.insert("toolTurns".into(), Value::from(generated.tool_turns));
+                    if let Some(generation_id) = generated.generation_id.as_deref() {
+                        extra.insert("generationId".into(), Value::from(generation_id));
+                    }
                     attempt.settle(provenance.delivered(&bounds_json, legs, &reply_text));
                     tracing::debug!(
                         narrative = "attempt-outcome",

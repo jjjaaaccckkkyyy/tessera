@@ -107,6 +107,15 @@ pub struct Usage {
     pub cost_usd: Option<f64>,
 }
 
+/// One executed tool call's report for the delivered outcome: the
+/// model-facing tool name plus whether the call failed (failures ride back
+/// as error observations, never as loop errors).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolCallReport {
+    pub name: String,
+    pub is_error: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GenOutcome {
     pub text: String,
@@ -114,6 +123,14 @@ pub struct GenOutcome {
     pub usage: Usage,
     /// The upstream provider OpenRouter routed to, when it reports one.
     pub upstream_provider: Option<String>,
+    /// How many tool turns the loop ran: turns that executed at least one
+    /// model-requested call.
+    pub tool_turns: u64,
+    /// Every executed call in turn order, across all tool turns.
+    pub tool_calls: Vec<ToolCallReport>,
+    /// The terminal turn's provider response id (OpenRouter's `gen-...`
+    /// generation id), when the provider reported one.
+    pub generation_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
