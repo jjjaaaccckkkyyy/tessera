@@ -115,21 +115,43 @@ impl Client {
         executor: &impl ToolExecutor,
         max_turns: u64,
         mut boundary: Option<&mut impl BetweenTurns>,
+        resume: Option<super::LoopResume>,
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
         if tools.is_empty() {
             return self.generate(spec, on_delta).await;
         }
-        let mut history: Vec<Message> = Vec::new();
-        let mut reasoning_all = String::new();
-        let mut tool_turns = 0u64;
-        let mut tool_calls: Vec<super::ToolCallReport> = Vec::new();
+        let resumed = resume.unwrap_or_default();
+        let mut history: Vec<Message> = resumed.history;
+        let mut reasoning_all = resumed.reasoning;
+        let mut tool_turns = resumed.tool_turns;
+        let mut tool_calls: Vec<super::ToolCallReport> = resumed.tool_calls;
         loop {
             let request = request(spec, tools, &history);
-            let mut stream = self.model(spec).stream(request)?;
-            let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta).await?;
+            let mut stream = self.model(spec).stream(request).map_err(|error| {
+                resume_err(
+                    error.into(),
+                    &history,
+                    &reasoning_all,
+                    tool_turns,
+                    &tool_calls,
+                )
+            })?;
+            let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta)
+                .await
+                .map_err(|error| {
+                    resume_err(error, &history, &reasoning_all, tool_turns, &tool_calls)
+                })?;
             reasoning_all.push_str(&reasoning);
-            let response = stream.finish().await?;
+            let response = stream.finish().await.map_err(|error| {
+                resume_err(
+                    error.into(),
+                    &history,
+                    &reasoning_all,
+                    tool_turns,
+                    &tool_calls,
+                )
+            })?;
             // Usage and provider ride the terminal turn: earlier turns are
             // tool rounds, not the answer.
             let usage = Usage {
@@ -219,6 +241,30 @@ impl Client {
     }
 }
 
+/// A turn-level failure that keeps the executed rounds: retryable errors
+/// carry the loop progress so the fallback leg resumes with the graph
+/// history intact; deterministic errors drop it (no leg follows).
+fn resume_err(
+    error: GenError,
+    history: &[Message],
+    reasoning: &str,
+    tool_turns: u64,
+    tool_calls: &[super::ToolCallReport],
+) -> GenError {
+    if !error.is_retryable() {
+        return error;
+    }
+    GenError::Resume {
+        message: error.to_string(),
+        tool_turns,
+        resume: super::LoopResume {
+            history: history.to_vec(),
+            reasoning: reasoning.to_owned(),
+            tool_turns,
+            tool_calls: tool_calls.to_vec(),
+        },
+    }
+}
 fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> CompletionRequest {
     // The assembled stack keeps its source order as distinct messages:
     // system levels, replayed exchanges, then ambient, ahead of the prompt.
@@ -260,8 +306,7 @@ fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> Completio
     // keeps keys rig's typed prefs lack (e.g. `enforce_distillable_text`)
     // from being silently dropped.
     if !spec.routing.is_empty() {
-        let mut provider =
-            serde_json::Map::with_capacity(spec.routing.extra.len() + 2);
+        let mut provider = serde_json::Map::with_capacity(spec.routing.extra.len() + 2);
         if !spec.routing.order.is_empty() {
             provider.insert("order".into(), json!(spec.routing.order));
         }

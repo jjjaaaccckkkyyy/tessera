@@ -734,6 +734,12 @@ impl Responder for GenerationResponder {
         let deadline = std::time::Instant::now() + resolved.total;
         let mut legs: Vec<InferenceLeg> = Vec::new();
         let mut last_error: Option<AttemptError> = None;
+        // Executed tool history rides across fallback legs: a retryable
+        // failure carries its answered rounds, and the next route resumes
+        // them as messages instead of re-executing. Legs run forward-only,
+        // so the working route pins by construction — no earlier route runs
+        // twice within the attempt.
+        let mut resume: Option<crate::generation::LoopResume> = None;
         for model in &resolved.models {
             attempt.mark_model_start();
             let leg_start = std::time::Instant::now();
@@ -790,12 +796,13 @@ impl Responder for GenerationResponder {
                 }
                 outcome = tokio::time::timeout_at(
                     deadline.into(),
-                    self.generator.generate_with_tools(
+                    self.generator.generate_with_tools_resumed(
                         &spec,
                         &tools,
                         &executor,
                         max_turns,
                         boundary.as_mut(),
+                        resume.take(),
                         |_| {
                             if leg_first_chunk.is_none() {
                                 leg_first_chunk = Some(std::time::Instant::now());
@@ -835,6 +842,7 @@ impl Responder for GenerationResponder {
                 }
                 Ok(Err(error)) if error.is_retryable() => {
                     let message = error.to_string();
+                    resume = error.into_resume();
                     generation_span.finish_failure(&message);
                     tracing::debug!(
                         narrative = "inference-leg",
@@ -849,13 +857,13 @@ impl Responder for GenerationResponder {
                         requested_model: model.clone(),
                         served_provider: None,
                         outcome: LegOutcome::FailedRetryable,
-                        reason: Some(message),
+                        reason: Some(message.clone()),
                         ttft_ms: leg_ttft_ms,
                         input_tokens: None,
                         output_tokens: None,
                     });
                     self.record_step(envelope.message_id(), None).await;
-                    last_error = Some(map_generation_error(error));
+                    last_error = Some(AttemptError::Retryable(message));
                 }
                 Ok(Err(error)) => {
                     let mapped = map_generation_error(error);
@@ -999,6 +1007,7 @@ fn map_generation_error(error: crate::generation::GenError) -> AttemptError {
             AttemptError::Retryable(format!("model stream idle for {window:?}"))
         }
         GenError::Provider { message, retryable } if retryable => AttemptError::Retryable(message),
+        GenError::Resume { message, .. } => AttemptError::Retryable(message),
         GenError::Provider { message, .. } => AttemptError::Permanent(message),
     }
 }

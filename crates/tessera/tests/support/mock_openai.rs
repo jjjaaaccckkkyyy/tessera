@@ -161,6 +161,86 @@ async fn chat(
         }
         _ => {}
     }
+    if model == "mock/flaky-search" {
+        // A fallback probe: the first request emits a `web_search` call, every
+        // later request for this model fails retryably.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "upstream exploded").into_response();
+        }
+        let arguments =
+            serde_json::json!({ "query": "recent Mars sample return news" }).to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/history-aware" {
+        // Answers text only when the request already carries executed tool
+        // history; otherwise emits a fresh `web_search` call. A fallback leg
+        // that resumes history answers at once; a leg restarted from scratch
+        // re-executes the search.
+        let has_tool_history = rec.0.lock().await.iter().any(|(_, body)| {
+            body.get("messages")
+                .and_then(|messages| messages.as_array())
+                .is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message.get("role").and_then(|role| role.as_str()) == Some("tool")
+                    })
+                })
+        });
+        if has_tool_history {
+            return sse_text("Recovered with history.");
+        }
+        let arguments =
+            serde_json::json!({ "query": "recent Mars sample return news" }).to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
     if model == "mock/register-then-answer" {
         // A long generation in miniature: the first request emits a
         // `register_task` first batch, every later request answers text.

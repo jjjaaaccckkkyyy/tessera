@@ -133,6 +133,19 @@ pub struct GenOutcome {
     pub generation_id: Option<String>,
 }
 
+/// Executed tool-loop progress carried across fallback legs: the answered
+/// rounds replay as messages so the next route resumes where the failed one
+/// stopped instead of re-executing its calls. Source parity:
+/// `inference-runner.ts` pins the working route and resumes later calls with
+/// the graph history intact.
+#[derive(Debug, Default)]
+pub struct LoopResume {
+    pub(crate) history: Vec<rig_core::completion::Message>,
+    pub(crate) reasoning: String,
+    pub(crate) tool_turns: u64,
+    pub(crate) tool_calls: Vec<ToolCallReport>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum GenError {
     /// The idle watchdog fired: no content or reasoning for this long.
@@ -140,6 +153,14 @@ pub enum GenError {
     Idle(Duration),
     #[error("provider failure (retryable: {retryable}): {message}")]
     Provider { message: String, retryable: bool },
+    /// A retryable failure after tool rounds ran: the failed leg's progress
+    /// rides along so the fallback leg resumes instead of restarting.
+    #[error("retryable failure after {tool_turns} tool turns: {message}")]
+    Resume {
+        message: String,
+        tool_turns: u64,
+        resume: LoopResume,
+    },
 }
 
 impl GenError {
@@ -147,6 +168,16 @@ impl GenError {
         match self {
             Self::Idle(_) => true,
             Self::Provider { retryable, .. } => *retryable,
+            Self::Resume { .. } => true,
+        }
+    }
+
+    /// The carried progress when this is a resumable failure, `None`
+    /// otherwise. Consumes the error; non-resumable failures carry nothing.
+    pub fn into_resume(self) -> Option<LoopResume> {
+        match self {
+            Self::Resume { resume, .. } => Some(resume),
+            _ => None,
         }
     }
 }
@@ -195,7 +226,41 @@ impl Generator {
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
         self.inner
-            .generate_loop(spec, tools, executor, max_turns, boundary, &mut on_delta)
+            .generate_loop(
+                spec,
+                tools,
+                executor,
+                max_turns,
+                boundary,
+                None,
+                &mut on_delta,
+            )
+            .await
+    }
+
+    /// The fallback entry: `resume` carries a failed leg's executed rounds
+    /// so this leg replays them as messages instead of re-executing. `None`
+    /// starts a fresh attempt.
+    pub async fn generate_with_tools_resumed(
+        &self,
+        spec: &GenSpec,
+        tools: &[ToolSpec],
+        executor: &impl ToolExecutor,
+        max_turns: u64,
+        boundary: Option<&mut impl BetweenTurns>,
+        resume: Option<LoopResume>,
+        mut on_delta: impl FnMut(Delta<'_>),
+    ) -> Result<GenOutcome, GenError> {
+        self.inner
+            .generate_loop(
+                spec,
+                tools,
+                executor,
+                max_turns,
+                boundary,
+                resume,
+                &mut on_delta,
+            )
             .await
     }
 }
