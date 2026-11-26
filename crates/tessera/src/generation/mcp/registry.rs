@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use redis::aio::ConnectionManager;
 use sha2::{Digest, Sha256};
 
-use super::catalog::{Catalog, CatalogKeyContext};
+use super::catalog::{Catalog, CatalogKeyContext, key_digest};
 use super::client::{ListedTool, McpClient, McpError, scrub};
 use super::egress::{EgressPolicy, check_url};
 use super::oauth::{AuthServer, ResolvedAuth, TokenCache, bearer_for};
@@ -119,14 +119,21 @@ pub struct InlineServer {
     pub protocol_version: Option<String>,
 }
 
+/// One shared live discovery, joinable by every concurrent push that
+/// misses the catalog on the same key. Errors share too; the entry is
+/// evicted when the flight completes so later pushes re-read the catalog.
+type SharedDiscovery = Arc<Result<Vec<ListedTool>, Arc<McpError>>>;
+
 /// Cloneable handle over the registry: config, Redis catalog, token cache,
 /// and the env reader. Built once in the daemon, refreshed per push.
+/// Clones share the in-process discovery flights.
 #[derive(Clone)]
 pub struct McpHandle {
     config: McpConfig,
     catalog: Catalog,
     tokens: TokenCache,
     getenv: EnvReader,
+    inflight: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<SharedDiscovery>>>>>,
 }
 
 impl McpHandle {
@@ -151,6 +158,7 @@ impl McpHandle {
             catalog: Catalog::new(redis, prefix, fixed_ttl_ms),
             tokens: TokenCache::new(),
             getenv,
+            inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -263,16 +271,52 @@ impl McpHandle {
         out
     }
 
-    async fn discover(&self, server: &StaticServer, assertion: Option<&str>) -> Result<Vec<ListedTool>, McpError> {
+    async fn discover(
+        &self,
+        server: &StaticServer,
+        assertion: Option<&str>,
+    ) -> Result<Vec<ListedTool>, Arc<McpError>> {
         let now_ms = Self::now_ms();
         let ctx = self.catalog_context(server);
         if let Some(entry) = self.catalog.get(&ctx, now_ms).await {
             return Ok(entry.tools);
         }
+        let key = key_digest(&ctx);
+        let flight = {
+            let mut flights = self.inflight.lock().expect("inflight map is never poisoned");
+            flights
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+        let shared = flight
+            .get_or_init(|| async {
+                Arc::new(self.discover_live(&ctx, server, assertion).await.map_err(Arc::new))
+            })
+            .await
+            .clone();
+        {
+            let mut flights = self.inflight.lock().expect("inflight map is never poisoned");
+            if flights.get(&key).is_some_and(|live| Arc::ptr_eq(live, &flight)) {
+                flights.remove(&key);
+            }
+        }
+        match &*shared {
+            Ok(tools) => Ok(tools.clone()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    async fn discover_live(
+        &self,
+        ctx: &CatalogKeyContext<'_>,
+        server: &StaticServer,
+        assertion: Option<&str>,
+    ) -> Result<Vec<ListedTool>, McpError> {
         let live_assertion = if server.actor { assertion } else { None };
         let (tools, _) = self.list_live(server, live_assertion).await?;
         let secrets = server.secrets();
-        self.catalog.put(&ctx, &tools, now_ms, &secrets).await;
+        self.catalog.put(ctx, &tools, Self::now_ms(), &secrets).await;
         Ok(tools)
     }
 

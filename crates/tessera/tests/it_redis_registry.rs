@@ -197,3 +197,123 @@ async fn an_actor_only_server_binds_with_an_assertion_and_skips_without() {
         .await
         .unwrap();
 }
+
+async fn mock_mcp_server(
+    lists: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(
+            move |body: axum::Json<serde_json::Value>| async move {
+                let method = body
+                    .get("method")
+                    .and_then(|method| method.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                if method == "tools/list" {
+                    lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    return axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"tools": [
+                            {"name": "t0", "description": "d", "inputSchema": {"type": "object"}},
+                        ]},
+                    }));
+                }
+                if method == "initialize" {
+                    return axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"protocolVersion": "2026-07-28", "capabilities": {}},
+                    }));
+                }
+                axum::Json(serde_json::json!({"jsonrpc": "2.0", "result": {}}))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/mcp",
+        listener.local_addr().unwrap().port()
+    );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (url, task)
+}
+
+#[tokio::test]
+async fn concurrent_pushes_share_one_live_discovery() {
+    let redis = tessera::redis_client::connect(&redis_url())
+        .await
+        .expect("connect to test redis");
+    let prefix = format!("tessera-test-{}:", run_suffix());
+    let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, mock) = mock_mcp_server(lists.clone()).await;
+    let config = McpConfig {
+        servers: vec![McpServerEntry {
+            id: "live".into(),
+            url: url.clone(),
+            protocol_version: None,
+            headers: Vec::new(),
+            token_env: None,
+            auth: None,
+            actor: false,
+            tools: None,
+        }],
+        domain_allowlist: vec!["127.0.0.1".into()],
+        ..McpConfig::default()
+    };
+    let handle = std::sync::Arc::new(McpHandle::new(config, redis.clone(), prefix.clone()));
+    let wire = serde_json::json!({
+        "v": 1, "agentId": "agent-7", "interfaceId": "web", "messageText": "hi",
+        "messageId": "msg-shared-discovery",
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    });
+    let envelope = validate_envelope(
+        &wire,
+        &[InferenceRoute::openrouter("deepseek/deepseek-v4.1-flash-1017")],
+    )
+    .expect("the fixture is valid");
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let handle = handle.clone();
+        let envelope = envelope.clone();
+        tasks.push(tokio::spawn(async move {
+            handle.bind_for(&envelope).await
+        }));
+    }
+    for task in tasks {
+        let bound = task.await.unwrap();
+        assert!(bound.find("t0").is_some(), "every push binds the tool");
+    }
+    assert_eq!(
+        lists.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "concurrent pushes share one live discovery"
+    );
+    static HEADERS: &[(String, String)] = &[];
+    let trusted = vec!["127.0.0.1".to_owned()];
+    let ctx = CatalogKeyContext {
+        url: url.as_str(),
+        protocol_version: None,
+        actor: false,
+        headers: HEADERS,
+        auth_identity: None,
+        trusted_hosts_only: false,
+        trusted_hosts: &trusted,
+        skip_ssrf_check_for_actor: true,
+        tools_max_per_server: 32,
+        tool_definition_max_bytes: 16_384,
+    };
+    let key = tessera::generation::mcp::catalog::key_for(&prefix, &ctx);
+    let _: i64 = redis::cmd("UNLINK")
+        .arg(&key)
+        .query_async(&mut redis.clone())
+        .await
+        .unwrap();
+    mock.abort();
+}
