@@ -182,8 +182,8 @@ async fn a_below_threshold_revision_removes_atomically_beside_a_live_sibling() {
     );
     let index_ttl = h.ttl(&h.keys.task_index("agent-7")).await;
     assert!(
-        index_ttl > 0 && index_ttl <= 160,
-        "index ttl kept: {index_ttl}"
+        index_ttl > 590 && index_ttl <= 600,
+        "the index rides the rolling window, not the entry TTL: {index_ttl}"
     );
     registry.update(&env, &reg("t", 4)).await.unwrap();
     assert!(
@@ -254,13 +254,13 @@ async fn the_register_upsert_writes_the_hash_ttls_and_the_index() {
         .await
         .unwrap();
     assert_eq!(members, ["msg-1"]);
-    for key in [
-        h.keys.task_entry("agent-7", "msg-1"),
-        h.keys.task_index("agent-7"),
-    ] {
-        let ttl = h.ttl(&key).await;
-        assert!(ttl > 0 && ttl <= 160, "{key} ttl: {ttl}");
-    }
+    let entry_ttl = h.ttl(&h.keys.task_entry("agent-7", "msg-1")).await;
+    assert!(entry_ttl > 0 && entry_ttl <= 160, "entry ttl: {entry_ttl}");
+    let index_ttl = h.ttl(&h.keys.task_index("agent-7")).await;
+    assert!(
+        index_ttl > 590 && index_ttl <= 600,
+        "the index rides the rolling window: {index_ttl}"
+    );
     // A retried write stays byte-identical: one push, one entry.
     registry.write(&env, &registration(None)).await.unwrap();
     let members: Vec<String> = redis::cmd("SMEMBERS")
@@ -351,6 +351,49 @@ async fn concurrent_revisions_land_jointly_without_tears() {
     assert!(
         (0..20).any(|i| hash["description"] == format!("scope {i}")),
         "one whole revision wins: {hash:?}"
+    );
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn the_index_rides_its_own_rolling_window() {
+    use tessera::task::TASK_INDEX_TTL_SECONDS;
+    let h = Harness::new().await;
+    let registry = h.registry(TaskKnobs {
+        entry_ttl_seconds: 120,
+        ..TaskKnobs::defaults()
+    });
+    let env = h.envelope("msg-idx", Some("Atlas"));
+    registry.write(&env, &registration(None)).await.unwrap();
+    let entry_ttl = h.ttl(&h.keys.task_entry("agent-7", "msg-idx")).await;
+    assert!(
+        entry_ttl > 0 && entry_ttl <= 120,
+        "the entry keeps its own TTL: {entry_ttl}"
+    );
+    let index_ttl = h.ttl(&h.keys.task_index("agent-7")).await;
+    assert!(
+        index_ttl > 590 && index_ttl <= TASK_INDEX_TTL_SECONDS as i64,
+        "the index rides the 600s rolling window, not the entry TTL: {index_ttl}"
+    );
+    // A revision never touches the index: lower it, revise, watch it stay.
+    let _: () = redis::cmd("EXPIRE")
+        .arg(h.keys.task_index("agent-7"))
+        .arg(100)
+        .query_async(&mut h.redis.clone())
+        .await
+        .unwrap();
+    registry.update(&env, &reg("rescoped", 7)).await.unwrap();
+    let kept = h.ttl(&h.keys.task_index("agent-7")).await;
+    assert!(
+        kept >= 90 && kept <= 100,
+        "a revision leaves the index window alone: {kept}"
+    );
+    // A fresh registration rolls the window back to the full 600s.
+    registry.write(&env, &registration(None)).await.unwrap();
+    let rolled = h.ttl(&h.keys.task_index("agent-7")).await;
+    assert!(
+        rolled > 590 && rolled <= TASK_INDEX_TTL_SECONDS as i64,
+        "a fresh registration refreshes the rolling window: {rolled}"
     );
     h.teardown().await;
 }

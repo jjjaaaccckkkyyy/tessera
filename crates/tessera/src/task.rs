@@ -37,6 +37,11 @@ pub const TASK_SETTLE_MARGIN_SECONDS: u64 = 45;
 /// How long the settling flag survives: a redelivery inside the settle
 /// window loses to it, and the settle MULTI deletes it.
 pub const TASK_SETTLING_TTL_SECONDS: u64 = 15;
+/// The membership window for the per-agent task index: refreshed only by a
+/// fresh registration, never by a revision. It rides its own 600 s rolling
+/// window rather than the entry TTL, so the index survives entry expiry
+/// and short entries never stretch it.
+pub const TASK_INDEX_TTL_SECONDS: u64 = 600;
 
 pub fn task_entry_ttl_floor(generation_total_ceiling_ms: u64) -> u64 {
     generation_total_ceiling_ms.div_ceil(1000) + TASK_SETTLE_MARGIN_SECONDS
@@ -373,7 +378,7 @@ impl TaskRegistry {
             .ignore()
             .cmd("EXPIRE")
             .arg(&index)
-            .arg(self.knobs.entry_ttl_seconds)
+            .arg(TASK_INDEX_TTL_SECONDS)
             .ignore();
         pipe.query_async::<()>(&mut con).await?;
         Ok(RegisterOutcome::Fresh)
