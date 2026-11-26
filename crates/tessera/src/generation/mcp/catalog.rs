@@ -90,15 +90,15 @@ pub struct CatalogEntry {
 pub struct Catalog {
     redis: redis::aio::ConnectionManager,
     prefix: String,
-    /// Fixed operator lifetime; `None` honors the server's hint.
-    fixed_ttl_ms: Option<u64>,
+    /// Fixed operator lifetime, always applied; server hints never apply.
+    fixed_ttl_ms: u64,
 }
 
 impl Catalog {
     pub fn new(
         redis: redis::aio::ConnectionManager,
         prefix: String,
-        fixed_ttl_ms: Option<u64>,
+        fixed_ttl_ms: u64,
     ) -> Self {
         Self {
             redis,
@@ -122,15 +122,10 @@ impl Catalog {
         &self,
         ctx: &CatalogKeyContext<'_>,
         tools: &[ListedTool],
-        hint_ttl_ms: Option<u64>,
         now_ms: u64,
         secrets: &[String],
     ) -> bool {
-        let ttl_ms = match self.fixed_ttl_ms.or(hint_ttl_ms) {
-            Some(ttl) if ttl > 0 => ttl,
-            _ => return false,
-        };
-        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+        let expires_at_ms = now_ms.saturating_add(self.fixed_ttl_ms);
         let record = serde_json::json!({
             "version": CATALOG_VERSION,
             "discoveredAtMs": now_ms,

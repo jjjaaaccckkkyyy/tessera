@@ -291,8 +291,9 @@ pub struct RunArgs {
     /// extension surface without unregistering anything (default `on`).
     #[arg(long, env = "MCP_ENVELOPE_SERVERS", default_value = "on")]
     pub mcp_envelope_servers: String,
-    /// Fixed override of every server's catalog TTL hint, in ms (>= 1000 when
-    /// set; unset honors hints). Schema freshness under operator control.
+    /// Fixed lifetime of every server's catalog entry, in ms (>= 1000;
+    /// unset applies the 21.6M default). Schema freshness under operator
+    /// control; server hints never apply.
     #[arg(long, env = "MCP_TOOL_CACHE_TTL_MS")]
     pub mcp_tool_cache_ttl_ms: Option<u64>,
     /// Per-MCP-call bound in ms (>= 100); a wedged call becomes an Error
@@ -728,7 +729,8 @@ fn parse_mcp(args: &RunArgs) -> Result<crate::generation::mcp::McpConfig, Config
         Some(ttl) if ttl < 1_000 => {
             return Err(invalid("MCP_TOOL_CACHE_TTL_MS must be at least 1000"));
         }
-        ttl => ttl,
+        Some(ttl) => ttl,
+        None => crate::generation::mcp::DEFAULT_TOOL_CACHE_TTL_MS,
     };
     if args.mcp_tool_timeout_ms < 100 {
         return Err(invalid("MCP_TOOL_TIMEOUT_MS must be at least 100"));

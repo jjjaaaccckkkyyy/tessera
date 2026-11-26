@@ -258,9 +258,9 @@ impl McpHandle {
         if let Some(entry) = self.catalog.get(&ctx, now_ms).await {
             return Ok(entry.tools);
         }
-        let (tools, hint) = self.list_live(server, None).await?;
+        let (tools, _) = self.list_live(server, None).await?;
         let secrets = server.secrets();
-        self.catalog.put(&ctx, &tools, hint, now_ms, &secrets).await;
+        self.catalog.put(&ctx, &tools, now_ms, &secrets).await;
         Ok(tools)
     }
 

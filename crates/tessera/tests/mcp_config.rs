@@ -31,11 +31,20 @@ fn empty_registry_by_default() {
     let config = run_config(&[]).unwrap();
     assert!(config.mcp.servers.is_empty());
     assert!(config.mcp.envelope_servers);
+    assert_eq!(config.mcp.tool_cache_ttl_ms, 21_600_000);
     assert_eq!(config.mcp.tool_timeout_ms, 30_000);
     assert_eq!(config.mcp.tool_result_max_bytes, 262_144);
     assert_eq!(config.mcp.tool_definition_max_bytes, 16_384);
     assert_eq!(config.mcp.tools_max_per_server, 32);
     assert_eq!(config.mcp.tools_max_bound, 64);
+}
+
+#[test]
+fn explicit_catalog_ttl_is_honored_with_a_floor() {
+    let config = run_config(&["--mcp-tool-cache-ttl-ms", "60000"]).unwrap();
+    assert_eq!(config.mcp.tool_cache_ttl_ms, 60_000);
+    let err = run_config(&["--mcp-tool-cache-ttl-ms", "999"]).unwrap_err();
+    assert!(err.contains("at least 1000"), "unexpected error: {err}");
 }
 
 #[test]
