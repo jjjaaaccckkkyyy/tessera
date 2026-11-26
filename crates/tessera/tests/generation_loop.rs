@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde_json::json;
@@ -150,39 +150,46 @@ async fn oversized_tool_output_clamps_into_a_budget_error() {
     );
 }
 
-/// L4: one turn's calls dispatch concurrently, preserving order: batch
-/// latency tracks the slowest call, not the sum.
+/// L4: one turn's calls dispatch concurrently, preserving order: the peak
+/// in-flight count proves overlap, and the staggered sleeps prove the
+/// reports still settle in declaration order.
 #[tokio::test]
 async fn a_batch_dispatches_concurrently_in_order() {
     let server = mock_openai::start().await;
     let count = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
     struct EchoId {
         count: Arc<AtomicUsize>,
+        in_flight: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
     }
     impl ToolExecutor for EchoId {
         async fn execute(&self, call: &ToolCall) -> ToolOutcome {
             self.count.fetch_add(1, Ordering::SeqCst);
-            // Staggered so the second call finishes first: sequential runs
-            // the 1150 ms sum, concurrent settles in declaration order at
-            // ~600 ms. Only order-preserving settlement replays call_1 first.
-            // Sleeps are deliberately large: under full-suite load, tight
-            // margins flake (concurrent ~400 ms vs sequential 750 ms tripped
-            // a 700 ms bound on a loaded machine).
+            // Peak overlap is the concurrency proof: wall clocks flake under
+            // suite load, an in-flight counter does not. Staggered so the
+            // second call finishes first; only order-preserving settlement
+            // replays call_1 first.
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
             if call.id == "call_1" {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
             } else {
-                tokio::time::sleep(Duration::from_millis(550)).await;
+                tokio::time::sleep(Duration::from_millis(350)).await;
             }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
             ToolOutcome::ok(call.id.clone())
         }
     }
-    let started = Instant::now();
     let outcome = generator(server.base_url)
         .generate_with_tools(
             &spec("mock/two-calls-then-answer"),
             &lookup_tool(),
             &EchoId {
                 count: count.clone(),
+                in_flight: in_flight.clone(),
+                peak: peak.clone(),
             },
             6,
             None::<&mut NoBoundary>,
@@ -191,13 +198,13 @@ async fn a_batch_dispatches_concurrently_in_order() {
         )
         .await
         .expect("the loop delivers");
-    let elapsed = started.elapsed();
     assert_eq!(outcome.text, "Both lookups done.");
     assert_eq!(count.load(Ordering::SeqCst), 2);
     assert_eq!(outcome.tool_calls.len(), 2);
-    assert!(
-        elapsed < Duration::from_millis(1000),
-        "concurrent, not sequential: {elapsed:?}"
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        2,
+        "both calls overlap in flight"
     );
     let bodies = server.recorded.bodies().await;
     assert!(bodies.len() >= 2, "the batch replays to the model");
