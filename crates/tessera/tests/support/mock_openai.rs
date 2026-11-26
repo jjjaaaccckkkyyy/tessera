@@ -241,6 +241,35 @@ async fn chat(
         )
             .into_response();
     }
+    if model == "mock/length-with-calls" {
+        // A terminal turn in miniature: truncated text plus a tool call, cut
+        // off with finish `length`. The loop must answer the text and run
+        // none of the calls.
+        let arguments = serde_json::json!({ "lookup": "x" }).to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(text("Partial answer, cut short"));
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("length")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
     if model == "mock/register-then-answer" {
         // A long generation in miniature: the first request emits a
         // `register_task` first batch, every later request answers text.

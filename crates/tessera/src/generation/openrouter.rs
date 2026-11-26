@@ -152,6 +152,12 @@ impl Client {
                     &tool_calls,
                 )
             })?;
+            // A turn the provider cut off (`length`, `content_filter`) is
+            // terminal even when it surfaced tool calls: the loop answers
+            // the truncated text and runs nothing, like the source.
+            let terminal = response
+                .finish_reason()
+                .is_some_and(|finish| finish.truncated_output());
             // Usage and provider ride the terminal turn: earlier turns are
             // tool rounds, not the answer.
             let usage = Usage {
@@ -162,6 +168,17 @@ impl Client {
             };
             let provider = response.extras_lossy::<OpenRouterExt>().provider;
             let generation_id = response.origin.response_id.clone();
+            if terminal {
+                return Ok(GenOutcome {
+                    text,
+                    reasoning: reasoning_all,
+                    usage,
+                    upstream_provider: provider,
+                    tool_turns,
+                    tool_calls,
+                    generation_id,
+                });
+            }
             let mut calls: Vec<(RigToolCall, Option<String>)> = Vec::new();
             for content in response.choice {
                 if let AssistantContent::ToolCall(call) = content {
