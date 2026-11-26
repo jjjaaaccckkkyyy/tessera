@@ -80,3 +80,38 @@ async fn a_hintless_server_caches_under_the_default_ttl() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_reserved_name_filters_before_the_write_instead_of_poisoning_it() {
+    let redis = tessera::redis_client::connect(&redis_url())
+        .await
+        .expect("connect to test redis");
+    let prefix = format!("tessera-test-{}:", run_suffix());
+    let catalog = Catalog::new(redis.clone(), prefix.clone(), DEFAULT_TOOL_CACHE_TTL_MS);
+    let url = "https://mcp.example.com/reserved";
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let reserved = ListedTool {
+        name: "register_task".into(),
+        ..tool("lookup")
+    };
+    assert!(
+        catalog
+            .put(&ctx(url), &[tool("lookup"), reserved], now_ms, &[])
+            .await,
+        "a discovery containing a reserved name still publishes"
+    );
+    let entry = catalog
+        .get(&ctx(url), now_ms + 1_000)
+        .await
+        .expect("the filtered entry reads back instead of strict-decode missing");
+    assert_eq!(entry.tools, vec![tool("lookup")]);
+    let key = tessera::generation::mcp::catalog::key_for(&prefix, &ctx(url));
+    let _: i64 = redis::cmd("UNLINK")
+        .arg(&key)
+        .query_async(&mut redis.clone())
+        .await
+        .unwrap();
+}

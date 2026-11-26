@@ -126,6 +126,13 @@ impl Catalog {
         secrets: &[String],
     ) -> bool {
         let expires_at_ms = now_ms.saturating_add(self.fixed_ttl_ms);
+        // Reserved names never reach the record: a discovery containing one
+        // still caches its bindable tools instead of poisoning the entry
+        // into a permanent strict-decode miss.
+        let tools: Vec<&ListedTool> = tools
+            .iter()
+            .filter(|tool| !RESERVED_TOOL_NAMES.contains(&tool.name.as_str()))
+            .collect();
         let record = serde_json::json!({
             "version": CATALOG_VERSION,
             "discoveredAtMs": now_ms,
