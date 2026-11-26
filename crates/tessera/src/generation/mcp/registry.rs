@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use redis::aio::ConnectionManager;
+use sha2::{Digest, Sha256};
 
-use super::catalog::Catalog;
+use super::catalog::{Catalog, CatalogKeyContext};
 use super::client::{ListedTool, McpClient, McpError, scrub};
 use super::egress::{EgressPolicy, check_url};
 use super::oauth::{AuthServer, ResolvedAuth, TokenCache, bearer_for};
@@ -253,15 +254,38 @@ impl McpHandle {
 
     async fn discover(&self, server: &StaticServer) -> Result<Vec<ListedTool>, McpError> {
         let now_ms = Self::now_ms();
-        if let Some(entry) = self.catalog.get(&server.id, &server.url, now_ms).await {
+        let ctx = self.catalog_context(server);
+        if let Some(entry) = self.catalog.get(&ctx, now_ms).await {
             return Ok(entry.tools);
         }
         let (tools, hint) = self.list_live(server, None).await?;
         let secrets = server.secrets();
-        self.catalog
-            .put(&server.id, &server.url, &tools, hint, now_ms, &secrets)
-            .await;
+        self.catalog.put(&ctx, &tools, hint, now_ms, &secrets).await;
         Ok(tools)
+    }
+
+    /// The catalog key for one static server: the full resolution context
+    /// (url, protocol versions, actor flag, headers, auth identity, egress
+    /// flags, limits). Actor servers drop the per-push assertion surface —
+    /// the authorization header and the auth identity — so one entry serves
+    /// every caller.
+    fn catalog_context<'a>(&'a self, server: &'a StaticServer) -> CatalogKeyContext<'a> {
+        CatalogKeyContext {
+            url: &server.url,
+            protocol_version: server.pin.as_deref(),
+            actor: server.actor,
+            headers: &server.headers,
+            auth_identity: if server.actor {
+                None
+            } else {
+                server.auth.as_ref().map(auth_identity_of)
+            },
+            trusted_hosts_only: self.config.allowlist_only,
+            trusted_hosts: &self.config.domain_allowlist,
+            skip_ssrf_check_for_actor: self.config.skip_ssrf_check_for_actor,
+            tools_max_per_server: self.config.tools_max_per_server,
+            tool_definition_max_bytes: self.config.tool_definition_max_bytes,
+        }
     }
 
     /// Open one fresh session and run `tools/list` through it.
@@ -761,6 +785,25 @@ impl StaticServer {
         }
         secrets
     }
+}
+
+/// The credential identity a catalog key binds: method, client, issuer,
+/// scope, and the secret's hash — never the secret itself. Actor servers
+/// skip it (the caller token varies per push).
+fn auth_identity_of(auth: &ResolvedAuth) -> String {
+    let method = match auth.method {
+        AuthMethod::PrivateKeyJwt => "private-key-jwt",
+        AuthMethod::ClientSecretBasic => "client-secret-basic",
+    };
+    let secret_hash = hex::encode(Sha256::digest(auth.secret.as_deref().unwrap_or("").as_bytes()));
+    serde_json::json!([
+        method,
+        auth.client_id,
+        auth.expected_issuer,
+        auth.scope,
+        secret_hash,
+    ])
+    .to_string()
 }
 
 /// Dispatches bound MCP tools for the generation loop over fresh

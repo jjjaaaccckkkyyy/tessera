@@ -1,7 +1,9 @@
 //! The Redis tool catalog: a cross-process cache over `tools/list` so a
 //! fresh connection per attempt rarely pays for discovery.
 //!
-//! Key: `{prefix}mcp:catalog:v1:{sha256hex(server id + "\n" + url)}`.
+//! Key: `{prefix}mcp:catalog:v1:{sha256hex(resolution context)}` — url,
+//! protocol versions, actor flag, headers, auth identity, egress flags,
+//! limits — never a secret value.
 //! Record: `{version: 1, discoveredAtMs, expiresAtMs, tools[]}`, written
 //! with `SET ... PXAT expiresAtMs`. The record is never published when it
 //! exceeds 1 MiB, fails strict decode on read, or contains any server
@@ -9,24 +11,71 @@
 
 use redis::AsyncCommands;
 use sha2::{Digest, Sha256};
-
 use super::client::ListedTool;
-use super::{MAX_CATALOG_BYTES, RESERVED_TOOL_NAMES};
+use super::{MAX_CATALOG_BYTES, RESERVED_TOOL_NAMES, SUPPORTED_REVISIONS};
 
 const CATALOG_VERSION: u32 = 1;
 
+/// The resolution context a catalog key binds: the same endpoint under
+/// different headers, credentials, egress bounds, or caps resolves (and
+/// caches) separately, matching the reference digest. Values that vary per
+/// push (the actor assertion) never enter the key.
+pub struct CatalogKeyContext<'a> {
+    pub url: &'a str,
+    pub protocol_version: Option<&'a str>,
+    pub actor: bool,
+    pub headers: &'a [(String, String)],
+    pub auth_identity: Option<String>,
+    pub trusted_hosts_only: bool,
+    pub trusted_hosts: &'a [String],
+    pub skip_ssrf_check_for_actor: bool,
+    pub tools_max_per_server: usize,
+    pub tool_definition_max_bytes: usize,
+}
+
 /// Hash the catalog key's identity half: stable across restarts, blind to
-/// secret values (ids and urls carry none).
-pub fn key_digest(server_id: &str, url: &str) -> String {
+/// secret values (only the auth identity hash rides, never a credential).
+pub fn key_digest(ctx: &CatalogKeyContext<'_>) -> String {
+    let mut headers: Vec<(String, &str)> = ctx
+        .headers
+        .iter()
+        .filter(|(name, _)| !ctx.actor || !name.eq_ignore_ascii_case("authorization"))
+        .map(|(name, value)| (name.to_lowercase(), value.as_str()))
+        .collect();
+    headers.sort();
+    let mut trusted: Vec<String> =
+        ctx.trusted_hosts.iter().map(|host| host.to_lowercase()).collect();
+    trusted.sort();
+    let protocol = match ctx.protocol_version {
+        Some(pin) => serde_json::json!(pin),
+        None => serde_json::json!(SUPPORTED_REVISIONS),
+    };
+    let canonical = serde_json::json!([
+        normalized_url(ctx.url),
+        protocol,
+        ctx.actor,
+        headers,
+        ctx.auth_identity,
+        [
+            ctx.trusted_hosts_only,
+            trusted,
+            !ctx.trusted_hosts_only && ctx.actor && ctx.skip_ssrf_check_for_actor,
+        ],
+        [ctx.tools_max_per_server, ctx.tool_definition_max_bytes],
+    ]);
     let mut hasher = Sha256::new();
-    hasher.update(server_id.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(url.as_bytes());
+    hasher.update(canonical.to_string().as_bytes());
     hex::encode(hasher.finalize())
 }
 
-pub fn key_for(prefix: &str, server_id: &str, url: &str) -> String {
-    format!("{prefix}mcp:catalog:v1:{}", key_digest(server_id, url))
+fn normalized_url(url: &str) -> String {
+    url::Url::parse(url)
+        .map(|parsed| parsed.to_string())
+        .unwrap_or_else(|_| url.to_owned())
+}
+
+pub fn key_for(prefix: &str, ctx: &CatalogKeyContext<'_>) -> String {
+    format!("{prefix}mcp:catalog:v1:{}", key_digest(ctx))
 }
 
 /// One cached discovery: the tools plus the bounds that published them.
@@ -61,8 +110,8 @@ impl Catalog {
     /// Read one server's cached tools. Any strict-decode failure, an
     /// expired record, or a reserved tool name reads as a miss — the
     /// caller rediscovers live.
-    pub async fn get(&self, server_id: &str, url: &str, now_ms: u64) -> Option<CatalogEntry> {
-        let key = key_for(&self.prefix, server_id, url);
+    pub async fn get(&self, ctx: &CatalogKeyContext<'_>, now_ms: u64) -> Option<CatalogEntry> {
+        let key = key_for(&self.prefix, ctx);
         let raw: Option<Vec<u8>> = self.redis.clone().get(&key).await.ok()?;
         decode(&raw?, now_ms)
     }
@@ -71,8 +120,7 @@ impl Catalog {
     /// record exceeds the byte cap or carries any server secret.
     pub async fn put(
         &self,
-        server_id: &str,
-        url: &str,
+        ctx: &CatalogKeyContext<'_>,
         tools: &[ListedTool],
         hint_ttl_ms: Option<u64>,
         now_ms: u64,
@@ -103,7 +151,7 @@ impl Catalog {
         if contains_secret(&record, secrets) {
             return false;
         }
-        let key = key_for(&self.prefix, server_id, url);
+        let key = key_for(&self.prefix, ctx);
         self.redis
             .clone()
             .set_options::<_, _, ()>(
@@ -197,17 +245,95 @@ mod tests {
         .unwrap()
     }
 
+    fn ctx<'a>(
+        url: &'a str,
+        headers: &'a [(String, String)],
+        auth_identity: Option<String>,
+        actor: bool,
+    ) -> CatalogKeyContext<'a> {
+        static TRUSTED: &[String] = &[];
+        CatalogKeyContext {
+            url,
+            protocol_version: None,
+            actor,
+            headers,
+            auth_identity,
+            trusted_hosts_only: false,
+            trusted_hosts: TRUSTED,
+            skip_ssrf_check_for_actor: true,
+            tools_max_per_server: 32,
+            tool_definition_max_bytes: 16_384,
+        }
+    }
+
+    static NO_HEADERS: &[(String, String)] = &[];
+
+    fn plain(url: &str) -> CatalogKeyContext<'_> {
+        ctx(url, NO_HEADERS, None, false)
+    }
+
     #[test]
     fn key_is_stable_and_url_scoped() {
         assert_eq!(
-            key_for("tessera:", "a", "https://x/mcp"),
-            key_for("tessera:", "a", "https://x/mcp")
+            key_for("tessera:", &plain("https://x/mcp")),
+            key_for("tessera:", &plain("https://x/mcp"))
         );
         assert_ne!(
-            key_for("tessera:", "a", "https://x/mcp"),
-            key_for("tessera:", "a", "https://y/mcp")
+            key_for("tessera:", &plain("https://x/mcp")),
+            key_for("tessera:", &plain("https://y/mcp"))
         );
-        assert!(key_for("tessera:", "a", "https://x/mcp").starts_with("tessera:mcp:catalog:v1:"));
+        assert!(
+            key_for("tessera:", &plain("https://x/mcp")).starts_with("tessera:mcp:catalog:v1:")
+        );
+    }
+
+    #[test]
+    fn key_rekeys_on_header_auth_egress_and_limit_changes() {
+        let base = plain("https://x/mcp");
+        let headers = vec![("x-tenant".to_owned(), "acme".to_owned())];
+        let rekeyed = [
+            ctx("https://x/mcp", &headers, None, false),
+            ctx(
+                "https://x/mcp",
+                &[],
+                Some("[\"client-secret-basic\",\"c\",\"i\",null,\"h\"]".into()),
+                false,
+            ),
+            CatalogKeyContext {
+                trusted_hosts_only: true,
+                ..ctx("https://x/mcp", NO_HEADERS, None, false)
+            },
+            CatalogKeyContext {
+                tools_max_per_server: 8,
+                ..ctx("https://x/mcp", NO_HEADERS, None, false)
+            },
+            CatalogKeyContext {
+                protocol_version: Some("2025-03-26"),
+                ..ctx("https://x/mcp", NO_HEADERS, None, false)
+            },
+        ];
+        for changed in &rekeyed {
+            assert_ne!(
+                key_digest(&base),
+                key_digest(changed),
+                "the resolution context change must rekey"
+            );
+        }
+    }
+
+    #[test]
+    fn actor_servers_ignore_the_authorization_header() {
+        let auth = vec![("Authorization".to_owned(), "Bearer caller".to_owned())];
+        assert_eq!(
+            key_digest(&ctx("https://x/mcp", &auth, None, true)),
+            key_digest(&ctx("https://x/mcp", &[], None, true)),
+            "the per-push assertion never keys an actor entry"
+        );
+        assert_ne!(
+            key_digest(&ctx("https://x/mcp", &auth, None, false)),
+            key_digest(&ctx("https://x/mcp", &[], None, false)),
+            "a static credential still scopes a non-actor entry"
+        );
     }
 
     #[test]
