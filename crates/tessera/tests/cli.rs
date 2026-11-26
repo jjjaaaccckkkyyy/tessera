@@ -173,3 +173,76 @@ async fn simulate_without_a_key_refuses_loudly() {
         "names the missing key: {stderr}"
     );
 }
+
+fn simulate_args(argv: &[&str]) -> tessera::cli::SimulateArgs {
+    let mut full = vec!["tessera"];
+    full.extend_from_slice(argv);
+    match Cli::try_parse_from(full).expect("simulate parses").command {
+        Sub::Simulate(args) => *args,
+        _ => panic!("not simulate"),
+    }
+}
+
+#[test]
+fn simulate_generation_flags_default_and_validate_at_the_boundary() {
+    let args = simulate_args(&["simulate", "--message", "hi"]);
+    assert_eq!(args.temperature, 0.9, "temperature defaults to 0.9");
+    assert_eq!(
+        args.max_output_tokens, 3500,
+        "output tokens default to 3500"
+    );
+    // Edges of the valid ranges parse.
+    assert_eq!(
+        simulate_args(&["simulate", "--message", "hi", "--temperature", "0"]).temperature,
+        0.0
+    );
+    assert_eq!(
+        simulate_args(&["simulate", "--message", "hi", "--temperature", "2"]).temperature,
+        2.0
+    );
+    assert_eq!(
+        simulate_args(&["simulate", "--message", "hi", "--max-output-tokens", "1"])
+            .max_output_tokens,
+        1
+    );
+    // Outside 0-2, non-finite, or below 1 token the boundary refuses.
+    for argv in [
+        vec!["simulate", "--message", "hi", "--temperature", "2.5"],
+        vec!["simulate", "--message", "hi", "--temperature", "-0.1"],
+        vec!["simulate", "--message", "hi", "--temperature", "NaN"],
+        vec!["simulate", "--message", "hi", "--temperature", "inf"],
+        vec!["simulate", "--message", "hi", "--max-output-tokens", "0"],
+    ] {
+        let mut full = vec!["tessera"];
+        full.extend_from_slice(&argv);
+        assert!(
+            Cli::try_parse_from(full).is_err(),
+            "the boundary refuses {argv:?}"
+        );
+    }
+}
+#[test]
+fn simulate_fetch_prompt_and_inference_flags_parse() {
+    let args = simulate_args(&["simulate", "--message", "hi"]);
+    assert!(!args.fetch_off, "fetch stays bound unless opted out");
+    assert!(args.dynamic_prompt.is_none());
+    assert!(args.inference_json.is_none());
+    let args = simulate_args(&["simulate", "--message", "hi", "--fetch-off"]);
+    assert!(args.fetch_off);
+    let args = simulate_args(&[
+        "simulate",
+        "--message",
+        "hi",
+        "--dynamic-prompt",
+        "short-form",
+    ]);
+    assert_eq!(args.dynamic_prompt.as_deref(), Some("short-form"));
+    let args = simulate_args(&[
+        "simulate",
+        "--message",
+        "hi",
+        "--inference-json",
+        r#"[{"service":"openrouter","model":"mock/direct"}]"#,
+    ]);
+    assert!(args.inference_json.is_some());
+}

@@ -180,12 +180,17 @@ fn simulate_args() -> SimulateArgs {
         agent_name: None,
         model: "mock/model".into(),
         effort: Effort::High,
+        temperature: 0.9,
+        max_output_tokens: 3500,
         api_key: None,
         base_url: None,
         timeout_ms: 60_000,
         idle_ms: 35_000,
         search_json: Some(r#"{"provider":["exa"]}"#.into()),
         fetch_json: None,
+        fetch_off: false,
+        dynamic_prompt: None,
+        inference_json: None,
         mcp_json: None,
         actor_json: None,
         prompt_name: Some("tessera-core".into()),
@@ -226,6 +231,36 @@ fn envelope_knob_json_must_parse() {
     assert!(apply_envelope_knobs(&mut wire, &args).is_err());
     args.search_json = None;
     args.report_plan = "maybe".into();
+    assert!(apply_envelope_knobs(&mut wire, &args).is_err());
+}
+#[test]
+fn envelope_knobs_attach_fetch_off_dynamic_prompt_and_inference() {
+    let mut args = simulate_args();
+    args.fetch_off = true;
+    args.dynamic_prompt = Some("short-form".into());
+    args.inference_json = Some(r#"[{"service":"openrouter","model":"mock/direct"}]"#.into());
+    let mut wire = json!({"v": 1});
+    apply_envelope_knobs(&mut wire, &args).expect("knobs parse");
+    assert_eq!(wire["fetch"], json!({"off": true}));
+    assert_eq!(wire["dynamicPrompt"], json!("short-form"));
+    assert_eq!(
+        wire["inference"],
+        json!([{"service": "openrouter", "model": "mock/direct"}])
+    );
+}
+
+#[test]
+fn envelope_knobs_reject_conflicting_fetch_and_inference_shapes() {
+    let mut args = simulate_args();
+    args.fetch_off = true;
+    args.fetch_json = Some(r#"{"methods":["POST"]}"#.into());
+    let mut wire = json!({"v": 1});
+    assert!(
+        apply_envelope_knobs(&mut wire, &args).is_err(),
+        "--fetch-off conflicts with --fetch-json"
+    );
+    let mut args = simulate_args();
+    args.inference_json = Some("not json".into());
     assert!(apply_envelope_knobs(&mut wire, &args).is_err());
 }
 

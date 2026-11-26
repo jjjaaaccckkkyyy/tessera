@@ -49,6 +49,12 @@ pub struct SimulateArgs {
     /// Reasoning effort for every simulated push (default high).
     #[arg(long, env = "GENERATION_EFFORT_DEFAULT", default_value = "high")]
     pub effort: crate::generation::Effort,
+    /// Sampling temperature for every simulated push: finite, 0-2.
+    #[arg(long, default_value_t = 0.9, value_parser = parse_temperature)]
+    pub temperature: f64,
+    /// Output token ceiling for every simulated push (>= 1).
+    #[arg(long, default_value_t = 3500, value_parser = parse_max_output_tokens)]
+    pub max_output_tokens: u64,
     /// OpenRouter key; `OPENROUTER_API_KEY` wins over omission.
     #[arg(long, env = "OPENROUTER_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
@@ -69,6 +75,18 @@ pub struct SimulateArgs {
     /// unset omits the field.
     #[arg(long)]
     pub fetch_json: Option<String>,
+    /// Force the envelope's fetch ring off (`fetch: {"off": true}`);
+    /// conflicts with --fetch-json.
+    #[arg(long, default_value_t = false)]
+    pub fetch_off: bool,
+    /// The envelope's dynamic prompt level; unset omits the field.
+    #[arg(long)]
+    pub dynamic_prompt: Option<String>,
+    /// The envelope's inference policy as JSON (e.g.
+    /// `'[{"service":"openrouter","model":"mock/direct"}]'`); unset keeps
+    /// --model, and a non-default --model alongside it is refused.
+    #[arg(long)]
+    pub inference_json: Option<String>,
     /// The envelope's `mcp` field as JSON (e.g. `'{"servers":["reference"]}'`);
     /// unset omits the field.
     #[arg(long)]
@@ -115,6 +133,32 @@ pub struct SimulateArgs {
     /// retry hint, never an expiry (turns never expire; 0 disables).
     #[arg(long, env = "SIMULATOR_PENDING_WARN_MS", default_value_t = 60_000)]
     pub pending_warn_ms: u64,
+}
+
+/// Clap boundary for `--temperature`: a finite number within 0-2.
+fn parse_temperature(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .parse()
+        .map_err(|_| format!("--temperature must be a number, not {raw:?}"))?;
+    if !value.is_finite() || !(0.0..=2.0).contains(&value) {
+        return Err(format!(
+            "--temperature must be finite within 0-2, not {raw:?}"
+        ));
+    }
+    Ok(value)
+}
+
+/// Clap boundary for `--max-output-tokens`: an integer of at least 1.
+fn parse_max_output_tokens(raw: &str) -> Result<u64, String> {
+    let value: u64 = raw
+        .parse()
+        .map_err(|_| format!("--max-output-tokens must be an integer >= 1, not {raw:?}"))?;
+    if value < 1 {
+        return Err(format!(
+            "--max-output-tokens must be an integer >= 1, not {raw:?}"
+        ));
+    }
+    Ok(value)
 }
 
 impl Command {
