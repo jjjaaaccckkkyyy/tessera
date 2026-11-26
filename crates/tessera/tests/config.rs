@@ -29,6 +29,8 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
         CALLBACK,
         "--callback-secret",
         CALLBACK_SECRET,
+        "--openrouter-api-key",
+        "test-openrouter-key",
     ];
     argv.extend_from_slice(args);
     run_config_raw(&argv)
@@ -54,6 +56,25 @@ fn outlet_and_drain_defaults_apply() {
     assert_eq!(config.worker.shutdown_grace_ms, 138_000);
     assert_eq!(heartbeat_stop_bound_ms(115_000, &config.outlet), 138_000);
     assert!(!format!("{:?}", config.outlet).contains(CALLBACK_SECRET));
+}
+
+#[test]
+fn run_refuses_boot_without_an_inference_key() {
+    let err = run_config_raw(&[
+        "--keys-json",
+        KEYS,
+        "--sqs-queue-url",
+        QUEUE,
+        "--callback-url",
+        CALLBACK,
+        "--callback-secret",
+        CALLBACK_SECRET,
+    ])
+    .unwrap_err();
+    assert!(
+        err.contains("missing required configuration: OPENROUTER_API_KEY is required by the inference policy"),
+        "{err}"
+    );
 }
 
 #[test]

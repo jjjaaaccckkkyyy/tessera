@@ -661,6 +661,14 @@ impl RunConfig {
                 vec![InferenceRoute::openrouter(args.openrouter_model.trim())]
             }
         };
+        // Every route is OpenRouter, so boot without a key would only fail
+        // per push. Refuse here instead, before serving anything.
+        let openrouter_api_key = present(&args.openrouter_api_key).map(str::to_owned);
+        if openrouter_api_key.is_none() {
+            return Err(ConfigError::Missing(
+                "OPENROUTER_API_KEY is required by the inference policy".into(),
+            ));
+        }
         Ok(Self {
             intake: IntakeConfig {
                 port: args.port,
@@ -679,7 +687,7 @@ impl RunConfig {
                 endpoint_url,
             },
             inference: InferenceConfig {
-                openrouter_api_key: present(&args.openrouter_api_key).map(str::to_owned),
+                openrouter_api_key,
                 openrouter_base_url,
                 default_route,
                 effort_default: args.generation_effort_default,

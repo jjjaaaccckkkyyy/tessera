@@ -190,6 +190,8 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
         "http://127.0.0.1:9/cb",
         "--callback-secret",
         "callback-secret-0123456789",
+        "--openrouter-api-key",
+        "test-openrouter-key",
         "--keys-json",
         r#"[{"name":"local","key":"change-me-intake-key"}]"#,
         "--sqs-queue-url",

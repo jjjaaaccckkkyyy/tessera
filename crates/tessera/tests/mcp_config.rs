@@ -17,6 +17,8 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
         "http://127.0.0.1:9/cb",
         "--callback-secret",
         "callback-secret-0123456789",
+        "--openrouter-api-key",
+        "test-openrouter-key",
     ];
     argv.extend_from_slice(args);
     let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
