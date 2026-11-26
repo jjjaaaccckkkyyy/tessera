@@ -329,6 +329,33 @@ async fn update_revises_without_refreshing_the_ttl() {
 }
 
 #[tokio::test]
+async fn concurrent_revisions_land_jointly_without_tears() {
+    let h = Harness::new().await;
+    let registry = h.registry(TaskKnobs::defaults());
+    let env = h.envelope("msg-joint", Some("Atlas"));
+    registry.write(&env, &registration(None)).await.unwrap();
+    let writers: Vec<_> = (0..20)
+        .map(|i| {
+            let registry = h.registry(TaskKnobs::defaults());
+            let env = h.envelope("msg-joint", Some("Atlas"));
+            async move { registry.update(&env, &reg(&format!("scope {i}"), 7)).await }
+        })
+        .collect();
+    for outcome in futures::future::join_all(writers).await {
+        outcome.unwrap();
+    }
+    let hash = h.hash("agent-7", "msg-joint").await;
+    assert_eq!(hash["steers"], "20", "every bump lands: {hash:?}");
+    assert_eq!(hash["estimatedTurns"], "7");
+    assert_ne!(hash["latestSteer"], "null");
+    assert!(
+        (0..20).any(|i| hash["description"] == format!("scope {i}")),
+        "one whole revision wins: {hash:?}"
+    );
+    h.teardown().await;
+}
+
+#[tokio::test]
 async fn update_on_a_never_registered_push_falls_back_to_a_full_write() {
     let h = Harness::new().await;
     let registry = h.registry(TaskKnobs::defaults());

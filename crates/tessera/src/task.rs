@@ -415,13 +415,17 @@ impl TaskRegistry {
             }
             return Ok(());
         }
-        let _: () = redis::cmd("HINCRBY")
+        // One MULTI: the bump and the revision land together, so a crash
+        // between them can never leave a bumped steer count beside a stale
+        // description.
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .cmd("HINCRBY")
             .arg(&hash)
             .arg("steers")
             .arg(1)
-            .query_async(&mut con)
-            .await?;
-        let _: () = redis::cmd("HSET")
+            .ignore()
+            .cmd("HSET")
             .arg(&hash)
             .arg("description")
             .arg(bounded_description(
@@ -434,8 +438,8 @@ impl TaskRegistry {
             .arg(registration.estimate_source.as_str())
             .arg("latestSteer")
             .arg(Self::registered_at_now())
-            .query_async(&mut con)
-            .await?;
+            .ignore();
+        pipe.query_async::<()>(&mut con).await?;
         Ok(())
     }
 
