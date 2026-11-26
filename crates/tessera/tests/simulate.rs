@@ -195,6 +195,7 @@ fn simulate_args() -> SimulateArgs {
         intake_url: None,
         intake_key: None,
         port: 8099,
+        pending_warn_ms: 60_000,
     }
 }
 

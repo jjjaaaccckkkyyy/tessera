@@ -111,6 +111,10 @@ pub struct SimulateArgs {
     /// Port the loopback outlet endpoint listens on in external-daemon mode.
     #[arg(long, default_value_t = 8099)]
     pub port: u16,
+    /// Session only: warn once per still-pending turn after this long — a
+    /// retry hint, never an expiry (turns never expire; 0 disables).
+    #[arg(long, env = "SIMULATOR_PENDING_WARN_MS", default_value_t = 60_000)]
+    pub pending_warn_ms: u64,
 }
 
 impl Command {

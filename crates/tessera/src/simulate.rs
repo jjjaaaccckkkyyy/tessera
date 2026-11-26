@@ -469,12 +469,18 @@ impl Simulate {
         Ok((wire, message_id))
     }
 
+    /// Waits for the push's outcome callback, warning once when the turn
+    /// stays pending past `pending_warn_ms`: a retry hint, never an expiry —
+    /// the wait still runs to `timeout`, and 0 disables the warn.
     async fn wait_for_callback(
         &self,
         message_id: &str,
         timeout: Duration,
+        pending_warn_ms: u64,
     ) -> anyhow::Result<Received> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
+        let mut warned = false;
         loop {
             {
                 let received = self.receiver.received.lock().await;
@@ -482,11 +488,31 @@ impl Simulate {
                     return Ok(callback.clone());
                 }
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let now = tokio::time::Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
                 anyhow::bail!("loopback outlet delivered no callback for {message_id}");
             }
-            let _ = tokio::time::timeout(remaining, self.receiver.arrived.notified()).await;
+            if !warned && pending_warn_ms > 0 {
+                let warn_at = started + Duration::from_millis(pending_warn_ms);
+                if now >= warn_at {
+                    tracing::warn!(
+                        message_id,
+                        pending_warn_ms,
+                        "turn still pending — a retry hint, never an expiry"
+                    );
+                    warned = true;
+                }
+            }
+            // Wake at the warn point so a quiet turn still warns on time.
+            let slice = if !warned && pending_warn_ms > 0 {
+                let warn_in = (started + Duration::from_millis(pending_warn_ms))
+                    .saturating_duration_since(now);
+                remaining.min(warn_in).max(Duration::from_millis(1))
+            } else {
+                remaining
+            };
+            let _ = tokio::time::timeout(slice, self.receiver.arrived.notified()).await;
         }
     }
 
@@ -508,7 +534,9 @@ impl Simulate {
         }
         let wait =
             Duration::from_millis(self.args.timeout_ms).saturating_add(Duration::from_secs(30));
-        let callback = self.wait_for_callback(&message_id, wait).await?;
+        let callback = self
+            .wait_for_callback(&message_id, wait, self.args.pending_warn_ms)
+            .await?;
         if !callback.verified {
             anyhow::bail!("loopback outlet refused the Digest proof for {message_id}");
         }
@@ -556,7 +584,9 @@ impl Simulate {
         }
         let wait =
             Duration::from_millis(self.args.timeout_ms).saturating_add(Duration::from_secs(30));
-        let callback = self.wait_for_callback(&message_id, wait).await?;
+        let callback = self
+            .wait_for_callback(&message_id, wait, self.args.pending_warn_ms)
+            .await?;
         if !callback.verified {
             anyhow::bail!("loopback outlet refused the Digest proof for {message_id}");
         }
@@ -965,6 +995,7 @@ mod tests {
             intake_url: None,
             intake_key: None,
             port: DEFAULT_OUTLET_PORT,
+            pending_warn_ms: 60_000,
         };
         assert!(validate_steer_flags(&args).is_ok());
         args.interactive = true;
@@ -972,5 +1003,132 @@ mod tests {
         args.interactive = false;
         args.steer_text = None;
         assert!(validate_steer_flags(&args).is_err());
+    }
+
+    #[test]
+    fn pending_warn_defaults_to_sixty_seconds() {
+        use clap::Parser as _;
+        use crate::cli::{Cli, Command};
+
+        let cli = Cli::try_parse_from(["tessera", "simulate", "--message", "hi"])
+            .expect("simulate parses");
+        let Command::Simulate(args) = cli.command else {
+            panic!("not simulate");
+        };
+        assert_eq!(args.pending_warn_ms, 60_000);
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn pending_sim() -> Simulate {
+        Simulate {
+            door_url: "http://127.0.0.1:1".into(),
+            outlet_base: "http://127.0.0.1:1".into(),
+            key: "k".into(),
+            receiver: Arc::new(ReceiverState {
+                secret: "s".into(),
+                received: Mutex::new(Vec::new()),
+                arrived: Notify::new(),
+            }),
+            http: reqwest::Client::new(),
+            args: SimulateArgs {
+                message: None,
+                interactive: true,
+                agent_id: "a".into(),
+                interface_id: "web".into(),
+                agent_name: None,
+                model: "m".into(),
+                effort: Effort::High,
+                api_key: None,
+                base_url: None,
+                timeout_ms: 1000,
+                idle_ms: 500,
+                search_json: None,
+                fetch_json: None,
+                mcp_json: None,
+                actor_json: None,
+                prompt_name: None,
+                prompt_label: None,
+                ambient_json: None,
+                generation_json: None,
+                report_plan: "on".into(),
+                steer_after_ms: None,
+                steer_text: None,
+                intake_url: None,
+                intake_key: None,
+                port: DEFAULT_OUTLET_PORT,
+                pending_warn_ms: 60_000,
+            },
+            counter: AtomicU64::new(0),
+            external: None,
+            memory: SessionMemory::default(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_still_pending_turn_warns_once_then_times_out() {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || sink.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let sim = pending_sim();
+        let Err(error) = sim
+            .wait_for_callback("m-missing", Duration::from_millis(350), 100)
+            .await
+        else {
+            panic!("no callback ever arrives");
+        };
+        assert!(
+            error.to_string().contains("delivered no callback"),
+            "{error}"
+        );
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.matches("turn still pending").count(),
+            1,
+            "exactly one warn per still-pending turn, got:\n{log}"
+        );
+        assert!(log.contains("m-missing"), "{log}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_zero_warn_budget_stays_silent() {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || sink.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let sim = pending_sim();
+        let Err(_) = sim
+            .wait_for_callback("m-missing", Duration::from_millis(150), 0)
+            .await
+        else {
+            panic!("no callback ever arrives");
+        };
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !log.contains("turn still pending"),
+            "0 disables the warn, got:\n{log}"
+        );
     }
 }
