@@ -163,12 +163,15 @@ async fn a_batch_dispatches_concurrently_in_order() {
         async fn execute(&self, call: &ToolCall) -> ToolOutcome {
             self.count.fetch_add(1, Ordering::SeqCst);
             // Staggered so the second call finishes first: sequential runs
-            // the 750 ms sum, concurrent settles in declaration order at
-            // ~400 ms. Only order-preserving settlement replays call_1 first.
+            // the 1150 ms sum, concurrent settles in declaration order at
+            // ~600 ms. Only order-preserving settlement replays call_1 first.
+            // Sleeps are deliberately large: under full-suite load, tight
+            // margins flake (concurrent ~400 ms vs sequential 750 ms tripped
+            // a 700 ms bound on a loaded machine).
             if call.id == "call_1" {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
             } else {
-                tokio::time::sleep(Duration::from_millis(350)).await;
+                tokio::time::sleep(Duration::from_millis(550)).await;
             }
             ToolOutcome::ok(call.id.clone())
         }
@@ -193,7 +196,7 @@ async fn a_batch_dispatches_concurrently_in_order() {
     assert_eq!(count.load(Ordering::SeqCst), 2);
     assert_eq!(outcome.tool_calls.len(), 2);
     assert!(
-        elapsed < Duration::from_millis(700),
+        elapsed < Duration::from_millis(1000),
         "concurrent, not sequential: {elapsed:?}"
     );
     let bodies = server.recorded.bodies().await;
