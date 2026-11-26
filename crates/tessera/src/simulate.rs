@@ -25,6 +25,7 @@
 //! tool-loop owner — [`SessionMemory::exchanges`] is the payload it injects,
 //! oldest first — and the loopback inlet is the call site.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -33,18 +34,19 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};
 
 use crate::cli::SimulateArgs;
 use crate::config::{InferenceConfig, IntakeConfig, IntakeKey};
 use crate::digest_proof::{DIGEST_HEADER, TIMESTAMP_HEADER, now_seconds, verify_digest_proof};
-use crate::drain::{AttemptError, GenerationResponder, Responder};
+use crate::drain::{AttemptError, GenerationResponder, Reply, Responder};
 use crate::envelope::{InferenceRoute, validate_envelope};
 use crate::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig};
 use crate::intake::{Door, Inlet, InletOutcome, Push, serve};
 use crate::outlet::{CallbackBody, Outlet, OutletConfig};
+use crate::usage::UsageLedger;
 
 fn next_message_id(counter: &AtomicU64) -> String {
     let n = counter.fetch_add(1, Ordering::SeqCst);
@@ -73,6 +75,9 @@ struct ReceiverState {
     secret: String,
     received: Mutex<Vec<(String, Received)>>,
     arrived: Notify,
+    /// Pushes whose outcome already landed: late working lines for these
+    /// drop instead of printing or queuing behind the settled outcome.
+    settled: Mutex<HashSet<String>>,
 }
 
 async fn record(
@@ -84,11 +89,45 @@ async fn record(
     let digest = headers.get(DIGEST_HEADER).and_then(|v| v.to_str().ok());
     let verified = verify_digest_proof(&state.secret, &body, timestamp, digest, now_seconds());
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    // Working-line plan events share the outcome route in both modes: the
+    // loopback outlet (and the daemon's reply-to in external mode) POSTs
+    // them where outcomes land. Verified lines for unsettled pushes print
+    // and queue; settled, invalid, and unverified lines drop.
+    if body.get("event").is_some() {
+        if verified && let Some((message_id, text)) = plan_display(&body) {
+            let settled = state.settled.lock().await.contains(&message_id);
+            if !settled {
+                println!("(working) {text}");
+                state
+                    .received
+                    .lock()
+                    .await
+                    .push((message_id, Received { body, verified }));
+                state.arrived.notify_waiters();
+            }
+        }
+        return if verified {
+            StatusCode::OK.into_response()
+        } else {
+            StatusCode::FORBIDDEN.into_response()
+        };
+    }
     let message_id = body
         .get("messageId")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    if message_id.is_empty() {
+        // Nothing can await an id-less body — drop it instead of queuing.
+        return if verified {
+            StatusCode::OK.into_response()
+        } else {
+            StatusCode::FORBIDDEN.into_response()
+        };
+    }
+    if body.get("outcome").is_some() {
+        state.settled.lock().await.insert(message_id.clone());
+    }
     state
         .received
         .lock()
@@ -102,6 +141,30 @@ async fn record(
     }
 }
 
+/// A valid working-line plan event's display pair: the push it belongs to
+/// and its line. `None` for outcome bodies and invalid events — only valid
+/// lines print. Validity is the canonical constructor's (text bounds,
+/// source rules), not just the shape: the daemon only ever POSTs lines
+/// that pass it.
+fn plan_display(body: &Value) -> Option<(String, String)> {
+    if body.get("event").is_none() {
+        return None;
+    }
+    let event: crate::envelope::PlanEvent = serde_json::from_value(body.clone()).ok()?;
+    let valid = crate::envelope::PlanEvent::new(
+        event.agent_id,
+        event.interface_id,
+        event.message_id,
+        event.attempt_id,
+        event.iteration,
+        event.emitted_at,
+        event.text,
+        event.sources,
+    )
+    .ok()?;
+    Some((valid.message_id, valid.text))
+}
+
 /// The loopback inlet: validates the queued bytes back into an Envelope,
 /// generates through the responder, and settles through the real outlet to
 /// the loopback receiver. No queue, so the first attempt settles whatever it
@@ -112,6 +175,10 @@ struct LoopbackInlet {
     responder: GenerationResponder,
     outlet: Outlet,
     default_route: Vec<InferenceRoute>,
+    /// The hermetic billed-step ledger behind delivered `usage`: the loopback
+    /// responder records every executed leg on it, and the inlet merges the
+    /// settled total into the outcome first — mirroring the drain.
+    usage: UsageLedger,
 }
 
 impl LoopbackInlet {
@@ -124,12 +191,38 @@ impl LoopbackInlet {
         self
     }
 
+    /// The delivered body with the settled usage total merged first, so the
+    /// wire order matches the drain (`usage` right after `replyText`). The
+    /// responder never puts `usage` in `extra`, so a settled total always
+    /// lands first; without a total the responder's fields ride alone.
+    async fn delivered_body(
+        &self,
+        envelope: &crate::envelope::Envelope,
+        reply: Reply,
+    ) -> CallbackBody {
+        let mut extra = Map::new();
+        if reply.extra.get("usage").is_none()
+            && let Some(total) = self.usage.read_total(envelope.message_id()).await
+        {
+            extra.insert(
+                "usage".into(),
+                serde_json::to_value(total).expect("a usage total serializes"),
+            );
+        }
+        for (key, value) in reply.extra {
+            if !extra.contains_key(&key) {
+                extra.insert(key, value);
+            }
+        }
+        CallbackBody::delivered(envelope, reply.reply_text, extra)
+    }
+
     async fn outcome_for(&self, envelope: &crate::envelope::Envelope) -> InletOutcome {
         let cancel = tokio_util::sync::CancellationToken::new();
         // The session's exchanges ride the responder's memory seam, oldest
         // first, bypassing the envelope door (ADR-0001).
         let body = match self.responder.respond(envelope, cancel).await {
-            Ok(reply) => CallbackBody::delivered(envelope, reply.reply_text, reply.extra),
+            Ok(reply) => self.delivered_body(envelope, reply).await,
             Err(AttemptError::Retryable(error) | AttemptError::Permanent(error)) => {
                 CallbackBody::failed(envelope, error)
             }
@@ -302,11 +395,24 @@ pub fn apply_envelope_knobs(wire: &mut Value, args: &SimulateArgs) -> anyhow::Re
         Ok(())
     }
     attach(wire, "search", &args.search_json)?;
-    attach(wire, "fetch", &args.fetch_json)?;
+    if args.fetch_off {
+        if args.fetch_json.is_some() {
+            anyhow::bail!("--fetch-off conflicts with --fetch-json (pick one)");
+        }
+        wire["fetch"] = json!({"off": true});
+    } else {
+        attach(wire, "fetch", &args.fetch_json)?;
+    }
     attach(wire, "mcp", &args.mcp_json)?;
     attach(wire, "actor", &args.actor_json)?;
     attach(wire, "generation", &args.generation_json)?;
     attach(wire, "ambient", &args.ambient_json)?;
+    attach(wire, "inference", &args.inference_json)?;
+    if let Some(name) = &args.dynamic_prompt
+        && !name.trim().is_empty()
+    {
+        wire["dynamicPrompt"] = Value::String(name.clone());
+    }
     if let Some(name) = &args.prompt_name
         && !name.trim().is_empty()
     {
@@ -501,7 +607,12 @@ impl Simulate {
         loop {
             {
                 let received = self.receiver.received.lock().await;
-                if let Some((_, callback)) = received.iter().find(|(id, _)| id == message_id) {
+                // Working-line plan events share the route but carry no
+                // outcome: only an outcome body settles the wait.
+                if let Some((_, callback)) = received
+                    .iter()
+                    .find(|(id, body)| id == message_id && body.body.get("outcome").is_some())
+                {
                     return Ok(callback.clone());
                 }
             }
@@ -556,6 +667,9 @@ impl Simulate {
             .await?;
         if !callback.verified {
             anyhow::bail!("loopback outlet refused the Digest proof for {message_id}");
+        }
+        for line in outcome_extras_lines(&callback.body) {
+            println!("{line}");
         }
         Ok(outcome_reply(&callback.body, &message_id)?)
     }
@@ -612,6 +726,9 @@ impl Simulate {
             .await?;
         if !callback.verified {
             anyhow::bail!("loopback outlet refused the Digest proof for {message_id}");
+        }
+        for line in outcome_extras_lines(&callback.body) {
+            println!("{line}");
         }
         Ok(outcome_reply(&callback.body, &message_id)?)
     }
@@ -747,16 +864,137 @@ impl Simulate {
     }
 
     /// The most recent push's message id, when the session pushed before.
-    /// The receiver only stores callbacks, so this re-reads the last
-    /// delivered pair in arrival order.
+    /// Only outcome bodies count: working-line plan events share the route
+    /// but never mark a push.
     async fn last_message_id(&self) -> Option<String> {
         self.receiver
             .received
             .lock()
             .await
-            .last()
+            .iter()
+            .rev()
+            .find(|(_, body)| body.body.get("outcome").is_some())
             .map(|(id, _)| id.clone())
     }
+}
+
+/// The delivered outcome's display extras: one line per carried report field
+/// (usage, generation id, tool turns, served prompt, effective bounds,
+/// steering, per-tool rows). Pure over the callback body; missing fields
+/// skip. Tool rows stay bare (`tool {name} — ok|error`): per-call
+/// provider/via never reaches the loop's [`ToolCallReport`], so full rows
+/// would need a loop behavior change — the reported unit-2 gap.
+pub fn outcome_extras_lines(body: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(usage) = body.get("usage")
+        && let Some(line) = usage_line(usage)
+    {
+        lines.push(line);
+    }
+    if let Some(id) = body.get("generationId").and_then(Value::as_str) {
+        lines.push(format!("(generation: {id})"));
+    }
+    if let Some(turns) = body.get("toolTurns").and_then(Value::as_u64) {
+        match body
+            .get("generation")
+            .and_then(|bounds| bounds.get("maxTurn"))
+            .and_then(Value::as_u64)
+        {
+            Some(suggested) => lines.push(format!("(turns: {turns} of suggested {suggested})")),
+            None => lines.push(format!("(turns: {turns})")),
+        }
+    }
+    if let Some(prompt) = body.get("prompt") {
+        let name = prompt.get("name").and_then(Value::as_str).unwrap_or("?");
+        let version = prompt
+            .get("version")
+            .map(|raw| {
+                raw.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| raw.to_string())
+            })
+            .unwrap_or_else(|| "?".into());
+        lines.push(format!("(prompt: {name} @ v{version})"));
+    }
+    if let Some(bounds) = body.get("generation")
+        && let Some(line) = bounds_line(bounds)
+    {
+        lines.push(line);
+    }
+    if let Some(steering) = body.get("steering") {
+        let applied: Vec<&str> = steering
+            .get("applied")
+            .and_then(Value::as_array)
+            .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        lines.push(format!("steering applied: {}", applied.join(", ")));
+    }
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            let name = tool.get("name").and_then(Value::as_str).unwrap_or("?");
+            let mark = match tool.get("ok") {
+                Some(Value::Bool(true)) => "ok",
+                _ => "error",
+            };
+            lines.push(format!("tool {name} — {mark}"));
+        }
+    }
+    lines
+}
+
+/// The settled usage total as one line: tokens in/out/total, the estimated
+/// or exact cost when the provider reported one, and cached input tokens
+/// with their share when reported.
+fn usage_line(usage: &Value) -> Option<String> {
+    let input = usage.get("inputTokens")?.as_i64()?;
+    let output = usage.get("outputTokens")?.as_i64()?;
+    let total = usage.get("totalTokens")?.as_i64()?;
+    let mut line = format!("(usage: {input} input, {output} output, {total} total tokens");
+    if let Some(cost) = usage.get("costUsd").and_then(Value::as_f64) {
+        let estimated = usage
+            .get("costEstimated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        line.push_str(&format!(", {}{cost}", if estimated { "~$" } else { "$" }));
+    }
+    if let Some(cached) = usage.get("cachedInputTokens").and_then(Value::as_i64) {
+        line.push_str(&format!(
+            ", {cached} cached{}",
+            cached_share(usage, input, cached)
+        ));
+    }
+    line.push(')');
+    Some(line)
+}
+
+/// The cached input tokens' share of all input, as the source renders it:
+/// whole percents bare, fractions to one decimal.
+fn cached_share(usage: &Value, input: i64, cached: i64) -> String {
+    if usage.get("cachedInputTokens").is_none() || input <= 0 {
+        return String::new();
+    }
+    let rounded = (cached as f64 / input as f64 * 1000.0).round() / 10.0;
+    if rounded.fract() == 0.0 {
+        format!(" ({}%)", rounded as i64)
+    } else {
+        format!(" ({rounded:.1}%)")
+    }
+}
+
+/// The effective generation bounds as one line: total/idle always ride the
+/// delivered outcome together, with the asked turn caps when set.
+fn bounds_line(bounds: &Value) -> Option<String> {
+    let total = bounds.get("totalMs")?.as_u64()?;
+    let idle = bounds.get("idleMs")?.as_u64()?;
+    let mut line = format!("(generation bounds: total {total}ms / idle {idle}ms");
+    if let Some(max_turn) = bounds.get("maxTurn").and_then(Value::as_u64) {
+        line.push_str(&format!(" / maxTurn {max_turn}"));
+    }
+    if let Some(limit) = bounds.get("recursionLimit").and_then(Value::as_u64) {
+        line.push_str(&format!(" / recursionLimit {limit}"));
+    }
+    line.push(')');
+    Some(line)
 }
 
 /// The delivered outcome's assistant reply, or `None` when the push failed
@@ -820,12 +1058,51 @@ fn validate_steer_flags(args: &SimulateArgs) -> anyhow::Result<()> {
     }
 }
 
+/// Backstops the clap boundary for directly constructed args: temperature
+/// stays finite within 0-2 and the output token ceiling stays >= 1.
+fn validate_generation_flags(args: &SimulateArgs) -> anyhow::Result<()> {
+    if !args.temperature.is_finite() || !(0.0..=2.0).contains(&args.temperature) {
+        anyhow::bail!(
+            "--temperature must be finite within 0-2, not {}",
+            args.temperature
+        );
+    }
+    if args.max_output_tokens < 1 {
+        anyhow::bail!("--max-output-tokens must be >= 1");
+    }
+    Ok(())
+}
+
+/// Validates `--inference-json` up front with the envelope's own policy
+/// rules, and refuses a non-default `--model` alongside it: the policy
+/// replaces the model route, so carrying both is ambiguous. The default is
+/// the env-or-crate value clap itself falls back to.
+fn validate_inference_flags(args: &SimulateArgs) -> anyhow::Result<()> {
+    if let Some(raw) = &args.inference_json {
+        let value: Value = serde_json::from_str(raw)
+            .map_err(|error| anyhow::anyhow!("--inference-json is not valid JSON: {error}"))?;
+        crate::envelope::parse_inference_policy(&value).map_err(|detail| {
+            anyhow::anyhow!("--inference-json is not an inference policy: {detail}")
+        })?;
+        let resolved_default = std::env::var("OPENROUTER_MODEL")
+            .unwrap_or_else(|_| crate::config::DEFAULT_OPENROUTER_MODEL.into());
+        if args.model != resolved_default {
+            anyhow::bail!(
+                "--inference-json replaces the model route; drop --model or pass the default ({resolved_default:?})"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// One-shot or interactive runs through the real intake with a loopback
 /// outlet. Backend-free without `--intake-url`; against a live daemon with
 /// it, serving the loopback outlet on `--port`.
 pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
     crate::daemon::init_tracing();
     validate_steer_flags(&args)?;
+    validate_generation_flags(&args)?;
+    validate_inference_flags(&args)?;
     match args.report_plan.trim() {
         "on" | "off" => {}
         other => anyhow::bail!("--report-plan must be `on` or `off`, not {other:?}"),
@@ -859,20 +1136,25 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
         openrouter = openrouter.with_base_url(base_url.clone());
     }
     let generator = Generator::openrouter(openrouter);
+    // The hermetic billed-step ledger: the loopback responder records every
+    // executed leg on it, and the inlet merges the settled total into the
+    // delivered outcome — the same presence rule as the drain, backend-free.
+    let usage = UsageLedger::memory();
     let responder = GenerationResponder::new(
         generator,
         GenerationConfig {
             effort_default: args.effort,
             effort_max: Effort::Max,
-            max_output_tokens: 3500,
-            temperature: 0.9,
+            max_output_tokens: args.max_output_tokens,
+            temperature: args.temperature,
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
             total_ceiling_ms: args.timeout_ms.saturating_add(30_000),
             recursion_limit: 17,
             has_openrouter_key: true,
         },
-    );
+    )
+    .with_usage(usage.clone());
 
     let receiver_secret = external
         .as_ref()
@@ -882,6 +1164,7 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
         secret: receiver_secret,
         received: Mutex::new(Vec::new()),
         arrived: Notify::new(),
+        settled: Mutex::new(HashSet::new()),
     });
     let outlet_port = if external.is_some() { args.port } else { 0 };
     let outlet_listener = TcpListener::bind(format!("127.0.0.1:{outlet_port}")).await?;
@@ -893,17 +1176,25 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
 
     let default_route = vec![InferenceRoute::openrouter(args.model.clone())];
     let memory = Arc::new(std::sync::Mutex::new(SessionMemory::default()));
+    let loopback_outlet = Outlet::new(OutletConfig {
+        callback_url: format!("{outlet_base}/cb"),
+        callback_secret: SIMULATE_CALLBACK_SECRET.to_owned(),
+        attempts: 3,
+        attempt_timeout: Duration::from_secs(10),
+        backoff_base: Duration::from_millis(200),
+        report_plan_enabled: true,
+    });
+    // Working-line plan events ride the loopback outlet while a push
+    // generates: the knob stays on here and the envelope's `reportPlan:
+    // false` still opts a push out. Without a tasks seam no local round
+    // sources a line, so this only fires through the daemon's reply-to in
+    // external-daemon mode — wired identically either way.
+    let responder = responder.with_plans(loopback_outlet.clone(), true);
     let inlet = LoopbackInlet {
         responder,
-        outlet: Outlet::new(OutletConfig {
-            callback_url: format!("{outlet_base}/cb"),
-            callback_secret: SIMULATE_CALLBACK_SECRET.to_owned(),
-            attempts: 3,
-            attempt_timeout: Duration::from_secs(10),
-            backoff_base: Duration::from_millis(200),
-            report_plan_enabled: true,
-        }),
+        outlet: loopback_outlet,
         default_route: default_route.clone(),
+        usage,
     }
     .with_memory(Arc::clone(&memory));
     let door = Door::new(
@@ -924,8 +1215,8 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
             default_route,
             effort_default: args.effort,
             effort_max: Effort::Max,
-            max_output_tokens: 3500,
-            temperature: 0.9,
+            max_output_tokens: args.max_output_tokens,
+            temperature: args.temperature,
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
             recursion_limit: 17,
@@ -1022,12 +1313,17 @@ mod tests {
             agent_name: None,
             model: "m".into(),
             effort: Effort::High,
+            temperature: 0.9,
+            max_output_tokens: 3500,
             api_key: None,
             base_url: None,
             timeout_ms: 1000,
             idle_ms: 500,
             search_json: None,
             fetch_json: None,
+            fetch_off: false,
+            dynamic_prompt: None,
+            inference_json: None,
             mcp_json: None,
             actor_json: None,
             prompt_name: None,
@@ -1048,6 +1344,19 @@ mod tests {
         args.interactive = false;
         args.steer_text = None;
         assert!(validate_steer_flags(&args).is_err());
+    }
+
+    #[test]
+    fn generation_flags_reject_out_of_range_direct_values() {
+        let mut args = pending_sim().args;
+        assert!(validate_generation_flags(&args).is_ok());
+        args.temperature = 2.5;
+        assert!(validate_generation_flags(&args).is_err());
+        args.temperature = f64::NAN;
+        assert!(validate_generation_flags(&args).is_err());
+        args.temperature = 0.9;
+        args.max_output_tokens = 0;
+        assert!(validate_generation_flags(&args).is_err());
     }
 
     #[test]
@@ -1085,6 +1394,7 @@ mod tests {
                 secret: "s".into(),
                 received: Mutex::new(Vec::new()),
                 arrived: Notify::new(),
+                settled: Mutex::new(HashSet::new()),
             }),
             http: reqwest::Client::new(),
             args: SimulateArgs {
@@ -1095,12 +1405,17 @@ mod tests {
                 agent_name: None,
                 model: "m".into(),
                 effort: Effort::High,
+                temperature: 0.9,
+                max_output_tokens: 3500,
                 api_key: None,
                 base_url: None,
                 timeout_ms: 1000,
                 idle_ms: 500,
                 search_json: None,
                 fetch_json: None,
+                fetch_off: false,
+                dynamic_prompt: None,
+                inference_json: None,
                 mcp_json: None,
                 actor_json: None,
                 prompt_name: None,
@@ -1175,5 +1490,293 @@ mod tests {
             !log.contains("turn still pending"),
             "0 disables the warn, got:\n{log}"
         );
+    }
+    #[test]
+    fn outcome_extras_lines_renders_source_exact_strings() {
+        let body = serde_json::json!({
+            "v": 1, "agentId": "a", "interfaceId": "web", "messageId": "m-1",
+            "outcome": "delivered", "replyText": "hi",
+            "usage": {"inputTokens": 42, "outputTokens": 7, "totalTokens": 49,
+                      "costUsd": 0.000123, "cachedInputTokens": 17},
+            "generationId": "gen-mock-1",
+            "toolTurns": 1,
+            "prompt": {"name": "tessera-core", "version": 3},
+            "generation": {"totalMs": 115000, "idleMs": 35000, "maxTurn": 6,
+                          "recursionLimit": 17},
+            "steering": {"applied": ["steer-1", "steer-2"]},
+            "tools": [{"name": "web_search", "ok": false},
+                      {"name": "register_task", "ok": true}],
+        });
+        assert_eq!(
+            outcome_extras_lines(&body),
+            vec![
+                "(usage: 42 input, 7 output, 49 total tokens, $0.000123, 17 cached (40.5%))",
+                "(generation: gen-mock-1)",
+                "(turns: 1 of suggested 6)",
+                "(prompt: tessera-core @ v3)",
+                "(generation bounds: total 115000ms / idle 35000ms / maxTurn 6 / recursionLimit 17)",
+                "steering applied: steer-1, steer-2",
+                "tool web_search — error",
+                "tool register_task — ok",
+            ]
+        );
+    }
+
+    #[test]
+    fn outcome_extras_lines_skips_missing_fields() {
+        let failed = serde_json::json!({
+            "v": 1, "agentId": "a", "interfaceId": "web", "messageId": "m-2",
+            "outcome": "failed-deterministic", "error": "boom",
+        });
+        let plain_turns = serde_json::json!({
+            "v": 1, "agentId": "a", "interfaceId": "web", "messageId": "m-4",
+            "outcome": "delivered", "replyText": "hi", "toolTurns": 2,
+            "usage": {"inputTokens": 1, "outputTokens": 2, "totalTokens": 3,
+                      "costUsd": 0.5, "costEstimated": true},
+        });
+        assert_eq!(
+            outcome_extras_lines(&plain_turns),
+            vec![
+                "(usage: 1 input, 2 output, 3 total tokens, ~$0.5)",
+                "(turns: 2)",
+            ]
+        );
+        let bare = serde_json::json!({
+            "v": 1, "agentId": "a", "interfaceId": "web", "messageId": "m-3",
+            "outcome": "delivered", "replyText": "hi",
+            "usage": {"inputTokens": 1, "outputTokens": 2, "totalTokens": 3},
+            "steering": {},
+            "tools": [],
+        });
+        assert_eq!(
+            outcome_extras_lines(&bare),
+            vec![
+                "(usage: 1 input, 2 output, 3 total tokens)",
+                "steering applied: ",
+            ]
+        );
+    }
+
+    #[test]
+    fn pushed_envelopes_carry_no_context() {
+        let sim = pending_sim();
+        let wire =
+            envelope_for(&sim.args, &sim.counter, "hello", None).expect("the envelope builds");
+        assert!(
+            wire.get("context").is_none(),
+            "memory bypasses the door — no context rides the wire: {wire}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn loopback_outcome_merges_the_ledger_total_first() {
+        use crate::usage::{UsageFrame, UsageLedger};
+
+        let ledger = UsageLedger::memory();
+        ledger
+            .record_step(
+                "m-ledger",
+                Some(UsageFrame {
+                    input_tokens: 42,
+                    output_tokens: 7,
+                    total_tokens: 49,
+                    cost_usd: Some(0.5),
+                    cached_input_tokens: None,
+                    cost_estimated: false,
+                }),
+            )
+            .await;
+        let inlet = LoopbackInlet {
+            responder: GenerationResponder::new(
+                crate::generation::Generator::openrouter(crate::generation::OpenRouterConfig::new(
+                    "sk-or-test",
+                )),
+                crate::generation::GenerationConfig {
+                    effort_default: Effort::High,
+                    effort_max: Effort::Max,
+                    max_output_tokens: 3500,
+                    temperature: 0.9,
+                    timeout_ms: 1000,
+                    idle_timeout_ms: 500,
+                    total_ceiling_ms: 31_000,
+                    recursion_limit: 17,
+                    has_openrouter_key: true,
+                },
+            ),
+            outlet: Outlet::new(OutletConfig {
+                callback_url: "http://127.0.0.1:1/cb".into(),
+                callback_secret: "secret-0123456789".into(),
+                attempts: 1,
+                attempt_timeout: Duration::from_millis(100),
+                backoff_base: Duration::from_millis(1),
+                report_plan_enabled: true,
+            }),
+            default_route: vec![],
+            usage: ledger,
+        };
+        let envelope = crate::envelope::validate_envelope(
+            &serde_json::json!({
+                "v": 1, "agentId": "a", "interfaceId": "web",
+                "messageText": "hi", "messageId": "m-ledger",
+                "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+                "queuedAt": "2026-11-20T00:00:00.000Z",
+            }),
+            &[],
+        )
+        .expect("the envelope validates");
+        let body = inlet
+            .delivered_body(&envelope, crate::drain::Reply::text("hello"))
+            .await;
+        let keys: Vec<&str> = body.extra.keys().map(String::as_str).collect();
+        assert_eq!(
+            body.extra.get("usage"),
+            Some(&serde_json::json!({"inputTokens": 42, "outputTokens": 7,
+                "totalTokens": 49, "costUsd": 0.5})),
+            "the ledger total merges into the outcome: {keys:?}"
+        );
+        assert_eq!(
+            keys.first(),
+            Some(&"usage"),
+            "usage rides first, right after replyText: {keys:?}"
+        );
+    }
+    #[test]
+    fn plan_lines_validate_before_display() {
+        let valid = serde_json::json!({
+            "v": 1, "event": "working-lines", "ephemeral": true,
+            "agentId": "a", "interfaceId": "web", "messageId": "m-plan",
+            "attemptId": "att-1", "iteration": 1, "nextIteration": 2,
+            "emittedAt": "2026-11-20T00:00:00.000Z",
+            "text": "triaging the inbox now", "sources": ["report_plan"],
+        });
+        let (id, text) = plan_display(&valid).expect("a valid line displays");
+        assert_eq!(id, "m-plan");
+        assert_eq!(text, "triaging the inbox now");
+        // Outcome bodies are not plan lines.
+        let outcome = serde_json::json!({
+            "v": 1, "agentId": "a", "interfaceId": "web", "messageId": "m-plan",
+            "outcome": "delivered", "replyText": "done",
+        });
+        assert!(plan_display(&outcome).is_none());
+        // Over-long lines and sourceless events never display.
+        let mut wordy = valid.clone();
+        wordy["text"] = serde_json::json!(
+            "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
+        );
+        assert!(plan_display(&wordy).is_none());
+        let mut sourceless = valid.clone();
+        sourceless["sources"] = serde_json::json!([]);
+        assert!(plan_display(&sourceless).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_for_callback_skips_working_line_bodies() {
+        let sim = pending_sim();
+        // A working-line plan event lands first on the shared outcome route,
+        // then the outcome it precedes.
+        sim.receiver.received.lock().await.push((
+            "m-plan".into(),
+            Received {
+                body: serde_json::json!({
+                    "v": 1, "event": "working-lines", "ephemeral": true,
+                    "agentId": "a", "interfaceId": "web", "messageId": "m-plan",
+                    "attemptId": "att-1", "iteration": 1, "nextIteration": 2,
+                    "emittedAt": "2026-11-20T00:00:00.000Z",
+                    "text": "triaging the inbox now", "sources": ["report_plan"],
+                }),
+                verified: true,
+            },
+        ));
+        sim.receiver.arrived.notify_waiters();
+        sim.receiver.received.lock().await.push((
+            "m-plan".into(),
+            Received {
+                body: serde_json::json!({
+                    "v": 1, "agentId": "a", "interfaceId": "web",
+                    "messageId": "m-plan",
+                    "outcome": "delivered", "replyText": "done",
+                }),
+                verified: true,
+            },
+        ));
+        sim.receiver.arrived.notify_waiters();
+        let got = sim
+            .wait_for_callback("m-plan", Duration::from_secs(5), 0)
+            .await
+            .expect("the outcome follows the line");
+        assert_eq!(got.body["outcome"], serde_json::json!("delivered"));
+        assert_eq!(got.body["replyText"], serde_json::json!("done"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settled_pushes_drop_late_working_lines() {
+        use axum::extract::State;
+
+        let sim = pending_sim();
+        async fn post(sim: &Simulate, raw: Vec<u8>) {
+            let proof = crate::digest_proof::build_digest_proof(
+                "s",
+                &raw,
+                crate::digest_proof::now_seconds(),
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(TIMESTAMP_HEADER, proof.timestamp.parse().unwrap());
+            headers.insert(DIGEST_HEADER, proof.digest.parse().unwrap());
+            use axum::response::IntoResponse as _;
+            let _ = record(State(Arc::clone(&sim.receiver)), headers, Bytes::from(raw))
+                .await
+                .into_response();
+        }
+        // The outcome settles the push first.
+        post(
+            &sim,
+            serde_json::to_vec(&serde_json::json!({
+                "v": 1, "agentId": "a", "interfaceId": "web", "messageId": "m-late",
+                "outcome": "delivered", "replyText": "done",
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(sim.receiver.settled.lock().await.contains("m-late"));
+        // A late working line for the settled push drops: no store.
+        post(
+            &sim,
+            serde_json::to_vec(&serde_json::json!({
+                "v": 1, "event": "working-lines", "ephemeral": true,
+                "agentId": "a", "interfaceId": "web", "messageId": "m-late",
+                "attemptId": "att-1", "iteration": 2, "nextIteration": 3,
+                "emittedAt": "2026-11-20T00:00:00.000Z",
+                "text": "still triaging", "sources": ["report_plan"],
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            sim.receiver.received.lock().await.len(),
+            1,
+            "the late line drops instead of queuing behind the outcome"
+        );
+        // An invalid plan-shaped body drops too.
+        post(&sim, b"not json".to_vec()).await;
+        assert_eq!(sim.receiver.received.lock().await.len(), 1);
+    }
+    #[test]
+    fn inference_json_conflicts_with_an_explicit_model() {
+        let mut args = pending_sim().args;
+        // The default model (env or crate default) leaves the policy free.
+        args.model = std::env::var("OPENROUTER_MODEL")
+            .unwrap_or_else(|_| crate::config::DEFAULT_OPENROUTER_MODEL.into());
+        args.inference_json = Some(r#"[{"service":"openrouter","model":"mock/direct"}]"#.into());
+        assert!(validate_inference_flags(&args).is_ok());
+        // An explicit model alongside a policy is ambiguous: refuse.
+        args.model = "other/model".into();
+        assert!(validate_inference_flags(&args).is_err());
+        // The policy itself must parse and satisfy the envelope's rules.
+        args.model = std::env::var("OPENROUTER_MODEL")
+            .unwrap_or_else(|_| crate::config::DEFAULT_OPENROUTER_MODEL.into());
+        args.inference_json = Some("not json".into());
+        assert!(validate_inference_flags(&args).is_err());
+        args.inference_json = Some(r#"[{"service":"other","model":"x"}]"#.into());
+        assert!(validate_inference_flags(&args).is_err());
     }
 }
