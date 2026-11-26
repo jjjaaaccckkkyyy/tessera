@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::json;
@@ -146,4 +146,57 @@ async fn oversized_tool_output_clamps_into_a_budget_error() {
         !replay.contains(&"x".repeat(1024)),
         "the blob itself never replays"
     );
+}
+
+/// L4: one turn's calls dispatch concurrently, preserving order: batch
+/// latency tracks the slowest call, not the sum.
+#[tokio::test]
+async fn a_batch_dispatches_concurrently_in_order() {
+    let server = mock_openai::start().await;
+    let count = Arc::new(AtomicUsize::new(0));
+    struct EchoId {
+        count: Arc<AtomicUsize>,
+    }
+    impl ToolExecutor for EchoId {
+        async fn execute(&self, call: &ToolCall) -> ToolOutcome {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            // Staggered so the second call finishes first: sequential runs
+            // the 750 ms sum, concurrent settles in declaration order at
+            // ~400 ms. Only order-preserving settlement replays call_1 first.
+            if call.id == "call_1" {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            ToolOutcome::ok(call.id.clone())
+        }
+    }
+    let started = Instant::now();
+    let outcome = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/two-calls-then-answer"),
+            &lookup_tool(),
+            &EchoId {
+                count: count.clone(),
+            },
+            6,
+            None::<&mut NoBoundary>,
+            |_| {},
+        )
+        .await
+        .expect("the loop delivers");
+    let elapsed = started.elapsed();
+    assert_eq!(outcome.text, "Both lookups done.");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome.tool_calls.len(), 2);
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "concurrent, not sequential: {elapsed:?}"
+    );
+    let bodies = server.recorded.bodies().await;
+    assert!(bodies.len() >= 2, "the batch replays to the model");
+    let replay = bodies[1].to_string();
+    let first = replay.find("call_1").expect("call_1 replays");
+    let second = replay.find("call_2").expect("call_2 replays");
+    assert!(first < second, "results settle in declaration order");
 }

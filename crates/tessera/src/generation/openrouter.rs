@@ -6,6 +6,7 @@
 //! fail generation — the executor renders them as error observations and
 //! the turn continues.
 
+use futures::future::join_all;
 use std::time::Duration;
 
 use rig_core::completion::{
@@ -229,11 +230,16 @@ impl Client {
             if !text.is_empty() {
                 assistant_blocks.push(AssistantContent::text(text.clone()));
             }
+            for (call, _) in &calls {
+                assistant_blocks.push(AssistantContent::ToolCall(call.clone()));
+            }
             let mut results: Vec<(CallId, ToolName, String)> = Vec::new();
             let report_base = tool_calls.len();
-            for (call, invalid) in &calls {
-                assistant_blocks.push(AssistantContent::ToolCall(call.clone()));
-                let outcome = match invalid {
+            // One turn's calls run concurrently and settle in declaration
+            // order: batch latency tracks the slowest call, not the sum, and
+            // the reports still read call by call.
+            let outcomes: Vec<ToolOutcome> = join_all(calls.iter().map(|(call, invalid)| async {
+                match invalid {
                     Some(raw) => ToolOutcome::error(format!("invalid arguments: {raw}")),
                     None => {
                         executor
@@ -246,7 +252,10 @@ impl Client {
                             })
                             .await
                     }
-                };
+                }
+            }))
+            .await;
+            for ((call, _), outcome) in calls.iter().zip(outcomes) {
                 tool_calls.push(super::ToolCallReport {
                     name: call.function.name.as_str().to_owned(),
                     is_error: outcome.is_error,
