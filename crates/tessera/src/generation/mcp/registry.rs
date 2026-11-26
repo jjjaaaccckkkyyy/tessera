@@ -236,13 +236,24 @@ impl McpHandle {
     }
 
     /// Refresh every registry server: catalog hit wins, else a fresh live
-    /// discovery that republishes the catalog. Failures WARN and skip the
+    /// discovery that republishes the catalog. Actor-enabled servers
+    /// discover with the push's assertion as their bearer credential;
+    /// caller-token-only servers (actor, no static credential) skip with a
+    /// WARN when the push carries no assertion. Failures WARN and skip the
     /// server — the push proceeds without its tools.
-    pub async fn refresh(&self) -> Vec<ResolvedServer> {
+    pub async fn refresh(&self, assertion: Option<&str>) -> Vec<ResolvedServer> {
         let mut out = Vec::new();
         for entry in &self.config.servers {
             let server = self.resolve_static(entry);
-            match self.discover(&server).await {
+            if server.caller_token_only() && assertion.is_none() {
+                tracing::warn!(
+                    warning = "mcp-actor-server-skipped",
+                    server_id = server.id,
+                    "caller-token-only mcp server skipped — the push carries no actor assertion, so its tools cannot be discovered"
+                );
+                continue;
+            }
+            match self.discover(&server, assertion).await {
                 Ok(tools) => out.push(server.with_tools(tools)),
                 Err(err) => {
                     warn_server_unreachable(&server, &err);
@@ -252,13 +263,14 @@ impl McpHandle {
         out
     }
 
-    async fn discover(&self, server: &StaticServer) -> Result<Vec<ListedTool>, McpError> {
+    async fn discover(&self, server: &StaticServer, assertion: Option<&str>) -> Result<Vec<ListedTool>, McpError> {
         let now_ms = Self::now_ms();
         let ctx = self.catalog_context(server);
         if let Some(entry) = self.catalog.get(&ctx, now_ms).await {
             return Ok(entry.tools);
         }
-        let (tools, _) = self.list_live(server, None).await?;
+        let live_assertion = if server.actor { assertion } else { None };
+        let (tools, _) = self.list_live(server, live_assertion).await?;
         let secrets = server.secrets();
         self.catalog.put(&ctx, &tools, now_ms, &secrets).await;
         Ok(tools)
@@ -437,7 +449,12 @@ impl McpHandle {
             }
         }
 
-        let mut registry = self.refresh().await;
+        let actor_assertion = envelope.json().get("actor").and_then(|a| {
+            a.get("assertion")
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        });
+        let mut registry = self.refresh(actor_assertion.as_deref()).await;
         registry.sort_by(|a, b| a.id.cmp(&b.id));
         let configured: HashSet<&str> = self.config.servers.iter().map(|s| s.id.as_str()).collect();
 
@@ -481,11 +498,6 @@ impl McpHandle {
             }
         }
 
-        let actor_assertion = envelope.json().get("actor").and_then(|a| {
-            a.get("assertion")
-                .and_then(|s| s.as_str())
-                .map(str::to_owned)
-        });
         let mut bound = BoundTools::default();
         let mut kept_by: HashMap<String, String> = HashMap::new();
         let mut ordered: Vec<&ResolvedServer> = Vec::new();
@@ -786,6 +798,17 @@ impl StaticServer {
             secrets.push(bearer.clone());
         }
         secrets
+    }
+    /// An actor server with no static credential rides the caller's token
+    /// only: without a push assertion there is nothing to discover with.
+    fn caller_token_only(&self) -> bool {
+        self.actor
+            && self.auth.is_none()
+            && self.bearer.is_none()
+            && !self
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
     }
 }
 
