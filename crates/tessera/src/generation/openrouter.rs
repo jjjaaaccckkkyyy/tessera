@@ -111,6 +111,27 @@ impl Client {
         })
     }
 
+/// One tool call through the executor, shared by the sequential and the
+/// concurrent dispatch paths so both report invalid arguments identically.
+async fn execute_one(
+    executor: &impl ToolExecutor,
+    call: &RigToolCall,
+    invalid: &Option<String>,
+) -> ToolOutcome {
+    match invalid {
+        Some(raw) => ToolOutcome::error(format!("invalid arguments: {raw}")),
+        None => {
+            executor
+                .execute(&ToolCall {
+                    id: call.id.wire().into_owned(),
+                    name: call.function.name.as_str().to_owned(),
+                    arguments: serde_json::Value::Object(call.function.arguments.clone()),
+                })
+                .await
+        }
+    }
+}
+
     /// Multi-turn tool loop over fresh requests per turn. `history` replays
     /// the assembled stack plus every answered tool round, and `boundary`
     /// drains after every executed tool round so its turns ride the next
@@ -251,26 +272,34 @@ impl Client {
             }
             let mut results: Vec<(CallId, ToolName, String)> = Vec::new();
             let report_base = tool_calls.len();
-            // One turn's calls run concurrently and settle in declaration
-            // order: batch latency tracks the slowest call, not the sum, and
-            // the reports still read call by call.
-            let outcomes: Vec<ToolOutcome> = join_all(calls.iter().map(|(call, invalid)| async {
-                match invalid {
-                    Some(raw) => ToolOutcome::error(format!("invalid arguments: {raw}")),
-                    None => {
-                        executor
-                            .execute(&ToolCall {
-                                id: call.id.wire().into_owned(),
-                                name: call.function.name.as_str().to_owned(),
-                                arguments: serde_json::Value::Object(
-                                    call.function.arguments.clone(),
-                                ),
-                            })
-                            .await
-                    }
+            // Registration runs first and alone: the first-batch gate opens
+            // only on an accepted registration, so sibling calls must not
+            // race it. Everything else in the batch still runs concurrently
+            // and settles in declaration order.
+            let mut by_index: Vec<Option<ToolOutcome>> = (0..calls.len()).map(|_| None).collect();
+            for (index, (call, invalid)) in calls.iter().enumerate() {
+                if call.function.name.as_str() != crate::task::REGISTER_TASK_TOOL_NAME {
+                    continue;
                 }
-            }))
-            .await;
+                by_index[index] = Some(Self::execute_one(executor, call, invalid).await);
+            }
+            let pending: Vec<(usize, &(RigToolCall, Option<String>))> = calls
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| by_index[*index].is_none())
+                .collect();
+            let rest: Vec<(usize, ToolOutcome)> =
+                join_all(pending.iter().map(|(index, (call, invalid))| async move {
+                    (*index, Self::execute_one(executor, call, invalid).await)
+                }))
+                .await;
+            for (index, outcome) in rest {
+                by_index[index] = Some(outcome);
+            }
+            let outcomes: Vec<ToolOutcome> = by_index
+                .into_iter()
+                .map(|outcome| outcome.expect("every call dispatched exactly once"))
+                .collect();
             for ((call, _), outcome) in calls.iter().zip(outcomes) {
                 tool_calls.push(super::ToolCallReport {
                     name: call.function.name.as_str().to_owned(),
