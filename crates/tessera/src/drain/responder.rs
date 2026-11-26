@@ -115,6 +115,7 @@ pub struct GenerationResponder {
     tracer: crate::observability::Tracer,
     mcp: Option<std::sync::Arc<crate::generation::mcp::McpHandle>>,
     context: Option<ContextStore>,
+    memory: Option<std::sync::Arc<std::sync::Mutex<crate::simulate::SessionMemory>>>,
     steering: Option<crate::steering::SteeringDeps>,
     tasks: Option<crate::task::TaskRegistry>,
     search: Option<SearchState>,
@@ -171,6 +172,7 @@ impl GenerationResponder {
             tracer: crate::observability::Tracer::disabled(),
             mcp: None,
             context: None,
+            memory: None,
             steering: None,
             tasks: None,
             search: None,
@@ -206,6 +208,20 @@ impl GenerationResponder {
     /// comes from the store alone.
     pub fn with_context(mut self, context: ContextStore) -> Self {
         self.context = Some(context);
+        self
+    }
+
+    /// Replays the local session's delivered turns ahead of the incoming
+    /// human message: the memory's exchanges ride oldest first, exactly as
+    /// the store's would. The session memory bypasses the envelope door
+    /// (ADR-0001): envelopes never carry context, so the loopback inlet
+    /// injects here. A context store wins when both ride; a session without
+    /// either generates from bundled prompts alone.
+    pub fn with_memory(
+        mut self,
+        memory: std::sync::Arc<std::sync::Mutex<crate::simulate::SessionMemory>>,
+    ) -> Self {
+        self.memory = Some(memory);
         self
     }
 
@@ -679,11 +695,10 @@ impl Responder for GenerationResponder {
             None => resolved.asked.max_turn.unwrap_or(6),
         };
         // The assembled stack. With a store attached, the summary and
-        // exchanges hydrate from it; without one they ride empty. A store
-        // failure is retryable: generating blind would fork the continuity
-        // the next push expects.
+        // exchanges hydrate from it; without one the session memory replays
+        // when wired, else they ride empty. A store failure is retryable:
+        // generating blind would fork the continuity the next push expects.
         let (summary, exchanges) = match &self.context {
-            None => (String::new(), Vec::new()),
             Some(store) => {
                 match store
                     .load(envelope.agent_id(), envelope.interface_id())
@@ -704,6 +719,13 @@ impl Responder for GenerationResponder {
                     }
                 }
             }
+            None => match &self.memory {
+                Some(memory) => (
+                    String::new(),
+                    memory.lock().expect("the session memory lock holds").exchanges(),
+                ),
+                None => (String::new(), Vec::new()),
+            },
         };
         let exchange_refs = exchanges
             .iter()

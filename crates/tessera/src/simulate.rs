@@ -115,11 +115,19 @@ struct LoopbackInlet {
 }
 
 impl LoopbackInlet {
+    /// Replays the session's delivered turns through the responder: the
+    /// memory's exchanges ride oldest first, bypassing the envelope door
+    /// (ADR-0001). The session loop shares the handle and records every
+    /// delivered turn into it.
+    fn with_memory(mut self, memory: Arc<std::sync::Mutex<SessionMemory>>) -> Self {
+        self.responder = self.responder.with_memory(memory);
+        self
+    }
+
     async fn outcome_for(&self, envelope: &crate::envelope::Envelope) -> InletOutcome {
         let cancel = tokio_util::sync::CancellationToken::new();
-        // SESSION MEMORY CALL SITE (S4): the session's exchanges inject here
-        // once the tool-loop owner provides the responder seam; until then
-        // memory records but cannot ride a local attempt.
+        // The session's exchanges ride the responder's memory seam, oldest
+        // first, bypassing the envelope door (ADR-0001).
         let body = match self.responder.respond(envelope, cancel).await {
             Ok(reply) => CallbackBody::delivered(envelope, reply.reply_text, reply.extra),
             Err(AttemptError::Retryable(error) | AttemptError::Permanent(error)) => {
@@ -446,7 +454,7 @@ struct Simulate {
     args: SimulateArgs,
     counter: AtomicU64,
     external: Option<ExternalTarget>,
-    memory: SessionMemory,
+    memory: Arc<std::sync::Mutex<SessionMemory>>,
 }
 
 impl Simulate {
@@ -653,11 +661,16 @@ impl Simulate {
                 SessionLine::Exit => break,
                 SessionLine::Help => println!("{SESSION_HELP}"),
                 SessionLine::Reset => {
-                    self.memory.clear();
+                    self.memory.lock().expect("the session memory lock holds").clear();
                     last_message_id = None;
                     println!("session reset — memory forgotten");
                 }
-                SessionLine::Context => println!("memory: {}", self.memory.summary()),
+                SessionLine::Context => {
+                    println!(
+                        "memory: {}",
+                        self.memory.lock().expect("the session memory lock holds").summary()
+                    );
+                }
                 SessionLine::Usage(hint) => println!("{hint}"),
                 SessionLine::Tasks => {
                     if let Some(external) = &self.external {
@@ -694,7 +707,10 @@ impl Simulate {
                 }
                 SessionLine::Message(text) => match self.deliver_one(&text).await? {
                     Some(reply) => {
-                        self.memory.record(text, reply);
+                        self.memory
+                            .lock()
+                            .expect("the session memory lock holds")
+                            .record(text, reply);
                         last_message_id = self.last_message_id().await;
                     }
                     None => delivered_all = false,
@@ -851,6 +867,7 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
     let outlet_task = tokio::spawn(async move { axum::serve(outlet_listener, outlet_app).await });
 
     let default_route = vec![InferenceRoute::openrouter(args.model.clone())];
+    let memory = Arc::new(std::sync::Mutex::new(SessionMemory::default()));
     let inlet = LoopbackInlet {
         responder,
         outlet: Outlet::new(OutletConfig {
@@ -862,7 +879,8 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
             report_plan_enabled: true,
         }),
         default_route: default_route.clone(),
-    };
+    }
+    .with_memory(Arc::clone(&memory));
     let door = Door::new(
         IntakeConfig {
             port: 0,
@@ -895,7 +913,6 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
     let serve_task = tokio::spawn(serve(door_listener, door, async move {
         let _ = shutdown_rx.await;
     }));
-
     let http = reqwest::Client::new();
     let outcome = Simulate {
         door_url,
@@ -906,7 +923,7 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
         args,
         counter: AtomicU64::new(0),
         external,
-        memory: SessionMemory::default(),
+        memory,
     }
     .run()
     .await;
@@ -1072,7 +1089,7 @@ mod tests {
             },
             counter: AtomicU64::new(0),
             external: None,
-            memory: SessionMemory::default(),
+            memory: Arc::new(std::sync::Mutex::new(SessionMemory::default())),
         }
     }
 

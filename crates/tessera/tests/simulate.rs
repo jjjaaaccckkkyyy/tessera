@@ -2,7 +2,10 @@
 //! steering to a live door: the rehearsal steer lands mid-generation, and
 //! the session memory carries the first turn into the second line's payload.
 
+mod support;
+
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -247,4 +250,118 @@ fn session_slash_commands_parse() {
     assert_eq!(parse_session_line("/tasks"), SessionLine::Tasks);
     assert_eq!(parse_session_line("/context"), SessionLine::Context);
     assert_eq!(parse_session_line("/quit"), SessionLine::Exit);
+}
+
+fn memory_wire(message_id: &str, text: &str) -> Value {
+    json!({
+        "v": 1,
+        "agentId": "simulate-agent",
+        "interfaceId": "web",
+        "messageText": text,
+        "messageId": message_id,
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": "2026-11-20T00:00:00.000Z",
+        "inference": [{"service": "openrouter", "model": "mock/text"}],
+    })
+}
+
+fn memory_responder(
+    base_url: &str,
+    memory: Arc<Mutex<SessionMemory>>,
+) -> tessera::drain::GenerationResponder {
+    tessera::drain::GenerationResponder::new(
+        tessera::generation::Generator::openrouter(
+            tessera::generation::OpenRouterConfig::new("sk-or-test").with_base_url(base_url),
+        ),
+        tessera::generation::GenerationConfig {
+            effort_default: Effort::High,
+            effort_max: Effort::Max,
+            max_output_tokens: 3500,
+            temperature: 0.9,
+            timeout_ms: 60_000,
+            idle_timeout_ms: 35_000,
+            total_ceiling_ms: 115_000,
+            recursion_limit: 17,
+            has_openrouter_key: true,
+        },
+    )
+    .with_memory(memory)
+}
+fn request_texts(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|message| match &message["content"] {
+            Value::String(text) => Some(text.clone()),
+            Value::Array(parts) => Some(
+                parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(""),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// T3: the second session line reuses the first turn's context. The memory
+/// seam injects the recorded exchanges oldest first, so the mock sees the
+/// first turn replayed ahead of the follow-up.
+#[tokio::test]
+async fn the_second_attempt_replays_the_first_turn() {
+    use support::mock_openai;
+    use tessera::drain::Responder;
+    use tessera::envelope::{InferenceRoute, validate_envelope};
+    use tokio_util::sync::CancellationToken;
+
+    let server = mock_openai::start().await;
+    let memory = Arc::new(Mutex::new(SessionMemory::default()));
+    let responder = memory_responder(&server.base_url, Arc::clone(&memory));
+    let first = responder
+        .respond(
+            &validate_envelope(
+                &memory_wire("m-mem-1", "first question"),
+                &[InferenceRoute::openrouter("operator/default")],
+            )
+            .unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the first line delivers");
+    assert_eq!(first.reply_text, "Hello world");
+    // The session loop records every delivered turn into the shared memory.
+    memory
+        .lock()
+        .unwrap()
+        .record("first question".into(), first.reply_text.clone());
+    responder
+        .respond(
+            &validate_envelope(
+                &memory_wire("m-mem-2", "follow-up"),
+                &[InferenceRoute::openrouter("operator/default")],
+            )
+            .unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the second line delivers");
+    let bodies = server.recorded.bodies().await;
+    assert_eq!(bodies.len(), 2, "one model request per session line");
+    let first_texts = request_texts(&bodies[0]);
+    assert!(
+        !first_texts.iter().any(|text| text.contains("Hello world")),
+        "nothing replays before the first turn delivers: {first_texts:?}"
+    );
+    let second_texts = request_texts(&bodies[1]);
+    assert!(
+        second_texts.iter().any(|text| text.contains("first question")),
+        "the first turn's human text replays: {second_texts:?}"
+    );
+    assert!(
+        second_texts.iter().any(|text| text.contains("Hello world")),
+        "the first turn's reply replays: {second_texts:?}"
+    );
 }
