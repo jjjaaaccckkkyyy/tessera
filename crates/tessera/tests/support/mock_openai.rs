@@ -241,6 +241,37 @@ async fn chat(
         )
             .into_response();
     }
+    if model == "mock/cached" {
+        // A cached turn: the usage frame reports cached input tokens, which
+        // the ledger must carry into the settled total.
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({"role":"assistant","content":"served from cache"}), None));
+                yield Ok(chunk(json!({}), Some("stop")));
+                yield Ok(sse(&json!({
+                    "id": "gen-mock-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1_763_600_000,
+                    "model": "mock",
+                    "provider": "MockProvider",
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49,
+                        "prompt_tokens_details": {"cached_tokens": 17},
+                        "completion_tokens_details": {"reasoning_tokens": 3},
+                        "cost": 0.000123
+                    }
+                })));
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
     if model == "mock/two-calls-then-answer" {
         // A two-call batch in miniature: the first request emits two `lookup`
         // calls, every later request answers text.

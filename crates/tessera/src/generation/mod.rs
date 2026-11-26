@@ -105,6 +105,8 @@ pub struct Usage {
     pub output_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
+    /// Provider-cached input tokens, when the provider reports them.
+    pub cached_input_tokens: Option<u64>,
 }
 
 /// One executed tool call's report for the delivered outcome: the

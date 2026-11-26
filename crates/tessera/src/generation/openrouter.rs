@@ -101,6 +101,7 @@ impl Client {
                 output_tokens: usage.output_tokens,
                 reasoning_tokens: usage.reasoning_tokens,
                 cost_usd: usage.cost.as_ref().map(|c| c.total),
+                cached_input_tokens: usage.cached_input_tokens,
             },
             upstream_provider: response.extras_lossy::<OpenRouterExt>().provider,
             tool_turns: 0,
@@ -192,6 +193,7 @@ impl Client {
                 output_tokens: response.usage.output_tokens,
                 reasoning_tokens: response.usage.reasoning_tokens,
                 cost_usd: response.usage.cost.as_ref().map(|c| c.total),
+                cached_input_tokens: response.usage.cached_input_tokens,
             };
             let provider = response.extras_lossy::<OpenRouterExt>().provider;
             let generation_id = response.origin.response_id.clone();

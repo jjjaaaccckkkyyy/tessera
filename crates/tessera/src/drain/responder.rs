@@ -315,7 +315,7 @@ fn usage_frame(usage: &crate::generation::Usage) -> Option<crate::usage::UsageFr
         output_tokens: output as i64,
         total_tokens: (input as i64).saturating_add(output as i64),
         cost_usd: usage.cost_usd,
-        cached_input_tokens: None,
+        cached_input_tokens: usage.cached_input_tokens.map(|cached| cached as i64),
         cost_estimated: false,
     })
 }
