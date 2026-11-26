@@ -9,6 +9,7 @@ mod effort;
 pub mod fetch;
 pub mod mcp;
 mod openrouter;
+pub mod plan;
 mod prompt_source;
 pub mod prompts;
 mod resolve;

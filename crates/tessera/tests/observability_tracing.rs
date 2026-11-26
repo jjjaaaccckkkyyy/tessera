@@ -323,3 +323,126 @@ fn the_mask_on_posture_redacts_values_with_member_names_surviving() {
         })
     );
 }
+
+#[test]
+fn tool_observations_ride_as_child_spans_of_the_attempt() {
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let attempt = tracer.begin_attempt(&start("agent-7"));
+    attempt.record_tool_observation("web_search", true, None);
+    attempt.record_tool_observation("web_fetch", false, Some("fetch timed out"));
+    attempt.settle(delivered("reply"));
+    tracer.flush();
+
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    let tools = exporter.roots(tessera::observability::TOOL_SPAN_NAME);
+    assert_eq!(tools.len(), 2, "one observation span per executed call");
+    for tool in &tools {
+        assert_eq!(
+            tool.span_context.trace_id(),
+            roots[0].span_context.trace_id(),
+            "tool observations parent onto the attempt trace"
+        );
+        assert_eq!(
+            tool.parent_span_id,
+            roots[0].span_context.span_id(),
+            "tool observations parent onto the attempt root"
+        );
+        assert_eq!(
+            attr(tool, "session.id"),
+            Some(Attr::String("agent-7:web".into()))
+        );
+    }
+    assert_eq!(own_meta(&tools[0], "tool"), json!("web_search"));
+    assert!(
+        attr(&tools[0], "langfuse.observation.level").is_none(),
+        "an ok observation is not an error"
+    );
+    assert_eq!(own_meta(&tools[1], "tool"), json!("web_fetch"));
+    assert_eq!(
+        attr(&tools[1], "langfuse.observation.level"),
+        Some(Attr::String("ERROR".into()))
+    );
+    assert!(
+        matches!(
+            attr(&tools[1], "langfuse.observation.status_message"),
+            Some(Attr::String(_))
+        ),
+        "the failed observation names the failure"
+    );
+}
+
+#[test]
+fn settlement_carries_steering_ids_cost_and_generation_id() {
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let attempt = tracer.begin_attempt(&start("agent-8"));
+    attempt.set_steering_applied(vec!["steer-1".into(), "steer-2".into()]);
+    attempt.set_terminal_outcome(Some("gen-1".into()), Some(0.001));
+    attempt.settle(delivered("reply"));
+    tracer.flush();
+
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(own_meta(&roots[0], "steeringApplied"), json!(["steer-1", "steer-2"]));
+    assert_eq!(own_meta(&roots[0], "generationId"), json!("gen-1"));
+    assert_eq!(own_meta(&roots[0], "costUsd"), json!(0.001));
+}
+
+#[test]
+fn a_failed_attempt_carries_the_generation_id_but_no_steering() {
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let attempt = tracer.begin_attempt(&start("agent-9"));
+    attempt.set_terminal_outcome(Some("gen-9".into()), None);
+    attempt.settle(AttemptSettlement {
+        outcome: SettledOutcome::Failed { error: "boom".into() },
+        prompt: None,
+        identity: None,
+        persona: None,
+        dynamic: None,
+        bounds: None,
+        legs: vec![],
+    });
+    tracer.flush();
+
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(own_meta(&roots[0], "generationId"), json!("gen-9"));
+    assert!(
+        attr(&roots[0], "langfuse.observation.metadata.costUsd").is_none(),
+        "no cost without a measured spend"
+    );
+    assert!(
+        attr(&roots[0], "langfuse.observation.metadata.steeringApplied").is_none(),
+        "no steering without applied ids"
+    );
+}
+
+#[test]
+fn compaction_writes_an_outcome_span_parented_on_the_attempt() {
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let attempt = tracer.begin_attempt(&start("agent-10"));
+    let parent = attempt.span_context().expect("an attempt carries its span context");
+    attempt.settle(delivered("reply"));
+    tracer.write_compaction(&parent, "compacted");
+    tracer.flush();
+
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    let spans = exporter.roots(tessera::observability::COMPACTION_SPAN_NAME);
+    assert_eq!(spans.len(), 1, "one compaction span per write");
+    assert_eq!(
+        spans[0].span_context.trace_id(),
+        roots[0].span_context.trace_id(),
+        "the compaction span rides the attempt trace"
+    );
+    assert_eq!(
+        spans[0].parent_span_id,
+        roots[0].span_context.span_id(),
+        "the compaction span parents onto the attempt root"
+    );
+    assert_eq!(own_meta(&spans[0], "outcome"), json!("compacted"));
+}

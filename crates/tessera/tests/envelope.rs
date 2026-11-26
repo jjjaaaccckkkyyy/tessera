@@ -164,3 +164,83 @@ fn claim_check_keys_follow_encode_uri_component_with_a_hashed_fallback() {
         assert_eq!(claim_check_key(&id), want, "id of {} bytes", id.len());
     }
 }
+
+#[test]
+fn report_plan_is_absent_by_default_and_passes_through() {
+    use tessera::envelope::{PlanEvent, PlanSource};
+
+    let route = vec![InferenceRoute::openrouter("a/b")];
+    assert_eq!(validate_envelope(&base(), &route).unwrap().report_plan(), None);
+    let mut wire = base();
+    wire["reportPlan"] = json!(true);
+    let envelope = validate_envelope(&wire, &route).unwrap();
+    assert_eq!(envelope.report_plan(), Some(true));
+    // The flag survives normalization: the plan wiring reads it back.
+    assert_eq!(envelope.json()["reportPlan"], json!(true));
+    let mut wire = base();
+    wire["reportPlan"] = json!(false);
+    assert_eq!(
+        validate_envelope(&wire, &route).unwrap().report_plan(),
+        Some(false)
+    );
+    let mut wire = base();
+    wire["reportPlan"] = json!("yes");
+    assert!(
+        validate_envelope(&wire, &route).is_err(),
+        "a non-boolean reportPlan is a 400"
+    );
+
+    let event = PlanEvent::new(
+        "agent-1",
+        "web",
+        "m-1",
+        "attempt-1",
+        3,
+        "2026-11-20T00:00:00.000Z",
+        "index the docs".into(),
+        vec![PlanSource::RegisterTask, PlanSource::WebSearch],
+    )
+    .unwrap();
+    assert_eq!(event.next_iteration, 4);
+    // Empty, over-long, over-worded, duplicated, empty-sourced, and
+    // zero-iteration lines never build: the hook skips them best-effort.
+    let bad = |text: String, sources: Vec<PlanSource>, iteration: u64| {
+        PlanEvent::new(
+            "agent-1",
+            "web",
+            "m-1",
+            "attempt-1",
+            iteration,
+            "2026-11-20T00:00:00.000Z",
+            text,
+            sources,
+        )
+    };
+    assert!(bad("   ".into(), vec![PlanSource::RegisterTask], 1).is_err());
+    assert!(
+        bad(
+            "word ".repeat(tessera::envelope::PLAN_TEXT_MAX_WORDS + 1),
+            vec![PlanSource::RegisterTask],
+            1
+        )
+        .is_err()
+    );
+    assert!(
+        bad(
+            "x".repeat(tessera::envelope::PLAN_TEXT_MAX_BYTES + 1),
+            vec![PlanSource::RegisterTask],
+            1
+        )
+        .is_err()
+    );
+    assert!(
+        bad(
+            "ok".into(),
+            vec![PlanSource::WebSearch, PlanSource::WebSearch],
+            1
+        )
+        .is_err()
+    );
+    assert!(bad("ok".into(), vec![], 1).is_err());
+    assert!(bad("ok".into(), vec![PlanSource::ReportPlan], 0).is_err());
+}

@@ -1,0 +1,176 @@
+//! S1: working-line plan reporting. A reporter resolved from a `reportPlan`
+//! envelope submits digest-proofed plan POSTs to the loopback receiver after
+//! a registration round; the killed switch or `reportPlan: false` yields
+//! none, and a repeated iteration submits once.
+
+mod support;
+
+use std::time::Duration;
+
+use serde_json::json;
+use support::outlet_receiver::OutletReceiver;
+use tessera::envelope::{Envelope, InferenceRoute, validate_envelope};
+use tessera::generation::plan::{PlanHook, PlanReporter, RoundCall, ToolRound};
+use tessera::outlet::{Outlet, OutletConfig};
+
+const SECRET: &str = "plan-loopback-secret-0123456789";
+
+fn outlet(url: &str, report_plan_enabled: bool) -> Outlet {
+    Outlet::new(OutletConfig {
+        callback_url: url.to_owned(),
+        callback_secret: SECRET.to_owned(),
+        attempts: 1,
+        attempt_timeout: Duration::from_secs(2),
+        backoff_base: Duration::from_millis(10),
+        report_plan_enabled,
+    })
+}
+
+fn envelope(report_plan: Option<bool>) -> Envelope {
+    let mut wire = json!({
+        "v": 1,
+        "agentId": "agent-1",
+        "interfaceId": "web",
+        "messageText": "do the work",
+        "messageId": "m-plan-1",
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": "2026-11-20T00:00:00.000Z"
+    });
+    if let Some(flag) = report_plan {
+        wire["reportPlan"] = json!(flag);
+    }
+    validate_envelope(&wire, &[InferenceRoute::openrouter("a/b")]).unwrap()
+}
+
+fn reporter_for(outlet: Outlet, enabled: bool, envelope: &Envelope) -> PlanReporter {
+    PlanReporter::new(
+        outlet,
+        enabled,
+        envelope.report_plan(),
+        envelope.agent_id(),
+        envelope.interface_id(),
+        envelope.message_id(),
+        "attempt-1",
+        envelope.reply_to().as_ref().cloned(),
+    )
+}
+
+/// One registration round: the model registered its working line.
+fn register<'a>(args: &'a serde_json::Value, iteration: u64) -> (Vec<RoundCall<'a>>, u64) {
+    (
+        vec![RoundCall {
+            name: "register_task",
+            arguments: Some(args),
+        }],
+        iteration,
+    )
+}
+
+fn submit(reporter: &PlanReporter, calls: &[RoundCall<'_>], iteration: u64) {
+    reporter.on_tool_round(&ToolRound { iteration, calls });
+}
+
+#[tokio::test]
+async fn report_plan_envelope_yields_plan_posts_at_the_loopback_receiver() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(None);
+    let reporter = reporter_for(outlet(&receiver.url(), true), true, &env);
+    let args = json!({"description": "index the docs", "estimatedTurns": 5});
+    let (calls, iteration) = register(&args, 1);
+    submit(&reporter, &calls, iteration);
+    let got = receiver.wait_for(1, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 1, "one plan POST per reporting round");
+    assert!(got[0].verified, "the plan POST carries a valid Digest proof");
+    assert_eq!(
+        got[0].body,
+        json!({
+            "v": 1,
+            "event": "working-lines",
+            "ephemeral": true,
+            "agentId": "agent-1",
+            "interfaceId": "web",
+            "messageId": "m-plan-1",
+            "attemptId": "attempt-1",
+            "iteration": 1,
+            "nextIteration": 2,
+            "emittedAt": got[0].body["emittedAt"],
+            "text": "index the docs",
+            "sources": ["register_task"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn the_killed_switch_yields_no_plan_posts() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(None);
+    let reporter = reporter_for(outlet(&receiver.url(), false), false, &env);
+    let args = json!({"description": "index the docs", "estimatedTurns": 5});
+    let (calls, iteration) = register(&args, 1);
+    submit(&reporter, &calls, iteration);
+    let got = receiver.settle_quietly(Duration::from_millis(400)).await;
+    assert!(got.is_empty(), "killed switch posts nothing: {got:?}");
+}
+
+#[tokio::test]
+async fn report_plan_false_yields_no_plan_posts() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(Some(false));
+    assert_eq!(env.report_plan(), Some(false));
+    let reporter = reporter_for(outlet(&receiver.url(), true), true, &env);
+    let args = json!({"description": "index the docs", "estimatedTurns": 5});
+    let (calls, iteration) = register(&args, 1);
+    submit(&reporter, &calls, iteration);
+    let got = receiver.settle_quietly(Duration::from_millis(400)).await;
+    assert!(got.is_empty(), "opted-out push posts nothing: {got:?}");
+}
+
+#[tokio::test]
+async fn a_repeated_iteration_submits_once() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(Some(true));
+    let reporter = reporter_for(outlet(&receiver.url(), true), true, &env);
+    let args = json!({"description": "index the docs", "estimatedTurns": 5});
+    let (calls, _) = register(&args, 1);
+    submit(&reporter, &calls, 1);
+    submit(&reporter, &calls, 1);
+    submit(&reporter, &calls, 2);
+    let got = receiver.wait_for(2, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 2, "redelivered rounds resubmit nothing");
+    let iterations: Vec<u64> = got
+        .iter()
+        .map(|callback| callback.body["iteration"].as_u64().unwrap_or_default())
+        .collect();
+    assert_eq!(iterations, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn a_long_tool_turn_emits_a_working_line_plan_event() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(Some(true));
+    let reporter = reporter_for(outlet(&receiver.url(), true), true, &env);
+    let search = json!({"query": "rust async runtimes"});
+    let fetch = json!({
+        "method": "GET",
+        "url": "https://x.test/changelog",
+        "workingLines": "reading the changelog",
+    });
+    let calls = [
+        RoundCall { name: "web_search", arguments: Some(&search) },
+        RoundCall {
+            name: "web_fetch",
+            arguments: Some(&fetch),
+        },
+    ];
+    submit(&reporter, &calls, 2);
+    let got = receiver.wait_for(1, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 1);
+    assert!(got[0].verified, "the plan POST carries a valid Digest proof");
+    assert_eq!(got[0].body["iteration"], json!(2));
+    assert_eq!(got[0].body["nextIteration"], json!(3));
+    assert_eq!(
+        got[0].body["text"],
+        json!("Searching the web: rust async runtimes; reading the changelog")
+    );
+    assert_eq!(got[0].body["sources"], json!(["web_search", "web_fetch"]));
+}

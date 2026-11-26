@@ -61,6 +61,60 @@ pub struct SimulateArgs {
     /// Abort a silent stream after this silence; only ever tightens the wait.
     #[arg(long, env = "GENERATION_IDLE_TIMEOUT_MS", default_value_t = 35_000)]
     pub idle_ms: u64,
+    /// The envelope's `search` field as JSON, validated up front (e.g.
+    /// `'{"provider":["exa"]}'`); unset omits the field.
+    #[arg(long)]
+    pub search_json: Option<String>,
+    /// The envelope's `fetch` field as JSON (e.g. `'{"methods":["POST"]}'`);
+    /// unset omits the field.
+    #[arg(long)]
+    pub fetch_json: Option<String>,
+    /// The envelope's `mcp` field as JSON (e.g. `'{"servers":["reference"]}'`);
+    /// unset omits the field.
+    #[arg(long)]
+    pub mcp_json: Option<String>,
+    /// The envelope's `actor` field as JSON; unset omits the field.
+    #[arg(long)]
+    pub actor_json: Option<String>,
+    /// The envelope's prompt selection name; unset omits the selection.
+    #[arg(long)]
+    pub prompt_name: Option<String>,
+    /// The exact label the core prompt serves under (requires --prompt-name).
+    #[arg(long)]
+    pub prompt_label: Option<String>,
+    /// The envelope's `ambient` field as JSON (e.g. `'{"timezone":"Europe/Paris"}'`).
+    #[arg(long)]
+    pub ambient_json: Option<String>,
+    /// The envelope's `generation` field as JSON (e.g. `'{"idleMs":10000}'`).
+    #[arg(long)]
+    pub generation_json: Option<String>,
+    /// Optional working lines for every push (default on; off carries
+    /// `reportPlan: false`).
+    #[arg(long, env = "REPORT_PLAN", default_value = "on")]
+    pub report_plan: String,
+    /// On one-shot runs, POST one steering entry this long after the push is
+    /// accepted — the caller-steering rehearsal (requires --message and
+    /// --steer-text; the session steers with /steer).
+    #[arg(long)]
+    pub steer_after_ms: Option<u64>,
+    /// The steering text POSTed `steer-after-ms` after the accepted push.
+    #[arg(long)]
+    pub steer_text: Option<String>,
+    /// Base URL of the intake door to drive instead of the local loopback
+    /// inlet (external-daemon mode; `SIMULATOR_INTAKE_URL`).
+    #[arg(long, env = "SIMULATOR_INTAKE_URL")]
+    pub intake_url: Option<String>,
+    /// One of the door's per-caller key values, sent as the `x-api-key`
+    /// header (`SIMULATOR_INTAKE_KEY`).
+    #[arg(long, env = "SIMULATOR_INTAKE_KEY", hide_env_values = true)]
+    pub intake_key: Option<String>,
+    /// Port the loopback outlet endpoint listens on in external-daemon mode.
+    #[arg(long, default_value_t = 8099)]
+    pub port: u16,
+    /// Session only: warn once per still-pending turn after this long — a
+    /// retry hint, never an expiry (turns never expire; 0 disables).
+    #[arg(long, env = "SIMULATOR_PENDING_WARN_MS", default_value_t = 60_000)]
+    pub pending_warn_ms: u64,
 }
 
 impl Command {

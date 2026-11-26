@@ -630,3 +630,17 @@ fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
     let err = run_config(&bad_mask).unwrap_err();
     assert!(err.contains("LANGFUSE_MASK_AMBIENT must be on or off"), "{err}");
 }
+
+#[test]
+fn report_plan_defaults_on_and_parses_off() {
+    let base = ["--keys-json", KEYS, "--sqs-queue-url", QUEUE];
+    let config = run_config(&base).unwrap();
+    assert!(config.outlet.report_plan_enabled, "working lines default on");
+    let mut off = base.to_vec();
+    off.extend(["--report-plan-enabled", "off"]);
+    assert!(!run_config(&off).unwrap().outlet.report_plan_enabled);
+    let mut bad = base.to_vec();
+    bad.extend(["--report-plan-enabled", "maybe"]);
+    let err = run_config(&bad).unwrap_err();
+    assert!(err.contains("REPORT_PLAN_ENABLED must be"), "{err}");
+}
