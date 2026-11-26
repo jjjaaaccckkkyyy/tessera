@@ -202,6 +202,138 @@ async fn chat(
         )
             .into_response();
     }
+    if model == "mock/search-then-answer" {
+        // A search push in miniature: the first request emits a `web_search`
+        // call, every later request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Searched and done.");
+        }
+        let arguments = serde_json::json!({
+            "query": "recent Mars sample return news",
+        })
+        .to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/fetch-then-answer" {
+        // A fetch push in miniature: the first request emits a `web_fetch`
+        // call, every later request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Fetched and done.");
+        }
+        let arguments = serde_json::json!({
+            "method": "GET",
+            "url": "http://127.0.0.1:9/unreachable",
+            "workingLines": "read the page",
+        })
+        .to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "web_fetch", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/register-and-search-then-answer" {
+        // A first batch in miniature: the first request registers the working
+        // line and searches in one batch, every later request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Registered, searched, and done.");
+        }
+        let registration = serde_json::json!({
+            "description": "triage the inbox, then report back",
+            "estimatedTurns": 6,
+        })
+        .to_string();
+        let search = serde_json::json!({
+            "query": "recent Mars sample return news",
+        })
+        .to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "register_task", "arguments": registration},
+                    }, {
+                        "index": 1,
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": search},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
     if model == "mock/steer-then-answer" {
         // A mid-generation steering probe: the first turn holds its tool
         // call briefly so the test can steer while it is in flight, then

@@ -562,6 +562,15 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
     let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
     let mut expected = delivered_body(&message_id);
     expected["replyText"] = serde_json::json!("Hello world");
+    expected["usage"] = serde_json::json!({
+        "inputTokens": 42,
+        "outputTokens": 7,
+        "totalTokens": 49,
+        "costUsd": 0.000123,
+    });
+    expected["tools"] = serde_json::json!([]);
+    expected["toolTurns"] = serde_json::json!(0);
+    expected["generationId"] = serde_json::json!("gen-mock-1");
     assert_eq!(only(&callbacks).body, expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(infra.seen(&message_id).await.as_deref(), Some("1"));
@@ -688,6 +697,15 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
     let mut expected = delivered_body(&message_id);
     expected["replyText"] = serde_json::json!("abcdefgh");
+    expected["usage"] = serde_json::json!({
+        "inputTokens": 42,
+        "outputTokens": 7,
+        "totalTokens": 49,
+        "costUsd": 0.000123,
+    });
+    expected["tools"] = serde_json::json!([]);
+    expected["toolTurns"] = serde_json::json!(0);
+    expected["generationId"] = serde_json::json!("gen-mock-1");
     assert_eq!(only(&callbacks).body, expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(
@@ -727,6 +745,7 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
             timeout_ms: 60_000,
             idle_timeout_ms: 35_000,
             total_ceiling_ms: 115_000,
+            recursion_limit: 17,
             has_openrouter_key: true,
         },
     );
@@ -746,6 +765,9 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
             "messageId": message_id,
             "outcome": "delivered",
             "replyText": "Hello world",
+            "tools": [],
+            "toolTurns": 0,
+            "generationId": "gen-mock-1",
         })
     );
     let (_, body) = mock.recorded.last().await;
@@ -1174,6 +1196,64 @@ async fn delivered_outcomes_carry_usage_only_when_every_step_reported() {
     assert_eq!(callbacks.len(), 2);
     assert_eq!(only(&callbacks[1..]).body, delivered_body(&gap_id));
 
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+/// U3: a redelivery inside the settle window is absorbed, not registered or
+/// listed. The outlet holds the settle open for a second (under the
+/// two-second attempt timeout); a register racing that window must lose to
+/// the settling flag the settle wrote before the outlet ladder.
+#[tokio::test]
+async fn a_redelivery_inside_the_settle_window_is_absorbed() {
+    use tessera::task::{
+        EstimateSource, RegisterOutcome, TaskKnobs, TaskRegistration, TaskRegistry,
+    };
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    receiver.set_delay(Duration::from_secs(1));
+    let drain = infra.start_drain(&receiver.url(), StubResponder::default(), fast_knobs());
+    let message_id = id("settle-window");
+    let wire = envelope(&message_id);
+    let env = tessera::envelope::validate_envelope(&wire, &it_support::inference().default_route)
+        .expect("the fixture is valid");
+    infra.send_envelope(&wire).await;
+
+    // The receiver holds the callback, so the settle is still on its outlet
+    // ladder: the flag the settle wrote on entry must already be visible.
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let registry = TaskRegistry::new(
+        infra.redis.clone(),
+        infra.keys.clone(),
+        TaskKnobs::defaults(),
+    );
+    let registration = TaskRegistration {
+        description: "late work".into(),
+        estimated_turns: 5,
+        estimate_source: EstimateSource::Model,
+    };
+    assert_eq!(
+        registry.write(&env, &registration).await.unwrap(),
+        RegisterOutcome::AlreadySettling,
+        "a redelivery inside the settle window is absorbed, not registered"
+    );
+    assert!(
+        registry.list(&env).await.unwrap().is_empty(),
+        "a settling entry is not listed"
+    );
+
+    // Past the settle the flag is gone and the done tombstone absorbs instead.
+    receiver.settle_quietly(Duration::from_secs(2)).await;
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(
+        !infra.exists(&infra.keys.task_settling(&message_id)).await,
+        "the settle MULTI deletes the flag"
+    );
+    assert_eq!(
+        registry.write(&env, &registration).await.unwrap(),
+        RegisterOutcome::AlreadyDone,
+        "past the settle the tombstone absorbs"
+    );
     assert!(drain.shutdown().await);
     infra.teardown().await;
 }

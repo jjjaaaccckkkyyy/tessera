@@ -108,6 +108,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .with_prompts(prompts)
         .with_tracer(tracer.clone())
         .with_tasks(tasks.clone())
+        .with_search(config.search.clone())
+        .with_fetch(config.fetch.clone())
         .with_usage(usage.clone());
     let compactor = crate::compaction::Compactor::new(generator, generation_config, context_store);
     let drain = crate::drain::start(

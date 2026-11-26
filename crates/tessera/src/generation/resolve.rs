@@ -5,9 +5,9 @@
 //! clamps to its ceiling, tokens take the minimum, temperature rides
 //! verbatim) and `agent.ts` `clampGeneration` (total clamps to
 //! `GENERATION_TOTAL_CEILING_MS` with a WARN, idle only tightens the
-//! operator window with a WARN, idle folds under the total). Recursion-limit
-//! clamping is deferred with the rig mapping; the validated field rides
-//! into the effective bounds so the callback records its effect.
+//! operator window with a WARN, idle folds under the total, recursion rides
+//! the ceiling with a WARN). The effective bounds ride into the callback so
+//! it records their effect.
 
 use std::time::Duration;
 
@@ -29,6 +29,9 @@ pub struct GenerationConfig {
     pub idle_timeout_ms: u64,
     /// The widest total window any push may run: `GENERATION_TOTAL_CEILING_MS`.
     pub total_ceiling_ms: u64,
+    /// The widest recursion any push may ask for: `GENERATION_RECURSION_LIMIT`,
+    /// boot-floored at 17. An over-ask clamps to it with a WARN.
+    pub recursion_limit: u64,
     /// Whether an OpenRouter key is configured; without one every OpenRouter
     /// route fails closed before dispatch.
     pub has_openrouter_key: bool,
@@ -60,13 +63,15 @@ pub struct Resolved {
     /// `Some` only when the envelope carried a `generation` field, matching
     /// the source byte-identical rule.
     pub bounds: Option<EffectiveBounds>,
-    /// The asked bounds, for the callback's `recursionLimit` echo.
+    /// The raw asked bounds, driving advisory knobs like `maxTurn`.
     pub asked: AskedBounds,
 }
 
 /// Resolve one envelope against the operator ceilings. Effort stronger than
 /// the ceiling clamps to it with a WARN; output tokens take the minimum with
 /// a WARN; temperature rides verbatim, including an explicit zero.
+/// Recursion over the ceiling clamps to it with a WARN, and the callback
+/// echoes the effective value.
 pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
     let policy = envelope.inference_policy();
     let models = policy
@@ -140,11 +145,24 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
         None => config.idle_timeout_ms,
     };
     let idle_ms = idle_tightened.min(total_ms);
+    let recursion_limit = match asked.recursion_limit {
+        Some(asked) if asked > config.recursion_limit => {
+            tracing::warn!(
+                warning = "generation-recursion-clamp",
+                asked_recursion_limit = asked,
+                effective_recursion_limit = config.recursion_limit,
+                ceiling = config.recursion_limit,
+                "generation recursionLimit clamped to the operator recursion ceiling"
+            );
+            Some(config.recursion_limit)
+        }
+        other => other,
+    };
     let bounds = asked.present.then_some(EffectiveBounds {
         total_ms,
         idle_ms,
         max_turn: asked.max_turn,
-        recursion_limit: asked.recursion_limit,
+        recursion_limit,
     });
 
     Resolved {

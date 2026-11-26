@@ -91,6 +91,7 @@ async fn per_run_overrides_reach_the_request_body() {
         routing: ProviderRouting {
             order: vec!["anthropic".into()],
             allow_fallbacks: Some(false),
+            extra: Default::default(),
         },
         ..spec("anthropic/claude-sonnet-4.5")
     };

@@ -914,6 +914,7 @@ fn generation_config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 5_000,
         total_ceiling_ms: 115_000,
+        recursion_limit: 17,
         has_openrouter_key: true,
     }
 }

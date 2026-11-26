@@ -16,9 +16,7 @@ use rig_core::error::ProviderError;
 use rig_core::message::{CallId, ToolCall as RigToolCall, ToolName};
 use rig_core::providers::openai::wire::{Chat, OPENROUTER};
 use rig_core::providers::openai::{OpenAI, OpenAIConfig};
-use rig_core::providers::openrouter::extension::{
-    OpenRouterExt, OpenRouterOptions, ProviderPreferences,
-};
+use rig_core::providers::openrouter::extension::OpenRouterExt;
 
 use serde_json::json;
 
@@ -100,6 +98,9 @@ impl Client {
                 cost_usd: usage.cost.as_ref().map(|c| c.total),
             },
             upstream_provider: response.extras_lossy::<OpenRouterExt>().provider,
+            tool_turns: 0,
+            tool_calls: Vec::new(),
+            generation_id: response.origin.response_id,
         })
     }
 
@@ -122,6 +123,7 @@ impl Client {
         let mut history: Vec<Message> = Vec::new();
         let mut reasoning_all = String::new();
         let mut tool_turns = 0u64;
+        let mut tool_calls: Vec<super::ToolCallReport> = Vec::new();
         loop {
             let request = request(spec, tools, &history);
             let mut stream = self.model(spec).stream(request)?;
@@ -137,6 +139,7 @@ impl Client {
                 cost_usd: response.usage.cost.as_ref().map(|c| c.total),
             };
             let provider = response.extras_lossy::<OpenRouterExt>().provider;
+            let generation_id = response.origin.response_id.clone();
             let mut calls: Vec<(RigToolCall, Option<String>)> = Vec::new();
             for content in response.choice {
                 if let AssistantContent::ToolCall(call) = content {
@@ -150,6 +153,9 @@ impl Client {
                     reasoning: reasoning_all,
                     usage,
                     upstream_provider: provider,
+                    tool_turns,
+                    tool_calls,
+                    generation_id,
                 });
             }
             // The advisory turn bound: unexecuted calls drop and the text
@@ -161,6 +167,9 @@ impl Client {
                     reasoning: reasoning_all,
                     usage,
                     upstream_provider: provider,
+                    tool_turns,
+                    tool_calls,
+                    generation_id,
                 });
             }
             let mut assistant_blocks: Vec<AssistantContent> = Vec::new();
@@ -184,6 +193,10 @@ impl Client {
                             .await
                     }
                 };
+                tool_calls.push(super::ToolCallReport {
+                    name: call.function.name.as_str().to_owned(),
+                    is_error: outcome.is_error,
+                });
                 results.push((call.id.clone(), call.function.name.clone(), outcome.text));
             }
             history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
@@ -241,15 +254,24 @@ fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> Completio
     if let Some(effort) = spec.effort {
         req = req.additional_params(json!({ "reasoning": { "effort": effort.as_str() } }));
     }
+    // The provider object rides as one verbatim JSON value: `order` and
+    // `allow_fallbacks` plus every other accepted envelope pref (pinning,
+    // exclusion, price ceilings) land exactly as the push asked. One path
+    // keeps keys rig's typed prefs lack (e.g. `enforce_distillable_text`)
+    // from being silently dropped.
     if !spec.routing.is_empty() {
-        let mut prefs = ProviderPreferences::new();
+        let mut provider =
+            serde_json::Map::with_capacity(spec.routing.extra.len() + 2);
         if !spec.routing.order.is_empty() {
-            prefs = prefs.order(spec.routing.order.clone());
+            provider.insert("order".into(), json!(spec.routing.order));
         }
         if let Some(allow) = spec.routing.allow_fallbacks {
-            prefs = prefs.allow_fallbacks(allow);
+            provider.insert("allow_fallbacks".into(), json!(allow));
         }
-        req = req.provider_option(OpenRouterOptions::new().provider(prefs));
+        for (key, value) in &spec.routing.extra {
+            provider.insert(key.clone(), value.clone());
+        }
+        req = req.additional_params(json!({ "provider": provider }));
     }
     req
 }
