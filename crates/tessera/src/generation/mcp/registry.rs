@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use redis::aio::ConnectionManager;
 use sha2::{Digest, Sha256};
+use base64::Engine as _;
 
 use super::catalog::{Catalog, CatalogKeyContext, key_digest};
 use super::client::{ListedTool, McpClient, McpError, scrub};
@@ -498,6 +499,19 @@ impl McpHandle {
                 .and_then(|s| s.as_str())
                 .map(str::to_owned)
         });
+        if let Some(assertion) = &actor_assertion
+            && let Some(claims) = display_claims(assertion)
+        {
+            tracing::debug!(
+                narrative = "mcp-actor",
+                message_id = envelope.message_id(),
+                agent_id = envelope.agent_id(),
+                interface_id = envelope.interface_id(),
+                sub = claims.sub,
+                mind = claims.mind,
+                "mcp push — the on-behalf actor rode the envelope (unverified display decode: sub + mind, never verified here)"
+            );
+        }
         let mut registry = self.refresh(actor_assertion.as_deref()).await;
         registry.sort_by(|a, b| a.id.cmp(&b.id));
         let configured: HashSet<&str> = self.config.servers.iter().map(|s| s.id.as_str()).collect();
@@ -873,6 +887,37 @@ fn auth_identity_of(auth: &ResolvedAuth) -> String {
         secret_hash,
     ])
     .to_string()
+}
+
+/// An actor assertion's display claims: strictly log display, never
+/// routing or authorization.
+struct ActorClaims {
+    sub: Option<String>,
+    mind: Option<String>,
+}
+
+/// Unverified JWT payload decode for the actor debug trail. Returns `None`
+/// for anything that is not a three-segment assertion carrying a `sub` or
+/// a `mind` claim.
+fn display_claims(assertion: &str) -> Option<ActorClaims> {
+    let payload = assertion.split('.').nth(1)?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let map = value.as_object()?;
+    let sub = map
+        .get("sub")
+        .and_then(|claim| claim.as_str())
+        .map(str::to_owned);
+    let mind = map
+        .get("mind")
+        .and_then(|claim| claim.as_str())
+        .map(str::to_owned);
+    if sub.is_none() && mind.is_none() {
+        return None;
+    }
+    Some(ActorClaims { sub, mind })
 }
 
 /// Dispatches bound MCP tools for the generation loop over fresh
