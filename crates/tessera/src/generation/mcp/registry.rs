@@ -498,13 +498,9 @@ impl McpHandle {
         ordered.extend(inline_servers.iter());
         for server in ordered {
             let mut tools: Vec<&ListedTool> = server.tools.iter().collect();
-            if let Some(allow) = &server.allowlist {
-                tools.retain(|t| allow.contains(&t.name));
-            }
-            if let Some(wanted) = &wanted {
-                tools.retain(|t| wanted.contains(&t.name));
-            }
-            // Per-server cap: first-N in tools/list order.
+            // Per-server cap first: first-N in tools/list order, before the
+            // allowlist and wanted filters, so a beyond-cap tool stays
+            // unbound even when the push names it.
             if tools.len() > self.config.tools_max_per_server {
                 let dropped: Vec<String> = tools[self.config.tools_max_per_server..]
                     .iter()
@@ -518,6 +514,12 @@ impl McpHandle {
                     "mcp per-server tool cap trims the binding to first-N in tools/list order"
                 );
                 tools.truncate(self.config.tools_max_per_server);
+            }
+            if let Some(allow) = &server.allowlist {
+                tools.retain(|t| allow.contains(&t.name));
+            }
+            if let Some(wanted) = &wanted {
+                tools.retain(|t| wanted.contains(&t.name));
             }
             for tool in tools {
                 if RESERVED_TOOL_NAMES.contains(&tool.name.as_str()) {
