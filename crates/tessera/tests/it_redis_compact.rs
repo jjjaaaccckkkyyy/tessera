@@ -7,6 +7,13 @@
 mod it_support;
 mod support;
 
+use std::sync::{Arc, Mutex};
+
+use opentelemetry::Value as Attr;
+use opentelemetry_sdk::{
+    error::OTelSdkResult,
+    trace::{SpanData, SpanExporter},
+};
 use it_support::{inference, redis_url, run_suffix};
 use serde_json::{Map, json};
 use tessera::compaction::{COMPACTION_RETAIN_MESSAGES, Compacted, Compactor};
@@ -15,6 +22,7 @@ use tessera::drain::{GenerationResponder, Responder};
 use tessera::envelope::{Envelope, validate_envelope};
 use tessera::generation::{Effort, GenerationConfig};
 use tessera::keys::Keys;
+use tessera::observability::{AttemptSettlement, AttemptStart, SettledOutcome, Tracer};
 use tessera::outlet::CallbackBody;
 use tokio_util::sync::CancellationToken;
 
@@ -251,7 +259,9 @@ async fn two_responds_chain_continuity_without_caller_state() {
 async fn compaction_keeps_the_cap_with_a_covering_summary() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
-    let compactor = h.compactor(&server.base_url);
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let compactor = h.compactor(&server.base_url).with_tracer(tracer.clone());
     let store = h.store();
     for i in 0..105 {
         store
@@ -265,10 +275,23 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
             .unwrap();
     }
 
+    let attempt = tracer.begin_attempt(&AttemptStart {
+        agent_id: &h.agent,
+        interface_id: &h.interface,
+        agent_name: Some("Atlas"),
+        message_id: "msg-cap",
+        message_text: "one more",
+        ambient: None,
+        model: "mock/compact",
+        routing: None,
+        inference: Some(json!(["mock/compact"])),
+        attempt: 1,
+    });
+    let parent = attempt.span_context().expect("an attempt carries its span context");
     let envelope = h.envelope("msg-cap", "one more", "mock/compact");
     let body = CallbackBody::delivered(&envelope, "one more reply".into(), Map::new());
     let outcome = compactor
-        .compact_settled(&envelope, &body)
+        .compact_settled(&envelope, &body, Some(&parent))
         .await
         .expect("compaction runs");
     assert_eq!(
@@ -308,6 +331,24 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
         user["outcome"],
         json!({"outcome": "delivered", "replyText": "one more reply"})
     );
+    // T2: the rewrite writes one `compacted` span onto the attempt's trace.
+    attempt.settle(delivered("one more reply"));
+    tracer.flush();
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    let spans = exporter.roots(tessera::observability::COMPACTION_SPAN_NAME);
+    assert_eq!(spans.len(), 1, "one compaction span per write");
+    assert_eq!(
+        spans[0].span_context.trace_id(),
+        roots[0].span_context.trace_id(),
+        "the compaction span rides the attempt trace"
+    );
+    assert_eq!(
+        spans[0].parent_span_id,
+        roots[0].span_context.span_id(),
+        "the compaction span parents onto the attempt root"
+    );
+    assert_eq!(trace_meta(&spans[0], "outcome"), json!("compacted"));
     h.teardown().await;
 }
 
@@ -325,7 +366,7 @@ async fn under_cap_stores_skip_without_an_inference() {
     let envelope = h.envelope("msg-small", "again", "mock/compact");
     let body = CallbackBody::delivered(&envelope, "again reply".into(), Map::new());
     assert_eq!(
-        compactor.compact_settled(&envelope, &body).await.unwrap(),
+        compactor.compact_settled(&envelope, &body, None).await.unwrap(),
         Compacted::Skipped
     );
     assert!(
@@ -359,7 +400,7 @@ async fn malformed_compaction_output_leaves_the_store_untouched() {
     let envelope = h.envelope("msg-bad", "one more", "mock/compact-malformed");
     let body = CallbackBody::delivered(&envelope, "one more reply".into(), Map::new());
     assert_eq!(
-        compactor.compact_settled(&envelope, &body).await.unwrap(),
+        compactor.compact_settled(&envelope, &body, None).await.unwrap(),
         Compacted::Skipped,
         "a malformed semantic output is never retried"
     );
@@ -429,4 +470,60 @@ async fn compact_rewrite_on_a_missing_key_skips() {
         "an expired key between load and rewrite is a skip, not an error"
     );
     h.teardown().await;
+}
+
+fn delivered(text: &str) -> AttemptSettlement {
+    AttemptSettlement {
+        outcome: SettledOutcome::Delivered {
+            reply_text: text.into(),
+        },
+        prompt: None,
+        identity: None,
+        persona: None,
+        dynamic: None,
+        bounds: None,
+        legs: vec![],
+    }
+}
+
+/// The hermetic exporter seam: one root plus compaction outcomes per attempt.
+#[derive(Clone, Debug, Default)]
+struct MemoryExporter {
+    spans: Arc<Mutex<Vec<SpanData>>>,
+}
+
+impl MemoryExporter {
+    fn roots(&self, name: &str) -> Vec<SpanData> {
+        self.spans
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|span| span.name == name)
+            .cloned()
+            .collect()
+    }
+}
+
+impl SpanExporter for MemoryExporter {
+    async fn export(&self, mut batch: Vec<SpanData>) -> OTelSdkResult {
+        self.spans.lock().unwrap().append(&mut batch);
+        Ok(())
+    }
+}
+
+fn trace_attr(span: &SpanData, key: &str) -> Option<Attr> {
+    span.attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == key)
+        .map(|kv| kv.value.clone())
+}
+
+fn trace_meta(span: &SpanData, key: &str) -> serde_json::Value {
+    let name = format!("langfuse.observation.metadata.{key}");
+    let found =
+        trace_attr(span, &name).unwrap_or_else(|| panic!("observation metadata {key} is present"));
+    let Attr::String(encoded) = found else {
+        panic!("observation metadata {key} rides JSON-encoded");
+    };
+    serde_json::from_str(encoded.as_str()).unwrap()
 }

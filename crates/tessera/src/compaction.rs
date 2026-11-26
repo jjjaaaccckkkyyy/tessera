@@ -167,6 +167,7 @@ pub struct Compactor {
     generator: Generator,
     config: GenerationConfig,
     store: ContextStore,
+    tracer: crate::observability::Tracer,
 }
 
 impl std::fmt::Debug for Compactor {
@@ -175,6 +176,7 @@ impl std::fmt::Debug for Compactor {
             .field("generator", &"<openrouter client>")
             .field("config", &self.config)
             .field("store", &"<context store>")
+            .field("tracer", &"<attempt tracer>")
             .finish()
     }
 }
@@ -185,7 +187,15 @@ impl Compactor {
             generator,
             config,
             store,
+            tracer: crate::observability::Tracer::disabled(),
         }
+    }
+
+    /// Traces the compaction onto the settled attempt's root: without this
+    /// the rewrite still lands, but no compaction span rides the trace.
+    pub fn with_tracer(mut self, tracer: crate::observability::Tracer) -> Self {
+        self.tracer = tracer;
+        self
     }
 
     /// Compacts the agent + interface conversation after one settled attempt
@@ -193,7 +203,29 @@ impl Compactor {
     /// on non-delivered outcomes, under-cap stores, missing credentials or
     /// routes, inference failures, and malformed outputs: the next delivered
     /// settle retries while the store is still over cap.
+    /// `parent` is the settled attempt's root span context, carried out of
+    /// the reply: the outcome writes one compaction span onto the attempt's
+    /// trace (`compacted` for a rewrite, `skipped` otherwise). `None`
+    /// compacts untraced.
     pub async fn compact_settled(
+        &self,
+        envelope: &Envelope,
+        body: &CallbackBody,
+        parent: Option<&opentelemetry::trace::SpanContext>,
+    ) -> Result<Compacted, CompactionError> {
+        let outcome = self.run(envelope, body).await;
+        if let Some(parent) = parent {
+            let label = match &outcome {
+                Ok(Compacted::Compacted { .. }) => "compacted",
+                _ => "skipped",
+            };
+            self.tracer.write_compaction(parent, label);
+        }
+        outcome
+    }
+
+    /// The settle-triggered rewrite above, without the trace write.
+    async fn run(
         &self,
         envelope: &Envelope,
         body: &CallbackBody,

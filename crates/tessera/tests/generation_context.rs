@@ -4,6 +4,13 @@
 
 mod support;
 
+use std::sync::{Arc, Mutex};
+
+use opentelemetry::Value as Attr;
+use opentelemetry_sdk::{
+    error::OTelSdkResult,
+    trace::{SpanData, SpanExporter},
+};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -16,6 +23,7 @@ use tessera::drain::{AttemptError, GenerationResponder, Responder};
 use tessera::envelope::{InferenceRoute, validate_envelope};
 use tessera::generation::{Effort, GenerationConfig};
 use tessera::keys::Keys;
+use tessera::observability::{AttemptSettlement, AttemptStart, SettledOutcome, Tracer};
 use tessera::outlet::CallbackBody;
 use tokio_util::sync::CancellationToken;
 
@@ -268,9 +276,128 @@ fn non_delivered_outcomes_compact_to_a_skip() {
         let envelope = envelope(base("m-skip"));
         let body = CallbackBody::failed(&envelope, "stale-envelope-dropped");
         assert_eq!(
-            compactor.compact_settled(&envelope, &body).await.unwrap(),
+            compactor
+                .compact_settled(&envelope, &body, None)
+                .await
+                .unwrap(),
             Compacted::Skipped
         );
+        assert!(server.recorded.bodies().await.is_empty());
+    });
+}
+
+/// The hermetic exporter seam: one root plus compaction outcomes per attempt.
+#[derive(Clone, Debug, Default)]
+struct MemoryExporter {
+    spans: Arc<Mutex<Vec<SpanData>>>,
+}
+
+impl MemoryExporter {
+    fn roots(&self, name: &str) -> Vec<SpanData> {
+        self.spans
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|span| span.name == name)
+            .cloned()
+            .collect()
+    }
+}
+
+impl SpanExporter for MemoryExporter {
+    async fn export(&self, mut batch: Vec<SpanData>) -> OTelSdkResult {
+        self.spans.lock().unwrap().append(&mut batch);
+        Ok(())
+    }
+}
+
+fn trace_attr(span: &SpanData, key: &str) -> Option<Attr> {
+    span.attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == key)
+        .map(|kv| kv.value.clone())
+}
+
+fn trace_meta(span: &SpanData, key: &str) -> serde_json::Value {
+    let name = format!("langfuse.observation.metadata.{key}");
+    let found =
+        trace_attr(span, &name).unwrap_or_else(|| panic!("observation metadata {key} is present"));
+    let Attr::String(encoded) = found else {
+        panic!("observation metadata {key} rides JSON-encoded");
+    };
+    serde_json::from_str(encoded.as_str()).unwrap()
+}
+
+/// T2: a skipped compaction still writes its outcome span, parented onto the
+/// settled attempt's trace.
+#[test]
+fn a_skipped_compaction_writes_its_outcome_span() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = support::mock_openai::start().await;
+        let exporter = MemoryExporter::default();
+        let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+        let compactor = Compactor::new(
+            tessera::generation::Generator::openrouter(
+                tessera::generation::OpenRouterConfig::new("sk-or-test")
+                    .with_base_url(server.base_url.clone()),
+            ),
+            config(),
+            unreachable_store(),
+        )
+        .with_tracer(tracer.clone());
+        let attempt = tracer.begin_attempt(&AttemptStart {
+            agent_id: "agent-t6",
+            interface_id: "web",
+            agent_name: Some("Atlas"),
+            message_id: "m-skip-span",
+            message_text: "and then?",
+            ambient: None,
+            model: "mock/compact",
+            routing: None,
+            inference: Some(serde_json::json!(["mock/compact"])),
+            attempt: 1,
+        });
+        let parent = attempt.span_context().expect("an attempt carries its span context");
+        attempt.settle(AttemptSettlement {
+            outcome: SettledOutcome::Failed {
+                error: "stale-envelope-dropped".into(),
+            },
+            prompt: None,
+            identity: None,
+            persona: None,
+            dynamic: None,
+            bounds: None,
+            legs: vec![],
+        });
+        let envelope = envelope(base("m-skip-span"));
+        let body = CallbackBody::failed(&envelope, "stale-envelope-dropped");
+        assert_eq!(
+            compactor
+                .compact_settled(&envelope, &body, Some(&parent))
+                .await
+                .unwrap(),
+            Compacted::Skipped
+        );
+        tracer.flush();
+        let roots = exporter.roots("tessera.generation");
+        assert_eq!(roots.len(), 1);
+        let spans = exporter.roots(tessera::observability::COMPACTION_SPAN_NAME);
+        assert_eq!(spans.len(), 1, "one compaction span per write");
+        assert_eq!(
+            spans[0].span_context.trace_id(),
+            roots[0].span_context.trace_id(),
+            "the compaction span rides the attempt trace"
+        );
+        assert_eq!(
+            spans[0].parent_span_id,
+            roots[0].span_context.span_id(),
+            "the compaction span parents onto the attempt root"
+        );
+        assert_eq!(trace_meta(&spans[0], "outcome"), serde_json::json!("skipped"));
         assert!(server.recorded.bodies().await.is_empty());
     });
 }

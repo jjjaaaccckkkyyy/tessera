@@ -19,6 +19,10 @@ pub struct Reply {
     /// Extra delivered-callback fields (usage, effective bounds, ...), merged
     /// into the outcome body after `replyText`.
     pub extra: Map<String, Value>,
+    /// The attempt root's span context, carried so post-settle work
+    /// (compaction) parents onto this attempt's trace. `None` without a
+    /// tracer.
+    pub span_context: Option<opentelemetry::trace::SpanContext>,
 }
 
 impl Reply {
@@ -26,6 +30,7 @@ impl Reply {
         Self {
             reply_text: reply_text.into(),
             extra: Map::new(),
+            span_context: None,
         }
     }
 }
@@ -1073,7 +1078,11 @@ impl Responder for GenerationResponder {
                         prompt_source = served.core.source.as_str(),
                         "generation attempt settled, reply delivered"
                     );
-                    return Ok(Reply { reply_text, extra });
+                    return Ok(Reply {
+                        reply_text,
+                        extra,
+                        span_context: attempt.span_context(),
+                    });
                 }
             }
         }

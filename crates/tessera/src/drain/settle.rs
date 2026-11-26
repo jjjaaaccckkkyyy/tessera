@@ -104,6 +104,7 @@ pub(super) async fn settle<R: Responder>(
     receipt: &str,
     disposition: Disposition,
     claim: Option<&Claim>,
+    parent: Option<&opentelemetry::trace::SpanContext>,
 ) {
     // The settling flag goes before the outlet ladder: a redelivery that
     // lands while the outlet, the context append, or the marks MULTI is
@@ -163,7 +164,7 @@ pub(super) async fn settle<R: Responder>(
     // settle retries. Only delivered outcomes can push the store over the
     // cap; everything else skips inside the compactor.
     if let Some(compactor) = &shared.compactor {
-        match compactor.compact_settled(envelope, &body).await {
+        match compactor.compact_settled(envelope, &body, parent).await {
             Ok(crate::compaction::Compacted::Compacted { kept }) => {
                 tracing::info!(kept, "compacted Agent context after settle");
             }

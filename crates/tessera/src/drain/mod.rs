@@ -615,7 +615,7 @@ async fn attempt_inline<R: Responder>(
     ) {
         tracing::warn!(?bound, "stale envelope dropped");
         let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
-        settle::settle(shared, envelope, body, receipt, Disposition::Delete, None).await;
+        settle::settle(shared, envelope, body, receipt, Disposition::Delete, None, None).await;
         return;
     }
     if delivery > DELIVERY_CAP {
@@ -630,6 +630,7 @@ async fn attempt_inline<R: Responder>(
             body,
             receipt,
             Disposition::KeepForRedrive,
+            None,
             None,
         )
         .await;
@@ -675,6 +676,7 @@ async fn attempt_claimed<R: Responder>(
             receipt,
             Disposition::Delete,
             Some(&claim),
+            None,
         )
         .await;
         hold.release().await;
@@ -693,6 +695,7 @@ async fn attempt_claimed<R: Responder>(
             receipt,
             Disposition::KeepForRedrive,
             Some(&claim),
+            None,
         )
         .await;
         hold.release().await;
@@ -774,6 +777,7 @@ async fn run_generation<R: Responder>(
         None => {}
         Some(Ok(reply)) => {
             tracing::info!(generation_ms, outcome = "delivered", "reply generated");
+            let parent = reply.span_context.clone();
             let body = delivered_with_usage(shared, envelope, reply).await;
             settle::settle(
                 shared,
@@ -782,6 +786,7 @@ async fn run_generation<R: Responder>(
                 receipt,
                 Disposition::Delete,
                 claim.as_ref(),
+                parent.as_ref(),
             )
             .await;
         }
@@ -795,6 +800,7 @@ async fn run_generation<R: Responder>(
                 receipt,
                 Disposition::Delete,
                 claim.as_ref(),
+                None,
             )
             .await;
         }
