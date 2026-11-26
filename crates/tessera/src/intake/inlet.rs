@@ -265,7 +265,6 @@ impl SqsInlet {
     }
 }
 
-
 impl Inlet for SqsInlet {
     fn claim_check_enabled(&self) -> bool {
         self.store.is_some()

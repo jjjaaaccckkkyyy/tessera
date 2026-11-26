@@ -722,7 +722,10 @@ impl Responder for GenerationResponder {
             None => match &self.memory {
                 Some(memory) => (
                     String::new(),
-                    memory.lock().expect("the session memory lock holds").exchanges(),
+                    memory
+                        .lock()
+                        .expect("the session memory lock holds")
+                        .exchanges(),
                 ),
                 None => (String::new(), Vec::new()),
             },

@@ -9,12 +9,12 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
+use it_support::{inference, redis_url, run_suffix};
 use opentelemetry::Value as Attr;
 use opentelemetry_sdk::{
     error::OTelSdkResult,
     trace::{SpanData, SpanExporter},
 };
-use it_support::{inference, redis_url, run_suffix};
 use serde_json::{Map, json};
 use tessera::compaction::{COMPACTION_RETAIN_MESSAGES, Compacted, Compactor};
 use tessera::context::ContextStore;
@@ -287,7 +287,9 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
         inference: Some(json!(["mock/compact"])),
         attempt: 1,
     });
-    let parent = attempt.span_context().expect("an attempt carries its span context");
+    let parent = attempt
+        .span_context()
+        .expect("an attempt carries its span context");
     let envelope = h.envelope("msg-cap", "one more", "mock/compact");
     let body = CallbackBody::delivered(&envelope, "one more reply".into(), Map::new());
     let outcome = compactor
@@ -366,7 +368,10 @@ async fn under_cap_stores_skip_without_an_inference() {
     let envelope = h.envelope("msg-small", "again", "mock/compact");
     let body = CallbackBody::delivered(&envelope, "again reply".into(), Map::new());
     assert_eq!(
-        compactor.compact_settled(&envelope, &body, None).await.unwrap(),
+        compactor
+            .compact_settled(&envelope, &body, None)
+            .await
+            .unwrap(),
         Compacted::Skipped
     );
     assert!(
@@ -400,7 +405,10 @@ async fn malformed_compaction_output_leaves_the_store_untouched() {
     let envelope = h.envelope("msg-bad", "one more", "mock/compact-malformed");
     let body = CallbackBody::delivered(&envelope, "one more reply".into(), Map::new());
     assert_eq!(
-        compactor.compact_settled(&envelope, &body, None).await.unwrap(),
+        compactor
+            .compact_settled(&envelope, &body, None)
+            .await
+            .unwrap(),
         Compacted::Skipped,
         "a malformed semantic output is never retried"
     );

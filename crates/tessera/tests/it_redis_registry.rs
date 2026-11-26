@@ -78,14 +78,20 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
     });
     let envelope = validate_envelope(
         &wire,
-        &[InferenceRoute::openrouter("deepseek/deepseek-v4.1-flash-1017")],
+        &[InferenceRoute::openrouter(
+            "deepseek/deepseek-v4.1-flash-1017",
+        )],
     )
     .expect("the fixture is valid");
     let bound = handle.bind_for(&envelope).await;
     assert!(
         bound.find("t2").is_none(),
         "the named beyond-cap tool stays unbound: {:?}",
-        bound.definitions().iter().map(|d| &d.name).collect::<Vec<_>>()
+        bound
+            .definitions()
+            .iter()
+            .map(|d| &d.name)
+            .collect::<Vec<_>>()
     );
     let open = serde_json::json!({
         "v": 1, "agentId": "agent-7", "interfaceId": "web", "messageText": "hi",
@@ -95,7 +101,9 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
     });
     let open = validate_envelope(
         &open,
-        &[InferenceRoute::openrouter("deepseek/deepseek-v4.1-flash-1017")],
+        &[InferenceRoute::openrouter(
+            "deepseek/deepseek-v4.1-flash-1017",
+        )],
     )
     .expect("the fixture is valid");
     let bound = handle.bind_for(&open).await;
@@ -124,7 +132,9 @@ fn actor_envelope(message_id: &str, assertion: Option<&str>) -> tessera::envelop
     }
     validate_envelope(
         &wire,
-        &[InferenceRoute::openrouter("deepseek/deepseek-v4.1-flash-1017")],
+        &[InferenceRoute::openrouter(
+            "deepseek/deepseek-v4.1-flash-1017",
+        )],
     )
     .expect("the fixture is valid")
 }
@@ -180,7 +190,9 @@ async fn an_actor_only_server_binds_with_an_assertion_and_skips_without() {
             .await
     );
     let handle = McpHandle::new(actor_config(url), redis.clone(), prefix.clone());
-    let skipped = handle.bind_for(&actor_envelope("msg-actor-skip", None)).await;
+    let skipped = handle
+        .bind_for(&actor_envelope("msg-actor-skip", None))
+        .await;
     assert!(
         skipped.definitions().is_empty(),
         "no assertion, no discovery, no tools"
@@ -188,7 +200,9 @@ async fn an_actor_only_server_binds_with_an_assertion_and_skips_without() {
     let bound = handle
         .bind_for(&actor_envelope("msg-actor-bind", Some(ASSERTION)))
         .await;
-    let tool = bound.find("t0").expect("the assertion discovers the server");
+    let tool = bound
+        .find("t0")
+        .expect("the assertion discovers the server");
     assert_eq!(tool.actor_assertion.as_deref(), Some(ASSERTION));
     let key = tessera::generation::mcp::catalog::key_for(&prefix, &ctx);
     let _: i64 = redis::cmd("UNLINK")
@@ -203,37 +217,33 @@ async fn mock_mcp_server(
 ) -> (String, tokio::task::JoinHandle<()>) {
     let app = axum::Router::new().route(
         "/mcp",
-        axum::routing::post(
-            move |body: axum::Json<serde_json::Value>| async move {
-                let method = body
-                    .get("method")
-                    .and_then(|method| method.as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
-                if method == "tools/list" {
-                    lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    return axum::Json(serde_json::json!({
-                        "jsonrpc": "2.0", "id": id,
-                        "result": {"tools": [
-                            {"name": "t0", "description": "d", "inputSchema": {"type": "object"}},
-                        ]},
-                    }));
-                }
-                if method == "initialize" {
-                    return axum::Json(serde_json::json!({
-                        "jsonrpc": "2.0", "id": id,
-                        "result": {"protocolVersion": "2026-07-28", "capabilities": {}},
-                    }));
-                }
-                axum::Json(serde_json::json!({"jsonrpc": "2.0", "result": {}}))
-            },
-        ),
+        axum::routing::post(move |body: axum::Json<serde_json::Value>| async move {
+            let method = body
+                .get("method")
+                .and_then(|method| method.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            if method == "tools/list" {
+                lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                return axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"tools": [
+                        {"name": "t0", "description": "d", "inputSchema": {"type": "object"}},
+                    ]},
+                }));
+            }
+            if method == "initialize" {
+                return axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {"protocolVersion": "2026-07-28", "capabilities": {}},
+                }));
+            }
+            axum::Json(serde_json::json!({"jsonrpc": "2.0", "result": {}}))
+        }),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
         "http://127.0.0.1:{}/mcp",
         listener.local_addr().unwrap().port()
@@ -275,16 +285,18 @@ async fn concurrent_pushes_share_one_live_discovery() {
     });
     let envelope = validate_envelope(
         &wire,
-        &[InferenceRoute::openrouter("deepseek/deepseek-v4.1-flash-1017")],
+        &[InferenceRoute::openrouter(
+            "deepseek/deepseek-v4.1-flash-1017",
+        )],
     )
     .expect("the fixture is valid");
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let handle = handle.clone();
         let envelope = envelope.clone();
-        tasks.push(tokio::spawn(async move {
-            handle.bind_for(&envelope).await
-        }));
+        tasks.push(tokio::spawn(
+            async move { handle.bind_for(&envelope).await },
+        ));
     }
     for task in tasks {
         let bound = task.await.unwrap();

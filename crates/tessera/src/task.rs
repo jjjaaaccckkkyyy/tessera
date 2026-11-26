@@ -52,11 +52,7 @@ pub fn task_entry_ttl_floor(generation_total_ceiling_ms: u64) -> u64 {
 /// skips the list) instead of reviving the entry. Fail-open like every
 /// other settle step: a write failure only WARNs and the settle proceeds.
 /// The settle MULTI deletes the flag alongside the entry.
-pub async fn mark_task_settling(
-    redis: &mut ConnectionManager,
-    keys: &Keys,
-    message_id: &str,
-) {
+pub async fn mark_task_settling(redis: &mut ConnectionManager, keys: &Keys, message_id: &str) {
     let result: redis::RedisResult<()> = redis::cmd("SET")
         .arg(keys.task_settling(message_id))
         .arg("1")

@@ -9,10 +9,10 @@
 //! exceeds 1 MiB, fails strict decode on read, or contains any server
 //! secret — credentials never land in the catalog, logs, or observations.
 
-use redis::AsyncCommands;
-use sha2::{Digest, Sha256};
 use super::client::ListedTool;
 use super::{MAX_CATALOG_BYTES, RESERVED_TOOL_NAMES, SUPPORTED_REVISIONS};
+use redis::AsyncCommands;
+use sha2::{Digest, Sha256};
 
 const CATALOG_VERSION: u32 = 1;
 
@@ -43,8 +43,11 @@ pub fn key_digest(ctx: &CatalogKeyContext<'_>) -> String {
         .map(|(name, value)| (name.to_lowercase(), value.as_str()))
         .collect();
     headers.sort();
-    let mut trusted: Vec<String> =
-        ctx.trusted_hosts.iter().map(|host| host.to_lowercase()).collect();
+    let mut trusted: Vec<String> = ctx
+        .trusted_hosts
+        .iter()
+        .map(|host| host.to_lowercase())
+        .collect();
     trusted.sort();
     let protocol = match ctx.protocol_version {
         Some(pin) => serde_json::json!(pin),
@@ -95,11 +98,7 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn new(
-        redis: redis::aio::ConnectionManager,
-        prefix: String,
-        fixed_ttl_ms: u64,
-    ) -> Self {
+    pub fn new(redis: redis::aio::ConnectionManager, prefix: String, fixed_ttl_ms: u64) -> Self {
         Self {
             redis,
             prefix,

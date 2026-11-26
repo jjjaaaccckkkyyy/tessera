@@ -72,7 +72,9 @@ fn run_refuses_boot_without_an_inference_key() {
     ])
     .unwrap_err();
     assert!(
-        err.contains("missing required configuration: OPENROUTER_API_KEY is required by the inference policy"),
+        err.contains(
+            "missing required configuration: OPENROUTER_API_KEY is required by the inference policy"
+        ),
         "{err}"
     );
 }
@@ -562,10 +564,7 @@ fn langfuse_stays_off_without_the_key_pair_and_resolves_defaults() {
     assert!(config.langfuse.mask_ambient);
     assert_eq!(config.langfuse.core_name, "tessera-core");
     assert_eq!(config.langfuse.prompt_label, "production");
-    assert_eq!(
-        config.langfuse.fetch_budget,
-        Duration::from_millis(5_000)
-    );
+    assert_eq!(config.langfuse.fetch_budget, Duration::from_millis(5_000));
 }
 
 #[test]
@@ -649,14 +648,20 @@ fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
     let mut bad_mask: Vec<&str> = base.to_vec();
     bad_mask.extend(["--langfuse-mask-ambient", "sometimes"]);
     let err = run_config(&bad_mask).unwrap_err();
-    assert!(err.contains("LANGFUSE_MASK_AMBIENT must be on or off"), "{err}");
+    assert!(
+        err.contains("LANGFUSE_MASK_AMBIENT must be on or off"),
+        "{err}"
+    );
 }
 
 #[test]
 fn report_plan_defaults_on_and_parses_off() {
     let base = ["--keys-json", KEYS, "--sqs-queue-url", QUEUE];
     let config = run_config(&base).unwrap();
-    assert!(config.outlet.report_plan_enabled, "working lines default on");
+    assert!(
+        config.outlet.report_plan_enabled,
+        "working lines default on"
+    );
     let mut off = base.to_vec();
     off.extend(["--report-plan-enabled", "off"]);
     assert!(!run_config(&off).unwrap().outlet.report_plan_enabled);

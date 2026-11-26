@@ -321,7 +321,10 @@ async fn plan_events_post_digest_proofed_to_the_outcome_route() {
     outlet(&receiver.url(), 3).submit_plan(&event, None);
     let got = receiver.wait_for(1, Duration::from_secs(5)).await;
     assert_eq!(got.len(), 1, "one best-effort plan POST");
-    assert!(got[0].verified, "the plan POST carries a valid Digest proof");
+    assert!(
+        got[0].verified,
+        "the plan POST carries a valid Digest proof"
+    );
     assert_eq!(
         got[0].body,
         json!({

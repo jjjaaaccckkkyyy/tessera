@@ -43,11 +43,7 @@ async fn accept_push(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        != Some(KEY)
-    {
+    if headers.get("x-api-key").and_then(|v| v.to_str().ok()) != Some(KEY) {
         return (StatusCode::UNAUTHORIZED, "no").into_response();
     }
     let wire: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -66,7 +62,11 @@ async fn accept_push(
         *record.outcome_at.lock().await = Some(Instant::now());
         record.outcome_notify.notify_waiters();
     });
-    (StatusCode::ACCEPTED, axum::Json(json!({"duplicate": false}))).into_response()
+    (
+        StatusCode::ACCEPTED,
+        axum::Json(json!({"duplicate": false})),
+    )
+        .into_response()
 }
 
 async fn accept_steer(
@@ -236,8 +236,14 @@ fn the_second_session_line_reuses_first_turn_context() {
     memory.record("follow-up".into(), "second answer".into());
     let exchanges = memory.exchanges();
     assert_eq!(exchanges.len(), 4, "both turns ride the injection payload");
-    assert_eq!(exchanges[0], ("user".to_owned(), "first question".to_owned()));
-    assert_eq!(exchanges[1], ("assistant".to_owned(), "first answer".to_owned()));
+    assert_eq!(
+        exchanges[0],
+        ("user".to_owned(), "first question".to_owned())
+    );
+    assert_eq!(
+        exchanges[1],
+        ("assistant".to_owned(), "first answer".to_owned())
+    );
 }
 
 #[test]
@@ -357,7 +363,9 @@ async fn the_second_attempt_replays_the_first_turn() {
     );
     let second_texts = request_texts(&bodies[1]);
     assert!(
-        second_texts.iter().any(|text| text.contains("first question")),
+        second_texts
+            .iter()
+            .any(|text| text.contains("first question")),
         "the first turn's human text replays: {second_texts:?}"
     );
     assert!(

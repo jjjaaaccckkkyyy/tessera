@@ -441,9 +441,7 @@ impl Tracer {
             .tracer
             .span_builder(COMPACTION_SPAN_NAME)
             .with_start_time(SystemTime::now());
-        let mut span = inner
-            .tracer
-            .build_with_context(builder, &parent_cx);
+        let mut span = inner.tracer.build_with_context(builder, &parent_cx);
         span.set_attribute(json_attr(
             "langfuse.observation.metadata.outcome",
             &Value::String(outcome.into()),

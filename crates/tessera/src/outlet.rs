@@ -220,11 +220,17 @@ impl Outlet {
             ),
         };
         let Ok(parsed) = url::Url::parse(url) else {
-            tracing::debug!(url, "plan submission skipped: the outcome route is not a URL");
+            tracing::debug!(
+                url,
+                "plan submission skipped: the outcome route is not a URL"
+            );
             return;
         };
         if !matches!(parsed.scheme(), "http" | "https") {
-            tracing::debug!(scheme = parsed.scheme(), "plan submission skipped: unsupported receiver protocol");
+            tracing::debug!(
+                scheme = parsed.scheme(),
+                "plan submission skipped: unsupported receiver protocol"
+            );
             return;
         }
         let raw = serde_json::to_vec(event).expect("a plan event serializes");

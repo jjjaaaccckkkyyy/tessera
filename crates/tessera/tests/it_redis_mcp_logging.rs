@@ -30,7 +30,6 @@ impl Write for Captured {
     }
 }
 
-
 const ASSERTION: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJjYWxsZXIiLCJtaW5kIjoiYWdlbnQtNyJ9.c2ln";
 
 fn wire(message_id: &str, assertion: Option<&str>) -> serde_json::Value {
@@ -49,7 +48,9 @@ fn wire(message_id: &str, assertion: Option<&str>) -> serde_json::Value {
 fn envelope_for(wire: &serde_json::Value) -> tessera::envelope::Envelope {
     validate_envelope(
         wire,
-        &[InferenceRoute::openrouter("deepseek/deepseek-v4.1-flash-1017")],
+        &[InferenceRoute::openrouter(
+            "deepseek/deepseek-v4.1-flash-1017",
+        )],
     )
     .expect("the fixture is valid")
 }
@@ -85,7 +86,9 @@ async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
     let handle = McpHandle::new(config, redis.clone(), prefix.clone());
     let logs = || String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
 
-    let bare = handle.bind_for(&envelope_for(&wire("msg-actor-log-skip", None))).await;
+    let bare = handle
+        .bind_for(&envelope_for(&wire("msg-actor-log-skip", None)))
+        .await;
     assert!(bare.definitions().is_empty());
     let log = logs();
     let line = log
@@ -96,11 +99,16 @@ async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
     assert!(line.contains("actor-svc"), "{line}");
 
     let garbage = handle
-        .bind_for(&envelope_for(&wire("msg-actor-log-garbage", Some("not-a-jwt"))))
+        .bind_for(&envelope_for(&wire(
+            "msg-actor-log-garbage",
+            Some("not-a-jwt"),
+        )))
         .await;
     assert!(garbage.definitions().is_empty());
     assert!(
-        logs().lines().all(|l| !l.contains("narrative=\"mcp-actor\"")),
+        logs()
+            .lines()
+            .all(|l| !l.contains("narrative=\"mcp-actor\"")),
         "a malformed assertion leaves no actor trail"
     );
 
@@ -140,7 +148,10 @@ async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
     let bound = handle
         .bind_for(&envelope_for(&wire("msg-actor-log-ride", Some(ASSERTION))))
         .await;
-    assert!(bound.find("t0").is_some(), "the assertion discovers the server");
+    assert!(
+        bound.find("t0").is_some(),
+        "the assertion discovers the server"
+    );
     let log = logs();
     let line = log
         .lines()

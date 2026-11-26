@@ -7,8 +7,8 @@
 mod it_support;
 
 use it_support::{redis_url, run_suffix};
-use tessera::generation::mcp::{Catalog, CatalogKeyContext, DEFAULT_TOOL_CACHE_TTL_MS};
 use tessera::generation::mcp::client::ListedTool;
+use tessera::generation::mcp::{Catalog, CatalogKeyContext, DEFAULT_TOOL_CACHE_TTL_MS};
 
 fn tool(name: &str) -> ListedTool {
     ListedTool {
@@ -48,9 +48,7 @@ async fn a_hintless_server_caches_under_the_default_ttl() {
         .as_millis() as u64;
     let url = "https://mcp.example.com/mcp";
     assert!(
-        catalog
-            .put(&ctx(url), &[tool("lookup")], now_ms, &[])
-            .await,
+        catalog.put(&ctx(url), &[tool("lookup")], now_ms, &[]).await,
         "a hint-less server still publishes under the fixed default"
     );
     let entry = catalog

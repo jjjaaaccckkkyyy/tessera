@@ -111,26 +111,26 @@ impl Client {
         })
     }
 
-/// One tool call through the executor, shared by the sequential and the
-/// concurrent dispatch paths so both report invalid arguments identically.
-async fn execute_one(
-    executor: &impl ToolExecutor,
-    call: &RigToolCall,
-    invalid: &Option<String>,
-) -> ToolOutcome {
-    match invalid {
-        Some(raw) => ToolOutcome::error(format!("invalid arguments: {raw}")),
-        None => {
-            executor
-                .execute(&ToolCall {
-                    id: call.id.wire().into_owned(),
-                    name: call.function.name.as_str().to_owned(),
-                    arguments: serde_json::Value::Object(call.function.arguments.clone()),
-                })
-                .await
+    /// One tool call through the executor, shared by the sequential and the
+    /// concurrent dispatch paths so both report invalid arguments identically.
+    async fn execute_one(
+        executor: &impl ToolExecutor,
+        call: &RigToolCall,
+        invalid: &Option<String>,
+    ) -> ToolOutcome {
+        match invalid {
+            Some(raw) => ToolOutcome::error(format!("invalid arguments: {raw}")),
+            None => {
+                executor
+                    .execute(&ToolCall {
+                        id: call.id.wire().into_owned(),
+                        name: call.function.name.as_str().to_owned(),
+                        arguments: serde_json::Value::Object(call.function.arguments.clone()),
+                    })
+                    .await
+            }
         }
     }
-}
 
     /// Multi-turn tool loop over fresh requests per turn. `history` replays
     /// the assembled stack plus every answered tool round, and `boundary`

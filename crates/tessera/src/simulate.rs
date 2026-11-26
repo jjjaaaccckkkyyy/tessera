@@ -378,7 +378,10 @@ pub async fn push_envelope(
         StatusCode::ACCEPTED => {
             let body: Value = response.json().await.unwrap_or(Value::Null);
             if body["duplicate"] == Value::Bool(true) {
-                tracing::warn!(message_id, "simulator push absorbed as a duplicate — nothing was re-pushed");
+                tracing::warn!(
+                    message_id,
+                    "simulator push absorbed as a duplicate — nothing was re-pushed"
+                );
                 return Ok(false);
             }
             tracing::info!(message_id, door = intake_url, "simulator pushed envelope");
@@ -390,7 +393,9 @@ pub async fn push_envelope(
             anyhow::bail!("intake door rejected the envelope schema: {detail}")
         }
         StatusCode::UNAUTHORIZED => {
-            anyhow::bail!("intake door rejected the api key (401 unauthorized): check --intake-key / SIMULATOR_INTAKE_KEY")
+            anyhow::bail!(
+                "intake door rejected the api key (401 unauthorized): check --intake-key / SIMULATOR_INTAKE_KEY"
+            )
         }
         StatusCode::SERVICE_UNAVAILABLE => {
             anyhow::bail!("intake door could not reach its inlet (503 inlet unreachable)")
@@ -424,7 +429,11 @@ pub async fn post_steering(
             Ok(())
         }
         StatusCode::CONFLICT => {
-            tracing::warn!(message_id, steering_id, "simulator steer refused: the push already settled");
+            tracing::warn!(
+                message_id,
+                steering_id,
+                "simulator steer refused: the push already settled"
+            );
             Ok(())
         }
         StatusCode::BAD_REQUEST => {
@@ -560,19 +569,25 @@ impl Simulate {
         message_text: &str,
     ) -> anyhow::Result<Option<String>> {
         let (wire, message_id) = self.envelope(message_text)?;
-        if !push_envelope(&self.http, &external.intake_url, &external.intake_key, &wire).await? {
+        if !push_envelope(
+            &self.http,
+            &external.intake_url,
+            &external.intake_key,
+            &wire,
+        )
+        .await?
+        {
             return Ok(None);
         }
         // The caller-steering rehearsal: the steer lands mid-generation, a
         // fixed delay after the accepted push. Best-effort and detached, so
         // a slow door never holds the outcome wait.
-        if let (Some(after_ms), Some(text)) = (self.args.steer_after_ms, self.args.steer_text.clone())
+        if let (Some(after_ms), Some(text)) =
+            (self.args.steer_after_ms, self.args.steer_text.clone())
         {
             let http = self.http.clone();
-            let (intake_url, intake_key) = (
-                external.intake_url.clone(),
-                external.intake_key.clone(),
-            );
+            let (intake_url, intake_key) =
+                (external.intake_url.clone(), external.intake_key.clone());
             let message_id = message_id.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(after_ms)).await;
@@ -623,7 +638,9 @@ impl Simulate {
         if self.external.is_none()
             && (self.args.steer_after_ms.is_some() || self.args.steer_text.is_some())
         {
-            anyhow::bail!("--steer-after-ms/--steer-text rehearse caller steering against a live daemon; set --intake-url/--intake-key (the session steers with /steer)");
+            anyhow::bail!(
+                "--steer-after-ms/--steer-text rehearse caller steering against a live daemon; set --intake-url/--intake-key (the session steers with /steer)"
+            );
         }
         if let Some(message) = self.args.message.clone()
             && !self.args.interactive
@@ -661,14 +678,20 @@ impl Simulate {
                 SessionLine::Exit => break,
                 SessionLine::Help => println!("{SESSION_HELP}"),
                 SessionLine::Reset => {
-                    self.memory.lock().expect("the session memory lock holds").clear();
+                    self.memory
+                        .lock()
+                        .expect("the session memory lock holds")
+                        .clear();
                     last_message_id = None;
                     println!("session reset — memory forgotten");
                 }
                 SessionLine::Context => {
                     println!(
                         "memory: {}",
-                        self.memory.lock().expect("the session memory lock holds").summary()
+                        self.memory
+                            .lock()
+                            .expect("the session memory lock holds")
+                            .summary()
                     );
                 }
                 SessionLine::Usage(hint) => println!("{hint}"),
@@ -759,17 +782,17 @@ async fn list_tasks(
     agent_id: &str,
 ) -> anyhow::Result<String> {
     let response = http
-        .get(format!(
-            "{}/v1/tasks/{agent_id}",
-            external.intake_url
-        ))
+        .get(format!("{}/v1/tasks/{agent_id}", external.intake_url))
         .header("x-api-key", &external.intake_key)
         .timeout(Duration::from_secs(10))
         .send()
         .await
         .map_err(|error| anyhow::anyhow!("simulator could not reach the intake door: {error}"))?;
     if response.status() != StatusCode::OK {
-        anyhow::bail!("intake door answered the task list unexpectedly ({})", response.status());
+        anyhow::bail!(
+            "intake door answered the task list unexpectedly ({})",
+            response.status()
+        );
     }
     Ok(response.text().await.unwrap_or_default())
 }
@@ -788,7 +811,9 @@ fn validate_steer_flags(args: &SimulateArgs) -> anyhow::Result<()> {
                 anyhow::bail!("--steer-text must not be empty");
             }
             if args.message.is_none() || args.interactive {
-                anyhow::bail!("--steer-after-ms/--steer-text require --message without --interactive (the one-shot steer — the session steers with /steer)");
+                anyhow::bail!(
+                    "--steer-after-ms/--steer-text require --message without --interactive (the one-shot steer — the session steers with /steer)"
+                );
             }
             Ok(())
         }
@@ -948,7 +973,10 @@ mod tests {
             parse_session_line("/steer focus on latency"),
             SessionLine::Steer("focus on latency".into())
         );
-        assert!(matches!(parse_session_line("/steer"), SessionLine::Usage(_)));
+        assert!(matches!(
+            parse_session_line("/steer"),
+            SessionLine::Usage(_)
+        ));
         assert_eq!(parse_session_line("/tasks"), SessionLine::Tasks);
         assert_eq!(parse_session_line("/context"), SessionLine::Context);
         assert_eq!(parse_session_line("/help"), SessionLine::Help);
@@ -1024,8 +1052,8 @@ mod tests {
 
     #[test]
     fn pending_warn_defaults_to_sixty_seconds() {
-        use clap::Parser as _;
         use crate::cli::{Cli, Command};
+        use clap::Parser as _;
 
         let cli = Cli::try_parse_from(["tessera", "simulate", "--message", "hi"])
             .expect("simulate parses");

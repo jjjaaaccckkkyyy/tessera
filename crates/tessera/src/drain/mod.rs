@@ -615,7 +615,16 @@ async fn attempt_inline<R: Responder>(
     ) {
         tracing::warn!(?bound, "stale envelope dropped");
         let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
-        settle::settle(shared, envelope, body, receipt, Disposition::Delete, None, None).await;
+        settle::settle(
+            shared,
+            envelope,
+            body,
+            receipt,
+            Disposition::Delete,
+            None,
+            None,
+        )
+        .await;
         return;
     }
     if delivery > DELIVERY_CAP {

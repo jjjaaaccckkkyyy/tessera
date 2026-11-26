@@ -361,7 +361,9 @@ fn a_skipped_compaction_writes_its_outcome_span() {
             inference: Some(serde_json::json!(["mock/compact"])),
             attempt: 1,
         });
-        let parent = attempt.span_context().expect("an attempt carries its span context");
+        let parent = attempt
+            .span_context()
+            .expect("an attempt carries its span context");
         attempt.settle(AttemptSettlement {
             outcome: SettledOutcome::Failed {
                 error: "stale-envelope-dropped".into(),
@@ -397,7 +399,10 @@ fn a_skipped_compaction_writes_its_outcome_span() {
             roots[0].span_context.span_id(),
             "the compaction span parents onto the attempt root"
         );
-        assert_eq!(trace_meta(&spans[0], "outcome"), serde_json::json!("skipped"));
+        assert_eq!(
+            trace_meta(&spans[0], "outcome"),
+            serde_json::json!("skipped")
+        );
         assert!(server.recorded.bodies().await.is_empty());
     });
 }

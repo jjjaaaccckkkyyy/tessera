@@ -9,9 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use redis::aio::ConnectionManager;
 use sha2::{Digest, Sha256};
-use base64::Engine as _;
 
 use super::catalog::{Catalog, CatalogKeyContext, key_digest};
 use super::client::{ListedTool, McpClient, McpError, scrub};
@@ -284,7 +284,10 @@ impl McpHandle {
         }
         let key = key_digest(&ctx);
         let flight = {
-            let mut flights = self.inflight.lock().expect("inflight map is never poisoned");
+            let mut flights = self
+                .inflight
+                .lock()
+                .expect("inflight map is never poisoned");
             flights
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
@@ -292,13 +295,23 @@ impl McpHandle {
         };
         let shared = flight
             .get_or_init(|| async {
-                Arc::new(self.discover_live(&ctx, server, assertion).await.map_err(Arc::new))
+                Arc::new(
+                    self.discover_live(&ctx, server, assertion)
+                        .await
+                        .map_err(Arc::new),
+                )
             })
             .await
             .clone();
         {
-            let mut flights = self.inflight.lock().expect("inflight map is never poisoned");
-            if flights.get(&key).is_some_and(|live| Arc::ptr_eq(live, &flight)) {
+            let mut flights = self
+                .inflight
+                .lock()
+                .expect("inflight map is never poisoned");
+            if flights
+                .get(&key)
+                .is_some_and(|live| Arc::ptr_eq(live, &flight))
+            {
                 flights.remove(&key);
             }
         }
@@ -317,7 +330,9 @@ impl McpHandle {
         let live_assertion = if server.actor { assertion } else { None };
         let (tools, _) = self.list_live(server, live_assertion).await?;
         let secrets = server.secrets();
-        self.catalog.put(ctx, &tools, Self::now_ms(), &secrets).await;
+        self.catalog
+            .put(ctx, &tools, Self::now_ms(), &secrets)
+            .await;
         Ok(tools)
     }
 
@@ -878,7 +893,9 @@ fn auth_identity_of(auth: &ResolvedAuth) -> String {
         AuthMethod::PrivateKeyJwt => "private-key-jwt",
         AuthMethod::ClientSecretBasic => "client-secret-basic",
     };
-    let secret_hash = hex::encode(Sha256::digest(auth.secret.as_deref().unwrap_or("").as_bytes()));
+    let secret_hash = hex::encode(Sha256::digest(
+        auth.secret.as_deref().unwrap_or("").as_bytes(),
+    ));
     serde_json::json!([
         method,
         auth.client_id,

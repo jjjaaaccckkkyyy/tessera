@@ -385,7 +385,10 @@ fn settlement_carries_steering_ids_cost_and_generation_id() {
 
     let roots = exporter.roots("tessera.generation");
     assert_eq!(roots.len(), 1);
-    assert_eq!(own_meta(&roots[0], "steeringApplied"), json!(["steer-1", "steer-2"]));
+    assert_eq!(
+        own_meta(&roots[0], "steeringApplied"),
+        json!(["steer-1", "steer-2"])
+    );
     assert_eq!(own_meta(&roots[0], "generationId"), json!("gen-1"));
     assert_eq!(own_meta(&roots[0], "costUsd"), json!(0.001));
 }
@@ -397,7 +400,9 @@ fn a_failed_attempt_carries_the_generation_id_but_no_steering() {
     let attempt = tracer.begin_attempt(&start("agent-9"));
     attempt.set_terminal_outcome(Some("gen-9".into()), None);
     attempt.settle(AttemptSettlement {
-        outcome: SettledOutcome::Failed { error: "boom".into() },
+        outcome: SettledOutcome::Failed {
+            error: "boom".into(),
+        },
         prompt: None,
         identity: None,
         persona: None,
@@ -425,7 +430,9 @@ fn compaction_writes_an_outcome_span_parented_on_the_attempt() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
     let attempt = tracer.begin_attempt(&start("agent-10"));
-    let parent = attempt.span_context().expect("an attempt carries its span context");
+    let parent = attempt
+        .span_context()
+        .expect("an attempt carries its span context");
     attempt.settle(delivered("reply"));
     tracer.write_compaction(&parent, "compacted");
     tracer.flush();

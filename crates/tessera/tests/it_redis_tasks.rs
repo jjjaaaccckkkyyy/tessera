@@ -703,10 +703,7 @@ async fn the_settle_handshake_flag_absorbs_redelivery_registers() {
     let ttl = h.ttl(&h.keys.task_settling(env.message_id())).await;
     assert_eq!(ttl, TASK_SETTLING_TTL_SECONDS as i64);
     assert_eq!(
-        registry
-            .write(&env, &registration(None))
-            .await
-            .unwrap(),
+        registry.write(&env, &registration(None)).await.unwrap(),
         RegisterOutcome::AlreadySettling,
         "a redelivery inside the settle window is absorbed, not registered"
     );

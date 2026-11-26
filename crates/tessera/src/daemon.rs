@@ -118,9 +118,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
             Outlet::new(config.outlet.clone()),
             config.outlet.report_plan_enabled,
         );
-    let compactor =
-        crate::compaction::Compactor::new(generator, generation_config, context_store)
-            .with_tracer(tracer.clone());
+    let compactor = crate::compaction::Compactor::new(generator, generation_config, context_store)
+        .with_tracer(tracer.clone());
     let drain = crate::drain::start(
         DrainParts {
             redis: redis.clone(),

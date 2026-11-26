@@ -170,7 +170,10 @@ fn report_plan_is_absent_by_default_and_passes_through() {
     use tessera::envelope::{PlanEvent, PlanSource};
 
     let route = vec![InferenceRoute::openrouter("a/b")];
-    assert_eq!(validate_envelope(&base(), &route).unwrap().report_plan(), None);
+    assert_eq!(
+        validate_envelope(&base(), &route).unwrap().report_plan(),
+        None
+    );
     let mut wire = base();
     wire["reportPlan"] = json!(true);
     let envelope = validate_envelope(&wire, &route).unwrap();
