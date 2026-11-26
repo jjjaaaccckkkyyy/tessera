@@ -342,6 +342,20 @@ fn usage_frame(usage: &crate::generation::Usage) -> Option<crate::usage::UsageFr
     })
 }
 
+/// Records every executed call on the attempt trace: ok calls carry the tool
+/// name, failed (error observation) calls end ERROR. Reports carry only the
+/// error mark, so failures ride without a status message. The loop owner
+/// calls this for every executed call, so the trace shows the turn's tool
+/// work even when the attempt later settles failed.
+fn record_tool_calls(
+    attempt: &crate::observability::Attempt,
+    calls: &[crate::generation::ToolCallReport],
+) {
+    for call in calls {
+        attempt.record_tool_observation(&call.name, !call.is_error, None);
+    }
+}
+
 /// Routes one model-requested call: `register_task` to the task seam,
 /// `web_search` and `web_fetch` to the bound rings, everything else to the
 /// bound MCP tools. Without a tasks seam the working-lines tool is never
@@ -897,6 +911,8 @@ impl Responder for GenerationResponder {
                         output_tokens: None,
                     });
                     self.record_step(envelope.message_id(), None).await;
+                    attempt.set_steering_applied(session.applied().to_vec());
+                    attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, message));
                     tracing::debug!(
                         narrative = "attempt-outcome",
@@ -946,6 +962,8 @@ impl Responder for GenerationResponder {
                         output_tokens: None,
                     });
                     self.record_step(envelope.message_id(), None).await;
+                    attempt.set_steering_applied(session.applied().to_vec());
+                    attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, &message));
                     tracing::debug!(
                         narrative = "attempt-outcome",
@@ -975,6 +993,9 @@ impl Responder for GenerationResponder {
                         // counts the step as missing with no token fields, so
                         // no total with no reply behind it can deliver.
                         self.record_step(envelope.message_id(), None).await;
+                        record_tool_calls(&attempt, &generated.tool_calls);
+                        attempt.set_steering_applied(session.applied().to_vec());
+                        attempt.set_terminal_outcome(generated.generation_id.clone(), None);
                         attempt.settle(provenance.failed(&bounds_json, legs, message));
                         tracing::debug!(
                             narrative = "attempt-outcome",
@@ -1035,6 +1056,12 @@ impl Responder for GenerationResponder {
                     if let Some(generation_id) = generated.generation_id.as_deref() {
                         extra.insert("generationId".into(), Value::from(generation_id));
                     }
+                    record_tool_calls(&attempt, &generated.tool_calls);
+                    attempt.set_steering_applied(session.applied().to_vec());
+                    attempt.set_terminal_outcome(
+                        generated.generation_id.clone(),
+                        generated.usage.cost_usd,
+                    );
                     attempt.settle(provenance.delivered(&bounds_json, legs, &reply_text));
                     tracing::debug!(
                         narrative = "attempt-outcome",
@@ -1055,6 +1082,11 @@ impl Responder for GenerationResponder {
         let error =
             last_error.unwrap_or_else(|| AttemptError::Retryable("generation failed".into()));
         let message = error.to_string();
+        if let Some(resume) = &resume {
+            record_tool_calls(&attempt, &resume.tool_calls);
+        }
+        attempt.set_steering_applied(session.applied().to_vec());
+        attempt.set_terminal_outcome(None, None);
         attempt.settle(provenance.failed(&bounds_json, legs, &message));
         tracing::debug!(
             narrative = "attempt-outcome",
