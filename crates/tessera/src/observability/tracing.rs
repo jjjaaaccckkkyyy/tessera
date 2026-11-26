@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use base64::Engine as _;
-use opentelemetry::trace::{Span as _, TraceContextExt, Tracer as _};
+use opentelemetry::trace::{Span as _, SpanContext, TraceContextExt, Tracer as _};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
@@ -29,6 +29,13 @@ use crate::config::LangfuseConfig;
 pub const SPAN_NAME: &str = "tessera.generation";
 /// One child span per inference leg, carrying the assembled messages.
 pub const INFERENCE_SPAN_NAME: &str = "tessera.generation.inference";
+/// One child span per executed tool call: the tool observation the attempt
+/// recorded for the call. Failed calls (error observations) end ERROR with
+/// the failure as their status; ok calls carry no level.
+pub const TOOL_SPAN_NAME: &str = "tessera.generation.tool";
+/// The post-settle compaction span: the compaction outcome, parented onto
+/// the settled attempt's root so one trace tells the push's whole story.
+pub const COMPACTION_SPAN_NAME: &str = "tessera.compaction";
 /// The trace tag. The source tags `gordon`; Tessera tags itself.
 pub const TRACE_TAG: &str = "tessera";
 /// The Langfuse service name these spans export under.
@@ -390,6 +397,8 @@ impl Tracer {
                 started_at: Instant::now(),
                 model_started_at: Mutex::new(None),
                 first_chunk_at: Mutex::new(None),
+                steering_applied: Mutex::new(Vec::new()),
+                terminal: Mutex::new(None),
             }),
         }
     }
@@ -402,6 +411,30 @@ impl Tracer {
         {
             tracing::warn!(%error, "trace export flush failed — the reply already settled");
         }
+    }
+
+    /// Writes one compaction span carrying the outcome, parented onto the
+    /// attempt trace through the span context the owner carried out of
+    /// `Attempt::span_context`. The compactor calls this after a settle when
+    /// it rewrote (or skipped) the store, so one trace tells the push's
+    /// whole story. A disabled tracer drops the write.
+    pub fn write_compaction(&self, parent: &SpanContext, outcome: &str) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let parent_cx = Context::current().with_remote_span_context(parent.clone());
+        let builder = inner
+            .tracer
+            .span_builder(COMPACTION_SPAN_NAME)
+            .with_start_time(SystemTime::now());
+        let mut span = inner
+            .tracer
+            .build_with_context(builder, &parent_cx);
+        span.set_attribute(json_attr(
+            "langfuse.observation.metadata.outcome",
+            &Value::String(outcome.into()),
+        ));
+        span.end();
     }
 }
 
@@ -417,6 +450,15 @@ fn resource(config: &LangfuseConfig) -> Resource {
     builder.build()
 }
 
+/// The terminal turn's provider identity and measured spend, staged on the
+/// attempt before settling: the generation id the provider reported for the
+/// terminal response, and the billed cost in USD when measured.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct TerminalOutcome {
+    generation_id: Option<String>,
+    cost_usd: Option<f64>,
+}
+
 struct AttemptInner {
     tracer: Arc<Inner>,
     /// Owns the root span: the context holds its shared handle, so settling
@@ -428,6 +470,13 @@ struct AttemptInner {
     started_at: Instant,
     model_started_at: Mutex<Option<Instant>>,
     first_chunk_at: Mutex<Option<Instant>>,
+    /// Steering ids applied to the attempt, recorded pre-settle: the source
+    /// settles them with the reply, but Tessera's settlement struct is built
+    /// by the loop owner, so the attempt holds them until `settle` runs.
+    steering_applied: Mutex<Vec<String>>,
+    /// The terminal turn's provider generation id and measured spend,
+    /// recorded pre-settle for the same reason.
+    terminal: Mutex<Option<TerminalOutcome>>,
 }
 
 /// One open attempt. A disabled tracer's attempt records nothing.
@@ -485,6 +534,72 @@ impl Attempt {
             .tracer
             .build_with_context(builder, &inner.root_context);
         GenerationSpan { span: Some(span) }
+    }
+
+    /// Records one executed tool call as a child observation of the attempt,
+    /// parented onto the root span. Ok calls carry the tool name; failed
+    /// calls (error observations) end ERROR with the failure as their
+    /// status. A disabled tracer drops the call. The loop owner records one
+    /// per executed call so the trace shows the turn's tool work.
+    pub fn record_tool_observation(&self, tool: &str, ok: bool, error: Option<&str>) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let builder = inner
+            .tracer
+            .tracer
+            .span_builder(TOOL_SPAN_NAME)
+            .with_start_time(SystemTime::now())
+            .with_attributes(vec![
+                KeyValue::new("session.id", inner.session.clone()),
+                KeyValue::new("user.id", self.user_id()),
+                KeyValue::new(OBSERVATION_TYPE, "tool"),
+                json_attr(
+                    "langfuse.observation.metadata.tool",
+                    &Value::String(tool.into()),
+                ),
+            ]);
+        let mut span = inner
+            .tracer
+            .tracer
+            .build_with_context(builder, &inner.root_context);
+        if !ok {
+            span.set_attribute(KeyValue::new(LEVEL, "ERROR"));
+            if let Some(error) = error {
+                span.set_attribute(KeyValue::new(STATUS_MESSAGE, error.to_owned()));
+            }
+        }
+        span.end();
+    }
+
+    /// Stages the steering ids the attempt applied: `settle` reports them as
+    /// `steeringApplied`, mirroring the source settle. The loop owner calls
+    /// this before settling with the attempt session's applied ids.
+    pub fn set_steering_applied(&self, applied: Vec<String>) {
+        if let Some(inner) = &self.inner {
+            *inner.steering_applied.lock().unwrap() = applied;
+        }
+    }
+
+    /// Stages the terminal turn's provider generation id and measured spend:
+    /// `settle` reports them as `generationId` (both outcomes) and `costUsd`
+    /// (delivered). The loop owner calls this before settling.
+    pub fn set_terminal_outcome(&self, generation_id: Option<String>, cost_usd: Option<f64>) {
+        if let Some(inner) = &self.inner {
+            *inner.terminal.lock().unwrap() = Some(TerminalOutcome {
+                generation_id,
+                cost_usd,
+            });
+        }
+    }
+
+    /// The attempt root's span context: the loop owner carries it with the
+    /// reply so post-settle work (compaction) parents onto this trace.
+    /// `None` without a tracer.
+    pub fn span_context(&self) -> Option<SpanContext> {
+        self.inner
+            .as_ref()
+            .map(|inner| inner.root_context.span().span_context().clone())
     }
 
     fn user_id(&self) -> String {
@@ -560,9 +675,34 @@ impl Attempt {
                 &Value::from(ttft_ms),
             ));
         }
+        // Pre-settle staging the loop owner recorded: applied steering ids,
+        // and the terminal turn's provider identity and measured spend.
+        let steering = std::mem::take(&mut *inner.steering_applied.lock().unwrap());
+        let terminal = inner.terminal.lock().unwrap().take().unwrap_or_default();
+        if !steering.is_empty() {
+            metadata.push(json_attr(
+                "langfuse.observation.metadata.steeringApplied",
+                &Value::Array(steering.into_iter().map(Value::String).collect()),
+            ));
+        }
+        if let Some(generation_id) = &terminal.generation_id {
+            metadata.push(json_attr(
+                "langfuse.observation.metadata.generationId",
+                &Value::String(generation_id.clone()),
+            ));
+        }
         match &settlement.outcome {
             SettledOutcome::Delivered { reply_text } => {
                 span.set_attribute(KeyValue::new(OUTPUT, reply_text.clone()));
+                // The spend rides the delivered settle beside the identity,
+                // mirroring the source; failed settles carry the identity
+                // alone, since no billed reply exists to cost.
+                if let Some(cost_usd) = terminal.cost_usd {
+                    metadata.push(json_attr(
+                        "langfuse.observation.metadata.costUsd",
+                        &Value::from(cost_usd),
+                    ));
+                }
             }
             SettledOutcome::Failed { error } => {
                 span.set_attribute(KeyValue::new(LEVEL, "ERROR"));

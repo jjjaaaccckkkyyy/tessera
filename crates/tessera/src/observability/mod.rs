@@ -8,7 +8,8 @@ mod tracing;
 
 pub use mask::{mask_ambient_block_text, mask_attribute_value};
 pub use tracing::{
-    Attempt, AttemptSettlement, AttemptStart, DynamicProvenance, GenerationSpan,
-    INFERENCE_SPAN_NAME, InferenceLeg, LegOutcome, MaskingProcessor, PromptProvenance,
-    PromptSourceKind, SERVICE_NAME, SPAN_NAME, SettledOutcome, TRACE_TAG, Tracer,
+    Attempt, AttemptSettlement, AttemptStart, COMPACTION_SPAN_NAME, DynamicProvenance,
+    GenerationSpan, INFERENCE_SPAN_NAME, InferenceLeg, LegOutcome, MaskingProcessor,
+    PromptProvenance, PromptSourceKind, SERVICE_NAME, SPAN_NAME, SettledOutcome, TOOL_SPAN_NAME,
+    TRACE_TAG, Tracer,
 };
