@@ -241,6 +241,80 @@ async fn chat(
         )
             .into_response();
     }
+    if model == "mock/calls-twice-then-answer" {
+        // Two tool rounds in miniature: the first two requests each emit one
+        // `lookup` call, every later request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 2 {
+            return sse_text("Done twice.");
+        }
+        let call_id = format!("call_{seen}");
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/report-then-answer" {
+        // A working-line round in miniature: the first request emits a
+        // `report_plan` call, every later request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Reported and done.");
+        }
+        let arguments = serde_json::json!({ "text": "triaging the inbox now" }).to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "report_plan", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
     if model == "mock/cached" {
         // A cached turn: the usage frame reports cached input tokens, which
         // the ledger must carry into the settled total.

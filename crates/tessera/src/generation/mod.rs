@@ -9,6 +9,7 @@ mod effort;
 pub mod fetch;
 pub mod mcp;
 mod openrouter;
+pub mod plan;
 mod prompt_source;
 pub mod prompts;
 mod resolve;
@@ -16,7 +17,6 @@ pub mod search;
 pub mod search_providers;
 mod tools;
 mod watchdog;
-
 use std::time::Duration;
 
 pub use crate::envelope::ProviderRouting;
@@ -227,6 +227,7 @@ impl Generator {
         executor: &impl ToolExecutor,
         max_turns: u64,
         boundary: Option<&mut impl BetweenTurns>,
+        hook: &dyn plan::PlanHook,
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
         self.inner
@@ -236,6 +237,7 @@ impl Generator {
                 executor,
                 max_turns,
                 boundary,
+                hook,
                 None,
                 &mut on_delta,
             )
@@ -252,6 +254,7 @@ impl Generator {
         executor: &impl ToolExecutor,
         max_turns: u64,
         boundary: Option<&mut impl BetweenTurns>,
+        hook: &dyn plan::PlanHook,
         resume: Option<LoopResume>,
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
@@ -262,6 +265,7 @@ impl Generator {
                 executor,
                 max_turns,
                 boundary,
+                hook,
                 resume,
                 &mut on_delta,
             )

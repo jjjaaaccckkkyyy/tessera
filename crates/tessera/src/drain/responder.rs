@@ -115,6 +115,16 @@ pub struct GenerationResponder {
     search: Option<SearchState>,
     fetch: Option<FetchState>,
     usage: Option<crate::usage::UsageLedger>,
+    plans: Option<PlanDeps>,
+}
+
+/// The working-line plan seam: the outlet handle the per-round plan events
+/// POST through, plus the operator knob. Without this seam no `report_plan`
+/// tool is offered and every round drops through the noop hook.
+#[derive(Clone)]
+struct PlanDeps {
+    outlet: crate::outlet::Outlet,
+    enabled: bool,
 }
 
 /// The search seam: the operator config a push binds against, plus the HTTP
@@ -161,6 +171,7 @@ impl GenerationResponder {
             search: None,
             fetch: None,
             usage: None,
+            plans: None,
         }
     }
 
@@ -237,6 +248,17 @@ impl GenerationResponder {
     /// settled outcome carries no `usage`.
     pub fn with_usage(mut self, usage: crate::usage::UsageLedger) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    /// Reports working-line plan events through `outlet` while a push
+    /// generates: every executed tool round POSTs its derived line,
+    /// best-effort. `enabled` is the operator knob — `false` drops every
+    /// line, and the envelope's `reportPlan: false` drops the push's lines.
+    /// Without this seam no `report_plan` tool is offered and every round
+    /// drops through the noop hook.
+    pub fn with_plans(mut self, outlet: crate::outlet::Outlet, enabled: bool) -> Self {
+        self.plans = Some(PlanDeps { outlet, enabled });
         self
     }
 
@@ -462,6 +484,14 @@ impl crate::generation::ToolExecutor for CombinedExecutor {
         // The tool names ride the ring definitions below; a renamed tool
         // would miss both arms and fall to the MCP sibling, which refuses it
         // as unbound.
+        if call.name == crate::generation::plan::REPORT_PLAN_TOOL_NAME {
+            // The working-line tool obeys the same first-batch gate above:
+            // ungated working-line calls in blocked rounds already took the
+            // blocked error there. The executor never submits anything itself.
+            return crate::generation::plan::PlanToolExecutor
+                .execute(call)
+                .await;
+        }
         if call.name == "web_search" {
             return match &self.search {
                 Some(executor) => executor.execute(call).await,
@@ -587,6 +617,20 @@ impl Responder for GenerationResponder {
             .map(|registry| crate::task::TaskToolExecutor::new(registry.clone(), envelope));
         if task.is_some() {
             tools.insert(0, crate::task::register_task_tool_spec());
+        }
+        // The working-line tool rides beside the other built-ins when the
+        // tasks seam is wired and reporting resolves on for the push: the
+        // knob wins, and `reportPlan: false` opts the push out.
+        let report_plan_opt_out = envelope
+            .json()
+            .get("reportPlan")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+        if task.is_some()
+            && self.plans.as_ref().is_some_and(|plans| plans.enabled)
+            && !report_plan_opt_out
+        {
+            tools.push(crate::generation::plan::report_plan_tool_spec());
         }
         if let Some(bound) = bound_search.as_ref() {
             let definition = crate::generation::search::search_tool_definition(bound.with_content);
@@ -740,6 +784,28 @@ impl Responder for GenerationResponder {
         // so the working route pins by construction — no earlier route runs
         // twice within the attempt.
         let mut resume: Option<crate::generation::LoopResume> = None;
+        // The per-attempt plan reporter: one hook per attempt, or the noop
+        // hook when reporting resolves off. `attempt_id` is minted fresh per
+        // attempt so retried attempts of one push report apart.
+        let plan_reporter = self.plans.as_ref().map(|plans| {
+            crate::generation::plan::PlanReporter::new(
+                plans.outlet.clone(),
+                plans.enabled,
+                envelope
+                    .json()
+                    .get("reportPlan")
+                    .and_then(serde_json::Value::as_bool),
+                envelope.agent_id(),
+                envelope.interface_id(),
+                envelope.message_id(),
+                uuid::Uuid::new_v4().to_string(),
+                envelope.reply_to(),
+            )
+        });
+        let plan_hook: &dyn crate::generation::plan::PlanHook = match &plan_reporter {
+            Some(reporter) if reporter.reporting() => reporter,
+            _ => &crate::generation::plan::NoopPlanHook,
+        };
         for model in &resolved.models {
             attempt.mark_model_start();
             let leg_start = std::time::Instant::now();
@@ -802,6 +868,7 @@ impl Responder for GenerationResponder {
                         &executor,
                         max_turns,
                         boundary.as_mut(),
+                        plan_hook,
                         resume.take(),
                         |_| {
                             if leg_first_chunk.is_none() {

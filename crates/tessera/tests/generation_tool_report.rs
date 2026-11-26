@@ -162,7 +162,15 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
         parameters: json!({"type": "object"}),
     }];
     let outcome = generator
-        .generate_with_tools(&spec, &tools, &AlwaysOk, 6, None::<&mut NoBoundary>, |_| {})
+        .generate_with_tools(
+            &spec,
+            &tools,
+            &AlwaysOk,
+            6,
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
         .await
         .expect("the loop delivers");
     assert_eq!(outcome.text, "Done, everything triaged.");
@@ -175,4 +183,63 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
         }]
     );
     assert_eq!(outcome.generation_id.as_deref(), Some("gen-mock-1"));
+}
+
+/// Plan route: a `report_plan` round executes through the working-line tool
+/// and its derived line POSTs to the outcome route mid-generation, on the
+/// production path (real responder, real loop, real hook).
+#[tokio::test]
+async fn a_report_plan_round_posts_its_line_mid_generation() {
+    use std::time::Duration;
+    use support::outlet_receiver::OutletReceiver;
+
+    let server = mock_openai::start().await;
+    let receiver = OutletReceiver::start("plan-secret-0123456789").await;
+    let reply = responder(&server.base_url)
+        .with_plans(
+            tessera::outlet::Outlet::new(tessera::outlet::OutletConfig {
+                callback_url: receiver.url(),
+                callback_secret: receiver.secret().to_owned(),
+                attempts: 1,
+                attempt_timeout: Duration::from_millis(2_000),
+                backoff_base: Duration::from_millis(10),
+            }),
+            true,
+        )
+        .respond(
+            &envelope(base("m-plan", "mock/report-then-answer")),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the report round delivers");
+    assert_eq!(reply.reply_text, "Reported and done.");
+    assert_eq!(
+        reply.extra.get("tools"),
+        Some(&json!([{"name": "report_plan", "ok": true}])),
+        "the working-line call executes and reports ok: {reply:?}"
+    );
+    let got = receiver.wait_for(1, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 1, "one best-effort plan POST");
+    assert!(
+        got[0].verified,
+        "the plan POST carries a valid Digest proof"
+    );
+    assert_eq!(
+        got[0].body,
+        json!({
+            "v": 1,
+            "event": "working-lines",
+            "ephemeral": true,
+            "agentId": "agent-u2",
+            "interfaceId": "web",
+            "messageId": "m-plan",
+            "attemptId": got[0].body["attemptId"],
+            "iteration": 1,
+            "nextIteration": 2,
+            "emittedAt": got[0].body["emittedAt"],
+            "text": "triaging the inbox now",
+            "sources": ["report_plan"],
+        }),
+        "the derived line rides the plan event"
+    );
 }

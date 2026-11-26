@@ -85,6 +85,7 @@ async fn a_length_finish_runs_no_tool_calls_and_answers_truncated_text() {
             },
             6,
             None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -121,6 +122,7 @@ async fn oversized_tool_output_clamps_into_a_budget_error() {
             &Huge,
             6,
             None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -181,6 +183,7 @@ async fn a_batch_dispatches_concurrently_in_order() {
             },
             6,
             None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -225,6 +228,7 @@ async fn the_second_request_carries_the_turn_hint() {
             },
             6,
             None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -237,5 +241,83 @@ async fn the_second_request_carries_the_turn_hint() {
         second.contains("Completed tool turns: 1") && second.contains("Suggested total: 6"),
         "request 2 carries the hint with correct counts: {}",
         &second[..second.len().min(600)]
+    );
+}
+
+/// Plan hook: the loop fires the hook once per executed tool round with the
+/// round's 1-based iteration and calls, and never on tool-free turns.
+#[tokio::test]
+async fn the_hook_fires_once_per_executed_round_with_its_calls() {
+    use std::sync::Mutex;
+    use tessera::generation::plan::{PlanHook, ToolRound};
+
+    struct Recording {
+        rounds: Mutex<Vec<(u64, Vec<(String, bool)>)>>,
+    }
+    impl PlanHook for Recording {
+        fn on_tool_round(&self, round: &ToolRound<'_>) {
+            self.rounds.lock().unwrap().push((
+                round.iteration,
+                round
+                    .calls
+                    .iter()
+                    .map(|call| (call.name.to_owned(), call.arguments.is_some()))
+                    .collect(),
+            ));
+        }
+    }
+
+    let server = mock_openai::start().await;
+    let recording = Recording {
+        rounds: Mutex::new(Vec::new()),
+    };
+    let outcome = generator(server.base_url.clone())
+        .generate_with_tools(
+            &spec("mock/calls-twice-then-answer"),
+            &lookup_tool(),
+            &Counting {
+                count: Arc::new(AtomicUsize::new(0)),
+                answer: "ran".into(),
+                sleep: Duration::ZERO,
+            },
+            6,
+            None::<&mut NoBoundary>,
+            &recording,
+            |_| {},
+        )
+        .await
+        .expect("the loop delivers");
+    assert_eq!(outcome.text, "Done twice.");
+    assert_eq!(
+        *recording.rounds.lock().unwrap(),
+        vec![
+            (1, vec![("lookup".to_owned(), true)]),
+            (2, vec![("lookup".to_owned(), true)]),
+        ],
+        "one hook call per executed round, in order"
+    );
+
+    let quiet = Recording {
+        rounds: Mutex::new(Vec::new()),
+    };
+    generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/text"),
+            &lookup_tool(),
+            &Counting {
+                count: Arc::new(AtomicUsize::new(0)),
+                answer: "ran".into(),
+                sleep: Duration::ZERO,
+            },
+            6,
+            None::<&mut NoBoundary>,
+            &quiet,
+            |_| {},
+        )
+        .await
+        .expect("a tool-free turn delivers");
+    assert!(
+        quiet.rounds.lock().unwrap().is_empty(),
+        "tool-free turns never fire the hook"
     );
 }

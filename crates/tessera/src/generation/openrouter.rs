@@ -19,8 +19,9 @@ use rig_core::providers::openai::wire::{Chat, OPENROUTER};
 use rig_core::providers::openai::{OpenAI, OpenAIConfig};
 use rig_core::providers::openrouter::extension::OpenRouterExt;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
+use super::plan::PlanHook;
 use super::tools::{ToolCall, ToolExecutor, ToolOutcome, ToolSpec};
 use super::{BetweenTurns, Delta, GenError, GenOutcome, GenSpec, Role, Usage, watchdog};
 
@@ -121,6 +122,7 @@ impl Client {
         executor: &impl ToolExecutor,
         max_turns: u64,
         mut boundary: Option<&mut impl BetweenTurns>,
+        hook: &dyn PlanHook,
         resume: Option<super::LoopResume>,
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
@@ -305,6 +307,35 @@ impl Client {
             history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
             for (id, name, text) in results {
                 history.push(Message::tool_result(id, name, text));
+            }
+            // The per-round plan hook: the round's results are appended,
+            // the next model call is pending. Fires at most once per
+            // executed round with the 1-based iteration just run; tool-free
+            // turns never reach here. Synchronous and best-effort — the
+            // hook spawns its POST and returns, so the next model call is
+            // never stalled. (Sibling anchor: keep this shape — hook call
+            // after results append, before the next model call.)
+            {
+                let arg_values: Vec<Option<Value>> = calls
+                    .iter()
+                    .map(|(call, invalid)| {
+                        invalid
+                            .is_none()
+                            .then(|| Value::Object(call.function.arguments.clone()))
+                    })
+                    .collect();
+                let round_calls: Vec<super::plan::RoundCall<'_>> = calls
+                    .iter()
+                    .zip(arg_values.iter())
+                    .map(|((call, _), arguments)| super::plan::RoundCall {
+                        name: call.function.name.as_str(),
+                        arguments: arguments.as_ref(),
+                    })
+                    .collect();
+                hook.on_tool_round(&super::plan::ToolRound {
+                    iteration: tool_turns,
+                    calls: &round_calls,
+                });
             }
             // The mid-generation boundary: freshly drained turns join the
             // history so the next request carries them. An empty drain is a
