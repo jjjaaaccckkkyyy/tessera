@@ -98,3 +98,52 @@ async fn a_length_finish_runs_no_tool_calls_and_answers_truncated_text() {
     assert_eq!(outcome.tool_turns, 0);
     assert_eq!(count.load(Ordering::SeqCst), 0, "zero executions");
 }
+
+/// L3: tool output past the 1 MiB per-attempt budget clamps into a
+/// budget-naming error observation and taints the call report.
+#[tokio::test]
+async fn oversized_tool_output_clamps_into_a_budget_error() {
+    let server = mock_openai::start().await;
+    struct Huge;
+    impl ToolExecutor for Huge {
+        async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
+            ToolOutcome::ok("x".repeat(2 * 1024 * 1024))
+        }
+    }
+    let outcome = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/register-then-answer"),
+            &vec![ToolSpec {
+                name: "register_task".into(),
+                description: "register".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            &Huge,
+            6,
+            None::<&mut NoBoundary>,
+            |_| {},
+        )
+        .await
+        .expect("the loop delivers");
+    assert_eq!(outcome.tool_calls.len(), 1);
+    assert!(
+        outcome.tool_calls[0].is_error,
+        "the oversized call taints its report: {:?}",
+        outcome.tool_calls
+    );
+    let bodies = server.recorded.bodies().await;
+    assert!(
+        bodies.len() >= 2,
+        "the clamped observation replays to the model: {bodies:?}"
+    );
+    let replay = bodies[1].to_string();
+    assert!(
+        replay.contains("tool_context_budget") || replay.contains("tool context budget"),
+        "the model sees the budget error, not the 2 MiB blob: {}",
+        &replay[..replay.len().min(400)]
+    );
+    assert!(
+        !replay.contains(&"x".repeat(1024)),
+        "the blob itself never replays"
+    );
+}

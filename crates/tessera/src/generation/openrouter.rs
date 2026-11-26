@@ -26,6 +26,10 @@ use super::{BetweenTurns, Delta, GenError, GenOutcome, GenSpec, Role, Usage, wat
 /// rig's own stall timer. SSE keepalive comments reset it, so it is only a
 /// last-resort backstop; [`GenSpec::idle`] is the real watchdog.
 const DEFAULT_STALL_BACKSTOP: Duration = Duration::from_secs(300);
+/// The per-attempt tool-context budget: accumulated tool output past this
+/// clamps into a budget-naming error observation. Source parity:
+/// `toolset/turn.ts` `TOOL_CONTEXT_MAX_BYTES`.
+const TOOL_CONTEXT_MAX_BYTES: u64 = 1_048_576;
 
 #[derive(Clone, Debug)]
 pub struct OpenRouterConfig {
@@ -126,6 +130,7 @@ impl Client {
         let mut reasoning_all = resumed.reasoning;
         let mut tool_turns = resumed.tool_turns;
         let mut tool_calls: Vec<super::ToolCallReport> = resumed.tool_calls;
+        let mut tool_budget_used: u64 = resumed.tool_budget_used;
         loop {
             let request = request(spec, tools, &history);
             let mut stream = self.model(spec).stream(request).map_err(|error| {
@@ -135,12 +140,20 @@ impl Client {
                     &reasoning_all,
                     tool_turns,
                     &tool_calls,
+                    tool_budget_used,
                 )
             })?;
             let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta)
                 .await
                 .map_err(|error| {
-                    resume_err(error, &history, &reasoning_all, tool_turns, &tool_calls)
+                    resume_err(
+                        error,
+                        &history,
+                        &reasoning_all,
+                        tool_turns,
+                        &tool_calls,
+                        tool_budget_used,
+                    )
                 })?;
             reasoning_all.push_str(&reasoning);
             let response = stream.finish().await.map_err(|error| {
@@ -150,6 +163,7 @@ impl Client {
                     &reasoning_all,
                     tool_turns,
                     &tool_calls,
+                    tool_budget_used,
                 )
             })?;
             // A turn the provider cut off (`length`, `content_filter`) is
@@ -216,6 +230,7 @@ impl Client {
                 assistant_blocks.push(AssistantContent::text(text.clone()));
             }
             let mut results: Vec<(CallId, ToolName, String)> = Vec::new();
+            let report_base = tool_calls.len();
             for (call, invalid) in &calls {
                 assistant_blocks.push(AssistantContent::ToolCall(call.clone()));
                 let outcome = match invalid {
@@ -237,6 +252,32 @@ impl Client {
                     is_error: outcome.is_error,
                 });
                 results.push((call.id.clone(), call.function.name.clone(), outcome.text));
+            }
+            // The per-attempt tool-context budget: oversized output never
+            // replays to the model. It clamps into a budget-naming error
+            // observation and taints the call's report, like the source.
+            for (index, (_, _, text)) in results.iter_mut().enumerate() {
+                let bytes = text.len() as u64;
+                let remaining = TOOL_CONTEXT_MAX_BYTES.saturating_sub(tool_budget_used);
+                if bytes <= remaining {
+                    tool_budget_used += bytes;
+                    continue;
+                }
+                let clamped = ToolOutcome::error(format!(
+                    "tool output ({bytes} bytes) exceeds remaining per-attempt tool context budget ({remaining} of {TOOL_CONTEXT_MAX_BYTES} bytes remaining); synthesize from gathered evidence or issue a narrower query"
+                ));
+                *text = clamped.text;
+                tool_budget_used =
+                    TOOL_CONTEXT_MAX_BYTES.min(tool_budget_used.saturating_add(text.len() as u64));
+                if let Some(report) = tool_calls.get_mut(report_base + index) {
+                    report.is_error = true;
+                }
+                tracing::warn!(
+                    bytes,
+                    remaining,
+                    max_bytes = TOOL_CONTEXT_MAX_BYTES,
+                    "tool output exceeds the per-attempt tool context budget; clamped to an error observation"
+                );
             }
             history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
             for (id, name, text) in results {
@@ -267,6 +308,7 @@ fn resume_err(
     reasoning: &str,
     tool_turns: u64,
     tool_calls: &[super::ToolCallReport],
+    tool_budget_used: u64,
 ) -> GenError {
     if !error.is_retryable() {
         return error;
@@ -279,6 +321,7 @@ fn resume_err(
             reasoning: reasoning.to_owned(),
             tool_turns,
             tool_calls: tool_calls.to_vec(),
+            tool_budget_used,
         },
     }
 }

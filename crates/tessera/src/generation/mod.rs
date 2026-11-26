@@ -144,6 +144,8 @@ pub struct LoopResume {
     pub(crate) reasoning: String,
     pub(crate) tool_turns: u64,
     pub(crate) tool_calls: Vec<ToolCallReport>,
+    /// Accumulated tool-output bytes against the per-attempt context budget.
+    pub(crate) tool_budget_used: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
