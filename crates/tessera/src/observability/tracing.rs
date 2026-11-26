@@ -325,7 +325,21 @@ impl Tracer {
 
     /// Begin one attempt's trace: the root span opens at the attempt start
     /// with the push as its input. A disabled tracer returns a no-op.
+    /// Every attempt start with ambient facts logs them first (the S5
+    /// narrative): the members and values the push rode into the ambient
+    /// block. The reference logs this in its agent; Tessera logs it here so
+    /// every attempt carries it without touching the tool loop.
     pub fn begin_attempt(&self, start: &AttemptStart<'_>) -> Attempt {
+        if let Some(ambient) = start.ambient {
+            tracing::debug!(
+                narrative = "ambient-facts",
+                agent_id = start.agent_id,
+                interface_id = start.interface_id,
+                message_id = start.message_id,
+                ambient = ?ambient,
+                "ambient facts carried — the members and values the push rode into the ambient block"
+            );
+        }
         let Some(inner) = self.inner.clone() else {
             return Attempt { inner: None };
         };
