@@ -143,3 +143,34 @@ async fn a_repeated_iteration_submits_once() {
         .collect();
     assert_eq!(iterations, vec![1, 2]);
 }
+
+#[tokio::test]
+async fn a_long_tool_turn_emits_a_working_line_plan_event() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(Some(true));
+    let reporter = reporter_for(outlet(&receiver.url(), true), true, &env);
+    let search = json!({"query": "rust async runtimes"});
+    let fetch = json!({
+        "method": "GET",
+        "url": "https://x.test/changelog",
+        "workingLines": "reading the changelog",
+    });
+    let calls = [
+        RoundCall { name: "web_search", arguments: Some(&search) },
+        RoundCall {
+            name: "web_fetch",
+            arguments: Some(&fetch),
+        },
+    ];
+    submit(&reporter, &calls, 2);
+    let got = receiver.wait_for(1, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 1);
+    assert!(got[0].verified, "the plan POST carries a valid Digest proof");
+    assert_eq!(got[0].body["iteration"], json!(2));
+    assert_eq!(got[0].body["nextIteration"], json!(3));
+    assert_eq!(
+        got[0].body["text"],
+        json!("Searching the web: rust async runtimes; reading the changelog")
+    );
+    assert_eq!(got[0].body["sources"], json!(["web_search", "web_fetch"]));
+}

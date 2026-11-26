@@ -159,14 +159,142 @@ impl PlanHook for PlanReporter {
     }
 }
 
-/// Derives the round's working line. S1 covers the first-turn line: the
-/// `register_task` description, which the model supplies as the push's
-/// public working line before any other work. Search, fetch, and
-/// `report_plan` derivation land in S2.
+/// Derives the round's working line, mirroring the source turn derivation:
+/// the `register_task` description wins (the first-turn line the model
+/// registered before any other work); else the batch's `web_search` queries
+/// and valid `web_fetch` working lines join into one line; else an explicit
+/// `report_plan` text fills the gap when the round carried nothing
+/// derivable. Sources ride first-seen order, deduplicated.
 fn working_line(calls: &[RoundCall<'_>]) -> Option<(String, Vec<PlanSource>)> {
-    let call = calls.iter().find(|call| call.name == "register_task")?;
-    let description = call.arguments?.get("description")?.as_str()?;
-    Some((bounded_preview(description), vec![PlanSource::RegisterTask]))
+    if let Some(description) = calls
+        .iter()
+        .find(|call| call.name == "register_task")
+        .and_then(|call| call.arguments)
+        .and_then(|arguments| arguments.get("description"))
+        .and_then(serde_json::Value::as_str)
+    {
+        return Some((bounded_preview(description), vec![PlanSource::RegisterTask]));
+    }
+    let mut actions = Vec::new();
+    let mut sources = Vec::new();
+    for call in calls {
+        if call.name == "web_search" {
+            let query = call
+                .arguments
+                .and_then(|arguments| arguments.get("query"))
+                .and_then(serde_json::Value::as_str)
+                .map(collapse_whitespace)
+                .filter(|query| !query.is_empty());
+            if let Some(query) = query {
+                if !sources.contains(&PlanSource::WebSearch) {
+                    sources.push(PlanSource::WebSearch);
+                }
+                actions.push(format!("Searching the web: {query}"));
+            }
+        } else if call.name == "web_fetch" {
+            let lines = call
+                .arguments
+                .and_then(|arguments| arguments.get("workingLines"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|lines| crate::generation::fetch::valid_working_lines(lines));
+            if let Some(lines) = lines {
+                if !sources.contains(&PlanSource::WebFetch) {
+                    sources.push(PlanSource::WebFetch);
+                }
+                actions.push(collapse_whitespace(lines));
+            }
+        }
+    }
+    if !actions.is_empty() {
+        return Some((bounded_preview(&actions.join("; ")), sources));
+    }
+    // No derivable batch: an explicit `report_plan` text supplies the line.
+    // The source additionally requires an MCP-only round and an accepted
+    // estimate, which the hook cannot see (it reads names and args only);
+    // the line stays best-effort either way, so Tessera submits whenever no
+    // other line won the round.
+    let text = calls
+        .iter()
+        .find(|call| call.name == REPORT_PLAN_TOOL_NAME)
+        .and_then(|call| call.arguments)
+        .and_then(report_plan_text)?;
+    Some((text, vec![PlanSource::ReportPlan]))
+}
+
+/// Collapses every whitespace run to one space, trimming the ends.
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Validates one `report_plan` call's arguments: exactly one `text` member
+/// carrying plan-valid text. Mirrors the source working-line argument rule.
+fn report_plan_text(arguments: &serde_json::Value) -> Option<String> {
+    let object = arguments.as_object()?;
+    if object.len() != 1 {
+        return None;
+    }
+    let text = object.get("text")?.as_str()?;
+    if !crate::generation::fetch::valid_working_lines(text) {
+        return None;
+    }
+    Some(collapse_whitespace(text))
+}
+
+/// The built-in working-line tool: the per-turn status the model supplies
+/// when no search or fetch batch in its round already did. The catalog
+/// rejects MCP servers that bind this name, so a `report_plan` call always
+/// reaches the executor below.
+pub const REPORT_PLAN_TOOL_NAME: &str = "report_plan";
+
+/// The model-facing `report_plan` definition: include this call in the same
+/// batch with the working line for the turn. Everything the tool needs to
+/// know rides the description — the tool is only offered when the tasks seam
+/// is wired and reporting resolves on for the push.
+pub fn report_plan_tool_spec() -> crate::generation::ToolSpec {
+    crate::generation::ToolSpec {
+        name: REPORT_PLAN_TOOL_NAME.into(),
+        description: "On every work turn after task registration, include this call in the same batch with the working line for that turn. The line is a short user-facing status of the current step in the Conversation language, at most 15 words and 1024 UTF-8 bytes, with no secrets, private reasoning, or final answer. Registration already supplied the line for the first turn, so start from the second work turn. A web_search query or valid web_fetch workingLines in the same batch supplies the line instead and this call is skipped; otherwise this call supplies it. Never call for direct answers or registration-only turns. Delivery is best-effort; never retry or repair it.".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Short user-facing status of the current step in the Conversation language.",
+                },
+            },
+            "required": ["text"],
+            "additionalProperties": false,
+        }),
+    }
+}
+
+/// Executes `report_plan` calls. The call never touches the registry and
+/// never submits anything itself: a valid text rides a skipped observation
+/// (the hook submits the line when no batch line won the round), anything
+/// else a failed one. Deviation from the source: the observation never
+/// reports `accepted` — acceptance is decided after the round by the hook,
+/// which the executor cannot see.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlanToolExecutor;
+
+impl crate::generation::ToolExecutor for PlanToolExecutor {
+    async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        if call.name != REPORT_PLAN_TOOL_NAME {
+            return crate::generation::ToolOutcome::error(format!(
+                "report_plan is not bound for this push",
+            ));
+        }
+        match report_plan_text(&call.arguments) {
+            Some(_) => crate::generation::ToolOutcome::ok(
+                r#"{"status":"skipped","reason":"no MCP-only work requiring a working line"}"#,
+            ),
+            None => crate::generation::ToolOutcome {
+                text: r#"{"status":"failed","reason":"expected only text, at most 15 words and 1024 UTF-8 bytes"}"#.into(),
+                is_error: true,
+            },
+        }
+    }
 }
 
 /// Collapses whitespace runs and bounds the line to the plan text limits,
@@ -264,18 +392,149 @@ mod tests {
     }
 
     #[test]
-    fn rounds_without_a_registration_have_no_line_yet() {
+    fn search_and_fetch_batches_derive_the_line() {
         let search = [RoundCall {
             name: "web_search",
-            arguments: Some(&serde_json::json!({"query": "rust"})),
+            arguments: Some(&serde_json::json!({"query": "  rust   async "})),
         }];
-        assert_eq!(working_line(&search), None);
+        assert_eq!(
+            working_line(&search),
+            Some((
+                "Searching the web: rust async".into(),
+                vec![PlanSource::WebSearch]
+            ))
+        );
+        let fetch = [RoundCall {
+            name: "web_fetch",
+            arguments: Some(
+                &serde_json::json!({"method": "GET", "url": "https://x.test", "workingLines": "reading the changelog"})
+            ),
+        }];
+        assert_eq!(
+            working_line(&fetch),
+            Some(("reading the changelog".into(), vec![PlanSource::WebFetch]))
+        );
+        // Blank queries and invalid working lines source nothing.
+        let blank = [RoundCall {
+            name: "web_search",
+            arguments: Some(&serde_json::json!({"query": "   "})),
+        }];
+        assert_eq!(working_line(&blank), None);
+        let invalid = [RoundCall {
+            name: "web_fetch",
+            arguments: Some(
+                &serde_json::json!({"method": "GET", "url": "https://x.test", "workingLines": "   "})
+            ),
+        }];
+        assert_eq!(working_line(&invalid), None);
         assert_eq!(working_line(&[]), None);
         let unparseable = [RoundCall {
             name: "register_task",
             arguments: None,
         }];
         assert_eq!(working_line(&unparseable), None);
+    }
+
+    #[test]
+    fn a_long_tool_turn_joins_search_and_fetch_in_first_seen_order() {
+        let search_args =
+            serde_json::json!({"query": "rust async"});
+        let fetch_args = serde_json::json!({"method": "GET", "url": "https://x.test", "workingLines": "reading the changelog"});
+        let calls = [
+            RoundCall { name: "web_fetch", arguments: Some(&fetch_args) },
+            RoundCall { name: "mcp_echo", arguments: Some(&serde_json::json!({})) },
+            RoundCall { name: "web_search", arguments: Some(&search_args) },
+            RoundCall { name: "web_search", arguments: Some(&search_args) },
+        ];
+        assert_eq!(
+            working_line(&calls),
+            Some((
+                "reading the changelog; Searching the web: rust async; Searching the web: rust async".into(),
+                vec![PlanSource::WebFetch, PlanSource::WebSearch]
+            ))
+        );
+    }
+
+    #[test]
+    fn registration_wins_over_a_search_batch() {
+        let register_args = serde_json::json!({"description": "index the docs"});
+        let search_args = serde_json::json!({"query": "rust"});
+        let calls = [
+            RoundCall { name: "web_search", arguments: Some(&search_args) },
+            RoundCall { name: "register_task", arguments: Some(&register_args) },
+        ];
+        assert_eq!(
+            working_line(&calls),
+            Some(("index the docs".into(), vec![PlanSource::RegisterTask]))
+        );
+    }
+
+    #[test]
+    fn an_explicit_report_plan_text_fills_a_lineless_round() {
+        let report_args = serde_json::json!({"text": "probing the edge cases"});
+        let calls = [RoundCall { name: "report_plan", arguments: Some(&report_args) }];
+        assert_eq!(
+            working_line(&calls),
+            Some(("probing the edge cases".into(), vec![PlanSource::ReportPlan]))
+        );
+        // Extra members or invalid text disqualify the fallback.
+        let extra = [RoundCall {
+            name: "report_plan",
+            arguments: Some(&serde_json::json!({"text": "ok", "other": 1})),
+        }];
+        assert_eq!(working_line(&extra), None);
+        let invalid = [RoundCall {
+            name: "report_plan",
+            arguments: Some(&serde_json::json!({"text": "   "})),
+        }];
+        assert_eq!(working_line(&invalid), None);
+    }
+
+    #[test]
+    fn the_working_line_tool_name_is_register_compatible() {
+        assert_eq!(REPORT_PLAN_TOOL_NAME, "report_plan");
+        assert!(crate::generation::mcp::RESERVED_TOOL_NAMES.contains(&REPORT_PLAN_TOOL_NAME));
+        let spec = report_plan_tool_spec();
+        assert_eq!(spec.name, "report_plan");
+        assert_eq!(
+            spec.parameters["required"],
+            serde_json::json!(["text"])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_working_line_tool_answers_skipped_or_failed() {
+        use crate::generation::{ToolCall, ToolExecutor};
+
+        let executor = PlanToolExecutor;
+        let valid = ToolCall {
+            id: "call-1".into(),
+            name: "report_plan".into(),
+            arguments: serde_json::json!({"text": "probing the edge cases"}),
+        };
+        let outcome = executor.execute(&valid).await;
+        assert!(!outcome.is_error);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&outcome.text).unwrap()["status"],
+            serde_json::json!("skipped")
+        );
+        let invalid = ToolCall {
+            id: "call-2".into(),
+            name: "report_plan".into(),
+            arguments: serde_json::json!({"text": "   "}),
+        };
+        let outcome = executor.execute(&invalid).await;
+        assert!(outcome.is_error);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&outcome.text).unwrap()["status"],
+            serde_json::json!("failed")
+        );
+        let misrouted = ToolCall {
+            id: "call-3".into(),
+            name: "web_search".into(),
+            arguments: serde_json::json!({}),
+        };
+        assert!(executor.execute(&misrouted).await.is_error);
     }
 
     #[test]
