@@ -123,18 +123,30 @@ impl Client {
         resume: Option<super::LoopResume>,
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
-        if tools.is_empty() {
-            return self.generate(spec, on_delta).await;
-        }
         let resumed = resume.unwrap_or_default();
         let mut history: Vec<Message> = resumed.history;
         let mut reasoning_all = resumed.reasoning;
         let mut tool_turns = resumed.tool_turns;
         let mut tool_calls: Vec<super::ToolCallReport> = resumed.tool_calls;
         let mut tool_budget_used: u64 = resumed.tool_budget_used;
+        // The ambient slot is the last system message of the assembled
+        // stack: rewrite its hint every turn so the model sees the live
+        // completed/suggested counts, like the source projection.
+        let ambient_slot = spec
+            .messages
+            .iter()
+            .rposition(|turn| turn.role == Role::System);
+        let ambient_base = ambient_slot.map(|slot| spec.messages[slot].text.clone());
         loop {
-            let request = request(spec, tools, &history);
-            let mut stream = self.model(spec).stream(request).map_err(|error| {
+            let mut spec = spec.clone();
+            if let (Some(slot), Some(base)) = (ambient_slot, &ambient_base) {
+                spec.messages[slot].text = format!(
+                    "{base}\n{}",
+                    super::prompts::runtime_turn_hint(tool_turns, max_turns)
+                );
+            }
+            let request = request(&spec, tools, &history);
+            let mut stream = self.model(&spec).stream(request).map_err(|error| {
                 resume_err(
                     error.into(),
                     &history,

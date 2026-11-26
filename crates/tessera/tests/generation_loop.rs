@@ -200,3 +200,42 @@ async fn a_batch_dispatches_concurrently_in_order() {
     let second = replay.find("call_2").expect("call_2 replays");
     assert!(first < second, "results settle in declaration order");
 }
+
+/// L5: the second request carries the turn hint with the completed count.
+#[tokio::test]
+async fn the_second_request_carries_the_turn_hint() {
+    let server = mock_openai::start().await;
+    let outcome = generator(server.base_url.clone())
+        .generate_with_tools(
+            &GenSpec {
+                messages: vec![tessera::generation::Turn::system(
+                    "Today is Friday, 2026-11-20.",
+                )],
+                ..spec("mock/register-then-answer")
+            },
+            &vec![ToolSpec {
+                name: "register_task".into(),
+                description: "register".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            &Counting {
+                count: Arc::new(AtomicUsize::new(0)),
+                answer: "ran".into(),
+                sleep: Duration::ZERO,
+            },
+            6,
+            None::<&mut NoBoundary>,
+            |_| {},
+        )
+        .await
+        .expect("the loop delivers");
+    assert_eq!(outcome.tool_turns, 1);
+    let bodies = server.recorded.bodies().await;
+    assert!(bodies.len() >= 2);
+    let second = bodies[1].to_string();
+    assert!(
+        second.contains("Completed tool turns: 1") && second.contains("Suggested total: 6"),
+        "request 2 carries the hint with correct counts: {}",
+        &second[..second.len().min(600)]
+    );
+}
