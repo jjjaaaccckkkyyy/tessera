@@ -81,6 +81,7 @@ pub fn outlet(url: &str) -> Outlet {
         attempts: 3,
         attempt_timeout: Duration::from_secs(2),
         backoff_base: Duration::from_millis(50),
+        report_plan_enabled: true,
     })
 }
 

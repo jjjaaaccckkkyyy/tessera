@@ -40,6 +40,7 @@ fn outlet(url: &str, attempts: u32) -> Outlet {
         attempts,
         attempt_timeout: Duration::from_millis(1_000),
         backoff_base: Duration::from_millis(10),
+        report_plan_enabled: true,
     })
 }
 
@@ -113,6 +114,7 @@ async fn backs_off_exponentially_between_attempts() {
         attempts: 3,
         attempt_timeout: Duration::from_secs(1),
         backoff_base: Duration::from_millis(100),
+        report_plan_enabled: true,
     });
     let started = Instant::now();
     outlet.post(&delivered(), None).await.unwrap_err();
@@ -270,6 +272,7 @@ async fn the_per_attempt_timeout_is_enforced() {
         attempts: 2,
         attempt_timeout: Duration::from_millis(200),
         backoff_base: Duration::from_millis(10),
+        report_plan_enabled: true,
     });
     let started = Instant::now();
     let err = outlet.post(&delivered(), None).await.unwrap_err();
@@ -296,5 +299,44 @@ async fn an_unreachable_route_exhausts_the_attempts() {
         err.to_string()
             .starts_with("callback failed after 2 attempts"),
         "{err}"
+    );
+}
+
+#[tokio::test]
+async fn plan_events_post_digest_proofed_to_the_outcome_route() {
+    use tessera::envelope::{PlanEvent, PlanSource};
+
+    let receiver = OutletReceiver::start(SECRET).await;
+    let event = PlanEvent::new(
+        "agent-1",
+        "web",
+        "m-1",
+        "attempt-1",
+        1,
+        "2026-11-20T00:00:00.000Z",
+        "index the docs".into(),
+        vec![PlanSource::RegisterTask],
+    )
+    .unwrap();
+    outlet(&receiver.url(), 3).submit_plan(&event, None);
+    let got = receiver.wait_for(1, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 1, "one best-effort plan POST");
+    assert!(got[0].verified, "the plan POST carries a valid Digest proof");
+    assert_eq!(
+        got[0].body,
+        json!({
+            "v": 1,
+            "event": "working-lines",
+            "ephemeral": true,
+            "agentId": "agent-1",
+            "interfaceId": "web",
+            "messageId": "m-1",
+            "attemptId": "attempt-1",
+            "iteration": 1,
+            "nextIteration": 2,
+            "emittedAt": "2026-11-20T00:00:00.000Z",
+            "text": "index the docs",
+            "sources": ["register_task"],
+        })
     );
 }

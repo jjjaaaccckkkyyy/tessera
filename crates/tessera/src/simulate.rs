@@ -330,6 +330,7 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
             attempts: 3,
             attempt_timeout: Duration::from_secs(10),
             backoff_base: Duration::from_millis(200),
+            report_plan_enabled: true,
         }),
         default_route: default_route.clone(),
     };

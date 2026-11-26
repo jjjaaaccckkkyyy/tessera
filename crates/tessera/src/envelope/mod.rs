@@ -384,6 +384,13 @@ impl Envelope {
         self.json.get("ambient")
     }
 
+    /// Whether the push asks for working-line plan events: the envelope's
+    /// `reportPlan` flag, when it carried one. Absent means the producer
+    /// expressed no preference — the operator knob decides.
+    pub fn report_plan(&self) -> Option<bool> {
+        self.json.get("reportPlan").and_then(Value::as_bool)
+    }
+
     /// OpenRouter routing preferences: the envelope's `openrouter_provider`
     /// object. `order` and `allow_fallbacks` ride typed; every other carried
     /// key rides `extra` verbatim. The envelope schema admits only known
@@ -418,6 +425,131 @@ impl Envelope {
                 })
                 .unwrap_or_default(),
         }
+    }
+}
+
+/// One tool name that may source a working-line plan event. The set is
+/// closed: the catalog rejects MCP servers that bind the built-in names, so
+/// a plan source always names a built-in tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PlanSource {
+    #[serde(rename = "register_task")]
+    RegisterTask,
+    #[serde(rename = "web_search")]
+    WebSearch,
+    #[serde(rename = "web_fetch")]
+    WebFetch,
+    #[serde(rename = "report_plan")]
+    ReportPlan,
+}
+
+impl PlanSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RegisterTask => "register_task",
+            Self::WebSearch => "web_search",
+            Self::WebFetch => "web_fetch",
+            Self::ReportPlan => "report_plan",
+        }
+    }
+}
+
+/// The working-line text bounds: at most 15 words and 1024 UTF-8 bytes.
+pub const PLAN_TEXT_MAX_BYTES: usize = 1024;
+pub const PLAN_TEXT_MAX_WORDS: usize = 15;
+
+/// The working-lines plan event: the best-effort per-turn status the outlet
+/// POSTs to the outcome route while a push generates. Tessera names the push
+/// by `agentId` + `interfaceId` (there is no conversation id: context is
+/// keyed by agent + interface, ADR-0001); `attemptId` separates retried
+/// attempts of one push. The text and source rules mirror the source
+/// `PlanEventV1`: at most 15 words and 1024 UTF-8 bytes, one to four unique
+/// sources, and `nextIteration` exactly one past `iteration`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanEvent {
+    pub v: u8,
+    pub event: PlanEventKind,
+    pub ephemeral: bool,
+    pub agent_id: String,
+    pub interface_id: String,
+    pub message_id: String,
+    pub attempt_id: String,
+    pub iteration: u64,
+    pub next_iteration: u64,
+    pub emitted_at: String,
+    pub text: String,
+    pub sources: Vec<PlanSource>,
+}
+
+/// The only plan event kind: working-lines. The single-variant enum keeps
+/// the wire extensible without admitting anything else today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanEventKind {
+    WorkingLines,
+}
+
+impl PlanEvent {
+    /// Builds a plan event, checking the text and source rules. `Err` names
+    /// the first violation; the caller skips the POST (best-effort: a bad
+    /// line never fails generation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        agent_id: impl Into<String>,
+        interface_id: impl Into<String>,
+        message_id: impl Into<String>,
+        attempt_id: impl Into<String>,
+        iteration: u64,
+        emitted_at: impl Into<String>,
+        text: String,
+        sources: Vec<PlanSource>,
+    ) -> Result<Self, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("text must not be empty".into());
+        }
+        if trimmed.as_bytes().len() > PLAN_TEXT_MAX_BYTES {
+            return Err(format!(
+                "text must not exceed {PLAN_TEXT_MAX_BYTES} UTF-8 bytes"
+            ));
+        }
+        if trimmed.split_whitespace().count() > PLAN_TEXT_MAX_WORDS {
+            return Err(format!("text must not exceed {PLAN_TEXT_MAX_WORDS} words"));
+        }
+        if sources.is_empty() || sources.len() > 4 {
+            return Err("sources must name one to four tools".into());
+        }
+        let mut seen = [false; 4];
+        for source in &sources {
+            let slot = match source {
+                PlanSource::RegisterTask => 0,
+                PlanSource::WebSearch => 1,
+                PlanSource::WebFetch => 2,
+                PlanSource::ReportPlan => 3,
+            };
+            if seen[slot] {
+                return Err("sources must be unique".into());
+            }
+            seen[slot] = true;
+        }
+        if iteration < 1 {
+            return Err("iteration must be positive".into());
+        }
+        Ok(Self {
+            v: 1,
+            event: PlanEventKind::WorkingLines,
+            ephemeral: true,
+            agent_id: agent_id.into(),
+            interface_id: interface_id.into(),
+            message_id: message_id.into(),
+            attempt_id: attempt_id.into(),
+            iteration,
+            next_iteration: iteration + 1,
+            emitted_at: emitted_at.into(),
+            text: trimmed.to_owned(),
+            sources,
+        })
     }
 }
 

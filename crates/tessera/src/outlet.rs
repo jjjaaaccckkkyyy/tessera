@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::digest_proof::{DIGEST_HEADER, TIMESTAMP_HEADER, build_digest_proof, now_seconds};
-use crate::envelope::{Envelope, ReplyTo};
+use crate::envelope::{Envelope, PlanEvent, ReplyTo};
 
 pub const STALE_ENVELOPE_DROPPED: &str = "stale-envelope-dropped";
 pub const DELIVERY_CAP_EXCEEDED: &str = "delivery-cap-exceeded";
@@ -82,6 +82,9 @@ pub struct OutletConfig {
     pub attempts: u32,
     pub attempt_timeout: Duration,
     pub backoff_base: Duration,
+    /// The working-lines kill-switch: `false` drops every plan event before
+    /// the POST, overriding any envelope `reportPlan` ask.
+    pub report_plan_enabled: bool,
 }
 
 impl std::fmt::Debug for OutletConfig {
@@ -92,6 +95,7 @@ impl std::fmt::Debug for OutletConfig {
             .field("attempts", &self.attempts)
             .field("attempt_timeout", &self.attempt_timeout)
             .field("backoff_base", &self.backoff_base)
+            .field("report_plan_enabled", &self.report_plan_enabled)
             .finish()
     }
 }
@@ -197,5 +201,61 @@ impl Outlet {
             }
         }
         Err(OutletError::Exhausted { attempts, last })
+    }
+}
+
+impl Outlet {
+    /// One best-effort working-line plan POST to the outcome route: the
+    /// envelope's reply-to URL, or else the configured callback route. A
+    /// single attempt under the per-attempt timeout, digest-proofed like the
+    /// outcome ladder; the response is dropped at headers and every failure
+    /// (DNS, refused, timeout) only logs. Fire-and-forget: the caller never
+    /// waits, so an unanswered notification cannot stall generation.
+    pub fn submit_plan(&self, event: &PlanEvent, reply_to: Option<&ReplyTo>) {
+        let (url, secret) = match reply_to {
+            Some(reply_to) => (reply_to.url.as_str(), reply_to.secret.as_str()),
+            None => (
+                self.config.callback_url.as_str(),
+                self.config.callback_secret.as_str(),
+            ),
+        };
+        let Ok(parsed) = url::Url::parse(url) else {
+            tracing::debug!(url, "plan submission skipped: the outcome route is not a URL");
+            return;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            tracing::debug!(scheme = parsed.scheme(), "plan submission skipped: unsupported receiver protocol");
+            return;
+        }
+        let raw = serde_json::to_vec(event).expect("a plan event serializes");
+        let proof = build_digest_proof(secret, &raw, now_seconds());
+        let client = self.http.clone();
+        let timeout = self.config.attempt_timeout;
+        // The digest signs the exact bytes posted; keep the borrow alive.
+        let timestamp = proof.timestamp.clone();
+        let digest = proof.digest.clone();
+        tokio::spawn(async move {
+            let sent = client
+                .post(parsed)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(TIMESTAMP_HEADER, timestamp)
+                .header(DIGEST_HEADER, digest)
+                .timeout(timeout)
+                .body(raw)
+                .send()
+                .await;
+            match sent {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    // Destroy at headers, every status alike: no response
+                    // body or acknowledgement participates in the plan.
+                    drop(response);
+                    tracing::debug!(status, "plan submission answered");
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "plan submission failed — the line is lost, generation continues");
+                }
+            }
+        });
     }
 }

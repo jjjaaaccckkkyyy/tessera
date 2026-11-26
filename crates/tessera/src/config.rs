@@ -209,6 +209,11 @@ pub struct RunArgs {
     /// Outlet backoff base; attempt n waits base × 2^(n-1) before the next.
     #[arg(long, env = "RETRY_BACKOFF_BASE_MS", default_value_t = 1_000)]
     pub retry_backoff_base_ms: u64,
+    /// Best-effort working-line plan POSTs to the outcome route; `off`
+    /// overrides every envelope `reportPlan` ask (default `on`; deploy
+    /// compatible receivers first).
+    #[arg(long, env = "REPORT_PLAN_ENABLED", default_value = "on")]
+    pub report_plan_enabled: String,
     /// The Settled-mark TTL: how long steering answers 409 after a settle.
     #[arg(long, env = "STEERING_SETTLED_TTL_SECONDS", default_value_t = 300)]
     pub steering_settled_ttl_seconds: u64,
@@ -846,6 +851,7 @@ fn parse_outlet(args: &RunArgs) -> Result<OutletConfig, ConfigError> {
         attempts: args.callback_attempts,
         attempt_timeout: Duration::from_millis(args.callback_timeout_ms),
         backoff_base: Duration::from_millis(args.retry_backoff_base_ms),
+        report_plan_enabled: on_off("REPORT_PLAN_ENABLED", &args.report_plan_enabled)?,
     })
 }
 
