@@ -1155,6 +1155,9 @@ pub async fn execute_search(
                 });
                 let outcomes = join_all(attempts).await;
                 let mut serving: Vec<(&str, Vec<SearchResult>)> = Vec::new();
+                // The tier summary joins every member failure; members stay
+                // out of the ladder backlog, so no member lists twice.
+                let mut member_failures: Vec<String> = Vec::new();
                 for outcome in outcomes {
                     match outcome {
                         TierOutcome::Results(slug, found, served_mode) => {
@@ -1168,8 +1171,9 @@ pub async fn execute_search(
                             }
                             serving.push((slug, found));
                         }
-                        TierOutcome::Failure(failure) => failures.push(failure),
-                        TierOutcome::Skipped(failure) => failures.push(failure),
+                        TierOutcome::Failure(failure) | TierOutcome::Skipped(failure) => {
+                            member_failures.push(failure);
+                        }
                         TierOutcome::Deadline => {
                             return (CallOutcome::DeadlineExceeded, warnings);
                         }
@@ -1179,7 +1183,7 @@ pub async fn execute_search(
                     failures.push(format!(
                         "merge tier [{}] failed: {}",
                         tier.join(", "),
-                        failures.last().cloned().unwrap_or_default()
+                        member_failures.join("; ")
                     ));
                     continue;
                 }

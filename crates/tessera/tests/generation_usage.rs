@@ -176,3 +176,39 @@ async fn a_mid_attempt_fallback_counts_its_failed_leg_as_missing() {
         "a missing step keeps usage off the delivered callback: {reply:?}"
     );
 }
+
+/// L6: provider-cached input tokens ride the terminal-turn frame into the
+/// ledger, so the settled callback total names them.
+#[tokio::test]
+async fn cached_tokens_reach_the_settled_total_on_the_production_path() {
+    let server = mock_openai::start().await;
+    let ledger = UsageLedger::memory();
+    let responder = GenerationResponder::new(
+        tessera::generation::Generator::openrouter(
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(server.base_url.clone()),
+        ),
+        config(),
+    )
+    .with_usage(ledger.clone());
+    let reply = responder
+        .respond(
+            &envelope(failing("m-cached", "mock/cached")),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("generation succeeds");
+    assert_eq!(reply.reply_text, "served from cache");
+    assert_eq!(
+        ledger.read_total("m-cached").await,
+        Some(UsageTotal {
+            input_tokens: 42,
+            output_tokens: 7,
+            total_tokens: 49,
+            cost_usd: Some(123_000.0 / 1_000_000_000.0),
+            cached_input_tokens: Some(17),
+            cost_estimated: None,
+        }),
+        "cached tokens ride the frame into the settled total"
+    );
+}

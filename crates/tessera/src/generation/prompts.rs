@@ -52,6 +52,14 @@ pub const BUNDLED_PERSONA_TEMPLATE: &str = "";
 /// the identity names them; without one it renders bare.
 pub const BUNDLED_IDENTITY_TEMPLATE: &str = "{{#agentName}}You are {{agentName}}, an{{/agentName}}{{^agentName}}You are an{{/agentName}} agent working for the person messaging you.";
 
+/// The per-turn hint rewritten onto the ambient message every tool-loop
+/// turn: completed tool turns and the suggested total. Advisory, never a
+/// limit. Source parity: `platform/ambient.ts` `runtimeTurnHint`.
+pub fn runtime_turn_hint(completed: u64, suggested: u64) -> String {
+    format!(
+        "<runtime-turn-hint>Completed tool turns: {completed}. Suggested total: {suggested}. Registration-only and working-line-only batches do not count. This is advisory, not a limit. Batch independent tool calls together. Tools remain available beyond the suggestion.</runtime-turn-hint>"
+    )
+}
 /// Appended to the core body with one space, only when tools are bound.
 pub const TOOL_GUIDANCE_BLOCK: &str = "You can make several tool calls in one turn: they run in parallel and each is answered separately. When independent lookups would serve the reply, make them together in one turn; when a call's input depends on another call's result, wait for that result and make the dependent call in a later turn. Fan out only when calls are genuinely independent.";
 

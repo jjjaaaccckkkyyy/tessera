@@ -6,6 +6,7 @@
 //! fail generation — the executor renders them as error observations and
 //! the turn continues.
 
+use futures::future::join_all;
 use std::time::Duration;
 
 use rig_core::completion::{
@@ -18,14 +19,19 @@ use rig_core::providers::openai::wire::{Chat, OPENROUTER};
 use rig_core::providers::openai::{OpenAI, OpenAIConfig};
 use rig_core::providers::openrouter::extension::OpenRouterExt;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
+use super::plan::PlanHook;
 use super::tools::{ToolCall, ToolExecutor, ToolOutcome, ToolSpec};
 use super::{BetweenTurns, Delta, GenError, GenOutcome, GenSpec, Role, Usage, watchdog};
 
 /// rig's own stall timer. SSE keepalive comments reset it, so it is only a
 /// last-resort backstop; [`GenSpec::idle`] is the real watchdog.
 const DEFAULT_STALL_BACKSTOP: Duration = Duration::from_secs(300);
+/// The per-attempt tool-context budget: accumulated tool output past this
+/// clamps into a budget-naming error observation. Source parity:
+/// `toolset/turn.ts` `TOOL_CONTEXT_MAX_BYTES`.
+const TOOL_CONTEXT_MAX_BYTES: u64 = 1_048_576;
 
 #[derive(Clone, Debug)]
 pub struct OpenRouterConfig {
@@ -96,6 +102,7 @@ impl Client {
                 output_tokens: usage.output_tokens,
                 reasoning_tokens: usage.reasoning_tokens,
                 cost_usd: usage.cost.as_ref().map(|c| c.total),
+                cached_input_tokens: usage.cached_input_tokens,
             },
             upstream_provider: response.extras_lossy::<OpenRouterExt>().provider,
             tool_turns: 0,
@@ -115,21 +122,72 @@ impl Client {
         executor: &impl ToolExecutor,
         max_turns: u64,
         mut boundary: Option<&mut impl BetweenTurns>,
+        hook: &dyn PlanHook,
+        resume: Option<super::LoopResume>,
         mut on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, GenError> {
-        if tools.is_empty() {
-            return self.generate(spec, on_delta).await;
-        }
-        let mut history: Vec<Message> = Vec::new();
-        let mut reasoning_all = String::new();
-        let mut tool_turns = 0u64;
-        let mut tool_calls: Vec<super::ToolCallReport> = Vec::new();
+        let resumed = resume.unwrap_or_default();
+        let mut history: Vec<Message> = resumed.history;
+        let mut reasoning_all = resumed.reasoning;
+        let mut tool_turns = resumed.tool_turns;
+        let mut tool_calls: Vec<super::ToolCallReport> = resumed.tool_calls;
+        let mut tool_budget_used: u64 = resumed.tool_budget_used;
+        // The ambient slot is the last system message of the assembled
+        // stack: rewrite its hint every turn so the model sees the live
+        // completed/suggested counts, like the source projection.
+        let ambient_slot = spec
+            .messages
+            .iter()
+            .rposition(|turn| turn.role == Role::System);
+        let ambient_base = ambient_slot.map(|slot| spec.messages[slot].text.clone());
         loop {
-            let request = request(spec, tools, &history);
-            let mut stream = self.model(spec).stream(request)?;
-            let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta).await?;
+            let mut spec = spec.clone();
+            if let (Some(slot), Some(base)) = (ambient_slot, &ambient_base) {
+                spec.messages[slot].text = format!(
+                    "{base}\n{}",
+                    super::prompts::runtime_turn_hint(tool_turns, max_turns)
+                );
+            }
+            let request = request(&spec, tools, &history);
+            let mut stream = self.model(&spec).stream(request).map_err(|error| {
+                resume_err(
+                    error.into(),
+                    &history,
+                    &reasoning_all,
+                    tool_turns,
+                    &tool_calls,
+                    tool_budget_used,
+                )
+            })?;
+            let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta)
+                .await
+                .map_err(|error| {
+                    resume_err(
+                        error,
+                        &history,
+                        &reasoning_all,
+                        tool_turns,
+                        &tool_calls,
+                        tool_budget_used,
+                    )
+                })?;
             reasoning_all.push_str(&reasoning);
-            let response = stream.finish().await?;
+            let response = stream.finish().await.map_err(|error| {
+                resume_err(
+                    error.into(),
+                    &history,
+                    &reasoning_all,
+                    tool_turns,
+                    &tool_calls,
+                    tool_budget_used,
+                )
+            })?;
+            // A turn the provider cut off (`length`, `content_filter`) is
+            // terminal even when it surfaced tool calls: the loop answers
+            // the truncated text and runs nothing, like the source.
+            let terminal = response
+                .finish_reason()
+                .is_some_and(|finish| finish.truncated_output());
             // Usage and provider ride the terminal turn: earlier turns are
             // tool rounds, not the answer.
             let usage = Usage {
@@ -137,9 +195,21 @@ impl Client {
                 output_tokens: response.usage.output_tokens,
                 reasoning_tokens: response.usage.reasoning_tokens,
                 cost_usd: response.usage.cost.as_ref().map(|c| c.total),
+                cached_input_tokens: response.usage.cached_input_tokens,
             };
             let provider = response.extras_lossy::<OpenRouterExt>().provider;
             let generation_id = response.origin.response_id.clone();
+            if terminal {
+                return Ok(GenOutcome {
+                    text,
+                    reasoning: reasoning_all,
+                    usage,
+                    upstream_provider: provider,
+                    tool_turns,
+                    tool_calls,
+                    generation_id,
+                });
+            }
             let mut calls: Vec<(RigToolCall, Option<String>)> = Vec::new();
             for content in response.choice {
                 if let AssistantContent::ToolCall(call) = content {
@@ -176,10 +246,16 @@ impl Client {
             if !text.is_empty() {
                 assistant_blocks.push(AssistantContent::text(text.clone()));
             }
-            let mut results: Vec<(CallId, ToolName, String)> = Vec::new();
-            for (call, invalid) in &calls {
+            for (call, _) in &calls {
                 assistant_blocks.push(AssistantContent::ToolCall(call.clone()));
-                let outcome = match invalid {
+            }
+            let mut results: Vec<(CallId, ToolName, String)> = Vec::new();
+            let report_base = tool_calls.len();
+            // One turn's calls run concurrently and settle in declaration
+            // order: batch latency tracks the slowest call, not the sum, and
+            // the reports still read call by call.
+            let outcomes: Vec<ToolOutcome> = join_all(calls.iter().map(|(call, invalid)| async {
+                match invalid {
                     Some(raw) => ToolOutcome::error(format!("invalid arguments: {raw}")),
                     None => {
                         executor
@@ -192,16 +268,74 @@ impl Client {
                             })
                             .await
                     }
-                };
+                }
+            }))
+            .await;
+            for ((call, _), outcome) in calls.iter().zip(outcomes) {
                 tool_calls.push(super::ToolCallReport {
                     name: call.function.name.as_str().to_owned(),
                     is_error: outcome.is_error,
                 });
                 results.push((call.id.clone(), call.function.name.clone(), outcome.text));
             }
+            // The per-attempt tool-context budget: oversized output never
+            // replays to the model. It clamps into a budget-naming error
+            // observation and taints the call's report, like the source.
+            for (index, (_, _, text)) in results.iter_mut().enumerate() {
+                let bytes = text.len() as u64;
+                let remaining = TOOL_CONTEXT_MAX_BYTES.saturating_sub(tool_budget_used);
+                if bytes <= remaining {
+                    tool_budget_used += bytes;
+                    continue;
+                }
+                let clamped = ToolOutcome::error(format!(
+                    "tool output ({bytes} bytes) exceeds remaining per-attempt tool context budget ({remaining} of {TOOL_CONTEXT_MAX_BYTES} bytes remaining); synthesize from gathered evidence or issue a narrower query"
+                ));
+                *text = clamped.text;
+                tool_budget_used =
+                    TOOL_CONTEXT_MAX_BYTES.min(tool_budget_used.saturating_add(text.len() as u64));
+                if let Some(report) = tool_calls.get_mut(report_base + index) {
+                    report.is_error = true;
+                }
+                tracing::warn!(
+                    bytes,
+                    remaining,
+                    max_bytes = TOOL_CONTEXT_MAX_BYTES,
+                    "tool output exceeds the per-attempt tool context budget; clamped to an error observation"
+                );
+            }
             history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
             for (id, name, text) in results {
                 history.push(Message::tool_result(id, name, text));
+            }
+            // The per-round plan hook: the round's results are appended,
+            // the next model call is pending. Fires at most once per
+            // executed round with the 1-based iteration just run; tool-free
+            // turns never reach here. Synchronous and best-effort — the
+            // hook spawns its POST and returns, so the next model call is
+            // never stalled. (Sibling anchor: keep this shape — hook call
+            // after results append, before the next model call.)
+            {
+                let arg_values: Vec<Option<Value>> = calls
+                    .iter()
+                    .map(|(call, invalid)| {
+                        invalid
+                            .is_none()
+                            .then(|| Value::Object(call.function.arguments.clone()))
+                    })
+                    .collect();
+                let round_calls: Vec<super::plan::RoundCall<'_>> = calls
+                    .iter()
+                    .zip(arg_values.iter())
+                    .map(|((call, _), arguments)| super::plan::RoundCall {
+                        name: call.function.name.as_str(),
+                        arguments: arguments.as_ref(),
+                    })
+                    .collect();
+                hook.on_tool_round(&super::plan::ToolRound {
+                    iteration: tool_turns,
+                    calls: &round_calls,
+                });
             }
             // The mid-generation boundary: freshly drained turns join the
             // history so the next request carries them. An empty drain is a
@@ -219,6 +353,32 @@ impl Client {
     }
 }
 
+/// A turn-level failure that keeps the executed rounds: retryable errors
+/// carry the loop progress so the fallback leg resumes with the graph
+/// history intact; deterministic errors drop it (no leg follows).
+fn resume_err(
+    error: GenError,
+    history: &[Message],
+    reasoning: &str,
+    tool_turns: u64,
+    tool_calls: &[super::ToolCallReport],
+    tool_budget_used: u64,
+) -> GenError {
+    if !error.is_retryable() {
+        return error;
+    }
+    GenError::Resume {
+        message: error.to_string(),
+        tool_turns,
+        resume: super::LoopResume {
+            history: history.to_vec(),
+            reasoning: reasoning.to_owned(),
+            tool_turns,
+            tool_calls: tool_calls.to_vec(),
+            tool_budget_used,
+        },
+    }
+}
 fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> CompletionRequest {
     // The assembled stack keeps its source order as distinct messages:
     // system levels, replayed exchanges, then ambient, ahead of the prompt.
@@ -260,8 +420,7 @@ fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> Completio
     // keeps keys rig's typed prefs lack (e.g. `enforce_distillable_text`)
     // from being silently dropped.
     if !spec.routing.is_empty() {
-        let mut provider =
-            serde_json::Map::with_capacity(spec.routing.extra.len() + 2);
+        let mut provider = serde_json::Map::with_capacity(spec.routing.extra.len() + 2);
         if !spec.routing.order.is_empty() {
             provider.insert("order".into(), json!(spec.routing.order));
         }

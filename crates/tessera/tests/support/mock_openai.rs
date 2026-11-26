@@ -161,6 +161,261 @@ async fn chat(
         }
         _ => {}
     }
+    if model == "mock/flaky-search" {
+        // A fallback probe: the first request emits a `web_search` call, every
+        // later request for this model fails retryably.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "upstream exploded").into_response();
+        }
+        let arguments =
+            serde_json::json!({ "query": "recent Mars sample return news" }).to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/history-aware" {
+        // Answers text only when the request already carries executed tool
+        // history; otherwise emits a fresh `web_search` call. A fallback leg
+        // that resumes history answers at once; a leg restarted from scratch
+        // re-executes the search.
+        let has_tool_history = rec.0.lock().await.iter().any(|(_, body)| {
+            body.get("messages")
+                .and_then(|messages| messages.as_array())
+                .is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message.get("role").and_then(|role| role.as_str()) == Some("tool")
+                    })
+                })
+        });
+        if has_tool_history {
+            return sse_text("Recovered with history.");
+        }
+        let arguments =
+            serde_json::json!({ "query": "recent Mars sample return news" }).to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/calls-twice-then-answer" {
+        // Two tool rounds in miniature: the first two requests each emit one
+        // `lookup` call, every later request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 2 {
+            return sse_text("Done twice.");
+        }
+        let call_id = format!("call_{seen}");
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/report-then-answer" {
+        // A working-line round in miniature: the first request emits a
+        // `report_plan` call, every later request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Reported and done.");
+        }
+        let arguments = serde_json::json!({ "text": "triaging the inbox now" }).to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "report_plan", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/cached" {
+        // A cached turn: the usage frame reports cached input tokens, which
+        // the ledger must carry into the settled total.
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({"role":"assistant","content":"served from cache"}), None));
+                yield Ok(chunk(json!({}), Some("stop")));
+                yield Ok(sse(&json!({
+                    "id": "gen-mock-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1_763_600_000,
+                    "model": "mock",
+                    "provider": "MockProvider",
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49,
+                        "prompt_tokens_details": {"cached_tokens": 17},
+                        "completion_tokens_details": {"reasoning_tokens": 3},
+                        "cost": 0.000123
+                    }
+                })));
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/two-calls-then-answer" {
+        // A two-call batch in miniature: the first request emits two `lookup`
+        // calls, every later request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Both lookups done.");
+        }
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }, {
+                        "index": 1,
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+    if model == "mock/length-with-calls" {
+        // A terminal turn in miniature: truncated text plus a tool call, cut
+        // off with finish `length`. The loop must answer the text and run
+        // none of the calls.
+        let arguments = serde_json::json!({ "lookup": "x" }).to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(text("Partial answer, cut short"));
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("length")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
     if model == "mock/register-then-answer" {
         // A long generation in miniature: the first request emits a
         // `register_task` first batch, every later request answers text.

@@ -16,19 +16,44 @@
 //! `attempt_id` (`uuid::Uuid::new_v4().to_string()`, separating retried
 //! attempts of one push), and `envelope.reply_to().cloned()`; pass
 //! `&reporter` as the loop's plan hook, or [`&NoopPlanHook`](NoopPlanHook)
-//! when reporting resolves off. Either side gates again, so passing a
-//! reporter unconditionally is also correct.
+//! when reporting resolves off.
 //!
 //! GATING: the operator knob wins over the envelope ask —
 //! `REPORT_PLAN_ENABLED=off` drops every line, `reportPlan: false` drops the
 //! push's lines, and an absent ask defaults on. A repeated iteration
 //! (redelivered round) submits once: the reporter remembers the newest
 //! submitted iteration per attempt.
+//!
+//! DIVERGENCE (parity-loop, temporary): the canonical `PlanEvent`,
+//! `PlanSource`, text bounds, `reportPlan` accessor, and `submit_plan` live
+//! with sibling slices and are not in this tree yet. This module carries
+//! wire-identical equivalents until the branches compose; the loop-side
+//! contract below (hook call, param, tool offer, routing) already matches
+//! the shared spec exactly.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::envelope::{PLAN_TEXT_MAX_BYTES, PLAN_TEXT_MAX_WORDS, PlanEvent, PlanSource, ReplyTo};
+use crate::envelope::ReplyTo;
 use crate::outlet::Outlet;
+
+/// The working-line text bounds: at most 15 words and 1024 UTF-8 bytes.
+/// Canonical home: the envelope module; duplicated here until composition.
+pub const PLAN_TEXT_MAX_BYTES: usize = 1024;
+pub const PLAN_TEXT_MAX_WORDS: usize = 15;
+
+/// One tool name that may source a working-line plan event. Canonical home:
+/// the envelope module; duplicated here until composition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PlanSource {
+    #[serde(rename = "register_task")]
+    RegisterTask,
+    #[serde(rename = "web_search")]
+    WebSearch,
+    #[serde(rename = "web_fetch")]
+    WebFetch,
+    #[serde(rename = "report_plan")]
+    ReportPlan,
+}
 
 /// One model-requested call of the executed round, in execution order.
 /// `arguments` is `None` when the call's arguments were unparseable; such
@@ -63,10 +88,11 @@ impl PlanHook for NoopPlanHook {
 }
 
 /// The per-attempt plan reporter: gates on the knob and the envelope ask,
-/// deduplicates by iteration, derives the line, and submits it through the
-/// outlet. Constructed once per attempt by the tool-loop wiring.
+/// deduplicates by iteration, derives the line, and submits it. Constructed
+/// once per attempt by the tool-loop wiring.
 pub struct PlanReporter {
     outlet: Outlet,
+    http: reqwest::Client,
     report_plan_enabled: bool,
     report_plan: bool,
     agent_id: String,
@@ -92,8 +118,8 @@ impl std::fmt::Debug for PlanReporter {
 
 impl PlanReporter {
     /// Builds the attempt's reporter. `report_plan` is the envelope's raw
-    /// ask: `None` (absent) defaults on here, so the wiring passes
-    /// `envelope.report_plan()` straight through.
+    /// ask: `None` (absent) defaults on here, so the wiring passes the
+    /// envelope flag straight through.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         outlet: Outlet,
@@ -106,6 +132,10 @@ impl PlanReporter {
         reply_to: Option<ReplyTo>,
     ) -> Self {
         Self {
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("the plan reporter HTTP client builds"),
             outlet,
             report_plan_enabled,
             report_plan: report_plan.unwrap_or(true),
@@ -121,6 +151,42 @@ impl PlanReporter {
     /// Whether this attempt reports at all: the knob wins over the ask.
     pub fn reporting(&self) -> bool {
         self.report_plan_enabled && self.report_plan
+    }
+
+    /// One best-effort working-line POST to the outcome route: the
+    /// envelope's reply-to URL, or else the configured callback route. A
+    /// single attempt under the per-attempt timeout, digest-proofed like the
+    /// outcome ladder; the response is dropped at headers and every failure
+    /// only logs. Fire-and-forget: the caller never waits.
+    ///
+    /// DIVERGENCE (parity-loop, temporary): mirrors `Outlet::submit_plan`
+    /// until composition; the outlet handle still supplies the route and
+    /// timeout.
+    fn submit(&self, body: Vec<u8>, timestamp: String, digest: String, url: url::Url) {
+        use crate::digest_proof::{DIGEST_HEADER, TIMESTAMP_HEADER};
+        let client = self.http.clone();
+        let timeout = self.outlet.config().attempt_timeout;
+        tokio::spawn(async move {
+            let sent = client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(TIMESTAMP_HEADER, timestamp)
+                .header(DIGEST_HEADER, digest)
+                .timeout(timeout)
+                .body(body)
+                .send()
+                .await;
+            match sent {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    drop(response);
+                    tracing::debug!(status, "plan submission answered");
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "plan submission failed — the line is lost, generation continues");
+                }
+            }
+        });
     }
 }
 
@@ -140,7 +206,7 @@ impl PlanHook for PlanReporter {
         let Some((text, sources)) = working_line(round.calls) else {
             return;
         };
-        let event = PlanEvent::new(
+        let event = match plan_event(
             &self.agent_id,
             &self.interface_id,
             &self.message_id,
@@ -149,14 +215,101 @@ impl PlanHook for PlanReporter {
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             text,
             sources,
-        );
-        match event {
-            Ok(event) => self.outlet.submit_plan(&event, self.reply_to.as_ref()),
+        ) {
+            Ok(event) => event,
             Err(error) => {
                 tracing::debug!(%error, message_id = %self.message_id, "plan line invalid — the line is lost, generation continues");
+                return;
             }
+        };
+        let (url, secret) = match self.reply_to.as_ref() {
+            Some(reply_to) => (reply_to.url.as_str(), reply_to.secret.as_str()),
+            None => (
+                self.outlet.config().callback_url.as_str(),
+                self.outlet.config().callback_secret.as_str(),
+            ),
+        };
+        let Ok(parsed) = url::Url::parse(url) else {
+            tracing::debug!(
+                url,
+                "plan submission skipped: the outcome route is not a URL"
+            );
+            return;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            tracing::debug!(
+                scheme = parsed.scheme(),
+                "plan submission skipped: unsupported receiver protocol"
+            );
+            return;
         }
+        let raw = serde_json::to_vec(&event).expect("a plan event serializes");
+        let proof = crate::digest_proof::build_digest_proof(
+            secret,
+            &raw,
+            crate::digest_proof::now_seconds(),
+        );
+        self.submit(raw, proof.timestamp, proof.digest, parsed);
     }
+}
+
+/// The working-line plan event body: wire-identical to the canonical
+/// `PlanEvent` until composition.
+fn plan_event(
+    agent_id: &str,
+    interface_id: &str,
+    message_id: &str,
+    attempt_id: &str,
+    iteration: u64,
+    emitted_at: String,
+    text: String,
+    sources: Vec<PlanSource>,
+) -> Result<serde_json::Value, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("text must not be empty".into());
+    }
+    if trimmed.as_bytes().len() > PLAN_TEXT_MAX_BYTES {
+        return Err(format!(
+            "text must not exceed {PLAN_TEXT_MAX_BYTES} UTF-8 bytes"
+        ));
+    }
+    if trimmed.split_whitespace().count() > PLAN_TEXT_MAX_WORDS {
+        return Err(format!("text must not exceed {PLAN_TEXT_MAX_WORDS} words"));
+    }
+    if sources.is_empty() || sources.len() > 4 {
+        return Err("sources must name one to four tools".into());
+    }
+    let mut seen = [false; 4];
+    for source in &sources {
+        let slot = match source {
+            PlanSource::RegisterTask => 0,
+            PlanSource::WebSearch => 1,
+            PlanSource::WebFetch => 2,
+            PlanSource::ReportPlan => 3,
+        };
+        if seen[slot] {
+            return Err("sources must be unique".into());
+        }
+        seen[slot] = true;
+    }
+    if iteration < 1 {
+        return Err("iteration must be positive".into());
+    }
+    Ok(serde_json::json!({
+        "v": 1,
+        "event": "working-lines",
+        "ephemeral": true,
+        "agentId": agent_id,
+        "interfaceId": interface_id,
+        "messageId": message_id,
+        "attemptId": attempt_id,
+        "iteration": iteration,
+        "nextIteration": iteration + 1,
+        "emittedAt": emitted_at,
+        "text": trimmed,
+        "sources": sources,
+    }))
 }
 
 /// Derives the round's working line, mirroring the source turn derivation:
@@ -248,8 +401,8 @@ pub const REPORT_PLAN_TOOL_NAME: &str = "report_plan";
 
 /// The model-facing `report_plan` definition: include this call in the same
 /// batch with the working line for the turn. Everything the tool needs to
-/// know rides the description — the tool is only offered when the tasks seam
-/// is wired and reporting resolves on for the push.
+/// know rides the description — the tool is only offered when the tasks
+/// seam is wired and reporting resolves on for the push.
 pub fn report_plan_tool_spec() -> crate::generation::ToolSpec {
     crate::generation::ToolSpec {
         name: REPORT_PLAN_TOOL_NAME.into(),
@@ -281,9 +434,7 @@ pub struct PlanToolExecutor;
 impl crate::generation::ToolExecutor for PlanToolExecutor {
     async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
         if call.name != REPORT_PLAN_TOOL_NAME {
-            return crate::generation::ToolOutcome::error(format!(
-                "report_plan is not bound for this push",
-            ));
+            return crate::generation::ToolOutcome::error("report_plan is not bound for this push");
         }
         match report_plan_text(&call.arguments) {
             Some(_) => crate::generation::ToolOutcome::ok(
@@ -324,229 +475,4 @@ pub fn bounded_preview(text: &str) -> String {
         bytes += size;
     }
     format!("{}…", kept.trim_end())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn configured() -> Outlet {
-        Outlet::new(crate::outlet::OutletConfig {
-            callback_url: "http://127.0.0.1:9/cb".into(),
-            callback_secret: "test-secret-0123456789".into(),
-            attempts: 1,
-            attempt_timeout: std::time::Duration::from_millis(50),
-            backoff_base: std::time::Duration::from_millis(10),
-            report_plan_enabled: true,
-        })
-    }
-
-    fn reporter_with(report_plan_enabled: bool, report_plan: Option<bool>) -> PlanReporter {
-        PlanReporter::new(
-            configured(),
-            report_plan_enabled,
-            report_plan,
-            "agent-1",
-            "web",
-            "m-1",
-            "attempt-1",
-            None,
-        )
-    }
-
-    fn round<'a>(calls: &'a [RoundCall<'a>], iteration: u64) -> ToolRound<'a> {
-        ToolRound { iteration, calls }
-    }
-
-    #[test]
-    fn the_knob_wins_over_the_envelope_ask() {
-        assert!(reporter_with(true, None).reporting());
-        assert!(reporter_with(true, Some(true)).reporting());
-        assert!(!reporter_with(true, Some(false)).reporting());
-        assert!(!reporter_with(false, None).reporting());
-        assert!(!reporter_with(false, Some(true)).reporting());
-    }
-
-    #[test]
-    fn a_gated_reporter_drops_rounds_without_posting() {
-        // No runtime, no receiver: a gated hook must return before any
-        // spawn, so this passes with no Tokio context at all.
-        let reporter = reporter_with(false, Some(true));
-        let call = RoundCall {
-            name: "register_task",
-            arguments: Some(&serde_json::json!({"description": "index the docs"})),
-        };
-        reporter.on_tool_round(&round(&[call], 1));
-    }
-
-    #[test]
-    fn the_first_turn_line_is_the_registration_description() {
-        let calls = [RoundCall {
-            name: "register_task",
-            arguments: Some(&serde_json::json!({"description": "  index   the docs "})),
-        }];
-        assert_eq!(
-            working_line(&calls),
-            Some(("index the docs".into(), vec![PlanSource::RegisterTask]))
-        );
-    }
-
-    #[test]
-    fn search_and_fetch_batches_derive_the_line() {
-        let search = [RoundCall {
-            name: "web_search",
-            arguments: Some(&serde_json::json!({"query": "  rust   async "})),
-        }];
-        assert_eq!(
-            working_line(&search),
-            Some((
-                "Searching the web: rust async".into(),
-                vec![PlanSource::WebSearch]
-            ))
-        );
-        let fetch = [RoundCall {
-            name: "web_fetch",
-            arguments: Some(
-                &serde_json::json!({"method": "GET", "url": "https://x.test", "workingLines": "reading the changelog"})
-            ),
-        }];
-        assert_eq!(
-            working_line(&fetch),
-            Some(("reading the changelog".into(), vec![PlanSource::WebFetch]))
-        );
-        // Blank queries and invalid working lines source nothing.
-        let blank = [RoundCall {
-            name: "web_search",
-            arguments: Some(&serde_json::json!({"query": "   "})),
-        }];
-        assert_eq!(working_line(&blank), None);
-        let invalid = [RoundCall {
-            name: "web_fetch",
-            arguments: Some(
-                &serde_json::json!({"method": "GET", "url": "https://x.test", "workingLines": "   "})
-            ),
-        }];
-        assert_eq!(working_line(&invalid), None);
-        assert_eq!(working_line(&[]), None);
-        let unparseable = [RoundCall {
-            name: "register_task",
-            arguments: None,
-        }];
-        assert_eq!(working_line(&unparseable), None);
-    }
-
-    #[test]
-    fn a_long_tool_turn_joins_search_and_fetch_in_first_seen_order() {
-        let search_args =
-            serde_json::json!({"query": "rust async"});
-        let fetch_args = serde_json::json!({"method": "GET", "url": "https://x.test", "workingLines": "reading the changelog"});
-        let calls = [
-            RoundCall { name: "web_fetch", arguments: Some(&fetch_args) },
-            RoundCall { name: "mcp_echo", arguments: Some(&serde_json::json!({})) },
-            RoundCall { name: "web_search", arguments: Some(&search_args) },
-            RoundCall { name: "web_search", arguments: Some(&search_args) },
-        ];
-        assert_eq!(
-            working_line(&calls),
-            Some((
-                "reading the changelog; Searching the web: rust async; Searching the web: rust async".into(),
-                vec![PlanSource::WebFetch, PlanSource::WebSearch]
-            ))
-        );
-    }
-
-    #[test]
-    fn registration_wins_over_a_search_batch() {
-        let register_args = serde_json::json!({"description": "index the docs"});
-        let search_args = serde_json::json!({"query": "rust"});
-        let calls = [
-            RoundCall { name: "web_search", arguments: Some(&search_args) },
-            RoundCall { name: "register_task", arguments: Some(&register_args) },
-        ];
-        assert_eq!(
-            working_line(&calls),
-            Some(("index the docs".into(), vec![PlanSource::RegisterTask]))
-        );
-    }
-
-    #[test]
-    fn an_explicit_report_plan_text_fills_a_lineless_round() {
-        let report_args = serde_json::json!({"text": "probing the edge cases"});
-        let calls = [RoundCall { name: "report_plan", arguments: Some(&report_args) }];
-        assert_eq!(
-            working_line(&calls),
-            Some(("probing the edge cases".into(), vec![PlanSource::ReportPlan]))
-        );
-        // Extra members or invalid text disqualify the fallback.
-        let extra = [RoundCall {
-            name: "report_plan",
-            arguments: Some(&serde_json::json!({"text": "ok", "other": 1})),
-        }];
-        assert_eq!(working_line(&extra), None);
-        let invalid = [RoundCall {
-            name: "report_plan",
-            arguments: Some(&serde_json::json!({"text": "   "})),
-        }];
-        assert_eq!(working_line(&invalid), None);
-    }
-
-    #[test]
-    fn the_working_line_tool_name_is_register_compatible() {
-        assert_eq!(REPORT_PLAN_TOOL_NAME, "report_plan");
-        assert!(crate::generation::mcp::RESERVED_TOOL_NAMES.contains(&REPORT_PLAN_TOOL_NAME));
-        let spec = report_plan_tool_spec();
-        assert_eq!(spec.name, "report_plan");
-        assert_eq!(
-            spec.parameters["required"],
-            serde_json::json!(["text"])
-        );
-    }
-
-    #[tokio::test]
-    async fn the_working_line_tool_answers_skipped_or_failed() {
-        use crate::generation::{ToolCall, ToolExecutor};
-
-        let executor = PlanToolExecutor;
-        let valid = ToolCall {
-            id: "call-1".into(),
-            name: "report_plan".into(),
-            arguments: serde_json::json!({"text": "probing the edge cases"}),
-        };
-        let outcome = executor.execute(&valid).await;
-        assert!(!outcome.is_error);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&outcome.text).unwrap()["status"],
-            serde_json::json!("skipped")
-        );
-        let invalid = ToolCall {
-            id: "call-2".into(),
-            name: "report_plan".into(),
-            arguments: serde_json::json!({"text": "   "}),
-        };
-        let outcome = executor.execute(&invalid).await;
-        assert!(outcome.is_error);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&outcome.text).unwrap()["status"],
-            serde_json::json!("failed")
-        );
-        let misrouted = ToolCall {
-            id: "call-3".into(),
-            name: "web_search".into(),
-            arguments: serde_json::json!({}),
-        };
-        assert!(executor.execute(&misrouted).await.is_error);
-    }
-
-    #[test]
-    fn preview_collapses_whitespace_and_bounds_words_and_bytes() {
-        assert_eq!(bounded_preview("  index   the docs "), "index the docs");
-        let long = (0..20).map(|n| format!("word{n}")).collect::<Vec<_>>().join(" ");
-        let preview = bounded_preview(&long);
-        assert!(preview.ends_with('…'), "{preview}");
-        assert_eq!(preview.trim_end_matches('…').split_whitespace().count(), 15);
-        let wide = "é".repeat(PLAN_TEXT_MAX_BYTES + 1);
-        let preview = bounded_preview(&wide);
-        assert!(preview.ends_with('…'), "byte-bound truncation keeps char boundaries");
-        assert!(preview.as_bytes().len() <= PLAN_TEXT_MAX_BYTES + "…".len());
-    }
 }

@@ -5,11 +5,18 @@
 mod support;
 use serde_json::{Map, Value, json};
 
+use std::{future::Future, pin::Pin, sync::Arc};
 use tessera::envelope::{InferenceRoute, SearchAsk, SearchEntry, validate_envelope};
+
+use tessera::generation::search::{
+    AskServing, BoundSearch, MemberAsk, SearchProvider, execute_search,
+};
 use tessera::generation::search::{
     ContentAsk, LadderEntry, SearchConfig, apply_content_budget, bind_search, fuse_tier_results,
     normalized_url, parse_since_duration, resolve_search_ask, resolve_search_ladder, rrf_fuse,
 };
+use tessera::generation::{CallOutcome, search_providers::ProviderRegistry};
+use tokio_util::sync::CancellationToken;
 
 fn search_config() -> SearchConfig {
     SearchConfig {
@@ -543,4 +550,72 @@ mod production {
             bodies[1]
         );
     }
+}
+
+/// L7: a failed merge tier names every member once. The tier summary joins
+/// all member failures; no member double-lists through the ladder backlog.
+#[tokio::test]
+async fn a_failed_merge_tier_names_every_member_once() {
+    struct Fail(&'static str);
+    impl SearchProvider for Fail {
+        fn slug(&self) -> &'static str {
+            self.0
+        }
+        fn serve(&self, _ask: Option<&MemberAsk>) -> AskServing {
+            AskServing {
+                mode: None,
+                escalated: false,
+                native_mode: false,
+                unmet: Vec::new(),
+            }
+        }
+        fn search(
+            &self,
+            _query: &str,
+            _ask: Option<&MemberAsk>,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<Vec<tessera::generation::search::SearchResult>, String>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let message = format!("{} boom", self.0);
+            Box::pin(async move { Err(message) })
+        }
+    }
+    let mut registry: ProviderRegistry = ProviderRegistry::new();
+    registry.insert("a".into(), Arc::new(Fail("a")));
+    registry.insert("b".into(), Arc::new(Fail("b")));
+    let bound = BoundSearch {
+        with_content: false,
+        content_budget: None,
+        ladder: vec![LadderEntry::Tier(vec!["a".into(), "b".into()])],
+        ask: None,
+    };
+    let (outcome, _) = execute_search(
+        "what is new",
+        &bound,
+        &registry,
+        &search_config(),
+        &CancellationToken::new(),
+    )
+    .await;
+    let CallOutcome::Answered(text) = outcome else {
+        panic!("a failed tier answers an error observation");
+    };
+    assert!(
+        text.contains("merge tier [a, b] failed: a boom; b boom"),
+        "the tier summary joins every member failure: {text}"
+    );
+    assert_eq!(
+        text.matches("a boom").count(),
+        1,
+        "no member double-lists: {text}"
+    );
+    assert_eq!(
+        text.matches("b boom").count(),
+        1,
+        "no member double-lists: {text}"
+    );
 }
