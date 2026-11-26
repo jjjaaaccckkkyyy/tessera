@@ -159,6 +159,7 @@ impl Responder for TwoBoundary {
         Ok(Reply {
             reply_text: STUB_REPLY_TEXT.into(),
             extra,
+            span_context: None,
         })
     }
 }

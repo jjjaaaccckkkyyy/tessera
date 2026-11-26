@@ -111,11 +111,16 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .with_search(config.search.clone())
         .with_fetch(config.fetch.clone())
         .with_usage(usage.clone())
-        // Working-line plan events ride their own outlet handle; the knob is
-        // operator-on here until the config seam lands — the envelope
-        // `reportPlan: false` still opts a push out.
-        .with_plans(Outlet::new(config.outlet.clone()), true);
-    let compactor = crate::compaction::Compactor::new(generator, generation_config, context_store);
+        // Working-line plan events ride their own outlet handle; the operator
+        // knob gates them, and the envelope `reportPlan: false` still opts a
+        // push out.
+        .with_plans(
+            Outlet::new(config.outlet.clone()),
+            config.outlet.report_plan_enabled,
+        );
+    let compactor =
+        crate::compaction::Compactor::new(generator, generation_config, context_store)
+            .with_tracer(tracer.clone());
     let drain = crate::drain::start(
         DrainParts {
             redis: redis.clone(),

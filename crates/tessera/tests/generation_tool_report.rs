@@ -244,3 +244,79 @@ async fn a_report_plan_round_posts_its_line_mid_generation() {
         "the derived line rides the plan event"
     );
 }
+
+/// T2: the operator knob wins — with reporting disabled the working-line
+/// tool still executes and reports ok, but no plan line POSTs.
+#[tokio::test]
+async fn a_disabled_knob_suppresses_plans() {
+    use std::time::Duration;
+    use support::outlet_receiver::OutletReceiver;
+
+    let server = mock_openai::start().await;
+    let receiver = OutletReceiver::start("plan-secret-0123456789").await;
+    let reply = responder(&server.base_url)
+        .with_plans(
+            tessera::outlet::Outlet::new(tessera::outlet::OutletConfig {
+                callback_url: receiver.url(),
+                callback_secret: receiver.secret().to_owned(),
+                attempts: 1,
+                attempt_timeout: Duration::from_millis(2_000),
+                backoff_base: Duration::from_millis(10),
+                report_plan_enabled: true,
+            }),
+            false,
+        )
+        .respond(
+            &envelope(base("m-plan-off", "mock/report-then-answer")),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("the report round delivers");
+    assert_eq!(reply.reply_text, "Reported and done.");
+    assert_eq!(
+        reply.extra.get("tools"),
+        Some(&json!([{"name": "report_plan", "ok": true}])),
+        "the working-line call still executes: {reply:?}"
+    );
+    let got = receiver.settle_quietly(Duration::from_millis(500)).await;
+    assert!(
+        got.is_empty(),
+        "knob-off drops every plan line, got {} POST(s)",
+        got.len()
+    );
+}
+
+/// T2 audit row: knob-on plus an envelope `reportPlan: false` still opts
+/// the push out — the tool executes, but no plan line POSTs.
+#[tokio::test]
+async fn an_envelope_opt_out_suppresses_plans_when_the_knob_is_on() {
+    use std::time::Duration;
+    use support::outlet_receiver::OutletReceiver;
+
+    let server = mock_openai::start().await;
+    let receiver = OutletReceiver::start("plan-secret-0123456789").await;
+    let mut wire = base("m-plan-opt-out", "mock/report-then-answer");
+    wire["reportPlan"] = json!(false);
+    let reply = responder(&server.base_url)
+        .with_plans(
+            tessera::outlet::Outlet::new(tessera::outlet::OutletConfig {
+                callback_url: receiver.url(),
+                callback_secret: receiver.secret().to_owned(),
+                attempts: 1,
+                attempt_timeout: Duration::from_millis(2_000),
+                backoff_base: Duration::from_millis(10),
+                report_plan_enabled: true,
+            }),
+            true,
+        )
+        .respond(&envelope(wire), CancellationToken::new())
+        .await
+        .expect("the report round delivers");
+    assert_eq!(reply.reply_text, "Reported and done.");
+    let got = receiver.settle_quietly(Duration::from_millis(500)).await;
+    assert!(
+        got.is_empty(),
+        "an opted-out push posts no plan line, got {} POST(s)",
+        got.len()
+    );
+}

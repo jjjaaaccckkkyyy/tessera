@@ -13,6 +13,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
+use opentelemetry::Value as Attr;
+use opentelemetry_sdk::{
+    error::OTelSdkResult,
+    trace::{SpanData, SpanExporter},
+};
 use redis::aio::ConnectionManager;
 use serde_json::{Value, json};
 use tessera::config::{IntakeConfig, IntakeKey};
@@ -22,6 +27,7 @@ use tessera::generation::{GenerationConfig, Generator, OpenRouterConfig};
 use tessera::intake::{Door, Inlet, InletOutcome, Push, serve};
 use tessera::keys::Keys;
 use tessera::steering::{AppendOutcome, STEERING_CAP, SteeringDeps, SteeringKnobs, append, drain};
+use tessera::observability::Tracer;
 use tessera::task::{TaskKnobs, TaskRegistry};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -1138,5 +1144,120 @@ async fn mid_generation_steer_reaches_the_next_model_turn() {
         }),
         "the mid-generation steer rode the next model request: {messages:?}"
     );
+    harness.teardown().await;
+}
+
+/// The hermetic exporter seam: one root plus tool observations per attempt.
+#[derive(Clone, Debug, Default)]
+struct MemoryExporter {
+    spans: Arc<Mutex<Vec<SpanData>>>,
+}
+
+impl MemoryExporter {
+    fn roots(&self, name: &str) -> Vec<SpanData> {
+        self.spans
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|span| span.name == name)
+            .cloned()
+            .collect()
+    }
+}
+
+impl SpanExporter for MemoryExporter {
+    async fn export(&self, mut batch: Vec<SpanData>) -> OTelSdkResult {
+        self.spans.lock().unwrap().append(&mut batch);
+        Ok(())
+    }
+}
+
+fn trace_attr(span: &SpanData, key: &str) -> Option<Attr> {
+    span.attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == key)
+        .map(|kv| kv.value.clone())
+}
+
+fn trace_meta(span: &SpanData, key: &str) -> Value {
+    let name = format!("langfuse.observation.metadata.{key}");
+    let found =
+        trace_attr(span, &name).unwrap_or_else(|| panic!("observation metadata {key} is present"));
+    let Attr::String(encoded) = found else {
+        panic!("observation metadata {key} rides JSON-encoded");
+    };
+    serde_json::from_str(encoded.as_str()).unwrap()
+}
+
+fn keyless_search() -> tessera::generation::SearchConfig {
+    tessera::generation::SearchConfig {
+        tool_timeout_ms: 1_000,
+        top_result_count: 5,
+        provider_allowlist: vec!["brave".into()],
+        content_gate: false,
+        content_token_ceiling: None,
+        brave_api_key: None,
+        brave_base_url: "https://api.search.brave.com".into(),
+        exa_api_key: None,
+        exa_base_url: "https://api.exa.ai".into(),
+        firecrawl_api_key: None,
+        firecrawl_base_url: "https://api.firecrawl.dev".into(),
+        octen_api_key: None,
+        octen_base_url: "https://api.octen.ai".into(),
+    }
+}
+
+/// T1: one production-path attempt traces its tool round, its steering ids,
+/// and its terminal spend on the same root span.
+#[tokio::test]
+async fn production_path_trace_carries_tools_steering_and_spend() {
+    let harness = DoorHarness::standard().await;
+    let server = mock_openai::start().await;
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let message_id = id("trace");
+    let (status, _) = harness
+        .steer(&message_id, &steer_body("s-trace", "answer now"))
+        .await;
+    assert_eq!(status, 202);
+    let mut wire = envelope_wire_for(&message_id, "mock/search-then-answer");
+    wire["search"] = json!({"provider": ["brave"]});
+    let envelope = validate_envelope(&wire, &inference().default_route).unwrap();
+    let responder = GenerationResponder::new(
+        Generator::openrouter(OpenRouterConfig::new("sk-or-test").with_base_url(server.base_url)),
+        generation_config(),
+    )
+    .with_steering(SteeringDeps {
+        redis: harness.redis.clone(),
+        keys: harness.keys.clone(),
+        knobs: SteeringKnobs {
+            ttl_seconds: 900,
+            max_text_bytes: 8192,
+        },
+    })
+    .with_tracer(tracer)
+    .with_search(keyless_search());
+    responder
+        .respond(&envelope, CancellationToken::new())
+        .await
+        .expect("generation succeeds");
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1, "one root span per attempt");
+    assert_eq!(trace_meta(&roots[0], "steeringApplied"), json!(["s-trace"]));
+    assert_eq!(trace_meta(&roots[0], "generationId"), json!("gen-mock-1"));
+    assert_eq!(trace_meta(&roots[0], "costUsd"), json!(0.000123));
+    let tools = exporter.roots(tessera::observability::TOOL_SPAN_NAME);
+    assert_eq!(tools.len(), 1, "one observation span per executed call");
+    assert_eq!(
+        tools[0].span_context.trace_id(),
+        roots[0].span_context.trace_id(),
+        "tool observations parent onto the attempt trace"
+    );
+    assert_eq!(
+        tools[0].parent_span_id,
+        roots[0].span_context.span_id(),
+        "tool observations parent onto the attempt root"
+    );
+    assert_eq!(trace_meta(&tools[0], "tool"), json!("web_search"));
     harness.teardown().await;
 }

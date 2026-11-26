@@ -19,6 +19,10 @@ pub struct Reply {
     /// Extra delivered-callback fields (usage, effective bounds, ...), merged
     /// into the outcome body after `replyText`.
     pub extra: Map<String, Value>,
+    /// The attempt root's span context, carried so post-settle work
+    /// (compaction) parents onto this attempt's trace. `None` without a
+    /// tracer.
+    pub span_context: Option<opentelemetry::trace::SpanContext>,
 }
 
 impl Reply {
@@ -26,6 +30,7 @@ impl Reply {
         Self {
             reply_text: reply_text.into(),
             extra: Map::new(),
+            span_context: None,
         }
     }
 }
@@ -110,6 +115,7 @@ pub struct GenerationResponder {
     tracer: crate::observability::Tracer,
     mcp: Option<std::sync::Arc<crate::generation::mcp::McpHandle>>,
     context: Option<ContextStore>,
+    memory: Option<std::sync::Arc<std::sync::Mutex<crate::simulate::SessionMemory>>>,
     steering: Option<crate::steering::SteeringDeps>,
     tasks: Option<crate::task::TaskRegistry>,
     search: Option<SearchState>,
@@ -166,6 +172,7 @@ impl GenerationResponder {
             tracer: crate::observability::Tracer::disabled(),
             mcp: None,
             context: None,
+            memory: None,
             steering: None,
             tasks: None,
             search: None,
@@ -201,6 +208,20 @@ impl GenerationResponder {
     /// comes from the store alone.
     pub fn with_context(mut self, context: ContextStore) -> Self {
         self.context = Some(context);
+        self
+    }
+
+    /// Replays the local session's delivered turns ahead of the incoming
+    /// human message: the memory's exchanges ride oldest first, exactly as
+    /// the store's would. The session memory bypasses the envelope door
+    /// (ADR-0001): envelopes never carry context, so the loopback inlet
+    /// injects here. A context store wins when both ride; a session without
+    /// either generates from bundled prompts alone.
+    pub fn with_memory(
+        mut self,
+        memory: std::sync::Arc<std::sync::Mutex<crate::simulate::SessionMemory>>,
+    ) -> Self {
+        self.memory = Some(memory);
         self
     }
 
@@ -340,6 +361,20 @@ fn usage_frame(usage: &crate::generation::Usage) -> Option<crate::usage::UsageFr
         cached_input_tokens: usage.cached_input_tokens.map(|cached| cached as i64),
         cost_estimated: false,
     })
+}
+
+/// Records every executed call on the attempt trace: ok calls carry the tool
+/// name, failed (error observation) calls end ERROR. Reports carry only the
+/// error mark, so failures ride without a status message. The loop owner
+/// calls this for every executed call, so the trace shows the turn's tool
+/// work even when the attempt later settles failed.
+fn record_tool_calls(
+    attempt: &crate::observability::Attempt,
+    calls: &[crate::generation::ToolCallReport],
+) {
+    for call in calls {
+        attempt.record_tool_observation(&call.name, !call.is_error, None);
+    }
 }
 
 /// Routes one model-requested call: `register_task` to the task seam,
@@ -660,11 +695,10 @@ impl Responder for GenerationResponder {
             None => resolved.asked.max_turn.unwrap_or(6),
         };
         // The assembled stack. With a store attached, the summary and
-        // exchanges hydrate from it; without one they ride empty. A store
-        // failure is retryable: generating blind would fork the continuity
-        // the next push expects.
+        // exchanges hydrate from it; without one the session memory replays
+        // when wired, else they ride empty. A store failure is retryable:
+        // generating blind would fork the continuity the next push expects.
         let (summary, exchanges) = match &self.context {
-            None => (String::new(), Vec::new()),
             Some(store) => {
                 match store
                     .load(envelope.agent_id(), envelope.interface_id())
@@ -685,6 +719,13 @@ impl Responder for GenerationResponder {
                     }
                 }
             }
+            None => match &self.memory {
+                Some(memory) => (
+                    String::new(),
+                    memory.lock().expect("the session memory lock holds").exchanges(),
+                ),
+                None => (String::new(), Vec::new()),
+            },
         };
         let exchange_refs = exchanges
             .iter()
@@ -897,6 +938,8 @@ impl Responder for GenerationResponder {
                         output_tokens: None,
                     });
                     self.record_step(envelope.message_id(), None).await;
+                    attempt.set_steering_applied(session.applied().to_vec());
+                    attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, message));
                     tracing::debug!(
                         narrative = "attempt-outcome",
@@ -946,6 +989,8 @@ impl Responder for GenerationResponder {
                         output_tokens: None,
                     });
                     self.record_step(envelope.message_id(), None).await;
+                    attempt.set_steering_applied(session.applied().to_vec());
+                    attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, &message));
                     tracing::debug!(
                         narrative = "attempt-outcome",
@@ -975,6 +1020,9 @@ impl Responder for GenerationResponder {
                         // counts the step as missing with no token fields, so
                         // no total with no reply behind it can deliver.
                         self.record_step(envelope.message_id(), None).await;
+                        record_tool_calls(&attempt, &generated.tool_calls);
+                        attempt.set_steering_applied(session.applied().to_vec());
+                        attempt.set_terminal_outcome(generated.generation_id.clone(), None);
                         attempt.settle(provenance.failed(&bounds_json, legs, message));
                         tracing::debug!(
                             narrative = "attempt-outcome",
@@ -1035,6 +1083,12 @@ impl Responder for GenerationResponder {
                     if let Some(generation_id) = generated.generation_id.as_deref() {
                         extra.insert("generationId".into(), Value::from(generation_id));
                     }
+                    record_tool_calls(&attempt, &generated.tool_calls);
+                    attempt.set_steering_applied(session.applied().to_vec());
+                    attempt.set_terminal_outcome(
+                        generated.generation_id.clone(),
+                        generated.usage.cost_usd,
+                    );
                     attempt.settle(provenance.delivered(&bounds_json, legs, &reply_text));
                     tracing::debug!(
                         narrative = "attempt-outcome",
@@ -1046,7 +1100,11 @@ impl Responder for GenerationResponder {
                         prompt_source = served.core.source.as_str(),
                         "generation attempt settled, reply delivered"
                     );
-                    return Ok(Reply { reply_text, extra });
+                    return Ok(Reply {
+                        reply_text,
+                        extra,
+                        span_context: attempt.span_context(),
+                    });
                 }
             }
         }
@@ -1055,6 +1113,11 @@ impl Responder for GenerationResponder {
         let error =
             last_error.unwrap_or_else(|| AttemptError::Retryable("generation failed".into()));
         let message = error.to_string();
+        if let Some(resume) = &resume {
+            record_tool_calls(&attempt, &resume.tool_calls);
+        }
+        attempt.set_steering_applied(session.applied().to_vec());
+        attempt.set_terminal_outcome(None, None);
         attempt.settle(provenance.failed(&bounds_json, legs, &message));
         tracing::debug!(
             narrative = "attempt-outcome",
