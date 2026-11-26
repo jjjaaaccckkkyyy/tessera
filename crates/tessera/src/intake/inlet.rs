@@ -100,6 +100,16 @@ pub async fn release_claim<C: ConnectionLike + Send>(
     Ok(())
 }
 
+/// The verdict for a lost claim race, decided from the re-read mark: only
+/// a commit answers duplicate, so a retry in the claim window is not
+/// parked behind a 503.
+fn lost_claim_verdict(current: Option<&str>) -> InletOutcome {
+    match current {
+        Some(SEEN_COMMITTED) => InletOutcome::Duplicate,
+        _ => InletOutcome::Inflight,
+    }
+}
+
 impl SqsInlet {
     pub fn new(
         redis: ConnectionManager,
@@ -180,7 +190,20 @@ impl SqsInlet {
             }
         };
         if claimed.is_none() {
-            return InletOutcome::Inflight;
+            // Lost the race: another attempt holds or committed the mark.
+            // Re-read it — a commit that landed after our first read
+            // answers duplicate, anything else stays inflight.
+            let current: Option<String> =
+                match redis::cmd("GET").arg(&seen_key).query_async(&mut con).await {
+                    Ok(current) => current,
+                    Err(error) => {
+                        tracing::warn!(%error, "intake seen-mark re-read failed");
+                        return InletOutcome::Unreachable {
+                            rollback_failed_key: None,
+                        };
+                    }
+                };
+            return lost_claim_verdict(current.as_deref());
         }
 
         let (body, uploaded) = match store {
@@ -242,6 +265,7 @@ impl SqsInlet {
     }
 }
 
+
 impl Inlet for SqsInlet {
     fn claim_check_enabled(&self) -> bool {
         self.store.is_some()
@@ -249,5 +273,27 @@ impl Inlet for SqsInlet {
 
     fn push(&self, push: Push) -> impl Future<Output = InletOutcome> + Send {
         self.send(push)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_claim_re_read_as_committed_answers_duplicate() {
+        assert_eq!(
+            lost_claim_verdict(Some(SEEN_COMMITTED)),
+            InletOutcome::Duplicate
+        );
+    }
+
+    #[test]
+    fn a_lost_claim_re_read_as_held_or_gone_stays_inflight() {
+        assert_eq!(
+            lost_claim_verdict(Some("claim:owner")),
+            InletOutcome::Inflight
+        );
+        assert_eq!(lost_claim_verdict(None), InletOutcome::Inflight);
     }
 }

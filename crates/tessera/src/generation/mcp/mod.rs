@@ -15,7 +15,7 @@ pub mod egress;
 pub mod oauth;
 pub mod registry;
 
-pub use catalog::Catalog;
+pub use catalog::{Catalog, CatalogKeyContext};
 pub use client::{CallResult, ListedTool, McpClient, McpError};
 pub use egress::{EgressPolicy, EgressRefusal};
 pub use registry::{BoundTool, BoundTools, McpExecutor, McpHandle};
@@ -115,8 +115,9 @@ pub struct McpConfig {
     pub servers: Vec<McpServerEntry>,
     /// Kill-switch for per-push inline servers; the registry is unaffected.
     pub envelope_servers: bool,
-    /// Fixed catalog lifetime; `None` honors each server's hint (0 = none).
-    pub tool_cache_ttl_ms: Option<u64>,
+    /// Fixed catalog lifetime; always applied, matching the reference
+    /// 21.6M default. Server hints never extend or shorten it.
+    pub tool_cache_ttl_ms: u64,
     /// Per-MCP-call bound; expiry becomes an error observation.
     pub tool_timeout_ms: u64,
     /// Per-call result cap; over it an error observation names the cap.
@@ -143,7 +144,7 @@ impl Default for McpConfig {
         Self {
             servers: Vec::new(),
             envelope_servers: true,
-            tool_cache_ttl_ms: None,
+            tool_cache_ttl_ms: DEFAULT_TOOL_CACHE_TTL_MS,
             tool_timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
             tool_result_max_bytes: DEFAULT_TOOL_RESULT_MAX_BYTES,
             tool_definition_max_bytes: DEFAULT_TOOL_DEFINITION_MAX_BYTES,

@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use redis::aio::ConnectionManager;
+use sha2::{Digest, Sha256};
+use base64::Engine as _;
 
-use super::catalog::Catalog;
+use super::catalog::{Catalog, CatalogKeyContext, key_digest};
 use super::client::{ListedTool, McpClient, McpError, scrub};
 use super::egress::{EgressPolicy, check_url};
 use super::oauth::{AuthServer, ResolvedAuth, TokenCache, bearer_for};
@@ -118,14 +120,21 @@ pub struct InlineServer {
     pub protocol_version: Option<String>,
 }
 
+/// One shared live discovery, joinable by every concurrent push that
+/// misses the catalog on the same key. Errors share too; the entry is
+/// evicted when the flight completes so later pushes re-read the catalog.
+type SharedDiscovery = Arc<Result<Vec<ListedTool>, Arc<McpError>>>;
+
 /// Cloneable handle over the registry: config, Redis catalog, token cache,
 /// and the env reader. Built once in the daemon, refreshed per push.
+/// Clones share the in-process discovery flights.
 #[derive(Clone)]
 pub struct McpHandle {
     config: McpConfig,
     catalog: Catalog,
     tokens: TokenCache,
     getenv: EnvReader,
+    inflight: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<SharedDiscovery>>>>>,
 }
 
 impl McpHandle {
@@ -150,6 +159,7 @@ impl McpHandle {
             catalog: Catalog::new(redis, prefix, fixed_ttl_ms),
             tokens: TokenCache::new(),
             getenv,
+            inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -235,13 +245,24 @@ impl McpHandle {
     }
 
     /// Refresh every registry server: catalog hit wins, else a fresh live
-    /// discovery that republishes the catalog. Failures WARN and skip the
+    /// discovery that republishes the catalog. Actor-enabled servers
+    /// discover with the push's assertion as their bearer credential;
+    /// caller-token-only servers (actor, no static credential) skip with a
+    /// WARN when the push carries no assertion. Failures WARN and skip the
     /// server — the push proceeds without its tools.
-    pub async fn refresh(&self) -> Vec<ResolvedServer> {
+    pub async fn refresh(&self, assertion: Option<&str>) -> Vec<ResolvedServer> {
         let mut out = Vec::new();
         for entry in &self.config.servers {
             let server = self.resolve_static(entry);
-            match self.discover(&server).await {
+            if server.caller_token_only() && assertion.is_none() {
+                tracing::warn!(
+                    warning = "mcp-actor-server-skipped",
+                    server_id = server.id,
+                    "caller-token-only mcp server skipped — the push carries no actor assertion, so its tools cannot be discovered"
+                );
+                continue;
+            }
+            match self.discover(&server, assertion).await {
                 Ok(tools) => out.push(server.with_tools(tools)),
                 Err(err) => {
                     warn_server_unreachable(&server, &err);
@@ -251,17 +272,77 @@ impl McpHandle {
         out
     }
 
-    async fn discover(&self, server: &StaticServer) -> Result<Vec<ListedTool>, McpError> {
+    async fn discover(
+        &self,
+        server: &StaticServer,
+        assertion: Option<&str>,
+    ) -> Result<Vec<ListedTool>, Arc<McpError>> {
         let now_ms = Self::now_ms();
-        if let Some(entry) = self.catalog.get(&server.id, &server.url, now_ms).await {
+        let ctx = self.catalog_context(server);
+        if let Some(entry) = self.catalog.get(&ctx, now_ms).await {
             return Ok(entry.tools);
         }
-        let (tools, hint) = self.list_live(server, None).await?;
+        let key = key_digest(&ctx);
+        let flight = {
+            let mut flights = self.inflight.lock().expect("inflight map is never poisoned");
+            flights
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+        let shared = flight
+            .get_or_init(|| async {
+                Arc::new(self.discover_live(&ctx, server, assertion).await.map_err(Arc::new))
+            })
+            .await
+            .clone();
+        {
+            let mut flights = self.inflight.lock().expect("inflight map is never poisoned");
+            if flights.get(&key).is_some_and(|live| Arc::ptr_eq(live, &flight)) {
+                flights.remove(&key);
+            }
+        }
+        match &*shared {
+            Ok(tools) => Ok(tools.clone()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    async fn discover_live(
+        &self,
+        ctx: &CatalogKeyContext<'_>,
+        server: &StaticServer,
+        assertion: Option<&str>,
+    ) -> Result<Vec<ListedTool>, McpError> {
+        let live_assertion = if server.actor { assertion } else { None };
+        let (tools, _) = self.list_live(server, live_assertion).await?;
         let secrets = server.secrets();
-        self.catalog
-            .put(&server.id, &server.url, &tools, hint, now_ms, &secrets)
-            .await;
+        self.catalog.put(ctx, &tools, Self::now_ms(), &secrets).await;
         Ok(tools)
+    }
+
+    /// The catalog key for one static server: the full resolution context
+    /// (url, protocol versions, actor flag, headers, auth identity, egress
+    /// flags, limits). Actor servers drop the per-push assertion surface —
+    /// the authorization header and the auth identity — so one entry serves
+    /// every caller.
+    fn catalog_context<'a>(&'a self, server: &'a StaticServer) -> CatalogKeyContext<'a> {
+        CatalogKeyContext {
+            url: &server.url,
+            protocol_version: server.pin.as_deref(),
+            actor: server.actor,
+            headers: &server.headers,
+            auth_identity: if server.actor {
+                None
+            } else {
+                server.auth.as_ref().map(auth_identity_of)
+            },
+            trusted_hosts_only: self.config.allowlist_only,
+            trusted_hosts: &self.config.domain_allowlist,
+            skip_ssrf_check_for_actor: self.config.skip_ssrf_check_for_actor,
+            tools_max_per_server: self.config.tools_max_per_server,
+            tool_definition_max_bytes: self.config.tool_definition_max_bytes,
+        }
     }
 
     /// Open one fresh session and run `tools/list` through it.
@@ -413,7 +494,25 @@ impl McpHandle {
             }
         }
 
-        let mut registry = self.refresh().await;
+        let actor_assertion = envelope.json().get("actor").and_then(|a| {
+            a.get("assertion")
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        });
+        if let Some(assertion) = &actor_assertion
+            && let Some(claims) = display_claims(assertion)
+        {
+            tracing::debug!(
+                narrative = "mcp-actor",
+                message_id = envelope.message_id(),
+                agent_id = envelope.agent_id(),
+                interface_id = envelope.interface_id(),
+                sub = claims.sub,
+                mind = claims.mind,
+                "mcp push — the on-behalf actor rode the envelope (unverified display decode: sub + mind, never verified here)"
+            );
+        }
+        let mut registry = self.refresh(actor_assertion.as_deref()).await;
         registry.sort_by(|a, b| a.id.cmp(&b.id));
         let configured: HashSet<&str> = self.config.servers.iter().map(|s| s.id.as_str()).collect();
 
@@ -457,11 +556,6 @@ impl McpHandle {
             }
         }
 
-        let actor_assertion = envelope.json().get("actor").and_then(|a| {
-            a.get("assertion")
-                .and_then(|s| s.as_str())
-                .map(str::to_owned)
-        });
         let mut bound = BoundTools::default();
         let mut kept_by: HashMap<String, String> = HashMap::new();
         let mut ordered: Vec<&ResolvedServer> = Vec::new();
@@ -474,13 +568,9 @@ impl McpHandle {
         ordered.extend(inline_servers.iter());
         for server in ordered {
             let mut tools: Vec<&ListedTool> = server.tools.iter().collect();
-            if let Some(allow) = &server.allowlist {
-                tools.retain(|t| allow.contains(&t.name));
-            }
-            if let Some(wanted) = &wanted {
-                tools.retain(|t| wanted.contains(&t.name));
-            }
-            // Per-server cap: first-N in tools/list order.
+            // Per-server cap first: first-N in tools/list order, before the
+            // allowlist and wanted filters, so a beyond-cap tool stays
+            // unbound even when the push names it.
             if tools.len() > self.config.tools_max_per_server {
                 let dropped: Vec<String> = tools[self.config.tools_max_per_server..]
                     .iter()
@@ -494,6 +584,12 @@ impl McpHandle {
                     "mcp per-server tool cap trims the binding to first-N in tools/list order"
                 );
                 tools.truncate(self.config.tools_max_per_server);
+            }
+            if let Some(allow) = &server.allowlist {
+                tools.retain(|t| allow.contains(&t.name));
+            }
+            if let Some(wanted) = &wanted {
+                tools.retain(|t| wanted.contains(&t.name));
             }
             for tool in tools {
                 if RESERVED_TOOL_NAMES.contains(&tool.name.as_str()) {
@@ -761,6 +857,67 @@ impl StaticServer {
         }
         secrets
     }
+    /// An actor server with no static credential rides the caller's token
+    /// only: without a push assertion there is nothing to discover with.
+    fn caller_token_only(&self) -> bool {
+        self.actor
+            && self.auth.is_none()
+            && self.bearer.is_none()
+            && !self
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    }
+}
+
+/// The credential identity a catalog key binds: method, client, issuer,
+/// scope, and the secret's hash — never the secret itself. Actor servers
+/// skip it (the caller token varies per push).
+fn auth_identity_of(auth: &ResolvedAuth) -> String {
+    let method = match auth.method {
+        AuthMethod::PrivateKeyJwt => "private-key-jwt",
+        AuthMethod::ClientSecretBasic => "client-secret-basic",
+    };
+    let secret_hash = hex::encode(Sha256::digest(auth.secret.as_deref().unwrap_or("").as_bytes()));
+    serde_json::json!([
+        method,
+        auth.client_id,
+        auth.expected_issuer,
+        auth.scope,
+        secret_hash,
+    ])
+    .to_string()
+}
+
+/// An actor assertion's display claims: strictly log display, never
+/// routing or authorization.
+struct ActorClaims {
+    sub: Option<String>,
+    mind: Option<String>,
+}
+
+/// Unverified JWT payload decode for the actor debug trail. Returns `None`
+/// for anything that is not a three-segment assertion carrying a `sub` or
+/// a `mind` claim.
+fn display_claims(assertion: &str) -> Option<ActorClaims> {
+    let payload = assertion.split('.').nth(1)?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let map = value.as_object()?;
+    let sub = map
+        .get("sub")
+        .and_then(|claim| claim.as_str())
+        .map(str::to_owned);
+    let mind = map
+        .get("mind")
+        .and_then(|claim| claim.as_str())
+        .map(str::to_owned);
+    if sub.is_none() && mind.is_none() {
+        return None;
+    }
+    Some(ActorClaims { sub, mind })
 }
 
 /// Dispatches bound MCP tools for the generation loop over fresh

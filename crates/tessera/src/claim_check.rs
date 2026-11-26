@@ -88,16 +88,26 @@ impl ClaimCheckStore {
         Ok(())
     }
 
+    /// Deletes `key`, abandoning the wait after 5 s: every post-failure and
+    /// settle caller treats a wedged S3 as a failed delete and moves on,
+    /// leaving the bucket lifecycle to reap the leftover.
     pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
-        self.client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await?;
+        tokio::time::timeout(
+            CLAIM_CHECK_DELETE_TIMEOUT,
+            self.client
+                .delete_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .send(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("claim-check S3 delete timed out"))??;
         Ok(())
     }
 }
+/// How long a post-failure or settle delete waits on S3 before giving up
+/// and letting the bucket lifecycle reap the leftover.
+pub const CLAIM_CHECK_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the drain waits for one claim-check fetch before treating it as
 /// a transient failure and abandoning the message for redelivery.
 pub const CLAIM_CHECK_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
