@@ -179,9 +179,9 @@ fn simulate_args() -> SimulateArgs {
         interface_id: "web".into(),
         agent_name: None,
         model: "mock/model".into(),
-        effort: Effort::High,
-        temperature: 0.9,
-        max_output_tokens: 3500,
+        effort: Some(Effort::High),
+        temperature: Some(0.9),
+        max_output_tokens: Some(3500),
         api_key: None,
         base_url: None,
         timeout_ms: 60_000,
@@ -250,15 +250,13 @@ fn envelope_knobs_attach_fetch_off_dynamic_prompt_and_inference() {
 }
 
 #[test]
-fn envelope_knobs_reject_conflicting_fetch_and_inference_shapes() {
+fn envelope_knobs_merge_fetch_off_and_reject_bad_inference() {
     let mut args = simulate_args();
     args.fetch_off = true;
     args.fetch_json = Some(r#"{"methods":["POST"]}"#.into());
     let mut wire = json!({"v": 1});
-    assert!(
-        apply_envelope_knobs(&mut wire, &args).is_err(),
-        "--fetch-off conflicts with --fetch-json"
-    );
+    apply_envelope_knobs(&mut wire, &args).expect("off overlays the ring");
+    assert_eq!(wire["fetch"], json!({"methods": ["POST"], "off": true}));
     let mut args = simulate_args();
     args.inference_json = Some("not json".into());
     assert!(apply_envelope_knobs(&mut wire, &args).is_err());
@@ -406,5 +404,47 @@ async fn the_second_attempt_replays_the_first_turn() {
     assert!(
         second_texts.iter().any(|text| text.contains("Hello world")),
         "the first turn's reply replays: {second_texts:?}"
+    );
+}
+
+/// One-shot exit status through the real intake with a loopback outlet:
+/// delivery resolves `Ok` (the binary exits 0), a blown inference leg
+/// resolves `Err` (the binary exits nonzero). Both legs run hermetic
+/// against the mock OpenAI server, so no ring knob rides the wire.
+fn hermetic_args(mock: &crate::support::mock_openai::MockServer, model: &str) -> SimulateArgs {
+    let mut args = simulate_args();
+    args.message = Some("hi".into());
+    args.interactive = false;
+    args.model = model.into();
+    args.api_key = Some("test-key".into());
+    args.base_url = Some(mock.base_url.clone());
+    args.search_json = None;
+    args.prompt_name = None;
+    args.prompt_label = None;
+    args.ambient_json = None;
+    args.generation_json = None;
+    args.timeout_ms = 20_000;
+    args.idle_ms = 5_000;
+    args.pending_warn_ms = 0;
+    args
+}
+
+#[tokio::test]
+async fn one_shot_exits_zero_on_delivery_and_nonzero_on_failure() {
+    let mock = crate::support::mock_openai::start().await;
+    tessera::simulate::run(hermetic_args(&mock, "mock/model"))
+        .await
+        .expect("delivery resolves Ok: the binary exits 0");
+    let bodies = mock.recorded.bodies().await;
+    assert!(
+        !bodies.is_empty(),
+        "the generation leg reached the mock model"
+    );
+    let mock = crate::support::mock_openai::start().await;
+    assert!(
+        tessera::simulate::run(hermetic_args(&mock, "mock/http-500"))
+            .await
+            .is_err(),
+        "a blown inference leg resolves Err: the binary exits nonzero"
     );
 }

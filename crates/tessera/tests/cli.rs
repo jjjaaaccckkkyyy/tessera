@@ -186,24 +186,28 @@ fn simulate_args(argv: &[&str]) -> tessera::cli::SimulateArgs {
 #[test]
 fn simulate_generation_flags_default_and_validate_at_the_boundary() {
     let args = simulate_args(&["simulate", "--message", "hi"]);
-    assert_eq!(args.temperature, 0.9, "temperature defaults to 0.9");
+    assert_eq!(args.effort, None, "effort stays unset: the daemon defaults");
     assert_eq!(
-        args.max_output_tokens, 3500,
-        "output tokens default to 3500"
+        args.temperature, None,
+        "temperature stays unset: the wire omits it"
+    );
+    assert_eq!(
+        args.max_output_tokens, None,
+        "output tokens stay unset: the wire omits them"
     );
     // Edges of the valid ranges parse.
     assert_eq!(
         simulate_args(&["simulate", "--message", "hi", "--temperature", "0"]).temperature,
-        0.0
+        Some(0.0)
     );
     assert_eq!(
         simulate_args(&["simulate", "--message", "hi", "--temperature", "2"]).temperature,
-        2.0
+        Some(2.0)
     );
     assert_eq!(
         simulate_args(&["simulate", "--message", "hi", "--max-output-tokens", "1"])
             .max_output_tokens,
-        1
+        Some(1)
     );
     // Outside 0-2, non-finite, or below 1 token the boundary refuses.
     for argv in [
