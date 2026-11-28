@@ -46,15 +46,17 @@ pub struct SimulateArgs {
     /// The inference model for every simulated push.
     #[arg(long, env = "OPENROUTER_MODEL", default_value = crate::config::DEFAULT_OPENROUTER_MODEL)]
     pub model: String,
-    /// Reasoning effort for every simulated push (default high).
-    #[arg(long, env = "GENERATION_EFFORT_DEFAULT", default_value = "high")]
-    pub effort: crate::generation::Effort,
-    /// Sampling temperature for every simulated push: finite, 0-2.
-    #[arg(long, default_value_t = 0.9, value_parser = parse_temperature)]
-    pub temperature: f64,
-    /// Output token ceiling for every simulated push (>= 1).
-    #[arg(long, default_value_t = 3500, value_parser = parse_max_output_tokens)]
-    pub max_output_tokens: u64,
+    /// Reasoning effort for a simulated push; unset leaves the daemon default.
+    #[arg(long, env = "GENERATION_EFFORT_DEFAULT")]
+    pub effort: Option<crate::generation::Effort>,
+    /// Sampling temperature for a simulated push: finite, 0-2; unset leaves
+    /// the daemon default.
+    #[arg(long, value_parser = parse_temperature)]
+    pub temperature: Option<f64>,
+    /// Output token ceiling for a simulated push (>= 1); unset leaves the
+    /// daemon default.
+    #[arg(long, value_parser = parse_max_output_tokens)]
+    pub max_output_tokens: Option<u64>,
     /// OpenRouter key; `OPENROUTER_API_KEY` wins over omission.
     #[arg(long, env = "OPENROUTER_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,

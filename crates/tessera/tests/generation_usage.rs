@@ -102,12 +102,11 @@ fn failing(message_id: &str, model: &str) -> Value {
     })
 }
 
-/// U5: a failed leg is a step that reported no frame, so its tokens stay out
-/// of the ledger. The empty reply carries usage frames on the wire, but the
-/// generation failed; recording its token fields would let a total with no
-/// reply behind it slip onto a delivered callback.
+/// U5: the empty-reply failure is post-hoc — the step completed and
+/// reported its frame, so the ledger keeps the billed step. The failed
+/// callback itself carries no usage; only delivered outcomes do.
 #[tokio::test]
-async fn a_frameless_failed_leg_counts_as_missing_not_billed() {
+async fn a_completed_step_bills_despite_the_post_hoc_failure() {
     let server = mock_openai::start().await;
     let ledger = UsageLedger::memory();
     let responder = GenerationResponder::new(
@@ -133,8 +132,15 @@ async fn a_frameless_failed_leg_counts_as_missing_not_billed() {
     );
     assert_eq!(
         ledger.read_total("m-empty").await,
-        None,
-        "the failed leg stays unreportable instead of billing its wire frames"
+        Some(UsageTotal {
+            input_tokens: 42,
+            output_tokens: 7,
+            total_tokens: 49,
+            cost_usd: Some(123_000.0 / 1_000_000_000.0),
+            cached_input_tokens: None,
+            cost_estimated: None,
+        }),
+        "the completed step billed before the post-hoc failure"
     );
 }
 
@@ -210,5 +216,56 @@ async fn cached_tokens_reach_the_settled_total_on_the_production_path() {
             cost_estimated: None,
         }),
         "cached tokens ride the frame into the settled total"
+    );
+}
+
+/// U5b: every model step bills, so a two-turn loop settles the sum of both
+/// turns, not just the terminal one.
+#[tokio::test]
+async fn a_two_turn_loop_settles_the_sum_of_both_steps() {
+    let server = mock_openai::start().await;
+    let ledger = UsageLedger::memory();
+    let mut wire = base("m-multiturn");
+    wire["inference"] = json!([{"service": "openrouter", "model": "mock/search-then-answer"}]);
+    wire["search"] = json!({"provider": ["brave"]});
+    let responder = GenerationResponder::new(
+        tessera::generation::Generator::openrouter(
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(server.base_url.clone()),
+        ),
+        config(),
+    )
+    .with_usage(ledger.clone())
+    .with_search(tessera::generation::SearchConfig {
+        tool_timeout_ms: 1_000,
+        top_result_count: 5,
+        provider_allowlist: vec!["brave".into()],
+        content_gate: false,
+        content_token_ceiling: None,
+        brave_api_key: None,
+        brave_base_url: "http://127.0.0.1:1".into(),
+        exa_api_key: None,
+        exa_base_url: "https://api.exa.ai".into(),
+        firecrawl_api_key: None,
+        firecrawl_base_url: "https://api.firecrawl.dev".into(),
+        octen_api_key: None,
+        octen_base_url: "https://api.octen.ai".into(),
+    });
+    let reply = responder
+        .respond(&envelope(wire), CancellationToken::new())
+        .await
+        .expect("the loop delivers");
+    assert_eq!(reply.reply_text, "Searched and done.");
+    assert_eq!(
+        ledger.read_total("m-multiturn").await,
+        Some(UsageTotal {
+            input_tokens: 84,
+            output_tokens: 14,
+            total_tokens: 98,
+            cost_usd: Some(246_000.0 / 1_000_000_000.0),
+            cached_input_tokens: None,
+            cost_estimated: None,
+        }),
+        "both model steps bill into the settled total"
     );
 }

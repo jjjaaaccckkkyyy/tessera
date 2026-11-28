@@ -80,10 +80,19 @@ async fn a_delivered_tool_turn_carries_the_tool_report() {
         .await
         .expect("the tool turn delivers");
     assert_eq!(reply.reply_text, "Searched and done.");
-    assert_eq!(
-        reply.extra.get("tools"),
-        Some(&json!([{"name": "web_search", "ok": false}])),
-        "per-tool outcomes ride the delivered outcome: {:?}",
+    let tools = reply.extra.get("tools").expect("calls ran, so tools ride");
+    assert_eq!(tools.as_array().map(Vec::len), Some(1));
+    let report = &tools[0];
+    assert_eq!(report.get("tool"), Some(&json!("web_search")));
+    assert_eq!(report.get("ok"), Some(&json!(false)));
+    assert!(
+        report.get("error").is_some_and(|error| error.is_string()),
+        "the failed call carries its raw error: {:?}",
+        reply.extra
+    );
+    assert!(
+        report.get("latencyMs").is_some_and(|latency| latency.is_u64()),
+        "the failed call carries its latency: {:?}",
         reply.extra
     );
     assert_eq!(
@@ -101,7 +110,7 @@ async fn a_delivered_tool_turn_carries_the_tool_report() {
 }
 
 #[tokio::test]
-async fn a_tool_free_delivery_carries_an_empty_report() {
+async fn a_tool_free_delivery_omits_the_tool_report() {
     let server = mock_openai::start().await;
     let reply = responder(&server.base_url)
         .respond(
@@ -111,8 +120,8 @@ async fn a_tool_free_delivery_carries_an_empty_report() {
         .await
         .expect("a plain turn delivers");
     assert_eq!(reply.reply_text, "Hello world");
-    assert_eq!(reply.extra.get("tools"), Some(&json!([])));
-    assert_eq!(reply.extra.get("toolTurns"), Some(&json!(0)));
+    assert_eq!(reply.extra.get("tools"), None);
+    assert_eq!(reply.extra.get("toolTurns"), None);
     assert_eq!(reply.extra.get("generationId"), Some(&json!("gen-mock-1")));
 }
 
@@ -166,7 +175,10 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
             &spec,
             &tools,
             &AlwaysOk,
-            6,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
             None::<&mut NoBoundary>,
             &tessera::generation::plan::NoopPlanHook,
             |_| {},
@@ -174,22 +186,34 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
         .await
         .expect("the loop delivers");
     assert_eq!(outcome.text, "Done, everything triaged.");
-    assert_eq!(outcome.tool_turns, 1);
     assert_eq!(
-        outcome.tool_calls,
-        vec![tessera::generation::ToolCallReport {
-            name: "register_task".into(),
-            is_error: false,
-        }]
+        outcome.tool_turns, 0,
+        "the skipped registration-only batch counts no turn"
+    );
+    assert_eq!(
+        outcome
+            .tool_calls
+            .iter()
+            .map(|call| (call.tool.as_str(), call.ok, call.error.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("register_task", true, None),
+            (
+                "web_search",
+                false,
+                Some("unknown tool: web_search".to_owned()),
+            ),
+        ],
+        "the lone batch sketches per-call observations, never executes"
     );
     assert_eq!(outcome.generation_id.as_deref(), Some("gen-mock-1"));
 }
 
-/// Plan route: a `report_plan` round executes through the working-line tool
-/// and its derived line POSTs to the outcome route mid-generation, on the
-/// production path (real responder, real loop, real hook).
+/// Plan gate: without the tasks seam no estimate backs the round, so an
+/// explicit `report_plan` call sketches skipped and the hook posts no line —
+/// on the production path (real responder, real loop, real hook).
 #[tokio::test]
-async fn a_report_plan_round_posts_its_line_mid_generation() {
+async fn an_unbacked_report_plan_round_skips_and_posts_nothing() {
     use std::time::Duration;
     use support::outlet_receiver::OutletReceiver;
 
@@ -214,34 +238,23 @@ async fn a_report_plan_round_posts_its_line_mid_generation() {
         .await
         .expect("the report round delivers");
     assert_eq!(reply.reply_text, "Reported and done.");
+    let tools = reply.extra.get("tools").expect("report_plan ran");
+    assert_eq!(tools.as_array().map(Vec::len), Some(1));
     assert_eq!(
-        reply.extra.get("tools"),
-        Some(&json!([{"name": "report_plan", "ok": true}])),
-        "the working-line call executes and reports ok: {reply:?}"
+        tools[0].get("tool"),
+        Some(&json!("report_plan")),
+        "the working-line call still runs: {reply:?}"
     );
-    let got = receiver.wait_for(1, Duration::from_secs(5)).await;
-    assert_eq!(got.len(), 1, "one best-effort plan POST");
+    assert_eq!(tools[0].get("ok"), Some(&json!(true)));
     assert!(
-        got[0].verified,
-        "the plan POST carries a valid Digest proof"
+        tools[0].get("latencyMs").is_some_and(|latency| latency.is_u64()),
+        "the skipped call still reports its latency: {reply:?}"
     );
-    assert_eq!(
-        got[0].body,
-        json!({
-            "v": 1,
-            "event": "working-lines",
-            "ephemeral": true,
-            "agentId": "agent-u2",
-            "interfaceId": "web",
-            "messageId": "m-plan",
-            "attemptId": got[0].body["attemptId"],
-            "iteration": 1,
-            "nextIteration": 2,
-            "emittedAt": got[0].body["emittedAt"],
-            "text": "triaging the inbox now",
-            "sources": ["report_plan"],
-        }),
-        "the derived line rides the plan event"
+    let got = receiver.settle_quietly(Duration::from_millis(500)).await;
+    assert!(
+        got.is_empty(),
+        "no estimate backs the round, so no line posts: got {} POST(s)",
+        got.len()
     );
 }
 
@@ -273,9 +286,12 @@ async fn a_disabled_knob_suppresses_plans() {
         .await
         .expect("the report round delivers");
     assert_eq!(reply.reply_text, "Reported and done.");
+    let tools = reply.extra.get("tools").expect("report_plan ran");
+    assert_eq!(tools.as_array().map(Vec::len), Some(1));
+    assert_eq!(tools[0].get("tool"), Some(&json!("report_plan")));
     assert_eq!(
-        reply.extra.get("tools"),
-        Some(&json!([{"name": "report_plan", "ok": true}])),
+        tools[0].get("ok"),
+        Some(&json!(true)),
         "the working-line call still executes: {reply:?}"
     );
     let got = receiver.settle_quietly(Duration::from_millis(500)).await;

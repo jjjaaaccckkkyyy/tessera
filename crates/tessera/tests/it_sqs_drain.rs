@@ -262,7 +262,7 @@ async fn a_retryable_failure_settles_nothing_and_its_redelivery_clears_steering_
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
     let message_id = id("retry");
     let steering = infra.keys.steering(&message_id);
-    let _: () = redis::cmd("SADD")
+    let _: () = redis::cmd("RPUSH")
         .arg(&steering)
         .arg(r#"{"steeringId":"s1","text":"early"}"#)
         .query_async(&mut infra.redis.clone())
@@ -568,8 +568,6 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
         "totalTokens": 49,
         "costUsd": 0.000123,
     });
-    expected["tools"] = serde_json::json!([]);
-    expected["toolTurns"] = serde_json::json!(0);
     expected["generationId"] = serde_json::json!("gen-mock-1");
     assert_eq!(only(&callbacks).body, expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
@@ -703,8 +701,6 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         "totalTokens": 49,
         "costUsd": 0.000123,
     });
-    expected["tools"] = serde_json::json!([]);
-    expected["toolTurns"] = serde_json::json!(0);
     expected["generationId"] = serde_json::json!("gen-mock-1");
     assert_eq!(only(&callbacks).body, expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
@@ -765,8 +761,6 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
             "messageId": message_id,
             "outcome": "delivered",
             "replyText": "Hello world",
-            "tools": [],
-            "toolTurns": 0,
             "generationId": "gen-mock-1",
         })
     );

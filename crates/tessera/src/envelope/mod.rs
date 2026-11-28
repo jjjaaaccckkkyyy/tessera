@@ -707,7 +707,7 @@ fn not_blank(value: &str) -> bool {
     !js_trim(value).is_empty()
 }
 
-fn dynamic_prompt_name(value: &str) -> bool {
+pub(crate) fn dynamic_prompt_name(value: &str) -> bool {
     let mut bytes = value.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))

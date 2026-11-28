@@ -104,7 +104,7 @@ fn member_bytes_are_deterministic_json_for_byte_identical_dedupe() {
     assert_eq!(
         member_bytes(&entry("s1", "hi")),
         member_bytes(&entry("s1", "hi")),
-        "identical posts must serialize byte-identically or SADD dedupe breaks"
+        "identical posts must serialize byte-identically or the list-scan dedupe breaks"
     );
     assert_ne!(
         member_bytes(&entry("s1", "hi")),

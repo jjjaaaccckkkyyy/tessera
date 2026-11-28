@@ -225,7 +225,7 @@ impl GenerationResponder {
         self
     }
 
-    /// Wires the steering start boundary: the attempt drains the push's set
+    /// Wires the steering start boundary: the attempt drains the push's list
     /// once before the first model call and injects what it read. Without a
     /// seam the attempt generates without steering.
     pub fn with_steering(mut self, deps: crate::steering::SteeringDeps) -> Self {
@@ -291,6 +291,15 @@ impl GenerationResponder {
         }
     }
 
+    /// Records every billed model step in turn order: the source ledger
+    /// sums all inference steps, so a multi-turn loop settles the sum of
+    /// its turns, not just the terminal one.
+    async fn record_steps(&self, message_id: &str, steps: &[crate::generation::Usage]) {
+        for step in steps {
+            self.record_step(message_id, usage_frame(step)).await;
+        }
+    }
+
     /// The start-boundary drain: everything pending injects, malformed
     /// members skip, an empty set is a silent no-op, and a Redis failure
     /// fails open with one WARN so generation continues unread.
@@ -308,7 +317,7 @@ impl GenerationResponder {
     }
 }
 
-/// One steering boundary drain: the push's pending set, or empty on a Redis
+/// One steering boundary drain: the push's pending list, or empty on a Redis
 /// failure — fail open with one WARN so generation continues unread.
 async fn drain_boundary(
     redis: &mut redis::aio::ConnectionManager,
@@ -324,7 +333,7 @@ async fn drain_boundary(
     }
 }
 
-/// The mid-generation steering boundary: the tool loop drains the push's set
+/// The mid-generation steering boundary: the tool loop drains the push's list
 /// after every executed tool round, and what it reads rides the next model
 /// request. Ids fold into the attempt's session, so `applied` still reports
 /// every steer.
@@ -333,11 +342,18 @@ struct MidTurnSteering<'a> {
     keys: crate::keys::Keys,
     message_id: String,
     session: &'a mut crate::steering::SteeringSession,
+    task: Option<crate::task::TaskToolExecutor>,
 }
 
 impl crate::generation::BetweenTurns for MidTurnSteering<'_> {
     async fn between_turns(&mut self) -> Vec<crate::generation::Turn> {
         let read = drain_boundary(&mut self.redis, &self.keys, &self.message_id).await;
+        // The steer node revises the registered description from the first
+        // steered entry at every boundary once a registration landed; a
+        // failed commit only warns, generation continues.
+        if let (Some(task), Some(first)) = (&self.task, read.entries.first()) {
+            task.steer_update(first.text.clone()).await;
+        }
         self.session
             .inject(&read)
             .into_iter()
@@ -373,7 +389,7 @@ fn record_tool_calls(
     calls: &[crate::generation::ToolCallReport],
 ) {
     for call in calls {
-        attempt.record_tool_observation(&call.name, !call.is_error, None);
+        attempt.record_tool_observation(&call.tool, call.ok, None);
     }
 }
 
@@ -450,25 +466,37 @@ impl crate::generation::ToolExecutor for FetchExecutor {
 
 /// Bridges the ring outcome into the tool loop: answered text rides as-is,
 /// and an `{"error": ...}` observation keeps its error mark so the report
-/// stays honest. An expired attempt deadline ends the call the same way the
-/// outer total deadline would: retryable — here as an error observation, and
-/// the attempt timeout still fires.
+/// stays honest. An expired attempt deadline rides
+/// [`ToolOutcome::deadline`] so the loop fails the attempt retryable, like
+/// the source `deadlineExceededOutcome`.
 fn call_outcome_to_tool_outcome(
     outcome: crate::generation::CallOutcome,
 ) -> crate::generation::ToolOutcome {
     match outcome {
         crate::generation::CallOutcome::Answered(text) if is_error_observation(&text) => {
+            // The ring answered failure as text: the report carries the
+            // observation's own error message, like a directly failed call.
+            let message = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "the call answered an error observation".into());
             crate::generation::ToolOutcome {
                 text,
                 is_error: true,
+                deadline_exceeded: false,
+                error: Some(message),
+                latency_ms: 0,
             }
         }
         crate::generation::CallOutcome::Answered(text) => crate::generation::ToolOutcome {
             text,
             is_error: false,
+            deadline_exceeded: false,
+            error: None,
+            latency_ms: 0,
         },
         crate::generation::CallOutcome::DeadlineExceeded => {
-            crate::generation::ToolOutcome::error("the attempt deadline expired during the call")
+            crate::generation::ToolOutcome::deadline("the attempt deadline expired during the call")
         }
     }
 }
@@ -497,6 +525,14 @@ fn tool_spec_from_definition(definition: &Value) -> Option<crate::generation::To
 }
 
 impl crate::generation::ToolExecutor for CombinedExecutor {
+    fn registration_available(&self) -> bool {
+        self.task.is_some()
+    }
+
+    fn task_accepted(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| task.accepted())
+    }
+
     async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
         if call.name == crate::task::REGISTER_TASK_TOOL_NAME {
             return match &self.task {
@@ -506,23 +542,15 @@ impl crate::generation::ToolExecutor for CombinedExecutor {
                 ),
             };
         }
-        // The first-batch gate: with the tasks seam wired, no substantive
-        // tool work runs before one registration is accepted. Direct answers
-        // never reach this gate — it guards tool calls only.
-        if let Some(task) = &self.task
-            && !task.accepted()
-        {
-            return crate::generation::ToolOutcome::error(
-                "register_task first: the push's working line must be accepted before any other tool work",
-            );
-        }
         // The tool names ride the ring definitions below; a renamed tool
         // would miss both arms and fall to the MCP sibling, which refuses it
-        // as unbound.
+        // as unbound. The first-batch registration gate lives in the loop's
+        // batch protocol, not here: blocked rounds never dispatch, so this
+        // executor only sees calls the batch already cleared.
         if call.name == crate::generation::plan::REPORT_PLAN_TOOL_NAME {
-            // The working-line tool obeys the same first-batch gate above:
-            // ungated working-line calls in blocked rounds already took the
-            // blocked error there. The executor never submits anything itself.
+            // The working-line tool never needs the batch gate: blocked
+            // rounds never dispatch, so a call reaching here already passed
+            // it. The executor never submits anything itself.
             return crate::generation::plan::PlanToolExecutor
                 .execute(call)
                 .await;
@@ -543,7 +571,10 @@ impl crate::generation::ToolExecutor for CombinedExecutor {
                 }
             };
         }
-        self.mcp.execute(call).await
+        match &self.mcp {
+            Some(mcp) if mcp.is_bound(&call.name) => mcp.execute(call).await,
+            _ => crate::generation::ToolOutcome::error(format!("unknown tool: {}", call.name)),
+        }
     }
 }
 
@@ -687,12 +718,15 @@ impl Responder for GenerationResponder {
                 ),
             }
         }
-        let max_turns = match &self.mcp {
-            Some(handle) => resolved
-                .asked
-                .max_turn
-                .unwrap_or(handle.config().tool_max_turns),
-            None => resolved.asked.max_turn.unwrap_or(6),
+        let limits = crate::generation::LoopLimits {
+            hint_turns: match &self.mcp {
+                Some(handle) => resolved
+                    .asked
+                    .max_turn
+                    .unwrap_or(handle.config().tool_max_turns),
+                None => resolved.asked.max_turn.unwrap_or(6),
+            },
+            max_steps: resolved.recursion_steps,
         };
         // The assembled stack. With a store attached, the summary and
         // exchanges hydrate from it; without one the session memory replays
@@ -775,13 +809,14 @@ impl Responder for GenerationResponder {
         let mut session = crate::steering::SteeringSession::default();
         messages.extend(self.drain_steering(envelope, &mut session).await);
         // The mid-generation boundary: after every executed tool round the
-        // loop drains the push's set again, so steering posted mid-flight
+        // loop drains the push's list again, so steering posted mid-flight
         // rides the next model request.
         let mut boundary = self.steering.as_ref().map(|deps| MidTurnSteering {
             redis: deps.redis.clone(),
             keys: deps.keys.clone(),
             message_id: envelope.message_id().to_owned(),
             session: &mut session,
+            task: task.clone(),
         });
         let stack_json = serde_json::to_string(
             &messages
@@ -910,7 +945,7 @@ impl Responder for GenerationResponder {
                         &spec,
                         &tools,
                         &executor,
-                        max_turns,
+                        limits,
                         boundary.as_mut(),
                         plan_hook,
                         resume.take(),
@@ -956,7 +991,14 @@ impl Responder for GenerationResponder {
                 Ok(Err(error)) if error.is_retryable() => {
                     let message = error.to_string();
                     resume = error.into_resume();
-                    generation_span.finish_failure(&message);
+                    if let Some(carried) = resume.as_mut() {
+                        // The failed leg's completed steps bill now: the next
+                        // leg resumes the history but bills only its own
+                        // turns, like the source per-step ledger.
+                        self.record_steps(envelope.message_id(), &carried.usage_steps)
+                            .await;
+                        carried.usage_steps.clear();
+                    }
                     tracing::debug!(
                         narrative = "inference-leg",
                         message_id = envelope.message_id(),
@@ -1018,11 +1060,12 @@ impl Responder for GenerationResponder {
                             input_tokens: generated.usage.input_tokens,
                             output_tokens: generated.usage.output_tokens,
                         });
-                        // A failed leg is a step that reported no frame: the
-                        // trace keeps the wire tokens above, but the ledger
-                        // counts the step as missing with no token fields, so
-                        // no total with no reply behind it can deliver.
-                        self.record_step(envelope.message_id(), None).await;
+                        // The steps completed and reported their frames; only
+                        // the reply text is missing. The ledger keeps the
+                        // billed steps, like the source per-step recording —
+                        // the failed callback itself carries no usage.
+                        self.record_steps(envelope.message_id(), &generated.usage_steps)
+                            .await;
                         record_tool_calls(&attempt, &generated.tool_calls);
                         attempt.set_steering_applied(session.applied().to_vec());
                         attempt.set_terminal_outcome(generated.generation_id.clone(), None);
@@ -1051,7 +1094,7 @@ impl Responder for GenerationResponder {
                         input_tokens: generated.usage.input_tokens,
                         output_tokens: generated.usage.output_tokens,
                     });
-                    self.record_step(envelope.message_id(), usage_frame(&generated.usage))
+                    self.record_steps(envelope.message_id(), &generated.usage_steps)
                         .await;
                     let mut extra = Map::new();
                     if let Some(bounds) = &bounds_json {
@@ -1066,23 +1109,39 @@ impl Responder for GenerationResponder {
                     if let Some(applied) = session.applied_value() {
                         extra.insert("steering".into(), applied);
                     }
-                    // The tool report rides every delivered outcome: the
-                    // per-tool outcomes in turn order, the tool turn count,
-                    // and the terminal turn's provider generation id. A
-                    // tool-free delivery reports an empty list and zero turns.
-                    extra.insert(
-                        "tools".into(),
-                        Value::Array(
-                            generated
-                                .tool_calls
-                                .iter()
-                                .map(|call| {
-                                    serde_json::json!({"name": call.name, "ok": !call.is_error})
-                                })
-                                .collect(),
-                        ),
-                    );
-                    extra.insert("toolTurns".into(), Value::from(generated.tool_turns));
+                    // The tool report rides the delivered outcome only when
+                    // calls ran: per-tool outcomes in turn order, the turn
+                    // count only when nonzero, and the terminal turn's
+                    // provider generation id. A tool-free delivery omits
+                    // both, like the source reply.
+                    if !generated.tool_calls.is_empty() {
+                        extra.insert(
+                            "tools".into(),
+                            Value::Array(
+                                generated
+                                    .tool_calls
+                                    .iter()
+                                    .map(|call| {
+                                        let mut report = serde_json::Map::with_capacity(4);
+                                        report
+                                            .insert("tool".into(), Value::from(call.tool.clone()));
+                                        report.insert("ok".into(), Value::from(call.ok));
+                                        if let Some(error) = call.error.as_deref() {
+                                            report.insert("error".into(), Value::from(error));
+                                        }
+                                        report.insert(
+                                            "latencyMs".into(),
+                                            Value::from(call.latency_ms),
+                                        );
+                                        Value::Object(report)
+                                    })
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    if generated.tool_turns > 0 {
+                        extra.insert("toolTurns".into(), Value::from(generated.tool_turns));
+                    }
                     if let Some(generation_id) = generated.generation_id.as_deref() {
                         extra.insert("generationId".into(), Value::from(generation_id));
                     }

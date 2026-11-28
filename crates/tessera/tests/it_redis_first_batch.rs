@@ -227,10 +227,11 @@ async fn a_long_generation_registers_its_first_batch() {
         ),
         generation_config(),
     )
-    .with_tasks(registry.clone());
+    .with_tasks(registry.clone())
+    .with_search(keyless_search());
     let reply = responder
         .respond(
-            &envelope("msg-long", "mock/register-then-answer"),
+            &search_envelope("msg-long", "mock/register-then-answer"),
             CancellationToken::new(),
         )
         .await
@@ -387,7 +388,7 @@ async fn unregistered_tool_work_is_blocked_before_the_first_batch() {
     assert_eq!(bodies.len(), 2, "one gated round, then the answer");
     let second = bodies[1].to_string();
     assert!(
-        second.contains("register_task first"),
+        second.contains("initial tool work requires exactly one register_task call in the same batch"),
         "the search call is refused until the working line registers: {second}"
     );
     let hash: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
@@ -427,7 +428,7 @@ async fn registration_is_sent_before_same_batch_work() {
     assert_eq!(bodies.len(), 2, "one batch round, then the answer");
     let second = bodies[1].to_string();
     assert!(
-        !second.contains("register_task first"),
+        !second.contains("no calls executed"),
         "the gate opened for same-batch work: {second}"
     );
     assert!(

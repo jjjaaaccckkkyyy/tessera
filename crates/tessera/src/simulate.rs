@@ -25,7 +25,7 @@
 //! tool-loop owner — [`SessionMemory::exchanges`] is the payload it injects,
 //! oldest first — and the loopback inlet is the call site.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -65,19 +65,17 @@ pub const ONE_SHOT_STEER_ID: &str = "steer-1";
 /// Default loopback outlet port in external-daemon mode.
 pub const DEFAULT_OUTLET_PORT: u16 = 8099;
 
-#[derive(Clone)]
-struct Received {
-    body: Value,
-    verified: bool,
-}
-
+/// Verified delivered outcome bodies by push id. Redeliveries overwrite;
+/// nothing unverified is ever stored, so the waiters below never see a
+/// forgery and carry no second verified-check. Working-line plan events
+/// are never stored: nothing reads them back.
 struct ReceiverState {
     secret: String,
-    received: Mutex<Vec<(String, Received)>>,
+    outcomes: Mutex<HashMap<String, Value>>,
+    /// The latest settled push: what `/steer` targets and what the session
+    /// replays from.
+    last_outcome: Mutex<Option<String>>,
     arrived: Notify,
-    /// Pushes whose outcome already landed: late working lines for these
-    /// drop instead of printing or queuing behind the settled outcome.
-    settled: Mutex<HashSet<String>>,
 }
 
 async fn record(
@@ -89,22 +87,15 @@ async fn record(
     let digest = headers.get(DIGEST_HEADER).and_then(|v| v.to_str().ok());
     let verified = verify_digest_proof(&state.secret, &body, timestamp, digest, now_seconds());
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    // Working-line plan events share the outcome route in both modes: the
-    // loopback outlet (and the daemon's reply-to in external mode) POSTs
-    // them where outcomes land. Verified lines for unsettled pushes print
-    // and queue; settled, invalid, and unverified lines drop.
+    // Working-line plan events share the outcome route in both modes but
+    // nothing reads them back: verified lines for unsettled pushes print
+    // and drop; settled, invalid, and unverified lines drop silently.
     if body.get("event").is_some() {
-        if verified && let Some((message_id, text)) = plan_display(&body) {
-            let settled = state.settled.lock().await.contains(&message_id);
-            if !settled {
-                println!("(working) {text}");
-                state
-                    .received
-                    .lock()
-                    .await
-                    .push((message_id, Received { body, verified }));
-                state.arrived.notify_waiters();
-            }
+        if verified
+            && let Some((message_id, text)) = plan_display(&body)
+            && !state.outcomes.lock().await.contains_key(&message_id)
+        {
+            println!("(working) {text}");
         }
         return if verified {
             StatusCode::OK.into_response()
@@ -112,33 +103,33 @@ async fn record(
             StatusCode::FORBIDDEN.into_response()
         };
     }
-    let message_id = body
+    let Some(message_id) = body
         .get("messageId")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if message_id.is_empty() {
-        // Nothing can await an id-less body — drop it instead of queuing.
+        .map(str::to_owned)
+    else {
+        // Nothing can await an id-less body - drop it.
         return if verified {
             StatusCode::OK.into_response()
         } else {
             StatusCode::FORBIDDEN.into_response()
         };
+    };
+    if !verified {
+        // A forged or stale post never touches the waiters: the 403 is the
+        // whole response.
+        return StatusCode::FORBIDDEN.into_response();
     }
     if body.get("outcome").is_some() {
-        state.settled.lock().await.insert(message_id.clone());
+        state
+            .outcomes
+            .lock()
+            .await
+            .insert(message_id.to_owned(), body);
+        *state.last_outcome.lock().await = Some(message_id.to_owned());
+        state.arrived.notify_waiters();
     }
-    state
-        .received
-        .lock()
-        .await
-        .push((message_id, Received { body, verified }));
-    state.arrived.notify_waiters();
-    if verified {
-        StatusCode::OK.into_response()
-    } else {
-        StatusCode::FORBIDDEN.into_response()
-    }
+    StatusCode::OK.into_response()
 }
 
 /// A valid working-line plan event's display pair: the push it belongs to
@@ -147,9 +138,7 @@ async fn record(
 /// source rules), not just the shape: the daemon only ever POSTs lines
 /// that pass it.
 fn plan_display(body: &Value) -> Option<(String, String)> {
-    if body.get("event").is_none() {
-        return None;
-    }
+    body.get("event")?;
     let event: crate::envelope::PlanEvent = serde_json::from_value(body.clone()).ok()?;
     let valid = crate::envelope::PlanEvent::new(
         event.agent_id,
@@ -382,7 +371,9 @@ pub fn parse_session_line(text: &str) -> SessionLine {
 const SESSION_HELP: &str = "commands: /steer <text> (external daemon only) | /tasks (external daemon only) | /context | /reset | /help | /quit";
 
 /// Attaches the per-envelope knobs to a simulate wire value: every `--*-json`
-/// flag must parse as JSON, and `--report-plan off` carries
+/// flag must parse as JSON, generation asks ride top-level fields exactly
+/// like the source (`temperature`, `maxOutputTokens`, `effort`, each omitted
+/// when its flag is unset), and `--report-plan off` carries
 /// `reportPlan: false`. The door validates shapes; a value that parses here
 /// but violates the schema is refused at intake with a pointed 400.
 pub fn apply_envelope_knobs(wire: &mut Value, args: &SimulateArgs) -> anyhow::Result<()> {
@@ -396,10 +387,19 @@ pub fn apply_envelope_knobs(wire: &mut Value, args: &SimulateArgs) -> anyhow::Re
     }
     attach(wire, "search", &args.search_json)?;
     if args.fetch_off {
-        if args.fetch_json.is_some() {
-            anyhow::bail!("--fetch-off conflicts with --fetch-json (pick one)");
-        }
-        wire["fetch"] = json!({"off": true});
+        // The ring stays configured; `off` overlays it, like the source.
+        let mut fetch = match &args.fetch_json {
+            Some(raw) => match serde_json::from_str(raw) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => {
+                    anyhow::bail!("--fetch-json must be a JSON object to combine with --fetch-off")
+                }
+                Err(error) => anyhow::bail!("--fetch-json is not valid JSON: {error}"),
+            },
+            None => serde_json::Map::new(),
+        };
+        fetch.insert("off".into(), Value::Bool(true));
+        wire["fetch"] = Value::Object(fetch);
     } else {
         attach(wire, "fetch", &args.fetch_json)?;
     }
@@ -408,10 +408,26 @@ pub fn apply_envelope_knobs(wire: &mut Value, args: &SimulateArgs) -> anyhow::Re
     attach(wire, "generation", &args.generation_json)?;
     attach(wire, "ambient", &args.ambient_json)?;
     attach(wire, "inference", &args.inference_json)?;
-    if let Some(name) = &args.dynamic_prompt
-        && !name.trim().is_empty()
-    {
-        wire["dynamicPrompt"] = Value::String(name.clone());
+    if let Some(temperature) = args.temperature {
+        wire["temperature"] = json!(temperature);
+    }
+    if let Some(tokens) = args.max_output_tokens {
+        wire["maxOutputTokens"] = json!(tokens);
+    }
+    if let Some(effort) = args.effort {
+        wire["effort"] = Value::String(effort.as_str().to_owned());
+    }
+    if let Some(name) = &args.dynamic_prompt {
+        let level = name.trim();
+        if level.is_empty() {
+            anyhow::bail!("--dynamic-prompt must not be blank");
+        }
+        if !crate::envelope::dynamic_prompt_name(level) {
+            anyhow::bail!(
+                "--dynamic-prompt must look like a prompt level (leading letter or digit, then letters, digits, '.', '_' or '-'), not {level:?}"
+            );
+        }
+        wire["dynamicPrompt"] = Value::String(level.to_owned());
     }
     if let Some(name) = &args.prompt_name
         && !name.trim().is_empty()
@@ -572,6 +588,16 @@ struct Simulate {
     memory: Arc<std::sync::Mutex<SessionMemory>>,
 }
 
+/// What one push came back with: the assistant reply for delivered
+/// outcomes (`None` when the push failed), or a door-absorbed duplicate
+/// that earns no callback and no reply. Duplicates exit 0 and never fail
+/// the session, like the source simulator.
+#[derive(Debug)]
+enum PushOutcome {
+    Replied(Option<String>),
+    Duplicate,
+}
+
 impl Simulate {
     fn envelope(&self, message_text: &str) -> anyhow::Result<(Value, String)> {
         let reply_to = self.external.as_ref().map(|external| {
@@ -594,26 +620,23 @@ impl Simulate {
 
     /// Waits for the push's outcome callback, warning once when the turn
     /// stays pending past `pending_warn_ms`: a retry hint, never an expiry —
-    /// the wait still runs to `timeout`, and 0 disables the warn.
+    /// the wait still runs to `timeout`, and 0 disables the warn. Only
+    /// verified outcomes are stored, so whatever arrives here already
+    /// passed the Digest proof.
     async fn wait_for_callback(
         &self,
         message_id: &str,
         timeout: Duration,
         pending_warn_ms: u64,
-    ) -> anyhow::Result<Received> {
+    ) -> anyhow::Result<Value> {
         let started = tokio::time::Instant::now();
         let deadline = started + timeout;
         let mut warned = false;
         loop {
             {
-                let received = self.receiver.received.lock().await;
-                // Working-line plan events share the route but carry no
-                // outcome: only an outcome body settles the wait.
-                if let Some((_, callback)) = received
-                    .iter()
-                    .find(|(id, body)| id == message_id && body.body.get("outcome").is_some())
-                {
-                    return Ok(callback.clone());
+                let outcomes = self.receiver.outcomes.lock().await;
+                if let Some(body) = outcomes.get(message_id) {
+                    return Ok(body.clone());
                 }
             }
             let now = tokio::time::Instant::now();
@@ -645,14 +668,20 @@ impl Simulate {
     }
 
     /// Delivers one push locally through the real intake door and loopback
-    /// inlet, returning the assistant reply on delivery.
-    async fn deliver_local(&self, message_text: &str) -> anyhow::Result<Option<String>> {
+    /// inlet, returning the assistant reply on delivery. The reply prints
+    /// before the outcome extras, like the source. A door-absorbed
+    /// duplicate prints a notice and earns no callback.
+    async fn deliver_local(
+        &self,
+        message_text: &str,
+    ) -> anyhow::Result<PushOutcome> {
         let (wire, message_id) = self.envelope(message_text)?;
         let response = self
             .http
             .post(format!("{}/v1/envelopes", self.door_url))
             .header("x-api-key", &self.key)
             .json(&wire)
+            .timeout(Duration::from_secs(30))
             .send()
             .await?;
         if response.status() != StatusCode::ACCEPTED {
@@ -660,18 +689,26 @@ impl Simulate {
             let detail = response.text().await.unwrap_or_default();
             anyhow::bail!("intake refused the push ({status}): {detail}");
         }
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        if body["duplicate"] == Value::Bool(true) {
+            println!("(the door absorbed this push as a duplicate — nothing was re-pushed, this turn gets no reply)");
+            return Ok(PushOutcome::Duplicate);
+        }
         let wait =
             Duration::from_millis(self.args.timeout_ms).saturating_add(Duration::from_secs(30));
+        // Only verified outcomes are stored, so whatever arrives here
+        // already passed the Digest proof.
         let callback = self
             .wait_for_callback(&message_id, wait, self.args.pending_warn_ms)
             .await?;
-        if !callback.verified {
-            anyhow::bail!("loopback outlet refused the Digest proof for {message_id}");
+        let reply = outcome_reply(&callback, &message_id)?;
+        if let Some(text) = &reply {
+            println!("{text}");
         }
-        for line in outcome_extras_lines(&callback.body) {
+        for line in outcome_extras_lines(&callback) {
             println!("{line}");
         }
-        Ok(outcome_reply(&callback.body, &message_id)?)
+        Ok(PushOutcome::Replied(reply))
     }
 
     /// Delivers one push to the external daemon, rehearsing caller steering
@@ -681,7 +718,7 @@ impl Simulate {
         &self,
         external: &ExternalTarget,
         message_text: &str,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<PushOutcome> {
         let (wire, message_id) = self.envelope(message_text)?;
         if !push_envelope(
             &self.http,
@@ -691,7 +728,8 @@ impl Simulate {
         )
         .await?
         {
-            return Ok(None);
+            println!("(the door absorbed this push as a duplicate — nothing was re-pushed, this turn gets no reply)");
+            return Ok(PushOutcome::Duplicate);
         }
         // The caller-steering rehearsal: the steer lands mid-generation, a
         // fixed delay after the accepted push. Best-effort and detached, so
@@ -721,34 +759,33 @@ impl Simulate {
         }
         let wait =
             Duration::from_millis(self.args.timeout_ms).saturating_add(Duration::from_secs(30));
+        // Only verified outcomes are stored, so whatever arrives here
+        // already passed the Digest proof.
         let callback = self
             .wait_for_callback(&message_id, wait, self.args.pending_warn_ms)
             .await?;
-        if !callback.verified {
-            anyhow::bail!("loopback outlet refused the Digest proof for {message_id}");
+        let reply = outcome_reply(&callback, &message_id)?;
+        if let Some(text) = &reply {
+            println!("{text}");
         }
-        for line in outcome_extras_lines(&callback.body) {
+        for line in outcome_extras_lines(&callback) {
             println!("{line}");
         }
-        Ok(outcome_reply(&callback.body, &message_id)?)
+        Ok(PushOutcome::Replied(reply))
     }
 
-    async fn deliver_one(&mut self, message_text: &str) -> anyhow::Result<Option<String>> {
-        let reply = match &self.external {
+    async fn deliver_one(&mut self, message_text: &str) -> anyhow::Result<PushOutcome> {
+        match &self.external {
             Some(external) => {
                 let external = ExternalTarget {
                     intake_url: external.intake_url.clone(),
                     intake_key: external.intake_key.clone(),
                     reply_secret: external.reply_secret.clone(),
                 };
-                self.deliver_external(&external, message_text).await?
+                self.deliver_external(&external, message_text).await
             }
-            None => self.deliver_local(message_text).await?,
-        };
-        if let Some(reply) = &reply {
-            println!("{reply}");
+            None => self.deliver_local(message_text).await,
         }
-        Ok(reply)
     }
 
     async fn run(mut self) -> anyhow::Result<()> {
@@ -762,16 +799,18 @@ impl Simulate {
         if let Some(message) = self.args.message.clone()
             && !self.args.interactive
         {
-            let delivered = self.deliver_one(&message).await?.is_some();
-            if !delivered {
-                anyhow::bail!("the push failed");
+            match self.deliver_one(&message).await? {
+                PushOutcome::Duplicate => return Ok(()),
+                PushOutcome::Replied(None) => anyhow::bail!("the push failed"),
+                PushOutcome::Replied(Some(_)) => return Ok(()),
             }
-            return Ok(());
         }
         if self.args.interactive {
             if let Some(message) = self.args.message.clone() {
-                if self.deliver_one(&message).await?.is_none() {
-                    anyhow::bail!("the push failed");
+                match self.deliver_one(&message).await? {
+                    PushOutcome::Duplicate => {}
+                    PushOutcome::Replied(None) => anyhow::bail!("the push failed"),
+                    PushOutcome::Replied(Some(_)) => {}
                 }
             }
             self.repl().await
@@ -845,16 +884,27 @@ impl Simulate {
                         println!("steering needs the external daemon (--intake-url)");
                     }
                 }
-                SessionLine::Message(text) => match self.deliver_one(&text).await? {
-                    Some(reply) => {
-                        self.memory
-                            .lock()
-                            .expect("the session memory lock holds")
-                            .record(text, reply);
-                        last_message_id = self.last_message_id().await;
+                SessionLine::Message(text) => {
+                    // The steer target always names the latest push, even a
+                    // failed one: the receiver marks every verified outcome.
+                    // Duplicates earn no callback and fail nothing: the
+                    // session continues, like the source.
+                    match self.deliver_one(&text).await? {
+                        PushOutcome::Duplicate => {}
+                        PushOutcome::Replied(reply) => {
+                            last_message_id = self.last_message_id().await;
+                            match reply {
+                                Some(reply) => {
+                                    self.memory
+                                        .lock()
+                                        .expect("the session memory lock holds")
+                                        .record(text, reply);
+                                }
+                                None => delivered_all = false,
+                            }
+                        }
                     }
-                    None => delivered_all = false,
-                },
+                }
             }
         }
         if !delivered_all {
@@ -864,26 +914,19 @@ impl Simulate {
     }
 
     /// The most recent push's message id, when the session pushed before.
-    /// Only outcome bodies count: working-line plan events share the route
-    /// but never mark a push.
+    /// Only verified outcomes mark a push: working-line plan events share
+    /// the route but never mark one, and unverified posts never land.
     async fn last_message_id(&self) -> Option<String> {
-        self.receiver
-            .received
-            .lock()
-            .await
-            .iter()
-            .rev()
-            .find(|(_, body)| body.body.get("outcome").is_some())
-            .map(|(id, _)| id.clone())
+        self.receiver.last_outcome.lock().await.clone()
     }
 }
 
-/// The delivered outcome's display extras: one line per carried report field
-/// (usage, generation id, tool turns, served prompt, effective bounds,
-/// steering, per-tool rows). Pure over the callback body; missing fields
-/// skip. Tool rows stay bare (`tool {name} — ok|error`): per-call
-/// provider/via never reaches the loop's [`ToolCallReport`], so full rows
-/// would need a loop behavior change — the reported unit-2 gap.
+/// The delivered outcome's display extras, in source order: usage,
+/// generation id, tool turns, per-tool rows, served prompt, effective
+/// bounds, steering. Pure over the callback body; missing fields skip.
+/// Tool rows stay bare (`tool {name} — ok|error`): per-call provider/via
+/// never reaches the loop's [`ToolCallReport`], so full rows would need
+/// a loop behavior change — the reported unit-2 gap.
 pub fn outcome_extras_lines(body: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(usage) = body.get("usage")
@@ -902,6 +945,19 @@ pub fn outcome_extras_lines(body: &Value) -> Vec<String> {
         {
             Some(suggested) => lines.push(format!("(turns: {turns} of suggested {suggested})")),
             None => lines.push(format!("(turns: {turns})")),
+        }
+    }
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        if tools.is_empty() {
+            lines.push("(tools: )".into());
+        }
+        for tool in tools {
+            let name = tool.get("name").and_then(Value::as_str).unwrap_or("?");
+            let mark = match tool.get("ok") {
+                Some(Value::Bool(true)) => "ok",
+                _ => "error",
+            };
+            lines.push(format!("tool {name} — {mark}"));
         }
     }
     if let Some(prompt) = body.get("prompt") {
@@ -928,16 +984,6 @@ pub fn outcome_extras_lines(body: &Value) -> Vec<String> {
             .map(|ids| ids.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         lines.push(format!("steering applied: {}", applied.join(", ")));
-    }
-    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
-        for tool in tools {
-            let name = tool.get("name").and_then(Value::as_str).unwrap_or("?");
-            let mark = match tool.get("ok") {
-                Some(Value::Bool(true)) => "ok",
-                _ => "error",
-            };
-            lines.push(format!("tool {name} — {mark}"));
-        }
     }
     lines
 }
@@ -1058,16 +1104,18 @@ fn validate_steer_flags(args: &SimulateArgs) -> anyhow::Result<()> {
     }
 }
 
-/// Backstops the clap boundary for directly constructed args: temperature
-/// stays finite within 0-2 and the output token ceiling stays >= 1.
+/// Backstops the clap boundary for directly constructed args: a set
+/// temperature stays finite within 0-2 and a set output token ceiling
+/// stays >= 1. Unset asks skip validation; the daemon default applies.
 fn validate_generation_flags(args: &SimulateArgs) -> anyhow::Result<()> {
-    if !args.temperature.is_finite() || !(0.0..=2.0).contains(&args.temperature) {
-        anyhow::bail!(
-            "--temperature must be finite within 0-2, not {}",
-            args.temperature
-        );
+    if let Some(temperature) = args.temperature
+        && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+    {
+        anyhow::bail!("--temperature must be finite within 0-2, not {temperature}");
     }
-    if args.max_output_tokens < 1 {
+    if let Some(tokens) = args.max_output_tokens
+        && tokens < 1
+    {
         anyhow::bail!("--max-output-tokens must be >= 1");
     }
     Ok(())
@@ -1143,10 +1191,12 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
     let responder = GenerationResponder::new(
         generator,
         GenerationConfig {
-            effort_default: args.effort,
+            // Unset asks fall back to the daemon defaults (high, 3500, 0.9),
+            // matching what the wire omits.
+            effort_default: args.effort.unwrap_or(Effort::High),
             effort_max: Effort::Max,
-            max_output_tokens: args.max_output_tokens,
-            temperature: args.temperature,
+            max_output_tokens: args.max_output_tokens.unwrap_or(3500),
+            temperature: args.temperature.unwrap_or(0.9),
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
             total_ceiling_ms: args.timeout_ms.saturating_add(30_000),
@@ -1162,9 +1212,9 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| SIMULATE_CALLBACK_SECRET.to_owned());
     let receiver = Arc::new(ReceiverState {
         secret: receiver_secret,
-        received: Mutex::new(Vec::new()),
+        outcomes: Mutex::new(HashMap::new()),
+        last_outcome: Mutex::new(None),
         arrived: Notify::new(),
-        settled: Mutex::new(HashSet::new()),
     });
     let outlet_port = if external.is_some() { args.port } else { 0 };
     let outlet_listener = TcpListener::bind(format!("127.0.0.1:{outlet_port}")).await?;
@@ -1213,10 +1263,10 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
             openrouter_api_key: Some(api_key),
             openrouter_base_url: args.base_url.clone(),
             default_route,
-            effort_default: args.effort,
+            effort_default: args.effort.unwrap_or(Effort::High),
             effort_max: Effort::Max,
-            max_output_tokens: args.max_output_tokens,
-            temperature: args.temperature,
+            max_output_tokens: args.max_output_tokens.unwrap_or(3500),
+            temperature: args.temperature.unwrap_or(0.9),
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
             recursion_limit: 17,
@@ -1279,7 +1329,41 @@ mod tests {
             SessionLine::Usage(_)
         ));
     }
+    #[test]
+    fn outcome_reply_splits_delivery_from_failure() {
+        let delivered = serde_json::json!({
+            "outcome": "delivered",
+            "replyText": "hi",
+        });
+        assert_eq!(
+            outcome_reply(&delivered, "m-1").expect("delivered parses"),
+            Some("hi".into()),
+            "delivery carries the reply the one-shot prints"
+        );
+        let failed = serde_json::json!({
+            "outcome": "failed-deterministic",
+            "error": "boom",
+        });
+        assert_eq!(
+            outcome_reply(&failed, "m-2").expect("failure parses"),
+            None,
+            "failure carries no reply: the one-shot bails, exit nonzero"
+        );
+    }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_rejects_bad_flags_before_any_network() {
+        // Every rejection below lands before the door binds or any key
+        // resolves: each is an Err `run` hands to main for a nonzero exit.
+        let mut args = pending_sim().args;
+        args.report_plan = "maybe".into();
+        assert!(super::run(args).await.is_err());
+        let mut args = pending_sim().args;
+        args.prompt_label = Some("production".into());
+        assert!(super::run(args).await.is_err());
+        let args = pending_sim().args;
+        assert!(super::run(args).await.is_err());
+    }
     #[test]
     fn the_second_session_line_reuses_first_turn_context() {
         let mut memory = SessionMemory::default();
@@ -1312,9 +1396,9 @@ mod tests {
             interface_id: "web".into(),
             agent_name: None,
             model: "m".into(),
-            effort: Effort::High,
-            temperature: 0.9,
-            max_output_tokens: 3500,
+            effort: Some(Effort::High),
+            temperature: Some(0.9),
+            max_output_tokens: Some(3500),
             api_key: None,
             base_url: None,
             timeout_ms: 1000,
@@ -1350,12 +1434,12 @@ mod tests {
     fn generation_flags_reject_out_of_range_direct_values() {
         let mut args = pending_sim().args;
         assert!(validate_generation_flags(&args).is_ok());
-        args.temperature = 2.5;
+        args.temperature = Some(2.5);
         assert!(validate_generation_flags(&args).is_err());
-        args.temperature = f64::NAN;
+        args.temperature = Some(f64::NAN);
         assert!(validate_generation_flags(&args).is_err());
-        args.temperature = 0.9;
-        args.max_output_tokens = 0;
+        args.temperature = Some(0.9);
+        args.max_output_tokens = Some(0);
         assert!(validate_generation_flags(&args).is_err());
     }
 
@@ -1392,9 +1476,9 @@ mod tests {
             key: "k".into(),
             receiver: Arc::new(ReceiverState {
                 secret: "s".into(),
-                received: Mutex::new(Vec::new()),
+                outcomes: Mutex::new(HashMap::new()),
+                last_outcome: Mutex::new(None),
                 arrived: Notify::new(),
-                settled: Mutex::new(HashSet::new()),
             }),
             http: reqwest::Client::new(),
             args: SimulateArgs {
@@ -1404,9 +1488,9 @@ mod tests {
                 interface_id: "web".into(),
                 agent_name: None,
                 model: "m".into(),
-                effort: Effort::High,
-                temperature: 0.9,
-                max_output_tokens: 3500,
+                effort: Some(Effort::High),
+                temperature: Some(0.9),
+                max_output_tokens: Some(3500),
                 api_key: None,
                 base_url: None,
                 timeout_ms: 1000,
@@ -1513,11 +1597,11 @@ mod tests {
                 "(usage: 42 input, 7 output, 49 total tokens, $0.000123, 17 cached (40.5%))",
                 "(generation: gen-mock-1)",
                 "(turns: 1 of suggested 6)",
+                "tool web_search — error",
+                "tool register_task — ok",
                 "(prompt: tessera-core @ v3)",
                 "(generation bounds: total 115000ms / idle 35000ms / maxTurn 6 / recursionLimit 17)",
                 "steering applied: steer-1, steer-2",
-                "tool web_search — error",
-                "tool register_task — ok",
             ]
         );
     }
@@ -1534,6 +1618,10 @@ mod tests {
             "usage": {"inputTokens": 1, "outputTokens": 2, "totalTokens": 3,
                       "costUsd": 0.5, "costEstimated": true},
         });
+        assert!(
+            outcome_extras_lines(&failed).is_empty(),
+            "a failed outcome carries no report fields"
+        );
         assert_eq!(
             outcome_extras_lines(&plain_turns),
             vec![
@@ -1552,6 +1640,7 @@ mod tests {
             outcome_extras_lines(&bare),
             vec![
                 "(usage: 1 input, 2 output, 3 total tokens)",
+                "(tools: )",
                 "steering applied: ",
             ]
         );
@@ -1669,66 +1758,90 @@ mod tests {
         assert!(plan_display(&sourceless).is_none());
     }
 
+    /// Posts a raw body through the loopback receiver with a valid Digest
+    /// proof, like the outlet does. Returns the HTTP status the receiver
+    /// answered with.
+    async fn post_recorded(sim: &Simulate, raw: Vec<u8>) -> StatusCode {
+        use axum::extract::State;
+        use axum::response::IntoResponse as _;
+        let proof =
+            crate::digest_proof::build_digest_proof("s", &raw, crate::digest_proof::now_seconds());
+        let mut headers = HeaderMap::new();
+        headers.insert(TIMESTAMP_HEADER, proof.timestamp.parse().unwrap());
+        headers.insert(DIGEST_HEADER, proof.digest.parse().unwrap());
+        record(State(Arc::clone(&sim.receiver)), headers, Bytes::from(raw))
+            .await
+            .into_response()
+            .status()
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn wait_for_callback_skips_working_line_bodies() {
         let sim = pending_sim();
         // A working-line plan event lands first on the shared outcome route,
-        // then the outcome it precedes.
-        sim.receiver.received.lock().await.push((
-            "m-plan".into(),
-            Received {
-                body: serde_json::json!({
-                    "v": 1, "event": "working-lines", "ephemeral": true,
-                    "agentId": "a", "interfaceId": "web", "messageId": "m-plan",
-                    "attemptId": "att-1", "iteration": 1, "nextIteration": 2,
-                    "emittedAt": "2026-11-20T00:00:00.000Z",
-                    "text": "triaging the inbox now", "sources": ["report_plan"],
-                }),
-                verified: true,
-            },
-        ));
-        sim.receiver.arrived.notify_waiters();
-        sim.receiver.received.lock().await.push((
-            "m-plan".into(),
-            Received {
-                body: serde_json::json!({
-                    "v": 1, "agentId": "a", "interfaceId": "web",
-                    "messageId": "m-plan",
-                    "outcome": "delivered", "replyText": "done",
-                }),
-                verified: true,
-            },
-        ));
-        sim.receiver.arrived.notify_waiters();
+        // then the outcome it precedes. The line prints but is never stored.
+        let status = post_recorded(
+            &sim,
+            serde_json::to_vec(&serde_json::json!({
+                "v": 1, "event": "working-lines", "ephemeral": true,
+                "agentId": "a", "interfaceId": "web", "messageId": "m-plan",
+                "attemptId": "att-1", "iteration": 1, "nextIteration": 2,
+                "emittedAt": "2026-11-20T00:00:00.000Z",
+                "text": "triaging the inbox now", "sources": ["report_plan"],
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(sim.receiver.outcomes.lock().await.is_empty());
+        let status = post_recorded(
+            &sim,
+            serde_json::to_vec(&serde_json::json!({
+                "v": 1, "agentId": "a", "interfaceId": "web",
+                "messageId": "m-plan",
+                "outcome": "delivered", "replyText": "done",
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
         let got = sim
             .wait_for_callback("m-plan", Duration::from_secs(5), 0)
             .await
             .expect("the outcome follows the line");
-        assert_eq!(got.body["outcome"], serde_json::json!("delivered"));
-        assert_eq!(got.body["replyText"], serde_json::json!("done"));
+        assert_eq!(got["outcome"], serde_json::json!("delivered"));
+        assert_eq!(got["replyText"], serde_json::json!("done"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unverified_outcomes_never_land() {
+        use axum::extract::State;
+        use axum::response::IntoResponse as _;
+        let sim = pending_sim();
+        // No Digest headers at all: the receiver 403s without storing,
+        // marking, or waking anyone.
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "v": 1, "agentId": "a", "interfaceId": "web", "messageId": "m-forged",
+            "outcome": "delivered", "replyText": "forged",
+        }))
+        .unwrap();
+        let response = record(
+            State(Arc::clone(&sim.receiver)),
+            HeaderMap::new(),
+            Bytes::from(raw),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(sim.receiver.outcomes.lock().await.is_empty());
+        assert!(sim.receiver.last_outcome.lock().await.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn settled_pushes_drop_late_working_lines() {
-        use axum::extract::State;
-
         let sim = pending_sim();
-        async fn post(sim: &Simulate, raw: Vec<u8>) {
-            let proof = crate::digest_proof::build_digest_proof(
-                "s",
-                &raw,
-                crate::digest_proof::now_seconds(),
-            );
-            let mut headers = HeaderMap::new();
-            headers.insert(TIMESTAMP_HEADER, proof.timestamp.parse().unwrap());
-            headers.insert(DIGEST_HEADER, proof.digest.parse().unwrap());
-            use axum::response::IntoResponse as _;
-            let _ = record(State(Arc::clone(&sim.receiver)), headers, Bytes::from(raw))
-                .await
-                .into_response();
-        }
         // The outcome settles the push first.
-        post(
+        let status = post_recorded(
             &sim,
             serde_json::to_vec(&serde_json::json!({
                 "v": 1, "agentId": "a", "interfaceId": "web", "messageId": "m-late",
@@ -1737,9 +1850,14 @@ mod tests {
             .unwrap(),
         )
         .await;
-        assert!(sim.receiver.settled.lock().await.contains("m-late"));
-        // A late working line for the settled push drops: no store.
-        post(
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            sim.receiver.last_outcome.lock().await.as_deref(),
+            Some("m-late")
+        );
+        // A late working line for the settled push drops: no print target,
+        // no store.
+        let status = post_recorded(
             &sim,
             serde_json::to_vec(&serde_json::json!({
                 "v": 1, "event": "working-lines", "ephemeral": true,
@@ -1751,14 +1869,16 @@ mod tests {
             .unwrap(),
         )
         .await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            sim.receiver.received.lock().await.len(),
+            sim.receiver.outcomes.lock().await.len(),
             1,
             "the late line drops instead of queuing behind the outcome"
         );
         // An invalid plan-shaped body drops too.
-        post(&sim, b"not json".to_vec()).await;
-        assert_eq!(sim.receiver.received.lock().await.len(), 1);
+        let status = post_recorded(&sim, b"not json".to_vec()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sim.receiver.outcomes.lock().await.len(), 1);
     }
     #[test]
     fn inference_json_conflicts_with_an_explicit_model() {

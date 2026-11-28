@@ -269,8 +269,10 @@ impl DoorHarness {
     }
 
     async fn members(&self, message_id: &str) -> Vec<Value> {
-        let raw: Vec<String> = redis::cmd("SMEMBERS")
+        let raw: Vec<String> = redis::cmd("LRANGE")
             .arg(self.keys.steering(message_id))
+            .arg(0)
+            .arg(-1)
             .query_async(&mut self.redis.clone())
             .await
             .unwrap();
@@ -442,6 +444,32 @@ async fn same_id_with_different_text_is_a_second_member_never_merged() {
             json!({"steeringId": "steer-1", "text": "edited post"}),
             json!({"steeringId": "steer-1", "text": "first post"}),
         ]
+    );
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn drain_returns_entries_in_append_order() {
+    let harness = DoorHarness::standard().await;
+    let message_id = id("order");
+    for (n, text) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        assert_eq!(
+            harness
+                .steer(&message_id, &steer_body(&format!("s-{n}"), text))
+                .await
+                .0,
+            202
+        );
+    }
+    let read = drain(&mut harness.redis.clone(), &harness.keys, &message_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.entries
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "beta", "gamma"],
     );
     harness.teardown().await;
 }
@@ -711,7 +739,7 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
         16,
         "the rest hit the cap: {statuses:?}"
     );
-    let count: i64 = redis::cmd("SCARD")
+    let count: i64 = redis::cmd("LLEN")
         .arg(harness.keys.steering(&message_id))
         .query_async(&mut harness.redis.clone())
         .await
@@ -815,7 +843,7 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
         json!({"steeringId": "", "text": secret}).to_string(),
         json!({"steeringId": "good-2", "text": "me too", "extra": 1}).to_string(),
     ];
-    let _: i64 = redis::cmd("SADD")
+    let _: i64 = redis::cmd("RPUSH")
         .arg(harness.keys.steering(&message_id))
         .arg(&members)
         .query_async(&mut harness.redis.clone())
@@ -851,7 +879,7 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
         );
     }
     let all_bad = id("allbad");
-    let _: i64 = redis::cmd("SADD")
+    let _: i64 = redis::cmd("RPUSH")
         .arg(harness.keys.steering(&all_bad))
         .arg(vec!["junk".to_owned()])
         .query_async(&mut harness.redis.clone())
@@ -860,7 +888,7 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
     let read = drain(&mut harness.redis.clone(), &harness.keys, &all_bad)
         .await
         .unwrap();
-    assert!(read.entries.is_empty(), "an all-malformed set drains clean");
+    assert!(read.entries.is_empty(), "an all-malformed list drains clean");
     assert!(!harness.exists(&harness.keys.steering(&all_bad)).await);
     harness.teardown().await;
 }
@@ -1002,12 +1030,12 @@ async fn empty_start_boundary_generates_without_steering_fields() {
 }
 
 #[tokio::test]
-async fn settle_marks_write_the_mark_delete_the_set_and_count_leftovers() {
+async fn settle_marks_write_the_mark_delete_the_list_and_count_leftovers() {
     let harness = DoorHarness::standard().await;
     let message_id = id("settle");
     let envelope =
         validate_envelope(&envelope_wire(&message_id), &inference().default_route).unwrap();
-    let _: i64 = redis::cmd("SADD")
+    let _: i64 = redis::cmd("RPUSH")
         .arg(harness.keys.steering(&message_id))
         .arg(vec![
             json!({"steeringId": "s1", "text": "one"}).to_string(),
@@ -1022,7 +1050,7 @@ async fn settle_marks_write_the_mark_delete_the_set_and_count_leftovers() {
         .unwrap();
     assert_eq!(
         dropped, 1,
-        "the DEL reply counts the dropped set, not members"
+        "the DEL reply counts the dropped list, not members"
     );
     assert_eq!(
         harness
@@ -1058,6 +1086,114 @@ fn envelope_wire_for(message_id: &str, model: &str) -> Value {
     let mut wire = envelope_wire(message_id);
     wire["inference"] = json!([{"service": "openrouter", "model": model}]);
     wire
+}
+
+/// A stub Brave endpoint answering one hit, so the executed search
+/// completes and the mid-generation boundary runs.
+async fn start_brave_stub() -> String {
+    use axum::{Json, Router, routing::get};
+    let app = Router::new().route(
+        "/res/v1/web/search",
+        get(|| async {
+            Json(json!({
+                "web": {"results": [{
+                    "url": "https://example.com/mars",
+                    "title": "Mars news",
+                    "description": "fresh sample-return news",
+                }]}
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn mid_generation_steer_revises_the_registered_description() {
+    // The steer-node rule: once a registration lands, the first entry
+    // drained at a mid-generation boundary revises the task description;
+    // a failed commit only warns. The first batch registers and searches
+    // in one round; a steer posted in its flight must revise the task.
+    let harness = DoorHarness::standard().await;
+    let server = mock_openai::start().await;
+    let brave_base_url = start_brave_stub().await;
+    let message_id = id("genrev");
+    let mut wire = envelope_wire_for(&message_id, "mock/register-search-hold-then-answer");
+    wire["search"] = json!({"provider": ["brave"]});
+    let envelope =
+        validate_envelope(&wire, &inference().default_route).unwrap();
+    let registry = TaskRegistry::new(
+        harness.redis.clone(),
+        harness.keys.clone(),
+        TaskKnobs {
+            register_min_turns: 3,
+            description_max_bytes: 512,
+            entry_ttl_seconds: 160,
+            list_max: 10,
+        },
+    );
+    let responder = GenerationResponder::new(
+        Generator::openrouter(
+            OpenRouterConfig::new("sk-or-test").with_base_url(server.base_url.clone()),
+        ),
+        generation_config(),
+    )
+    .with_tasks(registry.clone())
+    .with_search(tessera::generation::SearchConfig {
+        tool_timeout_ms: 5_000,
+        top_result_count: 5,
+        provider_allowlist: vec!["brave".into()],
+        content_gate: false,
+        content_token_ceiling: None,
+        brave_api_key: Some("brave-key".into()),
+        brave_base_url,
+        exa_api_key: None,
+        exa_base_url: "https://api.exa.ai".into(),
+        firecrawl_api_key: None,
+        firecrawl_base_url: "https://api.firecrawl.dev".into(),
+        octen_api_key: None,
+        octen_base_url: "https://api.octen.ai".into(),
+    })
+    .with_steering(SteeringDeps {
+        redis: harness.redis.clone(),
+        keys: harness.keys.clone(),
+        knobs: SteeringKnobs {
+            ttl_seconds: 900,
+            max_text_bytes: 8192,
+        },
+    });
+    let responding =
+        tokio::spawn(async move { responder.respond(&envelope, CancellationToken::new()).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.recorded.bodies().await.len() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first model turn starts");
+    let (status, _) = harness
+        .steer(&message_id, &steer_body("s-rev", "follow the revised scope"))
+        .await;
+    assert_eq!(status, 202);
+    let reply = tokio::time::timeout(Duration::from_secs(30), responding)
+        .await
+        .expect("generation finishes")
+        .expect("the responder task stays alive")
+        .expect("generation succeeds");
+    assert_eq!(reply.reply_text, "Searched and revised.");
+    let entries = registry
+        .list_by_agent("agent-it")
+        .await
+        .expect("the task list reads");
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.description == "follow the revised scope"),
+        "the mid-generation steer revised the registered description: {entries:?}"
+    );
+    harness.teardown().await;
 }
 
 #[tokio::test]

@@ -949,6 +949,11 @@ impl McpExecutor {
     pub fn definitions(&self) -> Vec<ToolSpec> {
         self.bound.definitions()
     }
+
+    /// Whether the push bound a tool under this name.
+    pub fn is_bound(&self, name: &str) -> bool {
+        self.bound.find(name).is_some()
+    }
 }
 
 impl ToolExecutor for McpExecutor {

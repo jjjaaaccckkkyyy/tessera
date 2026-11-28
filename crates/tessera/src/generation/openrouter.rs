@@ -94,16 +94,18 @@ impl Client {
         let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta).await?;
         let response = stream.finish().await?;
         let usage = &response.usage;
+        let usage = Usage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+            cost_usd: usage.cost.as_ref().map(|c| c.total),
+            cached_input_tokens: usage.cached_input_tokens,
+        };
         Ok(GenOutcome {
             text,
             reasoning,
-            usage: Usage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                reasoning_tokens: usage.reasoning_tokens,
-                cost_usd: usage.cost.as_ref().map(|c| c.total),
-                cached_input_tokens: usage.cached_input_tokens,
-            },
+            usage: usage.clone(),
+            usage_steps: vec![usage],
             upstream_provider: response.extras_lossy::<OpenRouterExt>().provider,
             tool_turns: 0,
             tool_calls: Vec::new(),
@@ -118,8 +120,12 @@ impl Client {
         call: &RigToolCall,
         invalid: &Option<String>,
     ) -> ToolOutcome {
-        match invalid {
-            Some(raw) => ToolOutcome::error(format!("invalid arguments: {raw}")),
+        // The report latency is the call's own execution time, like the
+        // source `Date.now() - startedAt`: invalid arguments and gate
+        // outcomes that never execute report zero.
+        let started = std::time::Instant::now();
+        let mut outcome = match invalid {
+            Some(raw) => ToolOutcome::error(format!("invalid tool arguments: {raw}")),
             None => {
                 executor
                     .execute(&ToolCall {
@@ -129,7 +135,11 @@ impl Client {
                     })
                     .await
             }
+        };
+        if invalid.is_none() {
+            outcome.latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
+        outcome
     }
 
     /// Multi-turn tool loop over fresh requests per turn. `history` replays
@@ -141,7 +151,7 @@ impl Client {
         spec: &GenSpec,
         tools: &[ToolSpec],
         executor: &impl ToolExecutor,
-        max_turns: u64,
+        limits: super::LoopLimits,
         mut boundary: Option<&mut impl BetweenTurns>,
         hook: &dyn PlanHook,
         resume: Option<super::LoopResume>,
@@ -153,23 +163,34 @@ impl Client {
         let mut tool_turns = resumed.tool_turns;
         let mut tool_calls: Vec<super::ToolCallReport> = resumed.tool_calls;
         let mut tool_budget_used: u64 = resumed.tool_budget_used;
+        let mut steps = resumed.steps;
+        let mut usage_steps: Vec<super::Usage> = resumed.usage_steps;
+        let mut answer_only = false;
         // The ambient slot is the last system message of the assembled
         // stack: rewrite its hint every turn so the model sees the live
-        // completed/suggested counts, like the source projection.
+        // completed/suggested counts, like the source projection. The hint
+        // lands after the date sentence with the place/facts suffix kept
+        // behind it, and only when tools are offered at all.
         let ambient_slot = spec
             .messages
             .iter()
             .rposition(|turn| turn.role == Role::System);
         let ambient_base = ambient_slot.map(|slot| spec.messages[slot].text.clone());
         loop {
+            // Answer-only recovery re-prompts with no tools bound: the model
+            // must answer directly, like the source steer without tools.
+            let offered: &[ToolSpec] = if answer_only { &[] } else { tools };
             let mut spec = spec.clone();
-            if let (Some(slot), Some(base)) = (ambient_slot, &ambient_base) {
+            if !offered.is_empty()
+                && let (Some(slot), Some(base)) = (ambient_slot, &ambient_base)
+            {
+                let (date, suffix) = split_ambient_head(base);
                 spec.messages[slot].text = format!(
-                    "{base}\n{}",
-                    super::prompts::runtime_turn_hint(tool_turns, max_turns)
+                    "{date}\n{}{suffix}",
+                    super::prompts::runtime_turn_hint(tool_turns, limits.hint_turns)
                 );
             }
-            let request = request(&spec, tools, &history);
+            let request = request(&spec, offered, &history);
             let mut stream = self.model(&spec).stream(request).map_err(|error| {
                 resume_err(
                     error.into(),
@@ -178,6 +199,8 @@ impl Client {
                     tool_turns,
                     &tool_calls,
                     tool_budget_used,
+                    steps,
+                    &usage_steps,
                 )
             })?;
             let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta)
@@ -190,6 +213,8 @@ impl Client {
                         tool_turns,
                         &tool_calls,
                         tool_budget_used,
+                        steps,
+                        &usage_steps,
                     )
                 })?;
             reasoning_all.push_str(&reasoning);
@@ -201,6 +226,8 @@ impl Client {
                     tool_turns,
                     &tool_calls,
                     tool_budget_used,
+                    steps,
+                    &usage_steps,
                 )
             })?;
             // A turn the provider cut off (`length`, `content_filter`) is
@@ -209,8 +236,8 @@ impl Client {
             let terminal = response
                 .finish_reason()
                 .is_some_and(|finish| finish.truncated_output());
-            // Usage and provider ride the terminal turn: earlier turns are
-            // tool rounds, not the answer.
+            // The terminal turn's usage feeds the trace and reply; every
+            // turn's usage also bills, summed below into the settled total.
             let usage = Usage {
                 input_tokens: response.usage.input_tokens,
                 output_tokens: response.usage.output_tokens,
@@ -218,13 +245,15 @@ impl Client {
                 cost_usd: response.usage.cost.as_ref().map(|c| c.total),
                 cached_input_tokens: response.usage.cached_input_tokens,
             };
+            usage_steps.push(usage.clone());
             let provider = response.extras_lossy::<OpenRouterExt>().provider;
             let generation_id = response.origin.response_id.clone();
             if terminal {
                 return Ok(GenOutcome {
                     text,
                     reasoning: reasoning_all,
-                    usage,
+                    usage: usage.clone(),
+                    usage_steps: usage_steps.clone(),
                     upstream_provider: provider,
                     tool_turns,
                     tool_calls,
@@ -242,27 +271,32 @@ impl Client {
                 return Ok(GenOutcome {
                     text,
                     reasoning: reasoning_all,
-                    usage,
+                    usage: usage.clone(),
+                    usage_steps: usage_steps.clone(),
                     upstream_provider: provider,
                     tool_turns,
                     tool_calls,
                     generation_id,
                 });
             }
-            // The advisory turn bound: unexecuted calls drop and the text
-            // so far answers the push.
-            tool_turns += 1;
-            if tool_turns > max_turns {
-                return Ok(GenOutcome {
-                    text,
-                    reasoning: reasoning_all,
-                    usage,
-                    upstream_provider: provider,
-                    tool_turns,
-                    tool_calls,
-                    generation_id,
+            if answer_only {
+                // The recovery re-prompt answered with tools anyway: fail
+                // the attempt permanent, like the source answer-only guard.
+                return Err(GenError::Provider {
+                    message: "Gordon answer-only recovery must not call tools".into(),
+                    retryable: false,
                 });
             }
+            // Source turn accounting: only batches with substantive work —
+            // anything besides registration and working-line calls — advance
+            // the reported turn count. The suggestion is advisory only; the
+            // hard bound is the recursion step limit, enforced below after
+            // the batch executes.
+            let substantive = calls.iter().any(|(call, _)| {
+                let name = call.function.name.as_str();
+                name != crate::task::REGISTER_TASK_TOOL_NAME
+                    && name != crate::generation::plan::REPORT_PLAN_TOOL_NAME
+            });
             let mut assistant_blocks: Vec<AssistantContent> = Vec::new();
             if !text.is_empty() {
                 assistant_blocks.push(AssistantContent::text(text.clone()));
@@ -272,40 +306,275 @@ impl Client {
             }
             let mut results: Vec<(CallId, ToolName, String)> = Vec::new();
             let report_base = tool_calls.len();
-            // Registration runs first and alone: the first-batch gate opens
-            // only on an accepted registration, so sibling calls must not
-            // race it. Everything else in the batch still runs concurrently
-            // and settles in declaration order.
+            // Source batch protocol, batch-atomic: with the tasks seam
+            // wired and no accepted estimate yet, the batch must carry
+            // exactly one valid registration, or every call takes the
+            // batch error and nothing executes. An already-registered
+            // batch errors its registration calls alone; a lone
+            // registration with no substantive work is skipped, never
+            // executed. Only the surviving calls run, concurrently and in
+            // declaration order.
+            let available = executor.registration_available();
+            let accepted_before = executor.task_accepted();
+            let register_name = crate::task::REGISTER_TASK_TOOL_NAME;
+            let report_name = crate::generation::plan::REPORT_PLAN_TOOL_NAME;
             let mut by_index: Vec<Option<ToolOutcome>> = (0..calls.len()).map(|_| None).collect();
-            for (index, (call, invalid)) in calls.iter().enumerate() {
-                if call.function.name.as_str() != crate::task::REGISTER_TASK_TOOL_NAME {
-                    continue;
-                }
-                by_index[index] = Some(Self::execute_one(executor, call, invalid).await);
-            }
-            let pending: Vec<(usize, &(RigToolCall, Option<String>))> = calls
+            let register_positions: Vec<usize> = calls
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| by_index[*index].is_none())
+                .filter(|(_, (call, _))| call.function.name.as_str() == register_name)
+                .map(|(index, _)| index)
                 .collect();
-            let rest: Vec<(usize, ToolOutcome)> =
-                join_all(pending.iter().map(|(index, (call, invalid))| async move {
-                    (*index, Self::execute_one(executor, call, invalid).await)
-                }))
-                .await;
-            for (index, outcome) in rest {
-                by_index[index] = Some(outcome);
+            let register_index = if register_positions.len() == 1 {
+                Some(register_positions[0])
+            } else {
+                None
+            };
+            let single_valid = match register_index {
+                Some(index) => {
+                    let (call, invalid) = &calls[index];
+                    invalid.is_none()
+                        && crate::task::parse_register_task_arguments(&Value::Object(
+                            call.function.arguments.clone(),
+                        ))
+                        .is_ok()
+                }
+                None => false,
+            };
+            // The gate's substantive check is stricter than the turn
+            // counter's: unparseable and unbound calls are not work.
+            let gate_substantive = calls.iter().any(|(call, invalid)| {
+                let name = call.function.name.as_str();
+                name != register_name
+                    && name != report_name
+                    && invalid.is_none()
+                    && tools.iter().any(|tool| tool.name == name)
+            });
+            if !accepted_before && single_valid && !gate_substantive {
+                // A registration-only batch carries no substantive work, so
+                // nothing executes: each call takes its transcript
+                // observation — skipped for the registration itself, invalid
+                // arguments or unknown tool for the rest — like the source
+                // answer-only turn. Text answers now; an empty turn
+                // re-prompts with no tools bound.
+                for (call, invalid) in &calls {
+                    let name = call.function.name.as_str();
+                    let outcome = if name == register_name || name == report_name {
+                        ToolOutcome::ok(
+                            r#"{"status":"skipped","reason":"no substantive tool work"}"#,
+                        )
+                    } else if invalid.is_some() {
+                        ToolOutcome::error("invalid tool arguments")
+                    } else {
+                        ToolOutcome::error(format!("unknown tool: {name}"))
+                    };
+                    tool_calls.push(super::ToolCallReport {
+                        tool: name.to_owned(),
+                        ok: !outcome.is_error,
+                        error: outcome.error.clone(),
+                        latency_ms: outcome.latency_ms,
+                    });
+                    results.push((call.id.clone(), call.function.name.clone(), outcome.text));
+                }
+                history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
+                for (id, name, text) in results {
+                    history.push(Message::tool_result(id, name, text));
+                }
+                if text.is_empty() {
+                    answer_only = true;
+                    // The steer node still runs before the recovery
+                    // re-prompt: freshly drained turns join the history
+                    // so steering posted mid-flight rides the answer.
+                    if let Some(boundary) = boundary.as_mut() {
+                        for turn in boundary.between_turns().await {
+                            history.push(match turn.role {
+                                Role::System => Message::system(turn.text),
+                                Role::User => Message::user(turn.text),
+                                Role::Assistant => Message::assistant(turn.text),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                return Ok(GenOutcome {
+                    text,
+                    reasoning: reasoning_all,
+                    usage: usage.clone(),
+                    usage_steps: usage_steps.clone(),
+                    upstream_provider: provider,
+                    tool_turns,
+                    tool_calls,
+                    generation_id,
+                });
             }
-            let outcomes: Vec<ToolOutcome> = by_index
+            let rejected = available
+                && !accepted_before
+                && (register_positions.len() != 1 || !single_valid);
+            if rejected {
+                let reason = if register_positions.len() != 1 {
+                    "initial tool work requires exactly one register_task call in the same batch"
+                } else {
+                    "register_task expected only description, a nonempty string, and estimatedTurns, a positive integer"
+                };
+                let outcome = ToolOutcome::error(format!(
+                    "{reason}; no calls executed. Correct the registration and resubmit it with the intended work."
+                ));
+                by_index = (0..calls.len()).map(|_| Some(outcome.clone())).collect();
+            } else {
+                if accepted_before {
+                    for (index, (call, _)) in calls.iter().enumerate() {
+                        if call.function.name.as_str() == register_name {
+                            by_index[index] = Some(ToolOutcome::error(
+                                "task already registered; do not call register_task again. The original full-task estimate is unchanged.",
+                            ));
+                        }
+                    }
+                } else if let Some(index) = register_index
+                    && single_valid
+                    && !gate_substantive
+                {
+                    by_index[index] = Some(ToolOutcome::ok(
+                        r#"{"status":"skipped","reason":"no substantive tool work"}"#,
+                    ));
+                }
+                if !accepted_before && single_valid && gate_substantive {
+                    let index = register_index.expect("a single valid registration executes");
+                    let (call, invalid) = &calls[index];
+                    by_index[index] = Some(Self::execute_one(executor, call, invalid).await);
+                }
+                if available && !executor.task_accepted() {
+                    for slot in by_index.iter_mut() {
+                        if slot.is_none() {
+                            *slot = Some(ToolOutcome::error(
+                                "no calls executed without accepted task registration; resubmit one valid register_task call with the intended work.",
+                            ));
+                        }
+                    }
+                }
+                let pending: Vec<(usize, &(RigToolCall, Option<String>))> = calls
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| by_index[*index].is_none())
+                    .collect();
+                let rest: Vec<(usize, ToolOutcome)> =
+                    join_all(pending.iter().map(|(index, (call, invalid))| async move {
+                        (*index, Self::execute_one(executor, call, invalid).await)
+                    }))
+                    .await;
+                for (index, outcome) in rest {
+                    by_index[index] = Some(outcome);
+                }
+            }
+            let mut outcomes: Vec<ToolOutcome> = by_index
                 .into_iter()
                 .map(|outcome| outcome.expect("every call dispatched exactly once"))
                 .collect();
+            if outcomes.iter().any(|outcome| outcome.deadline_exceeded) {
+                // Source: an expired attempt deadline mid-batch fails the
+                // attempt retryable; the failed round's calls never replay,
+                // so the next leg resumes from the pre-round history.
+                return Err(GenError::Resume {
+                    message: "generation timeout: the attempt budget expired during a tool turn"
+                        .into(),
+                    tool_turns,
+                    resume: super::LoopResume {
+                        history: history.clone(),
+                        reasoning: reasoning_all.clone(),
+                        tool_turns,
+                        tool_calls: tool_calls.clone(),
+                        tool_budget_used,
+                        steps,
+                        usage_steps: usage_steps.clone(),
+                    },
+                });
+            }
+            let registered = executor.task_accepted();
+            let registered_now = registered && !accepted_before;
+            let blocked = available && !registered;
+            // MCP-only work the rings could not source: substantive, and
+            // every call is registration, working-line, unparseable,
+            // unbound, or sourceless — like the source turn predicate.
+            let mcp_only = gate_substantive
+                && calls.iter().all(|(call, invalid)| {
+                    let name = call.function.name.as_str();
+                    name == register_name
+                        || name == report_name
+                        || invalid.is_some()
+                        || !offered.iter().any(|tool| tool.name == name)
+                        || (name != "web_search" && name != "web_fetch")
+                });
+            let arg_values: Vec<Option<Value>> = calls
+                .iter()
+                .map(|(call, invalid)| {
+                    invalid
+                        .is_none()
+                        .then(|| Value::Object(call.function.arguments.clone()))
+                })
+                .collect();
+            let round_calls: Vec<super::plan::RoundCall<'_>> = calls
+                .iter()
+                .zip(arg_values.iter())
+                .map(|((call, _), arguments)| super::plan::RoundCall {
+                    name: call.function.name.as_str(),
+                    arguments: arguments.as_ref(),
+                })
+                .collect();
+            // An explicit `report_plan` text supplies the round's line only
+            // when no other line won it: the first valid call reports
+            // accepted, later ones already-reported, the rest keep the
+            // executor's skipped observation, like the source turn.
+            let explicit_won = matches!(
+                super::plan::round_line(&super::plan::ToolRound {
+                    iteration: 0,
+                    calls: &round_calls,
+                    blocked,
+                    registered,
+                    registered_now,
+                    mcp_only,
+                }),
+                Some((_, ref sources))
+                    if sources == &[super::plan::PlanSource::ReportPlan]
+            );
+            if explicit_won {
+                let mut first = true;
+                for (index, (call, invalid)) in calls.iter().enumerate() {
+                    if call.function.name.as_str() != report_name || invalid.is_some() {
+                        continue;
+                    }
+                    outcomes[index] = if first {
+                        first = false;
+                        ToolOutcome::ok(r#"{"status":"accepted"}"#)
+                    } else {
+                        ToolOutcome::ok(
+                            r#"{"status":"skipped","reason":"already reported this iteration"}"#,
+                        )
+                    };
+                }
+            }
             for ((call, _), outcome) in calls.iter().zip(outcomes) {
                 tool_calls.push(super::ToolCallReport {
-                    name: call.function.name.as_str().to_owned(),
-                    is_error: outcome.is_error,
+                    tool: call.function.name.as_str().to_owned(),
+                    ok: !outcome.is_error,
+                    error: outcome.error.clone(),
+                    latency_ms: outcome.latency_ms,
                 });
                 results.push((call.id.clone(), call.function.name.clone(), outcome.text));
+            }
+            // Source step accounting: every executed batch consumes the
+            // recursion bound, but only unblocked substantive batches
+            // advance the reported turn count. Past the bound the attempt
+            // fails permanent — the advisory suggestion never stops it.
+            steps += 1;
+            if substantive && !blocked {
+                tool_turns += 1;
+            }
+            if steps > limits.max_steps {
+                return Err(GenError::Provider {
+                    message: format!(
+                        "generation recursion limit exceeded after {steps} tool rounds"
+                    ),
+                    retryable: false,
+                });
             }
             // The per-attempt tool-context budget: oversized output never
             // replays to the model. It clamps into a budget-naming error
@@ -324,7 +593,8 @@ impl Client {
                 tool_budget_used =
                     TOOL_CONTEXT_MAX_BYTES.min(tool_budget_used.saturating_add(text.len() as u64));
                 if let Some(report) = tool_calls.get_mut(report_base + index) {
-                    report.is_error = true;
+                    report.ok = false;
+                    report.error = Some("tool_context_budget_exceeded".into());
                 }
                 tracing::warn!(
                     bytes,
@@ -340,32 +610,20 @@ impl Client {
             // The per-round plan hook: the round's results are appended,
             // the next model call is pending. Fires at most once per
             // executed round with the 1-based iteration just run; tool-free
-            // turns never reach here. Synchronous and best-effort — the
-            // hook spawns its POST and returns, so the next model call is
-            // never stalled. (Sibling anchor: keep this shape — hook call
-            // after results append, before the next model call.)
-            {
-                let arg_values: Vec<Option<Value>> = calls
-                    .iter()
-                    .map(|(call, invalid)| {
-                        invalid
-                            .is_none()
-                            .then(|| Value::Object(call.function.arguments.clone()))
-                    })
-                    .collect();
-                let round_calls: Vec<super::plan::RoundCall<'_>> = calls
-                    .iter()
-                    .zip(arg_values.iter())
-                    .map(|((call, _), arguments)| super::plan::RoundCall {
-                        name: call.function.name.as_str(),
-                        arguments: arguments.as_ref(),
-                    })
-                    .collect();
-                hook.on_tool_round(&super::plan::ToolRound {
-                    iteration: tool_turns,
-                    calls: &round_calls,
-                });
-            }
+            // turns never reach here. The hook itself applies the source
+            // submission gates from the round flags. Synchronous and
+            // best-effort — the hook spawns its POST and returns, so the
+            // next model call is never stalled. (Sibling anchor: keep this
+            // shape — hook call after results append, before the next
+            // model call.)
+            hook.on_tool_round(&super::plan::ToolRound {
+                iteration: steps,
+                calls: &round_calls,
+                blocked,
+                registered,
+                registered_now,
+                mcp_only,
+            });
             // The mid-generation boundary: freshly drained turns join the
             // history so the next request carries them. An empty drain is a
             // silent no-op; without a boundary the loop runs unchanged.
@@ -392,6 +650,8 @@ fn resume_err(
     tool_turns: u64,
     tool_calls: &[super::ToolCallReport],
     tool_budget_used: u64,
+    steps: u64,
+    usage_steps: &[super::Usage],
 ) -> GenError {
     if !error.is_retryable() {
         return error;
@@ -405,8 +665,36 @@ fn resume_err(
             tool_turns,
             tool_calls: tool_calls.to_vec(),
             tool_budget_used,
+            steps,
+            usage_steps: usage_steps.to_vec(),
         },
     }
+}
+/// Splits an ambient block into its date sentence and the trailing
+/// place/facts suffix, mirroring the source projection (`dateSentence` +
+/// `suffix`). The date sentence is the block generator's fixed shape
+/// `Today is {Weekday}, {YYYY-MM-DD}.`; anything unrecognized falls back
+/// to the whole block with an empty suffix.
+fn split_ambient_head(base: &str) -> (&str, &str) {
+    let rest = base.strip_prefix("Today is ").unwrap_or("");
+    let Some((_, tail)) = rest.split_once(',') else {
+        return (base, "");
+    };
+    let tail = tail.strip_prefix(' ').unwrap_or(tail);
+    if tail.len() < 11
+        || !tail[..10]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        || tail.as_bytes()[10] != b'.'
+    {
+        return (base, "");
+    }
+    let suffix = &tail[11..];
+    if suffix.is_empty() || suffix.starts_with(' ') {
+        let cut = base.len() - suffix.len();
+        return (base[..cut].trim_end_matches(' '), suffix);
+    }
+    (base, "")
 }
 fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> CompletionRequest {
     // The assembled stack keeps its source order as distinct messages:

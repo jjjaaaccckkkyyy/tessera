@@ -259,8 +259,10 @@ async fn post_settle_steering_409s_then_accepts_after_the_mark_expires() {
     let (status, body) = steer(&door.base, &message_id, "s-after", "back again").await;
     assert_eq!(status, 202, "mark expiry returns late posts to 202-silent");
     assert_eq!(body, json!({"accepted": true}));
-    let members: Vec<String> = redis::cmd("SMEMBERS")
+    let members: Vec<String> = redis::cmd("LRANGE")
         .arg(&infra.keys.steering(&message_id))
+        .arg(0)
+        .arg(-1)
         .query_async(&mut infra.redis.clone())
         .await
         .unwrap();

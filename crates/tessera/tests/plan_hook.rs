@@ -66,8 +66,36 @@ fn register<'a>(args: &'a serde_json::Value, iteration: u64) -> (Vec<RoundCall<'
     )
 }
 
+fn round<'a>(
+    calls: &'a [RoundCall<'a>],
+    iteration: u64,
+    blocked: bool,
+    registered: bool,
+    mcp_only: bool,
+) -> ToolRound<'a> {
+    ToolRound {
+        iteration,
+        calls,
+        blocked,
+        registered,
+        registered_now: calls.iter().any(|call| call.name == "register_task"),
+        mcp_only,
+    }
+}
+
 fn submit(reporter: &PlanReporter, calls: &[RoundCall<'_>], iteration: u64) {
-    reporter.on_tool_round(&ToolRound { iteration, calls });
+    reporter.on_tool_round(&round(calls, iteration, false, true, false));
+}
+
+fn submit_gated(
+    reporter: &PlanReporter,
+    calls: &[RoundCall<'_>],
+    iteration: u64,
+    blocked: bool,
+    registered: bool,
+    mcp_only: bool,
+) {
+    reporter.on_tool_round(&round(calls, iteration, blocked, registered, mcp_only));
 }
 
 #[tokio::test]
@@ -182,4 +210,81 @@ async fn a_long_tool_turn_emits_a_working_line_plan_event() {
         json!("Searching the web: rust async runtimes; reading the changelog")
     );
     assert_eq!(got[0].body["sources"], json!(["web_search", "web_fetch"]));
+}
+
+#[tokio::test]
+async fn a_blocked_round_submits_nothing() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(None);
+    let reporter = reporter_for(outlet(&receiver.url(), true), true, &env);
+    let search = json!({"query": "rust async runtimes"});
+    let calls = [RoundCall {
+        name: "web_search",
+        arguments: Some(&search),
+    }];
+    submit_gated(&reporter, &calls, 1, true, false, false);
+    let got = receiver.settle_quietly(Duration::from_millis(400)).await;
+    assert!(got.is_empty(), "held rounds report no line: {got:?}");
+}
+
+#[tokio::test]
+async fn an_unregistered_push_submits_nothing() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(None);
+    let reporter = reporter_for(outlet(&receiver.url(), true), true, &env);
+    let args = json!({"description": "index the docs", "estimatedTurns": 5});
+    let (calls, iteration) = register(&args, 1);
+    submit_gated(&reporter, &calls, iteration, false, false, false);
+    let got = receiver.settle_quietly(Duration::from_millis(400)).await;
+    assert!(got.is_empty(), "no estimate backs the round: {got:?}");
+}
+
+#[tokio::test]
+async fn an_explicit_line_submits_only_for_mcp_only_rounds() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(None);
+    let reporter = reporter_for(outlet(&receiver.url(), true), true, &env);
+    let text = json!({"text": "triaging the inbox now"});
+    let calls = [
+        RoundCall {
+            name: "mcp_widget",
+            arguments: Some(&json!({})),
+        },
+        RoundCall {
+            name: "report_plan",
+            arguments: Some(&text),
+        },
+    ];
+    submit_gated(&reporter, &calls, 2, false, true, true);
+    let got = receiver.wait_for(1, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].body["text"], json!("triaging the inbox now"));
+    assert_eq!(got[0].body["sources"], json!(["report_plan"]));
+}
+
+#[tokio::test]
+async fn an_explicit_line_stays_home_when_search_sourced_it() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(None);
+    let reporter = reporter_for(outlet(&receiver.url(), true), true, &env);
+    let search = json!({"query": "rust async runtimes"});
+    let text = json!({"text": "triaging the inbox now"});
+    let calls = [
+        RoundCall {
+            name: "web_search",
+            arguments: Some(&search),
+        },
+        RoundCall {
+            name: "report_plan",
+            arguments: Some(&text),
+        },
+    ];
+    submit_gated(&reporter, &calls, 2, false, true, false);
+    let got = receiver.wait_for(1, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].body["text"],
+        json!("Searching the web: rust async runtimes")
+    );
+    assert_eq!(got[0].body["sources"], json!(["web_search"]));
 }

@@ -41,13 +41,20 @@ pub struct ToolCall {
     pub arguments: serde_json::Value,
 }
 
-/// What one execution hands back to the loop: model-visible text plus
-/// whether the call failed (failures ride as error observations, never as
-/// loop errors).
+/// What one execution hands back to the loop: model-visible text, whether
+/// the call failed (failures ride as error observations, never as loop
+/// errors), and whether the attempt deadline expired mid-call (the loop
+/// fails the attempt retryable instead of reporting an observation, like
+/// the source `deadlineExceededOutcome`). The raw error message and the
+/// call's own latency ride along for the execution report; the model sees
+/// only the observation text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolOutcome {
     pub text: String,
     pub is_error: bool,
+    pub deadline_exceeded: bool,
+    pub error: Option<String>,
+    pub latency_ms: u64,
 }
 
 impl ToolOutcome {
@@ -55,22 +62,51 @@ impl ToolOutcome {
         Self {
             text: text.into(),
             is_error: false,
+            deadline_exceeded: false,
+            error: None,
+            latency_ms: 0,
         }
     }
 
     pub fn error(message: impl Into<String>) -> Self {
+        let message = message.into();
         Self {
-            text: error_observation(&message.into()),
+            text: error_observation(&message),
             is_error: true,
+            deadline_exceeded: false,
+            error: Some(message),
+            latency_ms: 0,
+        }
+    }
+
+    pub fn deadline(message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self {
+            text: error_observation(&message),
+            is_error: true,
+            deadline_exceeded: true,
+            error: Some(message),
+            latency_ms: 0,
         }
     }
 }
 
 /// Executes one model-requested call. Implementations open fresh
-/// connections per call and never fail generation: every failure becomes
-/// an [`error_observation`] inside the outcome.
+/// connections per call; ordinary failures become an [`error_observation`]
+/// inside the outcome, while an expired attempt deadline rides
+/// [`ToolOutcome::deadline`] so the loop fails the attempt retryable.
 pub trait ToolExecutor: Send + Sync {
     fn execute<'a>(&'a self, call: &'a ToolCall) -> impl Future<Output = ToolOutcome> + Send + 'a;
+    /// Whether the first-batch registration gate is live for this attempt:
+    /// the tasks seam is wired, so unregistered batches hold their work.
+    fn registration_available(&self) -> bool {
+        false
+    }
+    /// Whether one registration was accepted for this attempt: the gate
+    /// opened and sibling calls may run.
+    fn task_accepted(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
