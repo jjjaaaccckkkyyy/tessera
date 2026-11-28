@@ -158,6 +158,47 @@ async fn rehearsal_steering_lands_mid_generation() {
     );
 }
 
+/// A stub door that absorbs every push as a duplicate: 202 with
+/// `duplicate: true` and no outcome ever follows.
+async fn stub_absorbing_door() -> String {
+    let app = axum::Router::new().route(
+        "/v1/envelopes",
+        post(|| async {
+            (
+                StatusCode::ACCEPTED,
+                axum::Json(json!({"duplicate": true})),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn a_duplicate_push_exits_zero_with_no_callback() {
+    let door_url = stub_absorbing_door().await;
+    let http = reqwest::Client::new();
+    // The door absorbs: no callback follows, and the push reports absorbed.
+    let accepted = push_envelope(&http, &door_url, KEY, &wire())
+        .await
+        .expect("push posts");
+    assert!(!accepted, "the absorbed push reports no generation");
+    // One-shot against the absorbing door exits 0: duplicates are not
+    // failures, like the source simulator.
+    let mut args = simulate_args();
+    args.message = Some("hi again".into());
+    args.api_key = Some("test-key".into());
+    args.intake_url = Some(door_url);
+    args.intake_key = Some(KEY.into());
+    // The loopback outlet binds `--port`: keep clear of the shared 8099.
+    args.port = 18099;
+    tessera::simulate::run(args)
+        .await
+        .expect("a duplicate push exits 0");
+}
+
 #[tokio::test]
 async fn a_duplicate_push_expects_no_callback() {
     let (door_url, _) = stub_door(10).await;

@@ -588,6 +588,16 @@ struct Simulate {
     memory: Arc<std::sync::Mutex<SessionMemory>>,
 }
 
+/// What one push came back with: the assistant reply for delivered
+/// outcomes (`None` when the push failed), or a door-absorbed duplicate
+/// that earns no callback and no reply. Duplicates exit 0 and never fail
+/// the session, like the source simulator.
+#[derive(Debug)]
+enum PushOutcome {
+    Replied(Option<String>),
+    Duplicate,
+}
+
 impl Simulate {
     fn envelope(&self, message_text: &str) -> anyhow::Result<(Value, String)> {
         let reply_to = self.external.as_ref().map(|external| {
@@ -659,8 +669,12 @@ impl Simulate {
 
     /// Delivers one push locally through the real intake door and loopback
     /// inlet, returning the assistant reply on delivery. The reply prints
-    /// before the outcome extras, like the source.
-    async fn deliver_local(&self, message_text: &str) -> anyhow::Result<Option<String>> {
+    /// before the outcome extras, like the source. A door-absorbed
+    /// duplicate prints a notice and earns no callback.
+    async fn deliver_local(
+        &self,
+        message_text: &str,
+    ) -> anyhow::Result<PushOutcome> {
         let (wire, message_id) = self.envelope(message_text)?;
         let response = self
             .http
@@ -674,6 +688,11 @@ impl Simulate {
             let status = response.status();
             let detail = response.text().await.unwrap_or_default();
             anyhow::bail!("intake refused the push ({status}): {detail}");
+        }
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        if body["duplicate"] == Value::Bool(true) {
+            println!("(the door absorbed this push as a duplicate — nothing was re-pushed, this turn gets no reply)");
+            return Ok(PushOutcome::Duplicate);
         }
         let wait =
             Duration::from_millis(self.args.timeout_ms).saturating_add(Duration::from_secs(30));
@@ -689,7 +708,7 @@ impl Simulate {
         for line in outcome_extras_lines(&callback) {
             println!("{line}");
         }
-        Ok(reply)
+        Ok(PushOutcome::Replied(reply))
     }
 
     /// Delivers one push to the external daemon, rehearsing caller steering
@@ -699,7 +718,7 @@ impl Simulate {
         &self,
         external: &ExternalTarget,
         message_text: &str,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<PushOutcome> {
         let (wire, message_id) = self.envelope(message_text)?;
         if !push_envelope(
             &self.http,
@@ -709,7 +728,8 @@ impl Simulate {
         )
         .await?
         {
-            return Ok(None);
+            println!("(the door absorbed this push as a duplicate — nothing was re-pushed, this turn gets no reply)");
+            return Ok(PushOutcome::Duplicate);
         }
         // The caller-steering rehearsal: the steer lands mid-generation, a
         // fixed delay after the accepted push. Best-effort and detached, so
@@ -751,10 +771,10 @@ impl Simulate {
         for line in outcome_extras_lines(&callback) {
             println!("{line}");
         }
-        Ok(reply)
+        Ok(PushOutcome::Replied(reply))
     }
 
-    async fn deliver_one(&mut self, message_text: &str) -> anyhow::Result<Option<String>> {
+    async fn deliver_one(&mut self, message_text: &str) -> anyhow::Result<PushOutcome> {
         match &self.external {
             Some(external) => {
                 let external = ExternalTarget {
@@ -779,17 +799,19 @@ impl Simulate {
         if let Some(message) = self.args.message.clone()
             && !self.args.interactive
         {
-            let delivered = self.deliver_one(&message).await?.is_some();
-            if !delivered {
-                anyhow::bail!("the push failed");
+            match self.deliver_one(&message).await? {
+                PushOutcome::Duplicate => return Ok(()),
+                PushOutcome::Replied(None) => anyhow::bail!("the push failed"),
+                PushOutcome::Replied(Some(_)) => return Ok(()),
             }
-            return Ok(());
         }
         if self.args.interactive {
-            if let Some(message) = self.args.message.clone()
-                && self.deliver_one(&message).await?.is_none()
-            {
-                anyhow::bail!("the push failed");
+            if let Some(message) = self.args.message.clone() {
+                match self.deliver_one(&message).await? {
+                    PushOutcome::Duplicate => {}
+                    PushOutcome::Replied(None) => anyhow::bail!("the push failed"),
+                    PushOutcome::Replied(Some(_)) => {}
+                }
             }
             self.repl().await
         } else {
@@ -865,16 +887,22 @@ impl Simulate {
                 SessionLine::Message(text) => {
                     // The steer target always names the latest push, even a
                     // failed one: the receiver marks every verified outcome.
-                    let reply = self.deliver_one(&text).await?;
-                    last_message_id = self.last_message_id().await;
-                    match reply {
-                        Some(reply) => {
-                            self.memory
-                                .lock()
-                                .expect("the session memory lock holds")
-                                .record(text, reply);
+                    // Duplicates earn no callback and fail nothing: the
+                    // session continues, like the source.
+                    match self.deliver_one(&text).await? {
+                        PushOutcome::Duplicate => {}
+                        PushOutcome::Replied(reply) => {
+                            last_message_id = self.last_message_id().await;
+                            match reply {
+                                Some(reply) => {
+                                    self.memory
+                                        .lock()
+                                        .expect("the session memory lock holds")
+                                        .record(text, reply);
+                                }
+                                None => delivered_all = false,
+                            }
                         }
-                        None => delivered_all = false,
                     }
                 }
             }

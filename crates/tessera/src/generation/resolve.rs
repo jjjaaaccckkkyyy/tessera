@@ -47,10 +47,17 @@ pub struct EffectiveBounds {
     pub recursion_limit: Option<u64>,
 }
 
+/// The fixed graph recursion floor: no push runs fewer steps, like the
+/// source `GENERATION_RECURSION_FLOOR`.
+pub const RECURSION_FLOOR: u64 = 17;
+
 /// One envelope fully resolved: the route fallback order plus the settings
 /// each route attempt runs with.
 #[derive(Clone, Debug)]
 pub struct Resolved {
+    /// The loop's hard step bound: the asked-and-bounded recursion limit,
+    /// or the floor-raised ceiling when the push asked nothing.
+    pub recursion_steps: u64,
     /// Model identifiers in fallback order (`model` or `model:variant`).
     pub models: Vec<String>,
     pub effort: Option<Effort>,
@@ -156,8 +163,22 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
             );
             Some(config.recursion_limit)
         }
-        other => other,
+        Some(asked) if asked < RECURSION_FLOOR => {
+            tracing::warn!(
+                warning = "generation-recursion-limit-floor",
+                asked_recursion_limit = asked,
+                effective_recursion_limit = RECURSION_FLOOR,
+                recursion_floor = RECURSION_FLOOR,
+                "the push recursionLimit was raised to the fixed graph recursion floor"
+            );
+            Some(RECURSION_FLOOR)
+        }
+        asked => asked,
     };
+    // The loop's hard step bound: the asked-and-bounded value, or the
+    // floor-raised ceiling when unasked — like the source, the advisory
+    // maxTurn never bounds it.
+    let recursion_steps = recursion_limit.unwrap_or(config.recursion_limit.max(RECURSION_FLOOR));
     let bounds = asked.present.then_some(EffectiveBounds {
         total_ms,
         idle_ms,
@@ -166,6 +187,7 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
     });
 
     Resolved {
+        recursion_steps,
         models,
         effort,
         temperature,

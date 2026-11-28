@@ -127,9 +127,13 @@ async fn a_retryable_failure_mid_loop_resumes_history_on_the_next_route() {
             .is_some_and(|messages| { messages.iter().any(|message| message["role"] == "tool") }),
         "the fallback leg sees the prior tool round: {aware}"
     );
-    assert_eq!(
-        reply.extra.get("tools"),
-        Some(&json!([{"name": "web_search", "ok": true}])),
-        "the carried report names the executed call: {reply:?}"
+    let tools = reply.extra.get("tools").expect("executed calls report");
+    assert_eq!(tools.as_array().map(Vec::len), Some(1));
+    let report = &tools[0];
+    assert_eq!(report.get("tool"), Some(&json!("web_search")));
+    assert_eq!(report.get("ok"), Some(&json!(true)));
+    assert!(
+        report.get("latencyMs").is_some_and(|latency| latency.is_u64()),
+        "the carried report names the executed call with its latency: {reply:?}"
     );
 }

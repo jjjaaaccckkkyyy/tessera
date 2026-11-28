@@ -592,6 +592,7 @@ pub struct TaskToolExecutor {
     envelope: Envelope,
     registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
     accepted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    estimate: std::sync::Arc<std::sync::Mutex<Option<(u64, EstimateSource)>>>,
 }
 
 impl TaskToolExecutor {
@@ -601,11 +602,19 @@ impl TaskToolExecutor {
             envelope: envelope.clone(),
             registered: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             accepted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            estimate: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
     fn short(&self, turns: u64) -> bool {
         turns <= self.registry.knobs().register_min_turns
+    }
+
+    fn retain(&self, registration: &TaskRegistration) {
+        *self.estimate.lock().expect("the task estimate lock holds") = Some((
+            registration.estimated_turns,
+            registration.estimate_source,
+        ));
     }
 
     /// Whether one registration was accepted for this attempt: the responder
@@ -614,6 +623,28 @@ impl TaskToolExecutor {
         use std::sync::atomic::Ordering;
 
         self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// The accepted estimate and its source, when one registration landed:
+    /// the loop's batch gate and the steering description revision read it.
+    pub fn accepted_estimate(&self) -> Option<(u64, EstimateSource)> {
+        self.estimate.lock().expect("the task estimate lock holds").clone()
+    }
+
+    /// Revises the registered description from mid-turn steering, like the
+    /// source steer node: a failed commit only warns, generation continues.
+    pub async fn steer_update(&self, description: String) {
+        let Some((estimated_turns, estimate_source)) = self.accepted_estimate() else {
+            return;
+        };
+        let registration = TaskRegistration {
+            description: bounded_description(&description, self.registry.knobs().description_max_bytes),
+            estimated_turns,
+            estimate_source,
+        };
+        if let Err(error) = self.registry.update(&self.envelope, &registration).await {
+            tracing::warn!(%error, "task commit failed; generation continues");
+        }
     }
 }
 
@@ -638,12 +669,13 @@ impl crate::generation::ToolExecutor for TaskToolExecutor {
         let short = self.short(registration.estimated_turns);
         if self.registered.swap(true, Ordering::SeqCst) {
             return crate::generation::ToolOutcome::error(
-                "register_task is a first-batch tool: the replay is rejected without touching the task",
+                "task already registered; do not call register_task again. The original full-task estimate is unchanged.",
             );
         }
         match self.registry.write(&self.envelope, &registration).await {
             Ok(RegisterOutcome::Fresh) => {
                 self.accepted.store(true, Ordering::SeqCst);
+                self.retain(&registration);
             }
             Ok(RegisterOutcome::AlreadySettling) => {
                 return crate::generation::ToolOutcome::error(
@@ -659,6 +691,7 @@ impl crate::generation::ToolExecutor for TaskToolExecutor {
                 // The source keeps the registration on a failed write and
                 // reports it: the gate opens, generation continues.
                 self.accepted.store(true, Ordering::SeqCst);
+                self.retain(&registration);
                 return crate::generation::ToolOutcome::error(format!(
                     "task registry unavailable: {error}"
                 ));

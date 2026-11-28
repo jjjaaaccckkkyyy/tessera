@@ -36,7 +36,7 @@ impl Keys {
         format!("{}push:settled:{message_id}", self.prefix)
     }
 
-    /// The per-message steering set.
+    /// The per-message steering list, in append order.
     pub fn steering(&self, message_id: &str) -> String {
         format!("{}steering:{message_id}", self.prefix)
     }

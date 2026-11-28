@@ -278,6 +278,51 @@ async fn chat(
         )
             .into_response();
     }
+    if model == "mock/mcp-report-then-answer" {
+        // An MCP-only round in miniature: the first request pairs a bound
+        // working tool with an explicit `report_plan` line, every later
+        // request answers text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Reported and done.");
+        }
+        let work = serde_json::json!({"input": "triage"}).to_string();
+        let line = serde_json::json!({"text": "triaging the inbox now"}).to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "mcp_widget", "arguments": work},
+                    }, {
+                        "index": 1,
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "report_plan", "arguments": line},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+
     if model == "mock/report-then-answer" {
         // A working-line round in miniature: the first request emits a
         // `report_plan` call, every later request answers text.
@@ -417,8 +462,9 @@ async fn chat(
             .into_response();
     }
     if model == "mock/register-then-answer" {
-        // A long generation in miniature: the first request emits a
-        // `register_task` first batch, every later request answers text.
+        // A first batch in miniature: the first request registers the
+        // working line and searches in one batch, every later request
+        // answers text.
         let seen = rec
             .0
             .lock()
@@ -432,6 +478,10 @@ async fn chat(
         let arguments = serde_json::json!({
             "description": "triage the inbox, then report back",
             "estimatedTurns": 6,
+        })
+        .to_string();
+        let search = serde_json::json!({
+            "query": "recent Mars sample return news",
         })
         .to_string();
         return (
@@ -448,6 +498,11 @@ async fn chat(
                         "id": "call_1",
                         "type": "function",
                         "function": {"name": "register_task", "arguments": arguments},
+                    }, {
+                        "index": 1,
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": search},
                     }],
                 }), None));
                 yield Ok(chunk(json!({}), Some("tool_calls")));
@@ -625,6 +680,229 @@ async fn chat(
                         "id": "call_1",
                         "type": "function",
                         "function": {"name": "register_task", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+
+    if model == "mock/gate-probe" {
+        // First-batch gate coverage in one run: request one carries a
+        // registration plus substantive work, request two re-registers
+        // after acceptance, request three works unregistered-accepted,
+        // later requests answer text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 3 {
+            return sse_text("Gated and done.");
+        }
+        let registration = serde_json::json!({
+            "description": "triage the inbox, then report back",
+            "estimatedTurns": 6,
+        })
+        .to_string();
+        let search = serde_json::json!({
+            "query": "recent Mars sample return news",
+        })
+        .to_string();
+        let batch = if seen == 1 {
+            vec![
+                ("call_1", "register_task", registration),
+                ("call_2", "web_search", search),
+            ]
+        } else if seen == 2 {
+            vec![("call_3", "register_task", registration)]
+        } else {
+            vec![("call_4", "web_search", search.clone())]
+        };
+        let calls: Vec<serde_json::Value> = batch
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, name, arguments))| {
+                json!({
+                    "index": index,
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                })
+            })
+            .collect();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": calls,
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+
+    if model == "mock/answer-only-violation" {
+        // The recovery misbehaves: request one carries a lone empty
+        // registration, request two calls a tool anyway.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        let (name, arguments) = if seen > 1 {
+            (
+                "web_search",
+                serde_json::json!({"query": "x"}).to_string(),
+            )
+        } else {
+            (
+                "register_task",
+                serde_json::json!({
+                    "description": "triage the inbox, then report back",
+                    "estimatedTurns": 6,
+                })
+                .to_string(),
+            )
+        };
+        let text = if seen > 1 { "still calling" } else { "" };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": name, "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+
+    if model == "mock/register-search-hold-then-answer" {
+        // G6 in miniature: request one registers the working line and
+        // searches in one batch, holding the batch in flight; later
+        // requests answer text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Searched and revised.");
+        }
+        let registration = serde_json::json!({
+            "description": "triage the inbox, then report back",
+            "estimatedTurns": 6,
+        })
+        .to_string();
+        let search = serde_json::json!({
+            "query": "recent Mars sample return news",
+        })
+        .to_string();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                // The in-flight window the test steers through: far above
+                // poll latency, far below the idle watchdog.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "register_task", "arguments": registration},
+                    }, {
+                        "index": 1,
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": search},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+
+    if model == "mock/register-only-then-answer"
+        || model == "mock/register-only-empty-then-answer"
+    {
+        // Registration-only coverage: the first request carries a lone
+        // valid registration, with or without answer text. The empty
+        // variant's second request must arrive with no tools bound; both
+        // variants then answer text.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Recovered and done.");
+        }
+        let registration = serde_json::json!({
+            "description": "triage the inbox, then report back",
+            "estimatedTurns": 6,
+        })
+        .to_string();
+        let text = if model == "mock/register-only-then-answer" {
+            "Registering first."
+        } else {
+            ""
+        };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "register_task", "arguments": registration},
                     }],
                 }), None));
                 yield Ok(chunk(json!({}), Some("tool_calls")));

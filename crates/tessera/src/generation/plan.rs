@@ -65,11 +65,19 @@ pub struct RoundCall<'a> {
 }
 
 /// The tool round that just executed: results appended, next model call
-/// pending. `iteration` is 1-based: the first tool round is 1.
+/// pending. `iteration` is 1-based: the first tool round is 1. The gate
+/// inputs mirror the source turn: `blocked` rounds (no accepted estimate
+/// backing them) and unregistered pushes submit nothing; `registered_now`
+/// lets the fresh description win the round; `mcp_only` lets an explicit
+/// `report_plan` text supply the line when no search or fetch call did.
 #[derive(Clone, Copy, Debug)]
 pub struct ToolRound<'a> {
     pub iteration: u64,
     pub calls: &'a [RoundCall<'a>],
+    pub blocked: bool,
+    pub registered: bool,
+    pub registered_now: bool,
+    pub mcp_only: bool,
 }
 
 /// The per-round plan hook. Implementations are synchronous, best-effort,
@@ -195,6 +203,13 @@ impl PlanHook for PlanReporter {
         if !self.reporting() || round.iteration == 0 {
             return;
         }
+        // Blocked rounds and pushes with no accepted estimate submit
+        // nothing, like the source turn: only backed work reports a line.
+        // The gate runs before the dedup so a held round never consumes
+        // its iteration.
+        if round.blocked || !round.registered {
+            return;
+        }
         // One POST per iteration: a redelivered round resubmits nothing.
         if self
             .notified_iteration
@@ -203,7 +218,7 @@ impl PlanHook for PlanReporter {
         {
             return;
         }
-        let Some((text, sources)) = working_line(round.calls) else {
+        let Some((text, sources)) = round_line(round) else {
             return;
         };
         let event = match plan_event(
@@ -313,20 +328,27 @@ fn plan_event(
 }
 
 /// Derives the round's working line, mirroring the source turn derivation:
-/// the `register_task` description wins (the first-turn line the model
-/// registered before any other work); else the batch's `web_search` queries
-/// and valid `web_fetch` working lines join into one line; else an explicit
-/// `report_plan` text fills the gap when the round carried nothing
-/// derivable. Sources ride first-seen order, deduplicated.
-fn working_line(calls: &[RoundCall<'_>]) -> Option<(String, Vec<PlanSource>)> {
-    if let Some(description) = calls
-        .iter()
-        .find(|call| call.name == "register_task")
-        .and_then(|call| call.arguments)
-        .and_then(|arguments| arguments.get("description"))
-        .and_then(serde_json::Value::as_str)
-    {
-        return Some((bounded_preview(description), vec![PlanSource::RegisterTask]));
+/// blocked rounds and pushes with no accepted estimate yield nothing; a
+/// round that just registered reports the fresh description; else the
+/// batch's `web_search` queries and valid `web_fetch` working lines join
+/// into one line; else an explicit `report_plan` text fills the gap, but
+/// only for MCP-only rounds (no search or fetch sourcing the line). Sources
+/// ride first-seen order, deduplicated.
+pub fn round_line(round: &ToolRound<'_>) -> Option<(String, Vec<PlanSource>)> {
+    if round.blocked || !round.registered {
+        return None;
+    }
+    let calls = round.calls;
+    if round.registered_now {
+        if let Some(description) = calls
+            .iter()
+            .find(|call| call.name == "register_task")
+            .and_then(|call| call.arguments)
+            .and_then(|arguments| arguments.get("description"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return Some((bounded_preview(description), vec![PlanSource::RegisterTask]));
+        }
     }
     let mut actions = Vec::new();
     let mut sources = Vec::new();
@@ -361,11 +383,12 @@ fn working_line(calls: &[RoundCall<'_>]) -> Option<(String, Vec<PlanSource>)> {
     if !actions.is_empty() {
         return Some((bounded_preview(&actions.join("; ")), sources));
     }
-    // No derivable batch: an explicit `report_plan` text supplies the line.
-    // The source additionally requires an MCP-only round and an accepted
-    // estimate, which the hook cannot see (it reads names and args only);
-    // the line stays best-effort either way, so Tessera submits whenever no
-    // other line won the round.
+    // No derivable batch: an explicit `report_plan` text supplies the line,
+    // but only when the round is MCP-only work the search and fetch rings
+    // could not source.
+    if !round.mcp_only {
+        return None;
+    }
     let text = calls
         .iter()
         .find(|call| call.name == REPORT_PLAN_TOOL_NAME)
@@ -424,10 +447,8 @@ pub fn report_plan_tool_spec() -> crate::generation::ToolSpec {
 
 /// Executes `report_plan` calls. The call never touches the registry and
 /// never submits anything itself: a valid text rides a skipped observation
-/// (the hook submits the line when no batch line won the round), anything
-/// else a failed one. Deviation from the source: the observation never
-/// reports `accepted` — acceptance is decided after the round by the hook,
-/// which the executor cannot see.
+/// (the loop upgrades it to accepted when the round's line wins explicit
+/// submission), anything else a failed one.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlanToolExecutor;
 
@@ -443,6 +464,11 @@ impl crate::generation::ToolExecutor for PlanToolExecutor {
             None => crate::generation::ToolOutcome {
                 text: r#"{"status":"failed","reason":"expected only text, at most 15 words and 1024 UTF-8 bytes"}"#.into(),
                 is_error: true,
+                deadline_exceeded: false,
+                error: Some(
+                    "report_plan expected only text, at most 15 words and 1024 UTF-8 bytes".into(),
+                ),
+                latency_ms: 0,
             },
         }
     }

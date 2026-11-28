@@ -1,9 +1,9 @@
-//! Caller steering: per-message sets the door appends to, the generation
+//! Caller steering: per-message lists the door appends to, the generation
 //! loop drains at its processing boundaries, and the settle `MULTI` deletes.
 //!
-//! An intake `202` means accepted, not applied: the set waits for the next
+//! An intake `202` means accepted, not applied: the list waits for the next
 //! boundary. Members are JSON `{"steeringId","text"}` so byte-identical
-//! reposts deduplicate in the set itself; a redelivery clears the previous
+//! reposts deduplicate against the list itself; a redelivery clears the previous
 //! delivery's leftovers at claim (see `drain`), and the settled-mark turns
 //! late posts into `409`.
 
@@ -16,27 +16,32 @@ use crate::keys::Keys;
 /// How many pending steers one push holds; exact retries still succeed at
 /// capacity (the dedupe check runs before the cap check).
 pub const STEERING_CAP: usize = 64;
-/// How long one accepted steer lives on its push's set; every accepted
+/// How long one accepted steer lives on its push's list; every accepted
 /// append refreshes the window.
 pub const DEFAULT_STEERING_TTL_SECONDS: u64 = 900;
 /// The UTF-8 byte bound on one steering text.
 pub const DEFAULT_STEERING_MAX_TEXT_BYTES: usize = 8192;
 
 /// The append Lua: settled beats already-seen beats the cap, and the expiry
-/// rides the same script as the `SADD` — there is never a bare `EXPIRE`.
+/// rides the same script as the `RPUSH` — there is never a bare `EXPIRE`.
+/// The push's steering rides a list in append order, like the source record.
 const APPEND_SCRIPT: &str = r"if redis.call('GET', KEYS[1]) ~= false then return 'settled' end
-if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then
-  redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
-  return 'duplicate'
+local members = redis.call('LRANGE', KEYS[2], 0, -1)
+for _, member in ipairs(members) do
+  if member == ARGV[1] then
+    redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
+    return 'duplicate'
+  end
 end
-if redis.call('SCARD', KEYS[2]) >= tonumber(ARGV[3]) then return 'overflow' end
-redis.call('SADD', KEYS[2], ARGV[1])
+if #members >= tonumber(ARGV[3]) then return 'overflow' end
+redis.call('RPUSH', KEYS[2], ARGV[1])
 redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
 return 'accepted'";
 
-/// The drain Lua: `SMEMBERS` + `DEL` in one step so concurrent appends are
-/// never lost between the read and the delete.
-const DRAIN_SCRIPT: &str = r"local members = redis.call('SMEMBERS', KEYS[1])
+/// The drain Lua: `LRANGE` + `DEL` in one step so concurrent appends are
+/// never lost between the read and the delete. Members come back in append
+/// order, so the first steered entry stays first.
+const DRAIN_SCRIPT: &str = r"local members = redis.call('LRANGE', KEYS[1], 0, -1)
 redis.call('DEL', KEYS[1])
 return members";
 
@@ -116,8 +121,8 @@ pub fn validate_steering_body(
     Ok(SteeringEntry { steering_id, text })
 }
 
-/// The set member: `{"steeringId","text"}` in field order, so identical posts
-/// serialize byte-identically and the set itself is the dedupe.
+/// The list member: `{"steeringId","text"}` in field order, so identical posts
+/// serialize byte-identically and the member scan itself is the dedupe.
 pub fn member_bytes(entry: &SteeringEntry) -> String {
     json!({"steeringId": entry.steering_id, "text": entry.text}).to_string()
 }
@@ -131,7 +136,7 @@ pub enum AppendOutcome {
     Overflow,
 }
 
-/// Appends one entry to the push's set. A Redis failure — including a
+/// Appends one entry to the push's list. A Redis failure — including a
 /// wrong-typed key — is an `Err` so the door fails closed with 503.
 pub async fn append(
     con: &mut ConnectionManager,
@@ -172,7 +177,7 @@ impl SteeringRead {
     }
 }
 
-/// Drains the push's set through the drain Lua. Malformed members are
+/// Drains the push's list through the drain Lua. Malformed members are
 /// skipped with one `WARN` each (never carrying the text); a Redis failure
 /// is an `Err` so the boundary fails open with its own single `WARN`.
 pub async fn drain(
@@ -188,7 +193,7 @@ pub async fn drain(
 }
 
 /// Parses drained members, skipping malformed ones. Well-formed siblings
-/// still inject, and an all-malformed set drains clean.
+/// still inject, and an all-malformed list drains clean.
 pub fn parse_members(members: Vec<String>, message_id: &str) -> SteeringRead {
     let schema = Schema::Object(
         vec![

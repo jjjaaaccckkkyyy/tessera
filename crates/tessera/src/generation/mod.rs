@@ -110,12 +110,17 @@ pub struct Usage {
 }
 
 /// One executed tool call's report for the delivered outcome: the
-/// model-facing tool name plus whether the call failed (failures ride back
-/// as error observations, never as loop errors).
+/// model-facing tool name, whether the call failed, the raw error message
+/// when it did, and the call's own execution latency in milliseconds —
+/// the source `ToolExecutionReport` core (`tool`, `ok`, `error`,
+/// `latencyMs`). Provider, tier, and result-count dialects ride the rings'
+/// own telemetry, not this loop-level report.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolCallReport {
-    pub name: String,
-    pub is_error: bool,
+    pub tool: String,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub latency_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -123,6 +128,10 @@ pub struct GenOutcome {
     pub text: String,
     pub reasoning: String,
     pub usage: Usage,
+    /// Every model step's usage in turn order, terminal turn last: the
+    /// source bills every inference step, so the settled total sums all
+    /// turns, not just the terminal one.
+    pub usage_steps: Vec<Usage>,
     /// The upstream provider OpenRouter routed to, when it reports one.
     pub upstream_provider: Option<String>,
     /// How many tool turns the loop ran: turns that executed at least one
@@ -148,6 +157,11 @@ pub struct LoopResume {
     pub(crate) tool_calls: Vec<ToolCallReport>,
     /// Accumulated tool-output bytes against the per-attempt context budget.
     pub(crate) tool_budget_used: u64,
+    /// Executed tool rounds so far: the step bound spans fallback legs.
+    pub(crate) steps: u64,
+    /// Billed model steps so far: recorded when the leg fails retryably so
+    /// the next leg bills only its own turns, like the source ledger.
+    pub(crate) usage_steps: Vec<Usage>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -191,8 +205,18 @@ impl GenError {
 pub trait BetweenTurns: Send {
     fn between_turns(&mut self) -> impl Future<Output = Vec<Turn>> + Send;
 }
+/// The tool loop's two bounds, kept distinct like the source: the advisory
+/// suggestion rides the ambient hint only, while the hard step bound fails
+/// the attempt past it. Registration-only and working-line-only batches
+/// consume neither.
+#[derive(Clone, Copy, Debug)]
+pub struct LoopLimits {
+    /// Advisory suggested total; hint text only, never a stop.
+    pub hint_turns: u64,
+    /// Hard bound on executed tool rounds; exceeding it fails the attempt.
+    pub max_steps: u64,
+}
 
-/// A generation client. Cheap to share across workers.
 #[derive(Clone)]
 pub struct Generator {
     inner: openrouter::Client,
@@ -218,14 +242,14 @@ impl Generator {
     /// executes the model's calls through `executor` (failures ride back as
     /// error observations), drains `boundary` after every tool round so its
     /// turns ride the next request, and replays until the model answers with
-    /// text or `max_turns` tool turns run. With no tools this is `generate`
-    /// and the boundary never runs.
+    /// text or `limits.max_steps` tool rounds run. With no tools this is
+    /// `generate` and the boundary never runs.
     pub async fn generate_with_tools(
         &self,
         spec: &GenSpec,
         tools: &[ToolSpec],
         executor: &impl ToolExecutor,
-        max_turns: u64,
+        limits: LoopLimits,
         boundary: Option<&mut impl BetweenTurns>,
         hook: &dyn plan::PlanHook,
         mut on_delta: impl FnMut(Delta<'_>),
@@ -235,7 +259,7 @@ impl Generator {
                 spec,
                 tools,
                 executor,
-                max_turns,
+                limits,
                 boundary,
                 hook,
                 None,
@@ -252,7 +276,7 @@ impl Generator {
         spec: &GenSpec,
         tools: &[ToolSpec],
         executor: &impl ToolExecutor,
-        max_turns: u64,
+        limits: LoopLimits,
         boundary: Option<&mut impl BetweenTurns>,
         hook: &dyn plan::PlanHook,
         resume: Option<LoopResume>,
@@ -263,7 +287,7 @@ impl Generator {
                 spec,
                 tools,
                 executor,
-                max_turns,
+                limits,
                 boundary,
                 hook,
                 resume,

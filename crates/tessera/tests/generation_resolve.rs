@@ -114,14 +114,44 @@ fn bounds_inside_the_ceiling_ride_exactly_and_idle_folds_under_total() {
     let wire = with(
         base("m-exact"),
         "generation",
-        json!({"totalMs": 20_000, "idleMs": 30_000, "maxTurn": 4, "recursionLimit": 12}),
+        json!({"totalMs": 20_000, "idleMs": 30_000, "maxTurn": 4, "recursionLimit": 20}),
     );
-    let resolved = resolve(&envelope(wire), &config());
+    let mut ceiling = config();
+    ceiling.recursion_limit = 50;
+    let resolved = resolve(&envelope(wire), &ceiling);
     let bounds = resolved.bounds.expect("the push carried generation");
     assert_eq!(bounds.total_ms, 20_000);
     assert_eq!(bounds.idle_ms, 20_000, "idle folds under the push total");
     assert_eq!(bounds.max_turn, Some(4));
-    assert_eq!(bounds.recursion_limit, Some(12));
+    assert_eq!(bounds.recursion_limit, Some(20));
+    assert_eq!(resolved.recursion_steps, 20);
+}
+
+#[test]
+fn a_sub_floor_recursion_ask_rises_to_the_floor() {
+    let wire = with(
+        base("m-recursion-floor"),
+        "generation",
+        json!({"totalMs": 20_000, "idleMs": 20_000, "recursionLimit": 12}),
+    );
+    let resolved = resolve(&envelope(wire), &config());
+    let bounds = resolved.bounds.expect("the push carried generation");
+    assert_eq!(
+        bounds.recursion_limit,
+        Some(17),
+        "a below-floor ask rises to the fixed graph floor"
+    );
+    assert_eq!(resolved.recursion_steps, 17);
+}
+
+#[test]
+fn an_unasked_recursion_limit_runs_the_floor_raised_ceiling() {
+    let resolved = resolve(&envelope(base("m-recursion-unasked")), &config());
+    assert_eq!(resolved.bounds, None, "no generation field, no bounds echo");
+    assert_eq!(
+        resolved.recursion_steps, 17,
+        "unasked runs the floor-raised operator ceiling as its step bound"
+    );
 }
 
 /// U7: an over-ceiling recursionLimit clamps to the operator ceiling and the

@@ -83,7 +83,10 @@ async fn a_length_finish_runs_no_tool_calls_and_answers_truncated_text() {
                 answer: "ran".into(),
                 sleep: Duration::ZERO,
             },
-            6,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
             None::<&mut NoBoundary>,
             &tessera::generation::plan::NoopPlanHook,
             |_| {},
@@ -113,24 +116,27 @@ async fn oversized_tool_output_clamps_into_a_budget_error() {
     }
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/register-then-answer"),
+            &spec("mock/calls-twice-then-answer"),
             &vec![ToolSpec {
-                name: "register_task".into(),
-                description: "register".into(),
+                name: "lookup".into(),
+                description: "look things up".into(),
                 parameters: json!({"type": "object"}),
             }],
             &Huge,
-            6,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
             None::<&mut NoBoundary>,
             &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
         .expect("the loop delivers");
-    assert_eq!(outcome.tool_calls.len(), 1);
+    assert_eq!(outcome.tool_calls.len(), 2);
     assert!(
-        outcome.tool_calls[0].is_error,
-        "the oversized call taints its report: {:?}",
+        outcome.tool_calls.iter().all(|call| !call.ok),
+        "the oversized calls taint their reports: {:?}",
         outcome.tool_calls
     );
     let bodies = server.recorded.bodies().await;
@@ -191,7 +197,10 @@ async fn a_batch_dispatches_concurrently_in_order() {
                 in_flight: in_flight.clone(),
                 peak: peak.clone(),
             },
-            6,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
             None::<&mut NoBoundary>,
             &tessera::generation::plan::NoopPlanHook,
             |_| {},
@@ -226,24 +235,37 @@ async fn the_second_request_carries_the_turn_hint() {
                 )],
                 ..spec("mock/register-then-answer")
             },
-            &vec![ToolSpec {
-                name: "register_task".into(),
-                description: "register".into(),
-                parameters: json!({"type": "object"}),
-            }],
+            &vec![
+                ToolSpec {
+                    name: "register_task".into(),
+                    description: "register".into(),
+                    parameters: json!({"type": "object"}),
+                },
+                ToolSpec {
+                    name: "web_search".into(),
+                    description: "search".into(),
+                    parameters: json!({"type": "object"}),
+                },
+            ],
             &Counting {
                 count: Arc::new(AtomicUsize::new(0)),
                 answer: "ran".into(),
                 sleep: Duration::ZERO,
             },
-            6,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
             None::<&mut NoBoundary>,
             &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
         .expect("the loop delivers");
-    assert_eq!(outcome.tool_turns, 1);
+    assert_eq!(
+        outcome.tool_turns, 1,
+        "the first batch with registration plus work counts one turn"
+    );
     let bodies = server.recorded.bodies().await;
     assert!(bodies.len() >= 2);
     let second = bodies[1].to_string();
@@ -290,7 +312,10 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
                 answer: "ran".into(),
                 sleep: Duration::ZERO,
             },
-            6,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
             None::<&mut NoBoundary>,
             &recording,
             |_| {},
@@ -319,7 +344,10 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
                 answer: "ran".into(),
                 sleep: Duration::ZERO,
             },
-            6,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
             None::<&mut NoBoundary>,
             &quiet,
             |_| {},
@@ -329,5 +357,525 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
     assert!(
         quiet.rounds.lock().unwrap().is_empty(),
         "tool-free turns never fire the hook"
+    );
+}
+
+/// The per-turn hint lands after the ambient date sentence with the
+/// place/facts suffix kept behind it, and only when tools are offered:
+/// tool-free requests carry the ambient block untouched.
+#[tokio::test]
+async fn the_hint_rides_after_the_date_sentence_only_when_tools_are_offered() {
+    fn ambient_text(body: &serde_json::Value) -> String {
+        fn text_of(content: &serde_json::Value) -> String {
+            match content {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect(),
+                _ => String::new(),
+            }
+        }
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .map(|message| text_of(&message["content"]))
+            .find(|text| text.contains("Today is"))
+            .expect("the ambient block rides the request")
+    }
+
+    let server = mock_openai::start().await;
+    let ambient = "Today is Friday, 2026-11-27. The human is in Paris (timezone: Europe/Paris).";
+    let mut offered = spec("mock/text");
+    offered.messages = vec![
+        tessera::generation::Turn::system("core"),
+        tessera::generation::Turn::system(ambient),
+    ];
+    generator(server.base_url.clone())
+        .generate_with_tools(
+            &offered,
+            &lookup_tool(),
+            &Counting {
+                count: Arc::new(AtomicUsize::new(0)),
+                answer: "ran".into(),
+                sleep: Duration::ZERO,
+            },
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect("the tool-bound turn delivers");
+    let (_, with_tools) = server.recorded.last().await;
+    let text = ambient_text(&with_tools);
+    assert!(
+        text.starts_with("Today is Friday, 2026-11-27.\n<runtime-turn-hint>"),
+        "the hint lands after the date sentence: {text}"
+    );
+    assert!(
+        text.ends_with("</runtime-turn-hint> The human is in Paris (timezone: Europe/Paris)."),
+        "the place/facts suffix stays behind the hint: {text}"
+    );
+
+    let mut bare = spec("mock/text");
+    bare.messages = vec![
+        tessera::generation::Turn::system("core"),
+        tessera::generation::Turn::system(ambient),
+    ];
+    generator(server.base_url)
+        .generate(&bare, |_| {})
+        .await
+        .expect("the tool-free turn delivers");
+    let (_, tool_free) = server.recorded.last().await;
+    assert_eq!(
+        ambient_text(&tool_free),
+        ambient,
+        "tool-free requests carry the ambient block untouched"
+    );
+}
+
+/// The advisory suggestion never stops the loop, but the recursion step
+/// bound fails it permanent: two tool rounds with one allowed step errors.
+#[tokio::test]
+async fn the_step_bound_fails_past_it_while_the_hint_alone_never_stops() {
+    let server = mock_openai::start().await;
+    let err = generator(server.base_url.clone())
+        .generate_with_tools(
+            &spec("mock/calls-twice-then-answer"),
+            &lookup_tool(),
+            &Counting {
+                count: Arc::new(AtomicUsize::new(0)),
+                answer: "ran".into(),
+                sleep: Duration::ZERO,
+            },
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 1,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect_err("the second round exceeds the step bound");
+    assert!(
+        err.to_string().contains("recursion limit exceeded"),
+        "the bound fails the attempt: {err}"
+    );
+    assert!(
+        !err.is_retryable(),
+        "the bound is permanent, not a fallback leg"
+    );
+}
+
+/// Registration-only batches never advance the reported turn count.
+#[tokio::test]
+async fn a_registration_only_batch_consumes_no_turn() {
+    let server = mock_openai::start().await;
+    let outcome = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/register-then-answer"),
+            &vec![ToolSpec {
+                name: "register_task".into(),
+                description: "register".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            &Counting {
+                count: Arc::new(AtomicUsize::new(0)),
+                answer: "ran".into(),
+                sleep: Duration::ZERO,
+            },
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect("the loop delivers");
+    assert_eq!(
+        outcome.tool_turns, 0,
+        "registration-only batches do not count: {:?}",
+        outcome.tool_calls
+    );
+}
+
+/// An expired attempt deadline mid-batch fails the attempt retryable with
+/// the pre-round progress, instead of reporting an error observation.
+#[tokio::test]
+async fn a_mid_batch_deadline_resumes_instead_of_reporting() {
+    struct Wedged;
+    impl ToolExecutor for Wedged {
+        async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
+            ToolOutcome::deadline("the attempt deadline expired during the call")
+        }
+    }
+    let server = mock_openai::start().await;
+    let err = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/calls-twice-then-answer"),
+            &lookup_tool(),
+            &Wedged,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect_err("the deadline fails the attempt");
+    assert!(err.is_retryable(), "the deadline is retryable: {err}");
+    assert!(
+        err.to_string().contains("after 0 tool turns"),
+        "the failed round never counted: {err}"
+    );
+}
+
+/// The first-batch gate is batch-atomic: a registration plus work executes
+/// together, a lone registration skips, a repeat registration errors alone,
+/// and unregistered work holds with the batch error until acceptance.
+#[tokio::test]
+async fn the_first_batch_gate_holds_and_releases_atomically() {
+    use std::sync::Mutex;
+    use tessera::generation::ToolCall;
+
+    struct GateStub {
+        accepted: AtomicUsize,
+        ran: Mutex<Vec<String>>,
+    }
+    impl tessera::generation::ToolExecutor for GateStub {
+        fn registration_available(&self) -> bool {
+            true
+        }
+        fn task_accepted(&self) -> bool {
+            self.accepted.load(Ordering::SeqCst) > 0
+        }
+        async fn execute(&self, call: &ToolCall) -> ToolOutcome {
+            self.ran.lock().unwrap().push(call.name.clone());
+            if call.name == "register_task" {
+                let valid = call
+                    .arguments
+                    .get("description")
+                    .and_then(|text| text.as_str())
+                    .is_some_and(|text| !text.trim().is_empty())
+                    && call
+                        .arguments
+                        .get("estimatedTurns")
+                        .and_then(|turns| turns.as_u64())
+                        .is_some_and(|turns| turns > 0);
+                if valid {
+                    self.accepted.store(1, Ordering::SeqCst);
+                    return ToolOutcome::ok(r#"{"registered":true}"#);
+                }
+                return ToolOutcome::error("invalid register_task arguments");
+            }
+            ToolOutcome::ok("done")
+        }
+    }
+
+    let server = mock_openai::start().await;
+    let stub = GateStub {
+        accepted: AtomicUsize::new(0),
+        ran: Mutex::new(Vec::new()),
+    };
+    let tools = vec![
+        ToolSpec {
+            name: "register_task".into(),
+            description: "register".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolSpec {
+            name: "web_search".into(),
+            description: "search".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    let outcome = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/gate-probe"),
+            &tools,
+            &stub,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect("the loop delivers");
+    assert_eq!(outcome.text, "Gated and done.");
+    // Round one ran registration plus work together; round two's repeat
+    // registration errored alone; round three's accepted work ran.
+    assert_eq!(
+        *stub.ran.lock().unwrap(),
+        vec!["register_task", "web_search", "web_search"],
+        "re-registration never executes, accepted work does"
+    );
+    assert_eq!(outcome.tool_turns, 2, "both substantive rounds count");
+    let repeat = &outcome.tool_calls[2];
+    assert_eq!(repeat.tool, "register_task");
+    assert!(!repeat.ok, "the repeat registration errors: {repeat:?}");
+}
+
+/// Unregistered work holds: with the seam wired and nothing accepted, the
+/// whole batch takes the batch error and nothing executes.
+#[tokio::test]
+async fn unregistered_batches_take_the_batch_error_and_run_nothing() {
+    use tessera::generation::ToolCall;
+
+    struct Closed;
+    impl tessera::generation::ToolExecutor for Closed {
+        fn registration_available(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
+            panic!("blocked batches execute nothing")
+        }
+    }
+    let server = mock_openai::start().await;
+    let outcome = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/search-then-answer"),
+            &vec![ToolSpec {
+                name: "web_search".into(),
+                description: "search".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            &Closed,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect("the loop answers after the held batch");
+    assert_eq!(outcome.tool_turns, 0, "held batches do not count");
+    assert!(
+        outcome.tool_calls.iter().all(|call| !call.ok),
+        "every held call takes the batch error: {:?}",
+        outcome.tool_calls
+    );
+}
+
+/// A registration-only batch executes nothing: its call takes the skipped
+/// observation and the accompanying text answers the attempt.
+#[tokio::test]
+async fn lone_registration_with_text_answers_without_executing() {
+    use tessera::generation::ToolCall;
+
+    struct Closed;
+    impl tessera::generation::ToolExecutor for Closed {
+        fn registration_available(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
+            panic!("lone registrations execute nothing")
+        }
+    }
+    let server = mock_openai::start().await;
+    let outcome = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/register-only-then-answer"),
+            &vec![ToolSpec {
+                name: "register_task".into(),
+                description: "register".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            &Closed,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect("the loop answers");
+    assert_eq!(outcome.text, "Registering first.");
+    assert_eq!(outcome.tool_turns, 0, "skipped work counts no turn");
+    assert_eq!(outcome.tool_calls.len(), 1);
+    assert!(
+        outcome.tool_calls[0].ok,
+        "the skipped registration is not an error: {:?}",
+        outcome.tool_calls[0]
+    );
+}
+
+/// An empty registration-only turn re-prompts with no tools bound, and a
+/// recovery that calls tools anyway fails the attempt permanent.
+#[tokio::test]
+async fn empty_lone_registration_recovers_without_tools() {
+    use tessera::generation::ToolCall;
+
+    struct Closed;
+    impl tessera::generation::ToolExecutor for Closed {
+        fn registration_available(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
+            panic!("lone registrations execute nothing")
+        }
+    }
+    let server = mock_openai::start().await;
+    let outcome = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/register-only-empty-then-answer"),
+            &vec![ToolSpec {
+                name: "register_task".into(),
+                description: "register".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            &Closed,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect("the recovery answers");
+    assert_eq!(outcome.text, "Recovered and done.");
+    let bodies = server.recorded.bodies().await;
+    assert!(bodies.len() >= 2, "the recovery re-prompts: {bodies:?}");
+    let second = bodies[1].to_string();
+    assert!(
+        !second.contains("\"tools\""),
+        "the recovery binds no tools: {second:?}"
+    );
+}
+
+/// A recovery that calls tools anyway fails the attempt permanent.
+#[tokio::test]
+async fn recovery_tool_calls_fail_permanent() {
+    use tessera::generation::ToolCall;
+
+    struct Closed;
+    impl tessera::generation::ToolExecutor for Closed {
+        fn registration_available(&self) -> bool {
+            true
+        }
+        async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
+            panic!("recovery calls fail before executing anything")
+        }
+    }
+    let server = mock_openai::start().await;
+    let error = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/answer-only-violation"),
+            &vec![
+                ToolSpec {
+                    name: "register_task".into(),
+                    description: "register".into(),
+                    parameters: json!({"type": "object"}),
+                },
+                ToolSpec {
+                    name: "web_search".into(),
+                    description: "search".into(),
+                    parameters: json!({"type": "object"}),
+                },
+            ],
+            &Closed,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect_err("recovery tool calls fail the attempt");
+    assert!(
+        matches!(
+            error,
+            tessera::generation::GenError::Provider { retryable: false, .. }
+        ),
+        "the violation is permanent: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("answer-only recovery must not call tools"),
+        "the violation carries the source message: {error:?}"
+    );
+}
+
+/// An explicit `report_plan` line is accepted only for backed MCP-only
+/// rounds: the first valid call reports accepted while the working tool
+/// runs beside it.
+#[tokio::test]
+async fn explicit_report_lines_accept_for_backed_mcp_only_rounds() {
+    use tessera::generation::ToolCall;
+
+    struct Backed;
+    impl tessera::generation::ToolExecutor for Backed {
+        fn registration_available(&self) -> bool {
+            true
+        }
+        fn task_accepted(&self) -> bool {
+            true
+        }
+        async fn execute(&self, call: &ToolCall) -> ToolOutcome {
+            if call.name == "report_plan" {
+                return ToolOutcome::ok(
+                    r#"{"status":"skipped","reason":"no MCP-only work requiring a working line"}"#,
+                );
+            }
+            ToolOutcome::ok("widget ran")
+        }
+    }
+    let server = mock_openai::start().await;
+    let outcome = generator(server.base_url)
+        .generate_with_tools(
+            &spec("mock/mcp-report-then-answer"),
+            &vec![
+                ToolSpec {
+                    name: "mcp_widget".into(),
+                    description: "work".into(),
+                    parameters: json!({"type": "object"}),
+                },
+                tessera::generation::plan::report_plan_tool_spec(),
+            ],
+            &Backed,
+            tessera::generation::LoopLimits {
+                hint_turns: 6,
+                max_steps: 17,
+            },
+            None::<&mut NoBoundary>,
+            &tessera::generation::plan::NoopPlanHook,
+            |_| {},
+        )
+        .await
+        .expect("the loop delivers");
+    assert_eq!(outcome.text, "Reported and done.");
+    let line = outcome
+        .tool_calls
+        .iter()
+        .find(|call| call.tool == "report_plan")
+        .expect("report_plan reports");
+    assert!(line.ok, "the explicit line accepts: {line:?}");
+    // The accepted observation replays to the model on the next request.
+    let bodies = server.recorded.bodies().await;
+    assert!(bodies.len() >= 2, "the round replays: {bodies:?}");
+    let replay = bodies[1].to_string();
+    assert!(
+        replay.contains("{\\\"status\\\":\\\"accepted\\\"}"),
+        "the accepted observation rides the replay: {replay:?}"
     );
 }

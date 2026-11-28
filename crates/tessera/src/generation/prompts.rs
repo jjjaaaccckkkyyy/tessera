@@ -266,9 +266,11 @@ pub fn assemble(
     }
     for (role, text) in exchanges {
         messages.push(AssembledMessage {
+            // Unknown roles read as the assistant's, like the source:
+            // only an explicit `human` replays as the human.
             role: match *role {
-                "ai" => AssembledRole::Ai,
-                _ => AssembledRole::Human,
+                "human" => AssembledRole::Human,
+                _ => AssembledRole::Ai,
             },
             text: (*text).to_owned(),
         });
@@ -285,6 +287,35 @@ pub fn assemble(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_exchange_roles_replay_as_the_assistant() {
+        let exchanges: Vec<(String, String)> = assemble(
+            "core",
+            None,
+            None,
+            "",
+            &[("human", "hi"), ("ai", "hello"), ("system", "???")],
+            "identity",
+            "ambient",
+            "incoming",
+            true,
+        )
+        .iter()
+        .filter(|message| message.text == "hi" || message.text == "hello" || message.text == "???")
+        .map(|message| (message.role.as_str().to_owned(), message.text.clone()))
+        .collect();
+        // Only an explicit `human` replays as the human, like the source;
+        // anything else reads as the assistant's.
+        assert_eq!(
+            exchanges,
+            vec![
+                ("human".to_owned(), "hi".to_owned()),
+                ("ai".to_owned(), "hello".to_owned()),
+                ("ai".to_owned(), "???".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn unclosed_sections_leave_the_tail_literal() {
