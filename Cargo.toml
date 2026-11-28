@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/tessera"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[workspace.dependencies]
+# rig is pre-1.0 and churns between minors: pin exactly, and move every rig
+# crate (rig-core, rig-agent, rig-rmcp) together. Only `tessera::generation`
+# may import it; `tests/rig_isolation.rs` enforces that.
+rig-core = { version = "=0.46.0", features = ["reqwest"] }
+
+anyhow = "1.0.104"
+async-stream = "0.3"
+aws-config = { version = "1.13.3", features = ["behavior-version-latest"] }
+aws-sdk-s3 = "1.161.0"
+aws-sdk-sqs = "1.122.0"
+axum = "0.8.9"
+base64 = "0.22.1"
+bytes = "1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+futures = "0.3.34"
+hex = "0.4.3"
+# sha3 0.12 has no block-level core, so HMAC-SHA3-512 is `hmac::SimpleHmac`.
+hmac = "0.13.0"
+opentelemetry = "0.33.0"
+opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-client", "reqwest-rustls", "trace"] }
+opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["trace"] }
+redis = { version = "1.8.2", features = ["tokio-comp", "connection-manager"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
+serde = { version = "1.0.229", features = ["derive"] }
+# preserve_order keeps the normalized Envelope in schema field order on the wire.
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.11"
+sha3 = "0.12.0"
+subtle = "2.6"
+thiserror = "2.0.21"
+tokio = { version = "1.54", features = ["full"] }
+tokio-util = "0.7.20"
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+url = "2.5.8"
+uuid = { version = "1.29", features = ["v4"] }

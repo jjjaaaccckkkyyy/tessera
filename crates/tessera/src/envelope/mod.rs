@@ -1,0 +1,1172 @@
+//! The v1 Envelope: ids only (agent, interface, message) plus triage, retry
+//! metadata, and optional selections. Validation mirrors the source daemon's
+//! `EnvelopeV1` field for field, with Tessera's identity changes (ADR-0001,
+//! 0002, 0006, 0007): `agentId` / `agentName?` / `interfaceId` replace the mind
+//! and human ids, and a leftover `context` or `conversationId` gets a pointed
+//! 400 instead of being stripped.
+
+pub(crate) mod schema;
+
+use std::sync::LazyLock;
+
+use serde_json::{Map, Value, json};
+
+use schema::{
+    Issue, Keys, NumCheck, Presence, Schema, Seg, SizeCheck, StrCheck, canonical_numbers,
+};
+
+pub const AGENT_ID_MAX: usize = 256;
+pub const ACTOR_ASSERTION_CAP: usize = 8192;
+pub const MCP_SERVERS_CAP: usize = 16;
+pub const REPLY_TO_SECRET_MIN: usize = 16;
+pub const MODEL_VARIANTS: &[&str] = &["nitro", "floor"];
+pub const EFFORT_VOCABULARY: &[&str] =
+    &["max", "xhigh", "high", "medium", "low", "minimal", "none"];
+pub const MCP_PROTOCOL_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+const REMOVED_ROOT_KEYS: [(&str, &str); 5] = [
+    ("bundle", "was removed; use fetch.off to opt out of fetch"),
+    ("provider", "was removed; use openrouter_provider"),
+    ("persona", "was removed; use prompt"),
+    (
+        "context",
+        "was removed; Tessera loads Agent context from its store by agentId + interfaceId",
+    ),
+    (
+        "conversationId",
+        "was removed; Agent context is keyed by agentId + interfaceId",
+    ),
+];
+
+/// One OpenRouter route of an inference policy. Isoquant routes are deferred.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InferenceRoute {
+    pub model: String,
+    pub variant: Option<String>,
+}
+
+impl InferenceRoute {
+    pub fn openrouter(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            variant: None,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut route = json!({"service": "openrouter", "model": self.model});
+        if let Some(variant) = &self.variant {
+            route["variant"] = json!(variant);
+        }
+        route
+    }
+}
+
+/// Routes in fallback order; index 0 is tried first.
+pub type InferencePolicy = Vec<InferenceRoute>;
+
+/// An envelope's own outcome route and the secret keying its Digest proof.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReplyTo {
+    pub url: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for ReplyTo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplyTo")
+            .field("url", &self.url)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+/// Whether the envelope carried a `generation` field, plus each asked bound.
+/// The effective bounds derive in `tessera::generation` against the operator
+/// ceilings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AskedBounds {
+    pub present: bool,
+    pub total_ms: Option<u64>,
+    pub idle_ms: Option<u64>,
+    pub max_turn: Option<u64>,
+    pub recursion_limit: Option<u64>,
+}
+/// One rung of a search provider preference: a single provider, or a merge
+/// tier the ring fuses with reciprocal rank fusion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchEntry {
+    Single(String),
+    Tier(Vec<String>),
+}
+
+/// The envelope's `content` ask: page bodies riding search results.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchContentAsk {
+    pub summaries: bool,
+    pub budget_tokens: Option<u64>,
+}
+
+/// The envelope's `search` field, when the push carried one. Operator
+/// allowlists and capability checks apply at generation bind time (T12).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchAsk {
+    pub provider: Option<Vec<SearchEntry>>,
+    pub content: Option<SearchContentAsk>,
+    pub since: Option<String>,
+    pub include_domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
+    pub snippets: bool,
+    pub native: Map<String, Value>,
+}
+
+/// The envelope's `fetch` field, when the push carried one. Operator method
+/// and limit caps apply at generation bind time (T12).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchAsk {
+    pub off: bool,
+    pub methods: Option<Vec<String>>,
+    pub timeout_ms: Option<u64>,
+    pub max_response_bytes: Option<u64>,
+    pub max_hops: Option<u64>,
+}
+
+/// The envelope's core prompt selection. Serving is T10's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptSelection {
+    pub name: String,
+    pub label: Option<String>,
+}
+
+/// OpenRouter provider routing preferences; empty means "let OpenRouter pick".
+/// `order` and `allow_fallbacks` ride typed; every other accepted
+/// `openrouter_provider` key rides `extra` verbatim, so pinning, exclusion,
+/// and price prefs reach the wire without per-field plumbing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderRouting {
+    pub order: Vec<String>,
+    pub allow_fallbacks: Option<bool>,
+    pub extra: serde_json::Map<String, Value>,
+}
+
+impl ProviderRouting {
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty() && self.allow_fallbacks.is_none() && self.extra.is_empty()
+    }
+}
+
+/// A validated, normalized Envelope: unknown keys stripped, `retries`
+/// defaulted, and legacy `model` folded into an explicit `inference` policy.
+#[derive(Clone, Debug)]
+pub struct Envelope {
+    json: Value,
+}
+
+impl Envelope {
+    pub fn json(&self) -> &Value {
+        &self.json
+    }
+
+    /// The normalized bytes the inlet queues and the size bounds measure.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(&self.json).expect("a JSON value serializes")
+    }
+
+    fn str_field(&self, key: &str) -> &str {
+        self.json[key].as_str().unwrap_or_default()
+    }
+
+    pub fn message_id(&self) -> &str {
+        self.str_field("messageId")
+    }
+
+    pub fn agent_id(&self) -> &str {
+        self.str_field("agentId")
+    }
+
+    pub fn interface_id(&self) -> &str {
+        self.str_field("interfaceId")
+    }
+
+    pub fn queued_at(&self) -> &str {
+        self.str_field("queuedAt")
+    }
+
+    pub fn message_text(&self) -> &str {
+        self.str_field("messageText")
+    }
+
+    pub fn agent_name(&self) -> Option<&str> {
+        self.json.get("agentName").and_then(Value::as_str)
+    }
+
+    /// The per-envelope outcome route, when the producer chose one.
+    pub fn reply_to(&self) -> Option<ReplyTo> {
+        let reply_to = self.json.get("replyTo")?;
+        Some(ReplyTo {
+            url: reply_to.get("url")?.as_str()?.to_owned(),
+            secret: reply_to.get("secret")?.as_str()?.to_owned(),
+        })
+    }
+
+    /// The first field that asserts an actor: `actor`, else the first inline
+    /// MCP server opting in with `actor: true`. Only actor-enabled callers may
+    /// send either.
+    pub fn actor_path(&self) -> Option<String> {
+        if self.json.get("actor").is_some() {
+            return Some("actor".into());
+        }
+        let servers = self.json.get("mcp")?.get("servers")?.as_array()?;
+        servers
+            .iter()
+            .position(|entry| entry.get("actor") == Some(&Value::Bool(true)))
+            .map(|i| format!("mcp.servers.{i}.actor"))
+    }
+    /// The per-envelope effort ask, when the producer chose one.
+    pub fn effort(&self) -> Option<&str> {
+        self.json.get("effort").and_then(Value::as_str)
+    }
+
+    /// The per-envelope temperature ask, riding verbatim when present.
+    pub fn temperature(&self) -> Option<f64> {
+        self.json.get("temperature").and_then(Value::as_f64)
+    }
+
+    /// The per-envelope output-token ask, when the producer chose one.
+    pub fn max_output_tokens(&self) -> Option<u64> {
+        self.json.get("maxOutputTokens").and_then(Value::as_u64)
+    }
+
+    /// The envelope's redelivery count, defaulting to 0. Attempts are
+    /// one-based: the trace attempt index is retries plus one.
+    pub fn retries(&self) -> u64 {
+        self.json
+            .get("retries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    }
+
+    /// The asked `generation` bounds: whether the envelope carried the field
+    /// at all plus each member. The store (T5/T6) owns context; prompts
+    /// (T10) own `prompt` serving.
+    pub fn generation_bounds(&self) -> AskedBounds {
+        match self.json.get("generation") {
+            None => AskedBounds::default(),
+            Some(bounds) => AskedBounds {
+                present: true,
+                total_ms: bounds.get("totalMs").and_then(Value::as_u64),
+                idle_ms: bounds.get("idleMs").and_then(Value::as_u64),
+                max_turn: bounds.get("maxTurn").and_then(Value::as_u64),
+                recursion_limit: bounds.get("recursionLimit").and_then(Value::as_u64),
+            },
+        }
+    }
+    /// The envelope's `search` selection, when the push carried one.
+    pub fn search(&self) -> Option<SearchAsk> {
+        let search = self.json.get("search")?;
+        let provider = search
+            .get("provider")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Value::String(slug) => Some(SearchEntry::Single(slug.clone())),
+                        Value::Array(tier) => {
+                            let slugs: Vec<String> = tier
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                            if slugs.is_empty() {
+                                None
+                            } else {
+                                Some(SearchEntry::Tier(slugs))
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
+        let content = search.get("content").map(|content| SearchContentAsk {
+            summaries: content
+                .get("summaries")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            budget_tokens: content.get("budgetTokens").and_then(Value::as_u64),
+        });
+        let strings = |key: &str| {
+            search
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(SearchAsk {
+            provider,
+            content,
+            since: search
+                .get("since")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            include_domains: strings("includeDomains"),
+            exclude_domains: strings("excludeDomains"),
+            snippets: search
+                .get("snippets")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            native: search
+                .get("native")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+        })
+    }
+
+    /// The envelope's `fetch` selection, when the push carried one.
+    pub fn fetch(&self) -> Option<FetchAsk> {
+        let fetch = self.json.get("fetch")?;
+        Some(FetchAsk {
+            off: fetch.get("off").and_then(Value::as_bool).unwrap_or(false),
+            methods: fetch
+                .get("methods")
+                .and_then(Value::as_array)
+                .map(|methods| {
+                    methods
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                }),
+            max_hops: fetch.get("maxHops").and_then(Value::as_u64),
+            timeout_ms: fetch.get("timeoutMs").and_then(Value::as_u64),
+            max_response_bytes: fetch.get("maxResponseBytes").and_then(Value::as_u64),
+        })
+    }
+
+    /// The inference policy in fallback order: the envelope's own routes, or
+    /// the operator default the door folded in at intake.
+    pub fn inference_policy(&self) -> InferencePolicy {
+        policy_routes(self.json.get("inference").unwrap_or(&Value::Null))
+    }
+
+    /// The core prompt selection, when the envelope carried one. T10 resolves
+    /// it through the prompt source; the outcome echoes the served version.
+    pub fn prompt_selection(&self) -> Option<PromptSelection> {
+        let prompt = self.json.get("prompt")?;
+        Some(PromptSelection {
+            name: prompt.get("name")?.as_str()?.to_owned(),
+            label: prompt
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+
+    /// The inlet-selected dynamic prompt level, when the producer chose one.
+    pub fn dynamic_prompt(&self) -> Option<&str> {
+        self.json.get("dynamicPrompt").and_then(Value::as_str)
+    }
+
+    /// The ambient facts the push rode in with, when it carried any.
+    pub fn ambient(&self) -> Option<&Value> {
+        self.json.get("ambient")
+    }
+
+    /// Whether the push asks for working-line plan events: the envelope's
+    /// `reportPlan` flag, when it carried one. Absent means the producer
+    /// expressed no preference — the operator knob decides.
+    pub fn report_plan(&self) -> Option<bool> {
+        self.json.get("reportPlan").and_then(Value::as_bool)
+    }
+
+    /// OpenRouter routing preferences: the envelope's `openrouter_provider`
+    /// object. `order` and `allow_fallbacks` ride typed; every other carried
+    /// key rides `extra` verbatim. The envelope schema admits only known
+    /// provider keys, so `extra` holds validated prefs, nothing arbitrary.
+    pub fn provider_routing(&self) -> ProviderRouting {
+        let provider = self.json.get("openrouter_provider");
+        ProviderRouting {
+            order: provider
+                .and_then(|p| p.get("order"))
+                .and_then(Value::as_array)
+                .map(|order| {
+                    order
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            allow_fallbacks: provider
+                .and_then(|p| p.get("allow_fallbacks"))
+                .and_then(Value::as_bool),
+            extra: provider
+                .and_then(Value::as_object)
+                .map(|object| {
+                    object
+                        .iter()
+                        .filter(|(key, _)| {
+                            key.as_str() != "order" && key.as_str() != "allow_fallbacks"
+                        })
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// One tool name that may source a working-line plan event. The set is
+/// closed: the catalog rejects MCP servers that bind the built-in names, so
+/// a plan source always names a built-in tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PlanSource {
+    #[serde(rename = "register_task")]
+    RegisterTask,
+    #[serde(rename = "web_search")]
+    WebSearch,
+    #[serde(rename = "web_fetch")]
+    WebFetch,
+    #[serde(rename = "report_plan")]
+    ReportPlan,
+}
+
+impl PlanSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RegisterTask => "register_task",
+            Self::WebSearch => "web_search",
+            Self::WebFetch => "web_fetch",
+            Self::ReportPlan => "report_plan",
+        }
+    }
+}
+
+/// The working-line text bounds: at most 15 words and 1024 UTF-8 bytes.
+pub const PLAN_TEXT_MAX_BYTES: usize = 1024;
+pub const PLAN_TEXT_MAX_WORDS: usize = 15;
+
+/// The working-lines plan event: the best-effort per-turn status the outlet
+/// POSTs to the outcome route while a push generates. Tessera names the push
+/// by `agentId` + `interfaceId` (there is no conversation id: context is
+/// keyed by agent + interface, ADR-0001); `attemptId` separates retried
+/// attempts of one push. The text and source rules mirror the source
+/// `PlanEventV1`: at most 15 words and 1024 UTF-8 bytes, one to four unique
+/// sources, and `nextIteration` exactly one past `iteration`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanEvent {
+    pub v: u8,
+    pub event: PlanEventKind,
+    pub ephemeral: bool,
+    pub agent_id: String,
+    pub interface_id: String,
+    pub message_id: String,
+    pub attempt_id: String,
+    pub iteration: u64,
+    pub next_iteration: u64,
+    pub emitted_at: String,
+    pub text: String,
+    pub sources: Vec<PlanSource>,
+}
+
+/// The only plan event kind: working-lines. The single-variant enum keeps
+/// the wire extensible without admitting anything else today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanEventKind {
+    WorkingLines,
+}
+
+impl PlanEvent {
+    /// Builds a plan event, checking the text and source rules. `Err` names
+    /// the first violation; the caller skips the POST (best-effort: a bad
+    /// line never fails generation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        agent_id: impl Into<String>,
+        interface_id: impl Into<String>,
+        message_id: impl Into<String>,
+        attempt_id: impl Into<String>,
+        iteration: u64,
+        emitted_at: impl Into<String>,
+        text: String,
+        sources: Vec<PlanSource>,
+    ) -> Result<Self, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("text must not be empty".into());
+        }
+        if trimmed.as_bytes().len() > PLAN_TEXT_MAX_BYTES {
+            return Err(format!(
+                "text must not exceed {PLAN_TEXT_MAX_BYTES} UTF-8 bytes"
+            ));
+        }
+        if trimmed.split_whitespace().count() > PLAN_TEXT_MAX_WORDS {
+            return Err(format!("text must not exceed {PLAN_TEXT_MAX_WORDS} words"));
+        }
+        if sources.is_empty() || sources.len() > 4 {
+            return Err("sources must name one to four tools".into());
+        }
+        let mut seen = [false; 4];
+        for source in &sources {
+            let slot = match source {
+                PlanSource::RegisterTask => 0,
+                PlanSource::WebSearch => 1,
+                PlanSource::WebFetch => 2,
+                PlanSource::ReportPlan => 3,
+            };
+            if seen[slot] {
+                return Err("sources must be unique".into());
+            }
+            seen[slot] = true;
+        }
+        if iteration < 1 {
+            return Err("iteration must be positive".into());
+        }
+        Ok(Self {
+            v: 1,
+            event: PlanEventKind::WorkingLines,
+            ephemeral: true,
+            agent_id: agent_id.into(),
+            interface_id: interface_id.into(),
+            message_id: message_id.into(),
+            attempt_id: attempt_id.into(),
+            iteration,
+            next_iteration: iteration + 1,
+            emitted_at: emitted_at.into(),
+            text: trimmed.to_owned(),
+            sources,
+        })
+    }
+}
+
+/// Validates a parsed request body. `Err` carries the 400 `detail` for the
+/// first issue, formatted as `<path>: <message>`.
+pub fn validate_envelope(
+    wire: &Value,
+    default_route: &[InferenceRoute],
+) -> Result<Envelope, String> {
+    let parsed = ENVELOPE.run(Some(wire));
+    if let Some(issue) = parsed.issues.first() {
+        return Err(issue.detail());
+    }
+    let Value::Object(mut map) = parsed.value else {
+        unreachable!("the envelope schema yields an object")
+    };
+    let model = map.shift_remove("model");
+    if !map.contains_key("inference") {
+        let policy = match model {
+            Some(model) => vec![InferenceRoute {
+                model: model["slug"].as_str().unwrap_or_default().to_owned(),
+                variant: model
+                    .get("variant")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }],
+            None => default_route.to_vec(),
+        };
+        map.insert(
+            "inference".into(),
+            Value::Array(policy.iter().map(InferenceRoute::to_value).collect()),
+        );
+    }
+    let mut json = Value::Object(map);
+    canonical_numbers(&mut json);
+    Ok(Envelope { json })
+}
+
+/// Parses an inference policy (an operator `INFERENCE_ROUTING` value or a
+/// reference default) with the Envelope's own `inference` rules.
+pub fn parse_inference_policy(value: &Value) -> Result<InferencePolicy, String> {
+    let parsed = INFERENCE.run(Some(value));
+    if let Some(issue) = parsed.issues.first() {
+        return Err(issue.detail());
+    }
+    Ok(policy_routes(&parsed.value))
+}
+
+fn policy_routes(value: &Value) -> InferencePolicy {
+    value
+        .as_array()
+        .map(|routes| {
+            routes
+                .iter()
+                .map(|route| InferenceRoute {
+                    model: route["model"].as_str().unwrap_or_default().to_owned(),
+                    variant: route
+                        .get("variant")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `https:`, or `http:` to a loopback host (`localhost`, `[::1]`, or
+/// `127.x.y.z` with every octet <= 255), parsed as WHATWG URLs.
+pub fn https_or_loopback_http(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            let host = url.host_str().unwrap_or_default();
+            if host == "localhost" || host == "[::1]" {
+                return true;
+            }
+            let Some(rest) = host.strip_prefix("127.") else {
+                return false;
+            };
+            let octets: Vec<&str> = rest.split('.').collect();
+            octets.len() == 3
+                && octets.iter().all(|o| {
+                    (1..=3).contains(&o.len())
+                        && o.bytes().all(|b| b.is_ascii_digit())
+                        && o.parse::<u16>().is_ok_and(|n| n <= 255)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// zod `z.iso.datetime()`: `YYYY-MM-DDTHH:MM:SS[.fraction]Z`, calendar-valid,
+/// no offset, seconds required.
+pub fn is_iso_datetime(value: &str) -> bool {
+    let b = value.as_bytes();
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let slice = b.get(range)?;
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(
+            slice
+                .iter()
+                .fold(0, |acc, d| acc * 10 + u32::from(d - b'0')),
+        )
+    };
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        digits(0..4),
+        digits(5..7),
+        digits(8..10),
+        digits(11..13),
+        digits(14..16),
+        digits(17..19),
+    ) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if day == 0 || day > days || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    match &b[19..] {
+        [b'Z'] => true,
+        [b'.', fraction @ .., b'Z'] => {
+            !fraction.is_empty() && fraction.iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+/// JavaScript `String.prototype.trim` also strips U+FEFF.
+fn js_trim(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+fn not_blank(value: &str) -> bool {
+    !js_trim(value).is_empty()
+}
+
+pub(crate) fn dynamic_prompt_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn object_keys(value: Option<&Value>) -> Option<&Map<String, Value>> {
+    value.and_then(Value::as_object)
+}
+
+fn removed_root_keys(value: Option<&Value>) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    let Some(map) = object_keys(value) else {
+        return issues;
+    };
+    for (key, message) in REMOVED_ROOT_KEYS {
+        if map.contains_key(key) {
+            issues.push(Issue::custom(vec![Seg::Key(key.into())], message));
+        }
+    }
+    if map.contains_key("model") && map.contains_key("inference") {
+        issues.push(Issue::custom(
+            vec![Seg::Key("inference".into())],
+            "cannot be combined with legacy model",
+        ));
+    }
+    issues
+}
+
+fn removed_model_keys(value: Option<&Value>) -> Vec<Issue> {
+    let Some(map) = object_keys(value) else {
+        return Vec::new();
+    };
+    [
+        ("providers", "openrouter_provider.order"),
+        (
+            "quantization",
+            "openrouter_provider.quantizations as an array",
+        ),
+        ("allowFallbacks", "openrouter_provider.allow_fallbacks"),
+    ]
+    .into_iter()
+    .filter(|(field, _)| map.contains_key(*field))
+    .map(|(field, replacement)| {
+        Issue::custom(
+            vec![Seg::Key(field.into())],
+            format!("was removed; use top-level {replacement}"),
+        )
+    })
+    .collect()
+}
+
+fn removed_max_rounds(value: Option<&Value>) -> Vec<Issue> {
+    match object_keys(value) {
+        Some(map) if map.contains_key("maxRounds") => vec![Issue::custom(
+            vec![Seg::Key("maxRounds".into())],
+            "was removed; use generation.maxTurn for the shared advisory turn suggestion",
+        )],
+        _ => Vec::new(),
+    }
+}
+
+fn isoquant_routes(value: Option<&Value>) -> Vec<Issue> {
+    let candidates: Vec<(Option<&Value>, Seg)> = match value {
+        Some(Value::Array(routes)) => routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (Some(r), Seg::Index(i)))
+            .collect(),
+        Some(Value::Object(map)) => vec![
+            (map.get("primary"), Seg::Key("primary".into())),
+            (map.get("fallback"), Seg::Key("fallback".into())),
+        ],
+        _ => Vec::new(),
+    };
+    candidates
+        .into_iter()
+        .filter(|(route, _)| {
+            route.and_then(|r| r.get("service")).and_then(Value::as_str) == Some("isoquant")
+        })
+        .map(|(_, seg)| {
+            Issue::custom(
+                vec![seg, Seg::Key("service".into())],
+                "isoquant routes are not supported; use openrouter",
+            )
+        })
+        .collect()
+}
+
+fn inline_operator_keys(value: Option<&Value>) -> Vec<Issue> {
+    let Some(map) = object_keys(value) else {
+        return Vec::new();
+    };
+    ["tokenEnv", "auth"]
+        .into_iter()
+        .find(|key| map.contains_key(*key))
+        .map(|key| {
+            vec![Issue::custom(
+                vec![Seg::Key(key.into())],
+                format!("{key} is an operator-only key on an inline server entry"),
+            )]
+        })
+        .unwrap_or_default()
+}
+
+fn legacy_policy_to_routes(value: Value) -> Value {
+    Value::Array(vec![value["primary"].clone()])
+}
+
+fn has_any(map: &Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter().any(|k| map.contains_key(*k))
+}
+
+fn ambient_has_fact(map: &Map<String, Value>) -> bool {
+    has_any(map, &["timezone", "locale", "location"])
+}
+
+fn location_has_member(map: &Map<String, Value>) -> bool {
+    has_any(map, &["city", "country", "region", "label"])
+}
+
+// Schema builders. Field order is the zod shape order, which decides which
+// issue is reported first.
+
+fn s(checks: Vec<StrCheck>) -> Schema {
+    Schema::Str(checks)
+}
+
+fn non_empty() -> Schema {
+    s(vec![StrCheck::Min(1, None)])
+}
+
+fn n(checks: Vec<NumCheck>) -> Schema {
+    Schema::Num(checks)
+}
+
+fn int_min(min: f64) -> Schema {
+    n(vec![NumCheck::Int, NumCheck::Min(min)])
+}
+
+fn array(item: Schema, checks: Vec<SizeCheck>) -> Schema {
+    Schema::Array(Box::new(item), checks)
+}
+
+fn req(key: &'static str, schema: Schema) -> (&'static str, Presence, Schema) {
+    (key, Presence::Required, schema)
+}
+
+fn opt(key: &'static str, schema: Schema) -> (&'static str, Presence, Schema) {
+    (key, Presence::Optional, schema)
+}
+
+fn strict(shape: Vec<(&'static str, Presence, Schema)>) -> Schema {
+    Schema::Object(shape, Keys::Strict, None)
+}
+
+fn pre(check: schema::Preprocess, inner: Schema) -> Schema {
+    Schema::Pre(check, Box::new(inner))
+}
+
+fn openrouter_route() -> Schema {
+    strict(vec![
+        req("service", Schema::Literal(json!("openrouter"))),
+        req(
+            "model",
+            s(vec![StrCheck::Custom(
+                not_blank,
+                "model must not be empty".into(),
+            )]),
+        ),
+        opt("variant", Schema::Enum(MODEL_VARIANTS)),
+    ])
+}
+
+fn inference_policy() -> Schema {
+    let route = || Schema::Discriminated("service", vec![("openrouter", openrouter_route())]);
+    let ordered = Schema::Tuple(vec![route()], Some(Box::new(route())));
+    let legacy = Schema::Map(
+        Box::new(strict(vec![
+            req("primary", openrouter_route()),
+            req("fallback", Schema::Null),
+        ])),
+        legacy_policy_to_routes,
+    );
+    pre(isoquant_routes, Schema::Union(vec![ordered, legacy]))
+}
+
+fn openrouter_provider() -> Schema {
+    let ids = || array(non_empty(), vec![]);
+    let nonnegative = || n(vec![NumCheck::Min(0.0)]);
+    let sort_by = || Schema::Enum(&["price", "throughput", "latency"]);
+    let performance = || {
+        Schema::Union(vec![
+            nonnegative(),
+            strict(vec![
+                opt("p50", nonnegative()),
+                opt("p75", nonnegative()),
+                opt("p90", nonnegative()),
+                opt("p99", nonnegative()),
+            ]),
+        ])
+    };
+    strict(vec![
+        opt("order", ids()),
+        opt("only", ids()),
+        opt("ignore", ids()),
+        opt("quantizations", ids()),
+        opt("allow_fallbacks", Schema::Bool),
+        opt("require_parameters", Schema::Bool),
+        opt("zdr", Schema::Bool),
+        opt("enforce_distillable_text", Schema::Bool),
+        opt("data_collection", Schema::Enum(&["allow", "deny"])),
+        opt(
+            "sort",
+            Schema::Union(vec![
+                sort_by(),
+                strict(vec![
+                    req("by", sort_by()),
+                    opt("partition", Schema::Enum(&["model", "none"])),
+                ]),
+            ]),
+        ),
+        opt("preferred_min_throughput", performance()),
+        opt("preferred_max_latency", performance()),
+        opt(
+            "max_price",
+            strict(vec![
+                opt("prompt", nonnegative()),
+                opt("completion", nonnegative()),
+                opt("request", nonnegative()),
+                opt("image", nonnegative()),
+            ]),
+        ),
+    ])
+}
+
+fn search() -> Schema {
+    let entry = Schema::Union(vec![
+        non_empty(),
+        array(non_empty(), vec![SizeCheck::Min(1)]),
+    ]);
+    pre(
+        removed_max_rounds,
+        strict(vec![
+            opt("provider", array(entry, vec![SizeCheck::Min(1)])),
+            opt(
+                "content",
+                strict(vec![
+                    opt("summaries", Schema::Bool),
+                    opt("budgetTokens", int_min(1.0)),
+                ]),
+            ),
+            opt("since", s(vec![])),
+            opt("includeDomains", array(non_empty(), vec![])),
+            opt("excludeDomains", array(non_empty(), vec![])),
+            opt("snippets", Schema::Bool),
+            opt(
+                "native",
+                Schema::Record(
+                    Box::new(non_empty()),
+                    Box::new(Schema::Object(vec![], Keys::Loose, None)),
+                ),
+            ),
+        ]),
+    )
+}
+
+fn fetch() -> Schema {
+    pre(
+        removed_max_rounds,
+        strict(vec![
+            opt("off", Schema::Bool),
+            opt("methods", array(non_empty(), vec![SizeCheck::Min(1)])),
+            opt("maxHops", int_min(0.0)),
+            opt("timeoutMs", int_min(100.0)),
+            opt("maxResponseBytes", int_min(1024.0)),
+        ]),
+    )
+}
+
+fn generation_bounds() -> Schema {
+    pre(
+        removed_max_rounds,
+        strict(vec![
+            opt("totalMs", int_min(1000.0)),
+            opt("idleMs", int_min(1000.0)),
+            opt("maxTurn", int_min(1.0)),
+            opt("recursionLimit", int_min(1.0)),
+        ]),
+    )
+}
+
+fn mcp() -> Schema {
+    let inline = strict(vec![
+        req("url", non_empty()),
+        opt("protocolVersion", Schema::Enum(MCP_PROTOCOL_VERSIONS)),
+        opt(
+            "headers",
+            Schema::Record(Box::new(non_empty()), Box::new(non_empty())),
+        ),
+        opt("actor", Schema::Literal(Value::Bool(true))),
+    ]);
+    let entry = pre(
+        inline_operator_keys,
+        Schema::Union(vec![non_empty(), inline]),
+    );
+    pre(
+        removed_max_rounds,
+        strict(vec![
+            opt(
+                "servers",
+                array(
+                    entry,
+                    vec![SizeCheck::Min(1), SizeCheck::Max(MCP_SERVERS_CAP)],
+                ),
+            ),
+            opt("tools", array(non_empty(), vec![SizeCheck::Min(1)])),
+        ]),
+    )
+}
+
+fn ambient() -> Schema {
+    let location = Schema::Object(
+        vec![
+            opt("city", non_empty()),
+            opt("country", non_empty()),
+            opt("region", non_empty()),
+            opt("label", non_empty()),
+        ],
+        Keys::Strict,
+        Some((
+            location_has_member,
+            "must carry at least one member (city, country, region, or label)",
+        )),
+    );
+    Schema::Object(
+        vec![
+            opt("timezone", non_empty()),
+            opt("locale", non_empty()),
+            opt("location", location),
+        ],
+        Keys::Strict,
+        Some((
+            ambient_has_fact,
+            "must carry at least one fact (timezone, locale, or location)",
+        )),
+    )
+}
+
+fn envelope_schema() -> Schema {
+    let triage = Schema::Object(
+        vec![
+            req("confidence", n(vec![])),
+            req("gate", n(vec![])),
+            req("questions", array(Schema::Unknown, vec![])),
+        ],
+        Keys::Strip,
+        None,
+    );
+    let reply_to = Schema::Object(
+        vec![
+            req(
+                "url",
+                s(vec![StrCheck::Custom(
+                    https_or_loopback_http,
+                    "url must be https (loopback http allowed)".into(),
+                )]),
+            ),
+            req(
+                "secret",
+                s(vec![StrCheck::Min(
+                    REPLY_TO_SECRET_MIN,
+                    Some("secret must be at least 16 characters"),
+                )]),
+            ),
+        ],
+        Keys::Strip,
+        None,
+    );
+    let model = pre(
+        removed_model_keys,
+        strict(vec![
+            req(
+                "slug",
+                s(vec![
+                    StrCheck::Min(1, None),
+                    StrCheck::Custom(not_blank, "slug must not be empty".into()),
+                ]),
+            ),
+            opt("variant", Schema::Enum(MODEL_VARIANTS)),
+        ]),
+    );
+    let prompt = strict(vec![req("name", non_empty()), opt("label", non_empty())]);
+    let dynamic_prompt = s(vec![
+        StrCheck::Min(1, Some("must be a non-empty prompt name")),
+        StrCheck::Max(128, Some("must be at most 128 characters")),
+        StrCheck::Custom(
+            dynamic_prompt_name,
+            "must start alphanumeric and carry only alphanumerics, dots, underscores, and hyphens"
+                .into(),
+        ),
+    ]);
+    let actor = strict(vec![req(
+        "assertion",
+        s(vec![StrCheck::Custom(
+            |a| a.len() <= ACTOR_ASSERTION_CAP,
+            format!("assertion must be at most {ACTOR_ASSERTION_CAP} bytes"),
+        )]),
+    )]);
+    let shape = vec![
+        req("v", Schema::Literal(json!(1))),
+        req(
+            "agentId",
+            s(vec![
+                StrCheck::Min(1, None),
+                StrCheck::Max(AGENT_ID_MAX, None),
+            ]),
+        ),
+        opt("agentName", non_empty()),
+        req("interfaceId", non_empty()),
+        req("messageText", s(vec![])),
+        req("messageId", non_empty()),
+        req("triage", triage),
+        ("retries", Presence::Default(json!(0)), int_min(0.0)),
+        req(
+            "queuedAt",
+            s(vec![StrCheck::Custom(
+                is_iso_datetime,
+                "Invalid ISO datetime".into(),
+            )]),
+        ),
+        opt("replyTo", reply_to),
+        opt("reportPlan", Schema::Bool),
+        opt("model", model),
+        opt("inference", inference_policy()),
+        opt("openrouter_provider", openrouter_provider()),
+        opt("search", search()),
+        opt("fetch", fetch()),
+        opt("prompt", prompt),
+        opt("dynamicPrompt", dynamic_prompt),
+        opt("generation", generation_bounds()),
+        opt("mcp", mcp()),
+        opt("actor", actor),
+        opt("effort", Schema::Enum(EFFORT_VOCABULARY)),
+        opt(
+            "temperature",
+            n(vec![NumCheck::Min(0.0), NumCheck::Max(2.0)]),
+        ),
+        opt(
+            "maxOutputTokens",
+            n(vec![
+                NumCheck::Int,
+                NumCheck::Min(1.0),
+                NumCheck::Max(9_007_199_254_740_991.0),
+            ]),
+        ),
+        opt("ambient", ambient()),
+    ];
+    pre(removed_root_keys, Schema::Object(shape, Keys::Strip, None))
+}
+
+static ENVELOPE: LazyLock<Schema> = LazyLock::new(envelope_schema);
+static INFERENCE: LazyLock<Schema> = LazyLock::new(inference_policy);

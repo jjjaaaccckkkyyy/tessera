@@ -1,11 +1,11 @@
 # Tessera
 
-Tessera is the agent daemon: it receives messages, hydrates conversation context, generates replies, and delivers them.
+Tessera is the agent daemon: it receives messages, hydrates Agent context, generates replies, and delivers them.
 
 ## Language
 
 **Tessera**:
-The agent itself: the named entity that replies in conversations.
+The agent itself: the named entity that replies.
 _Avoid_: Gordon, bot
 
 **Agent**:
@@ -13,28 +13,24 @@ The entity the daemon generates replies for, identified by a single `agentId` an
 _Avoid_: Mind, human, mindId, humanId
 
 **Interface**:
-The surface the agent is interacting through (e.g. web, discord, telegram), identified by `interfaceId`. A descriptive signal for prompts and traces, never a scope for stored state.
+The surface the agent is interacting through (e.g. web, discord, telegram), identified by `interfaceId`. Each agent keeps one Agent context per interface; the interface is also a descriptive signal for prompts and traces.
 _Avoid_: Channel, platform, source
 
 **Agent context**:
-The stored conversation state (a rolling summary plus recent messages) kept per agent and conversation. Producers send ids; tessera loads and stores the context itself.
-_Avoid_: History blob, envelope context
+The stored conversation state (a rolling summary plus recent messages) kept per agent and interface. Producers send ids; tessera loads and stores the context itself.
+_Avoid_: History blob, envelope context, conversation, thread
 
 **Compaction**:
 The process rewriting stored Agent context into a fresh summary. It trims messages to the cap; writes never trim.
 _Avoid_: Summarizer, memory consolidation
 
 **Envelope**:
-The v1 payload a producer submits through HTTP intake for one reply. It carries ids only — agent, interface, conversation, message — plus triage and retry metadata and optional selections. It never carries context; tessera hydrates that from its store.
+The v1 payload a producer submits through HTTP intake for one reply. It carries ids only — agent, interface, message — plus triage and retry metadata and optional selections. It never carries context; tessera hydrates that from its store.
 _Avoid_: Message, job, task
 
 **Message id**:
 The caller's non-empty `messageId` string identifying one push. It need not be a UUID. It keys steering, claim-check pointers, and outcomes.
 _Avoid_: Request id
-
-**Conversation**:
-A chat thread an agent replies in, identified by opaque `conversationId`. It correlates envelopes and outcomes. It creates no locks or queue ordering; beyond Agent context, tessera stores nothing per conversation.
-_Avoid_: Session, thread
 
 **Intake**:
 The authenticated HTTP entry point built into the daemon. It validates envelopes and sends them to the Inlet. Each caller presents its own key. The same process hosts workers and the Outlet.

@@ -1,0 +1,143 @@
+//! T6 at the loopback seam: two pushes on one agent + interface share
+//! continuity from the store alone — the second generation replays the first
+//! pair, and the store holds both.
+//! `cargo test --features it-sqs` (needs TEST_REDIS_URL + TEST_SQS_ENDPOINT_URL).
+
+#![cfg(feature = "it-sqs")]
+
+mod it_support;
+mod support;
+
+use std::time::Duration;
+
+use chrono::{SecondsFormat, Utc};
+use it_support::loopback::{OUTLET_SECRET, fast_knobs};
+use it_support::run_suffix;
+use serde_json::{Value, json};
+use support::outlet_receiver::OutletReceiver;
+use tessera::context::ContextStore;
+use tessera::drain::GenerationResponder;
+
+const SETTLE_WITHIN: Duration = Duration::from_secs(20);
+
+fn id(tag: &str) -> String {
+    format!("{tag}-{}", run_suffix())
+}
+
+fn envelope(message_id: &str, text: &str) -> Value {
+    json!({
+        "v": 1,
+        "agentId": "agent-it",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "messageText": text,
+        "messageId": message_id,
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "retries": 0,
+        "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    })
+}
+
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+        _ => String::new(),
+    }
+}
+
+fn texts(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| content_text(&m["content"]))
+        .collect()
+}
+
+/// Multi-turn continuity from the store alone, end to end: the second push
+/// carries no history, yet its generation replays the first pair.
+#[tokio::test]
+async fn two_pushes_share_continuity_from_the_store_alone() {
+    use it_support::Infra;
+    use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig};
+
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let mock = support::mock_openai::start().await;
+    let store = ContextStore::new(infra.redis.clone(), infra.keys.clone(), 2_592_000);
+    let responder = GenerationResponder::new(
+        Generator::openrouter(
+            OpenRouterConfig::new("sk-or-test").with_base_url(mock.base_url.clone()),
+        ),
+        GenerationConfig {
+            effort_default: Effort::High,
+            effort_max: Effort::Max,
+            max_output_tokens: 3500,
+            temperature: 0.9,
+            timeout_ms: 60_000,
+            idle_timeout_ms: 35_000,
+            total_ceiling_ms: 115_000,
+            recursion_limit: 17,
+            has_openrouter_key: true,
+        },
+    )
+    .with_context(store.clone());
+    let drain = infra.start_drain(&receiver.url(), responder, fast_knobs());
+
+    let first_id = id("first");
+    infra
+        .send_envelope(&envelope(&first_id, "first question"))
+        .await;
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+
+    // Only after the first settle landed its pair does the second push go
+    // in carrying no history at all.
+    let second_id = id("second");
+    infra
+        .send_envelope(&envelope(&second_id, "second question"))
+        .await;
+    receiver.wait_for(2, SETTLE_WITHIN).await;
+
+    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    assert_eq!(callbacks.len(), 2, "both pushes deliver");
+    for callback in &callbacks {
+        assert!(callback.verified, "the digest proof must verify");
+        assert_eq!(callback.body["outcome"], "delivered");
+        assert_eq!(callback.body["replyText"], "Hello world");
+    }
+
+    let bodies = mock.recorded.bodies().await;
+    assert_eq!(bodies.len(), 2);
+    let second = texts(&bodies[1]);
+    let first_at = second
+        .iter()
+        .position(|t| t == "first question")
+        .expect("the second generation replays the first human turn from the store alone");
+    assert_eq!(second[first_at + 1], "Hello world", "pairs replay in order");
+    assert_eq!(
+        second.last().unwrap(),
+        "second questionsecond question",
+        "the incoming text stays last (rig batches the duplicate prompt)"
+    );
+
+    let loaded = store.load("agent-it", "web").await.unwrap();
+    assert_eq!(
+        loaded
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "first question",
+            "Hello world",
+            "second question",
+            "Hello world"
+        ],
+        "both settled pairs append in order"
+    );
+
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}

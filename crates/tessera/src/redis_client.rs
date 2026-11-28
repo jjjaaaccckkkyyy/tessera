@@ -1,0 +1,53 @@
+//! The shared Redis client: one auto-reconnecting multiplexed connection, and
+//! the boot-time server version floor.
+
+use redis::aio::ConnectionManager;
+
+/// Lua, `SET NX EX`, `PXAT`, and `MULTI` are all needed; 7.0 has every one.
+pub const REDIS_FLOOR: (u64, u64) = (7, 0);
+
+pub async fn connect(url: &str) -> redis::RedisResult<ConnectionManager> {
+    redis::Client::open(url)?.get_connection_manager().await
+}
+
+/// The `redis_version` field of an `INFO server` reply.
+pub fn parse_redis_version(info: &str) -> Option<String> {
+    info.lines()
+        .find_map(|line| line.trim().strip_prefix("redis_version:"))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RedisFloorError {
+    #[error("redis version could not be determined; Tessera requires Redis >= {}.{}", REDIS_FLOOR.0, REDIS_FLOOR.1)]
+    Unknown,
+    #[error("redis {found} is below the supported floor; Tessera requires Redis >= {}.{}", REDIS_FLOOR.0, REDIS_FLOOR.1)]
+    TooOld { found: String },
+}
+
+pub fn assert_redis_floor(version: Option<&str>) -> Result<(), RedisFloorError> {
+    let version = version.ok_or(RedisFloorError::Unknown)?;
+    let mut parts = version.split('.').map(|p| p.parse::<u64>());
+    let (Some(Ok(major)), minor) = (parts.next(), parts.next()) else {
+        return Err(RedisFloorError::Unknown);
+    };
+    let minor = match minor {
+        Some(Ok(minor)) => minor,
+        None => 0,
+        Some(Err(_)) => return Err(RedisFloorError::Unknown),
+    };
+    if (major, minor) < REDIS_FLOOR {
+        return Err(RedisFloorError::TooOld {
+            found: version.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Reads `INFO server` and refuses servers below the floor.
+pub async fn check_floor(con: &mut ConnectionManager) -> anyhow::Result<()> {
+    let info: String = redis::cmd("INFO").arg("server").query_async(con).await?;
+    assert_redis_floor(parse_redis_version(&info).as_deref())?;
+    Ok(())
+}

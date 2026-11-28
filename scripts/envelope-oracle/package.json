@@ -1,0 +1,8 @@
+{
+  "name": "tessera-envelope-oracle",
+  "private": true,
+  "type": "module",
+  "description": "Reference zod schema that generates crates/tessera/tests/fixtures/envelope_cases.json",
+  "scripts": { "generate": "node run.ts" },
+  "dependencies": { "zod": "4.6.7" }
+}

@@ -1,0 +1,1253 @@
+//! The drain at the loopback seam against real Redis and LocalStack:
+//! envelope in (through the door or straight onto the queue), stub or
+//! scripted generation, outcome out through a loopback Outlet receiver that
+//! verifies every Digest proof.
+//! `cargo test --features it-sqs` (needs TEST_REDIS_URL + TEST_SQS_ENDPOINT_URL).
+
+#![cfg(feature = "it-sqs")]
+
+mod it_support;
+mod support;
+
+use std::time::{Duration, Instant};
+
+use it_support::loopback::{
+    OUTLET_SECRET, Scripted, ServedDoor, Step, envelope, fast_knobs, normalized, wait_until,
+};
+use it_support::{Infra, KEY, localstack_config, redis_url, run_suffix, sqs_endpoint};
+use serde_json::{Value, json};
+use support::outlet_receiver::{Callback, OutletReceiver};
+use tessera::drain::{
+    AttemptError, DrainKnobs, GenerationResponder, Reply, Responder, STUB_REPLY_TEXT, StubResponder,
+};
+use tessera::envelope::Envelope;
+use tokio_util::sync::CancellationToken;
+
+const SETTLE_WITHIN: Duration = Duration::from_secs(20);
+
+fn delivered_body(message_id: &str) -> Value {
+    json!({
+        "v": 1,
+        "agentId": "agent-it",
+        "interfaceId": "web",
+        "messageId": message_id,
+        "outcome": "delivered",
+        "replyText": STUB_REPLY_TEXT,
+    })
+}
+
+fn failed_body(message_id: &str, error: &str) -> Value {
+    json!({
+        "v": 1,
+        "agentId": "agent-it",
+        "interfaceId": "web",
+        "messageId": message_id,
+        "outcome": "failed-deterministic",
+        "error": error,
+    })
+}
+
+fn only(callbacks: &[Callback]) -> &Callback {
+    assert_eq!(
+        callbacks.len(),
+        1,
+        "exactly one callback: {:?}",
+        callbacks.iter().map(|c| &c.body).collect::<Vec<_>>()
+    );
+    assert!(callbacks[0].verified, "the digest proof must verify");
+    &callbacks[0]
+}
+
+fn id(tag: &str) -> String {
+    format!("{tag}-{}", run_suffix())
+}
+
+#[tokio::test]
+async fn a_queued_envelope_produces_exactly_one_verified_callback_through_the_door() {
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let door = ServedDoor::start(infra.door(16)).await;
+    let drain = infra.start_drain(&receiver.url(), StubResponder::default(), fast_knobs());
+    let message_id = id("door");
+    let (status, body) = door.post(&envelope(&message_id)).await;
+    assert_eq!((status, body), (202, json!({"duplicate": false})));
+
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    let callback = only(&callbacks);
+    assert_eq!(callback.path, "/cb");
+    assert_eq!(callback.body, delivered_body(&message_id));
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert_eq!(
+        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
+        Some("1")
+    );
+    let ttl = infra.ttl(&infra.keys.settled(&message_id)).await;
+    assert!((290..=300).contains(&ttl), "settled-mark ttl {ttl}");
+    assert_eq!(
+        infra
+            .get(&infra.keys.task_done(&message_id))
+            .await
+            .as_deref(),
+        Some("accomplished")
+    );
+    assert!(drain.shutdown().await);
+    door.stop().await;
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn heartbeats_hold_a_slow_generation_without_redelivery() {
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    // Five seconds of generation against a two-second visibility window:
+    // only the heartbeats keep the second loop from receiving it again.
+    let responder = Scripted::always(Step::Delay(Duration::from_secs(5)));
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), fast_knobs());
+    let message_id = id("slow");
+    infra.send_envelope(&envelope(&message_id)).await;
+
+    responder.wait_calls(1, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        infra.queue_counts().await,
+        (0, 1),
+        "held invisible past its window"
+    );
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    assert_eq!(only(&callbacks).body, delivered_body(&message_id));
+    assert_eq!(responder.calls(), 1, "no redelivery while held");
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kill_mid_generation_redelivers_and_still_settles_exactly_once() {
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let message_id = id("kill");
+    infra.send_envelope(&envelope(&message_id)).await;
+
+    // The doomed drain gets its own runtime and clients; shutting that
+    // runtime down drops every task mid-flight, as a process kill would:
+    // no settle, no visibility release, heartbeats simply stop.
+    let doomed = Scripted::always(Step::Hang);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (queue_url, prefix, outlet_url) = (
+        infra.queue_url.clone(),
+        infra.prefix.clone(),
+        receiver.url(),
+    );
+    let responder = doomed.clone();
+    runtime.spawn(async move {
+        let redis = tessera::redis_client::connect(&redis_url()).await.unwrap();
+        let sdk = localstack_config().await;
+        let parts = tessera::drain::DrainParts {
+            redis,
+            keys: tessera::keys::Keys::with_prefix(&prefix),
+            fabric: tessera::sqs::SqsFabric::new(&sdk, &queue_url),
+            outlet: it_support::loopback::outlet(&outlet_url),
+            responder,
+            default_route: it_support::inference().default_route,
+            store: None,
+            usage: None,
+            compactor: None,
+        };
+        let _drain = tessera::drain::start(parts, fast_knobs());
+        std::future::pending::<()>().await;
+    });
+    doomed.wait_calls(1, Duration::from_secs(15)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    runtime.shutdown_background();
+
+    let survivor = Scripted::always(Step::Reply);
+    let drain = infra.start_drain(&receiver.url(), survivor.clone(), fast_knobs());
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(5)).await;
+    assert_eq!(only(&callbacks).body, delivered_body(&message_id));
+    assert_eq!((doomed.calls(), survivor.calls()), (1, 1));
+    assert_eq!(
+        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
+        Some("1")
+    );
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn the_ninth_delivery_settles_delivery_cap_exceeded_and_the_redrive_keeps_a_dlq_copy() {
+    let infra = Infra::with_dlq(1).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Retryable);
+    let knobs = DrainKnobs {
+        loops: 1,
+        concurrency: 1,
+        visibility_seconds: 1,
+        heartbeat_interval: Duration::from_millis(300),
+        ..fast_knobs()
+    };
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), knobs);
+    let message_id = id("cap");
+    let wire = envelope(&message_id);
+    infra.send_envelope(&wire).await;
+
+    receiver.wait_for(1, Duration::from_secs(60)).await;
+    let callback = only(&receiver.received()).clone();
+    assert_eq!(
+        callback.body,
+        failed_body(&message_id, "delivery-cap-exceeded")
+    );
+    assert_eq!(responder.calls(), 8, "deliveries up to the cap run");
+    let settled = infra.keys.settled(&message_id);
+    wait_until(Duration::from_secs(5), "the settled-mark", || {
+        infra.exists(&settled)
+    })
+    .await;
+    assert_eq!(infra.get(&settled).await.as_deref(), Some("1"));
+    assert_eq!(
+        infra
+            .get(&infra.keys.task_done(&message_id))
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    // Not deleted: the next receive past maxReceiveCount moves it to the DLQ.
+    let dlq = infra.dlq_body(Duration::from_secs(20)).await;
+    assert_eq!(dlq.as_deref(), Some(normalized(&wire).as_str()));
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    assert_eq!(callbacks.len(), 1, "the cap settles once");
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+/// Records whether the push's steering set existed when generation began.
+struct SteeringProbe {
+    infra_redis: redis::aio::ConnectionManager,
+    key: String,
+    seen: std::sync::Mutex<Vec<bool>>,
+}
+
+impl Responder for SteeringProbe {
+    async fn respond(
+        &self,
+        _envelope: &Envelope,
+        _cancel: CancellationToken,
+    ) -> Result<Reply, AttemptError> {
+        let exists: i64 = redis::cmd("EXISTS")
+            .arg(&self.key)
+            .query_async(&mut self.infra_redis.clone())
+            .await
+            .unwrap();
+        let mut seen = self.seen.lock().unwrap();
+        seen.push(exists == 1);
+        if seen.len() == 1 {
+            Err(AttemptError::Retryable("first attempt fails".into()))
+        } else {
+            Ok(Reply::text(STUB_REPLY_TEXT))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retryable_failure_settles_nothing_and_its_redelivery_clears_steering_at_claim() {
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let message_id = id("retry");
+    let steering = infra.keys.steering(&message_id);
+    let _: () = redis::cmd("RPUSH")
+        .arg(&steering)
+        .arg(r#"{"steeringId":"s1","text":"early"}"#)
+        .query_async(&mut infra.redis.clone())
+        .await
+        .unwrap();
+    let probe = std::sync::Arc::new(SteeringProbe {
+        infra_redis: infra.redis.clone(),
+        key: steering.clone(),
+        seen: std::sync::Mutex::default(),
+    });
+    let drain = infra.start_drain(&receiver.url(), probe.clone(), fast_knobs());
+    infra.send_envelope(&envelope(&message_id)).await;
+
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    assert_eq!(only(&callbacks).body, delivered_body(&message_id));
+    assert_eq!(
+        *probe.seen.lock().unwrap(),
+        vec![true, false],
+        "a first delivery keeps pre-arrival steering; the redelivery drops it at claim"
+    );
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn poison_bodies_are_deleted_without_a_callback_or_a_mark() {
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Reply);
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), fast_knobs());
+    let message_id = id("poison");
+    let mut invalid = envelope(&message_id);
+    invalid["interfaceId"] = json!("");
+    infra.send_raw("{not json").await;
+    infra.send_raw(&invalid.to_string()).await;
+
+    infra.wait_queue_empty(Duration::from_secs(15)).await;
+    assert!(
+        receiver
+            .settle_quietly(Duration::from_secs(2))
+            .await
+            .is_empty()
+    );
+    assert_eq!(responder.calls(), 0);
+    assert!(!infra.exists(&infra.keys.settled(&message_id)).await);
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn a_stale_envelope_settles_stale_envelope_dropped_without_generating() {
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Reply);
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), fast_knobs());
+    let message_id = id("stale");
+    let mut wire = envelope(&message_id);
+    wire["queuedAt"] = json!("2020-01-01T00:00:00.000Z");
+    infra.send_envelope(&wire).await;
+
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    assert_eq!(
+        only(&callbacks).body,
+        failed_body(&message_id, "stale-envelope-dropped")
+    );
+    assert_eq!(responder.calls(), 0);
+    assert_eq!(
+        infra
+            .get(&infra.keys.task_done(&message_id))
+            .await
+            .as_deref(),
+        Some("expired")
+    );
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn a_deterministic_failure_posts_its_error_then_deletes() {
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Permanent("model refused the request"));
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), fast_knobs());
+    let message_id = id("permanent");
+    infra.send_envelope(&envelope(&message_id)).await;
+
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    assert_eq!(
+        only(&callbacks).body,
+        failed_body(&message_id, "model refused the request")
+    );
+    assert_eq!(responder.calls(), 1);
+    assert_eq!(
+        infra
+            .get(&infra.keys.task_done(&message_id))
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn an_exhausted_outlet_loses_the_reply_but_the_mark_and_delete_still_land() {
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    receiver.set_default_status(500);
+    let responder = Scripted::always(Step::Reply);
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), fast_knobs());
+    let message_id = id("lost");
+    infra.send_envelope(&envelope(&message_id)).await;
+
+    receiver.wait_for(3, SETTLE_WITHIN).await;
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert_eq!(
+        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        receiver.settle_quietly(Duration::from_secs(3)).await.len(),
+        3
+    );
+    assert_eq!(responder.calls(), 1, "a lost reply is never regenerated");
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn reply_to_routes_the_outcome_away_from_the_configured_outlet() {
+    let infra = Infra::with_dlq(2).await;
+    let configured = OutletReceiver::start(OUTLET_SECRET).await;
+    let reply = OutletReceiver::start("reply-to-secret-0123456789").await;
+    let drain = infra.start_drain(&configured.url(), StubResponder::default(), fast_knobs());
+    let message_id = id("replyto");
+    let mut wire = envelope(&message_id);
+    wire["replyTo"] = json!({"url": reply.url(), "secret": reply.secret()});
+    infra.send_envelope(&wire).await;
+
+    reply.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = reply.settle_quietly(Duration::from_secs(2)).await;
+    assert_eq!(only(&callbacks).body, delivered_body(&message_id));
+    assert!(configured.received().is_empty());
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn shutdown_aborts_a_parked_poll_at_once() {
+    let infra = Infra::with_dlq(2).await;
+    let knobs = DrainKnobs {
+        receive_wait_seconds: 10,
+        ..fast_knobs()
+    };
+    let drain = infra.start_drain("http://127.0.0.1:9/cb", StubResponder::default(), knobs);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = Instant::now();
+    assert!(drain.shutdown().await);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn shutdown_lets_an_in_flight_attempt_settle_inside_the_grace() {
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Delay(Duration::from_millis(1_500)));
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), fast_knobs());
+    let message_id = id("graceful");
+    infra.send_envelope(&envelope(&message_id)).await;
+    responder.wait_calls(1, Duration::from_secs(10)).await;
+
+    assert!(drain.shutdown().await, "settled inside the grace");
+    assert_eq!(only(&receiver.received()).body, delivered_body(&message_id));
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn past_the_grace_an_attempt_is_cancelled_unsettled_and_its_message_released() {
+    let infra = Infra::with_dlq(30).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Hang);
+    // One loop and one slot: the loop waits on the pool, not in a long poll
+    // that LocalStack could still answer with the released message.
+    let knobs = DrainKnobs {
+        loops: 1,
+        concurrency: 1,
+        visibility_seconds: 30,
+        shutdown_grace: Duration::from_millis(300),
+        ..fast_knobs()
+    };
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), knobs);
+    let message_id = id("grace");
+    let wire = envelope(&message_id);
+    infra.send_envelope(&wire).await;
+    responder.wait_calls(1, Duration::from_secs(10)).await;
+
+    assert!(!drain.shutdown().await, "the grace ran out");
+    assert!(
+        receiver.received().is_empty(),
+        "a cancelled attempt never posts"
+    );
+    assert!(!infra.exists(&infra.keys.settled(&message_id)).await);
+    // Released to visibility 0, not left for its 30 s window.
+    let (body, count) = infra.receive_raw(3).await.expect("released for redelivery");
+    assert_eq!(
+        (body.as_str(), count),
+        (normalized(&wire).as_str(), Some(2))
+    );
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let infra = Infra::new(false).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let mock = support::mock_openai::start().await;
+    let keys = format!(r#"[{{"name":"it","key":"{KEY}"}}]"#);
+    // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
+    // https-or-loopback rule refuses; the path-style loopback form is the same queue.
+    let queue_name = infra.queue_url.rsplit('/').next().unwrap();
+    let queue_url = format!(
+        "{}/000000000000/{queue_name}",
+        sqs_endpoint().trim_end_matches('/')
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
+        .arg("run")
+        .env("INTAKE_PORT", "0")
+        .env("INTAKE_KEYS_JSON", keys)
+        .env("SQS_QUEUE_URL", &queue_url)
+        .env("SQS_ENDPOINT_URL", sqs_endpoint())
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("REDIS_URI", redis_url())
+        .env("REDIS_KEY_PREFIX", &infra.prefix)
+        .env("OPENROUTER_API_KEY", "sk-or-test")
+        .env("OPENROUTER_BASE_URL", &mock.base_url)
+        .env("CALLBACK_URL", receiver.url())
+        .env("CALLBACK_SECRET", OUTLET_SECRET)
+        .env("RUST_LOG", "info")
+        .env_remove("SQS_CLAIM_BUCKET")
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let port = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut seen = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains("intake listening") {
+                let at = line.find("port=").expect("port field") + 5;
+                return line[at..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap();
+            }
+            seen.push(line);
+        }
+        panic!("tessera run exited before listening:\n{}", seen.join("\n"));
+    })
+    .await
+    .expect("intake listening within 30 s");
+    let logs = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            seen.push(line);
+        }
+        seen
+    });
+
+    let message_id = id("run");
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/envelopes"))
+        .header("x-api-key", KEY)
+        .json(&envelope(&message_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 202);
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    let mut expected = delivered_body(&message_id);
+    expected["replyText"] = serde_json::json!("Hello world");
+    expected["usage"] = serde_json::json!({
+        "inputTokens": 42,
+        "outputTokens": 7,
+        "totalTokens": 49,
+        "costUsd": 0.000123,
+    });
+    expected["generationId"] = serde_json::json!("gen-mock-1");
+    assert_eq!(only(&callbacks).body, expected);
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert_eq!(infra.seen(&message_id).await.as_deref(), Some("1"));
+    assert_eq!(
+        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
+        Some("1")
+    );
+
+    let pid = child.id().expect("child pid").to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exit = tokio::time::timeout(Duration::from_secs(15), child.wait())
+        .await
+        .expect("tessera run stops within 15 s of SIGTERM")
+        .unwrap();
+    let logs = logs.await.unwrap().join("\n");
+    assert!(exit.success(), "exit {exit:?}\n{logs}");
+    assert!(logs.contains("drain stopped"), "{logs}");
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let infra = Infra::new(false).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let mock = support::mock_openai::start().await;
+    let keys = format!(r#"[{{"name":"it","key":"{KEY}"}}]"#);
+    // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
+    // https-or-loopback rule refuses; the path-style loopback form is the same queue.
+    let queue_name = infra.queue_url.rsplit('/').next().unwrap();
+    let queue_url = format!(
+        "{}/000000000000/{queue_name}",
+        sqs_endpoint().trim_end_matches('/')
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
+        .arg("run")
+        .env("INTAKE_PORT", "0")
+        .env("INTAKE_KEYS_JSON", keys)
+        .env("SQS_QUEUE_URL", &queue_url)
+        .env("SQS_ENDPOINT_URL", sqs_endpoint())
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("REDIS_URI", redis_url())
+        .env("REDIS_KEY_PREFIX", &infra.prefix)
+        .env("OPENROUTER_API_KEY", "sk-or-test")
+        .env("OPENROUTER_BASE_URL", &mock.base_url)
+        // Trickle streams one chunk per ~150 ms, so generation is still in
+        // flight when SIGTERM lands instead of racing it.
+        .env("OPENROUTER_MODEL", "mock/trickle")
+        .env("CALLBACK_URL", receiver.url())
+        .env("CALLBACK_SECRET", OUTLET_SECRET)
+        .env("RUST_LOG", "info")
+        .env_remove("SQS_CLAIM_BUCKET")
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let port = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut seen = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains("intake listening") {
+                let at = line.find("port=").expect("port field") + 5;
+                return line[at..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap();
+            }
+            seen.push(line);
+        }
+        panic!("tessera run exited before listening:\n{}", seen.join("\n"));
+    })
+    .await
+    .expect("intake listening within 30 s");
+    let logs = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            seen.push(line);
+        }
+        seen
+    });
+
+    let message_id = id("run-inflight");
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/envelopes"))
+        .header("x-api-key", KEY)
+        .json(&envelope(&message_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 202);
+    // Wait until the model request arrives: generation is in flight, so the
+    // SIGTERM below lands mid-stream rather than on an idle daemon.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while mock.recorded.bodies().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("generation starts within 20 s");
+
+    let pid = child.id().expect("child pid").to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exit = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("tessera run stops within 30 s of SIGTERM")
+        .unwrap();
+    let logs = logs.await.unwrap().join("\n");
+    assert!(exit.success(), "exit {exit:?}\n{logs}");
+    // The in-flight push settles exactly once instead of being dropped: one
+    // verified callback with the full trickle text, nothing left to redeliver.
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    let mut expected = delivered_body(&message_id);
+    expected["replyText"] = serde_json::json!("abcdefgh");
+    expected["usage"] = serde_json::json!({
+        "inputTokens": 42,
+        "outputTokens": 7,
+        "totalTokens": 49,
+        "costUsd": 0.000123,
+    });
+    expected["generationId"] = serde_json::json!("gen-mock-1");
+    assert_eq!(only(&callbacks).body, expected);
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert_eq!(
+        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
+        Some("1")
+    );
+    assert!(logs.contains("drain stopped"), "{logs}");
+    // The shutdown really did land mid-generation: the drain logged the
+    // request before the reply was generated.
+    let shutdown_at = logs.find("shutdown requested").expect("sigterm log");
+    let reply_at = logs.find("reply generated").expect("settle log");
+    assert!(
+        shutdown_at < reply_at,
+        "SIGTERM landed mid-generation:\n{logs}"
+    );
+    infra.teardown().await;
+}
+
+/// The T4 seam: a queued envelope generates a real model reply through the
+/// drain and settles it through the loopback outlet with a verified proof.
+#[tokio::test]
+async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
+    use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig};
+
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let mock = support::mock_openai::start().await;
+    let responder = GenerationResponder::new(
+        Generator::openrouter(
+            OpenRouterConfig::new("sk-or-test").with_base_url(mock.base_url.clone()),
+        ),
+        GenerationConfig {
+            effort_default: Effort::High,
+            effort_max: Effort::Max,
+            max_output_tokens: 3500,
+            temperature: 0.9,
+            timeout_ms: 60_000,
+            idle_timeout_ms: 35_000,
+            total_ceiling_ms: 115_000,
+            recursion_limit: 17,
+            has_openrouter_key: true,
+        },
+    );
+    let drain = infra.start_drain(&receiver.url(), responder, fast_knobs());
+    let message_id = id("model");
+    infra.send_envelope(&envelope(&message_id)).await;
+
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    let callback = only(&callbacks);
+    assert_eq!(
+        callback.body,
+        json!({
+            "v": 1,
+            "agentId": "agent-it",
+            "interfaceId": "web",
+            "messageId": message_id,
+            "outcome": "delivered",
+            "replyText": "Hello world",
+            "generationId": "gen-mock-1",
+        })
+    );
+    let (_, body) = mock.recorded.last().await;
+    let roles: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["system", "system", "system", "user"],
+        "core, identity, ambient, then the incoming message (blank persona omits)"
+    );
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+// --- T8: claim-check rehydrate, reply-to, and usage -------------------------
+
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use tessera::claim_check::claim_check_key;
+use tessera::usage::{UsageFrame, UsageLedger};
+
+/// An envelope whose normalized bytes exceed the SQS inline bound, so a
+/// pointer over it passes the claim-check schema.
+fn big_envelope(message_id: &str) -> Value {
+    let mut wire = envelope(message_id);
+    wire["messageText"] = Value::String("x".repeat(1_048_576));
+    wire
+}
+/// A queue pointer standing in for an uploaded envelope.
+fn pointer(bucket: &str, key: &str, message_id: &str, bytes: usize) -> Value {
+    json!({
+        "v": 1,
+        "claimCheck": true,
+        "bucket": bucket,
+        "key": key,
+        "messageId": message_id,
+        "agentId": "agent-it",
+        "interfaceId": "web",
+        "bytes": bytes,
+    })
+}
+
+async fn seed_envelope(infra: &Infra, message_id: &str, wire: &Value) -> (String, String) {
+    let bytes = normalized(wire);
+    let key = claim_check_key(message_id);
+    infra.put_object(&key, bytes.as_bytes()).await;
+    let bucket = infra.bucket.clone().expect("bucket");
+    (bucket, key)
+}
+
+#[tokio::test]
+async fn a_pointer_generates_from_rehydrated_bytes_then_cleans_up() {
+    let infra = Infra::with_dlq_and_bucket(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let drain = infra.start_drain(&receiver.url(), StubResponder::default(), fast_knobs());
+    let message_id = id("claim-ok");
+    let wire = big_envelope(&message_id);
+    let (bucket, key) = seed_envelope(&infra, &message_id, &wire).await;
+    let bytes = normalized(&wire).len();
+    infra
+        .send_raw(&pointer(&bucket, &key, &message_id, bytes).to_string())
+        .await;
+
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    assert_eq!(only(&callbacks).body, delivered_body(&message_id));
+    assert!(
+        infra.object(&key).await.is_none(),
+        "a terminal settle deletes the S3 object before the SQS delete"
+    );
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert_eq!(
+        infra
+            .get(&infra.keys.task_done(&message_id))
+            .await
+            .as_deref(),
+        Some("accomplished")
+    );
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn bad_pointers_are_deleted_without_a_callback_or_a_mark() {
+    let infra = Infra::with_dlq_and_bucket(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Reply);
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), fast_knobs());
+    let bucket = infra.bucket.clone().expect("bucket");
+
+    // Invalid pointer schema: bytes below the inline bound.
+    let schema_id = id("claim-schema");
+    infra
+        .send_raw(&pointer(&bucket, "whatever", &schema_id, 7).to_string())
+        .await;
+    // Untrusted key: not the key derived from the messageId.
+    let untrusted_id = id("claim-untrusted");
+    infra
+        .send_raw(
+            &pointer(
+                &bucket,
+                "tessera-envelopes/evil.json",
+                &untrusted_id,
+                1_048_577,
+            )
+            .to_string(),
+        )
+        .await;
+    // Corrupt object: fetched bytes differ from the pointer.
+    let corrupt_id = id("claim-corrupt");
+    let corrupt_key = claim_check_key(&corrupt_id);
+    infra.put_object(&corrupt_key, b"{}").await;
+    infra
+        .send_raw(&pointer(&bucket, &corrupt_key, &corrupt_id, 1_048_577).to_string())
+        .await;
+    // Mismatched identity: the object belongs to another message.
+    let mismatch_id = id("claim-mismatch");
+    let mismatch_key = claim_check_key(&mismatch_id);
+    let other = big_envelope(&id("claim-other"));
+    infra
+        .put_object(&mismatch_key, normalized(&other).as_bytes())
+        .await;
+    let mismatch_bytes = normalized(&other).len();
+    infra
+        .send_raw(&pointer(&bucket, &mismatch_key, &mismatch_id, mismatch_bytes).to_string())
+        .await;
+
+    infra.wait_queue_empty(Duration::from_secs(15)).await;
+    assert!(
+        receiver
+            .settle_quietly(Duration::from_secs(2))
+            .await
+            .is_empty()
+    );
+    assert_eq!(responder.calls(), 0, "nothing rehydrated may generate");
+    for message_id in [&schema_id, &untrusted_id, &corrupt_id, &mismatch_id] {
+        assert!(
+            !infra.exists(&infra.keys.settled(message_id)).await,
+            "no mark for {message_id}"
+        );
+    }
+    assert!(infra.object(&corrupt_key).await.is_none());
+    assert!(infra.object(&mismatch_key).await.is_none());
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn an_oversize_object_is_deleted_without_a_callback() {
+    let infra = Infra::with_dlq_and_bucket(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Reply);
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), fast_knobs());
+    let bucket = infra.bucket.clone().expect("bucket");
+    let message_id = id("claim-oversize");
+    let key = claim_check_key(&message_id);
+    infra.put_object(&key, &vec![b'x'; 17 * 1024 * 1024]).await;
+    infra
+        .send_raw(&pointer(&bucket, &key, &message_id, 16 * 1024 * 1024).to_string())
+        .await;
+
+    infra.wait_queue_empty(Duration::from_secs(15)).await;
+    assert!(
+        receiver
+            .settle_quietly(Duration::from_secs(2))
+            .await
+            .is_empty()
+    );
+    assert_eq!(responder.calls(), 0);
+    assert!(infra.object(&key).await.is_none());
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn a_pointer_without_a_matching_store_is_abandoned_for_redelivery() {
+    it_support::loopback::init_logs();
+    let infra = Infra::with_dlq_and_bucket(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    // No store configured: the pointer is left for visibility expiry.
+    let mut parts = infra.drain_parts(&receiver.url(), Scripted::always(Step::Reply));
+    parts.store = None;
+    let drain = tessera::drain::start(parts, fast_knobs());
+    let message_id = id("claim-nostore");
+    let wire = big_envelope(&message_id);
+    let (bucket, key) = seed_envelope(&infra, &message_id, &wire).await;
+    infra
+        .send_raw(&pointer(&bucket, &key, &message_id, normalized(&wire).len()).to_string())
+        .await;
+
+    // A different configured bucket abandons the same way.
+    let mismatch_id = id("claim-bucket");
+    let mismatch_wire = big_envelope(&mismatch_id);
+    let (_, mismatch_key) = seed_envelope(&infra, &mismatch_id, &mismatch_wire).await;
+    infra
+        .send_raw(
+            &pointer(
+                "some-other-bucket",
+                &mismatch_key,
+                &mismatch_id,
+                normalized(&mismatch_wire).len(),
+            )
+            .to_string(),
+        )
+        .await;
+
+    // Abandoned messages cycle invisible-to-visible without a callback or a
+    // mark; the approximate counters cannot catch the visible window, so
+    // prove neither was deleted by reading the queue after shutdown.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        receiver
+            .settle_quietly(Duration::from_secs(2))
+            .await
+            .is_empty(),
+        "abandoned pointers post nothing"
+    );
+    for id in [&message_id, &mismatch_id] {
+        assert!(
+            !infra.exists(&infra.keys.settled(id)).await,
+            "no mark for {id}"
+        );
+    }
+    assert!(drain.shutdown().await);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut bodies = infra.queued_bodies().await;
+    bodies.sort();
+    assert_eq!(bodies.len(), 2, "both pointers survive: {bodies:?}");
+    assert!(bodies[0].contains(&message_id) || bodies[1].contains(&message_id));
+    assert!(bodies[0].contains(&mismatch_id) || bodies[1].contains(&mismatch_id));
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn a_failing_fetch_is_abandoned_then_poisoned_past_the_cap() {
+    let infra = Infra::with_dlq_and_bucket(1).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Reply);
+    let knobs = DrainKnobs {
+        loops: 1,
+        concurrency: 1,
+        visibility_seconds: 1,
+        heartbeat_interval: Duration::from_millis(300),
+        ..fast_knobs()
+    };
+    let drain = infra.start_drain(&receiver.url(), responder, knobs);
+    // Never uploaded: every fetch fails transiently.
+    let message_id = id("claim-transient");
+    let bucket = infra.bucket.clone().expect("bucket");
+    let key = claim_check_key(&message_id);
+    let pointer_body = pointer(&bucket, &key, &message_id, 1_048_577).to_string();
+    infra.send_raw(&pointer_body).await;
+
+    wait_until(Duration::from_secs(60), "the poison marks", || async {
+        infra.exists(&infra.keys.settled(&message_id)).await
+    })
+    .await;
+    assert_eq!(
+        infra
+            .get(&infra.keys.task_done(&message_id))
+            .await
+            .as_deref(),
+        Some("failed")
+    );
+    assert_eq!(infra.object(&key).await, None, "nothing was ever uploaded");
+    // No outcome is posted for a poisoned fetch, and the pointer rides the
+    // redrive to the DLQ instead of being deleted.
+    let dlq = infra.dlq_body(Duration::from_secs(20)).await;
+    assert_eq!(dlq.as_deref(), Some(pointer_body.as_str()));
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    assert!(
+        callbacks.is_empty(),
+        "poison posts no outcome: {callbacks:?}"
+    );
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn a_pointer_past_the_cap_settles_without_deleting_object_or_message() {
+    let infra = Infra::with_dlq_and_bucket(1).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Retryable);
+    let knobs = DrainKnobs {
+        loops: 1,
+        concurrency: 1,
+        visibility_seconds: 1,
+        heartbeat_interval: Duration::from_millis(300),
+        ..fast_knobs()
+    };
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), knobs);
+    let message_id = id("claim-poison");
+    let wire = big_envelope(&message_id);
+    let (bucket, key) = seed_envelope(&infra, &message_id, &wire).await;
+    let pointer_body = pointer(&bucket, &key, &message_id, normalized(&wire).len()).to_string();
+    infra.send_raw(&pointer_body).await;
+
+    receiver.wait_for(1, Duration::from_secs(60)).await;
+    let callback = only(&receiver.received()).clone();
+    assert_eq!(
+        callback.body,
+        failed_body(&message_id, "delivery-cap-exceeded")
+    );
+    assert_eq!(responder.calls(), 8, "deliveries up to the cap run");
+    // Neither the SQS message nor its object is deleted: the redrive owns
+    // the DLQ audit copy of both.
+    assert!(
+        infra.object(&key).await.is_some(),
+        "the object stays for the DLQ"
+    );
+    let dlq = infra.dlq_body(Duration::from_secs(20)).await;
+    assert_eq!(dlq.as_deref(), Some(pointer_body.as_str()));
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn a_stale_pointer_drops_and_deletes_its_object() {
+    let infra = Infra::with_dlq_and_bucket(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let responder = Scripted::always(Step::Reply);
+    let drain = infra.start_drain(&receiver.url(), responder.clone(), fast_knobs());
+    let message_id = id("claim-stale");
+    let mut wire = big_envelope(&message_id);
+    wire["queuedAt"] = json!("2020-01-01T00:00:00.000Z");
+    let (bucket, key) = seed_envelope(&infra, &message_id, &wire).await;
+    infra
+        .send_raw(&pointer(&bucket, &key, &message_id, normalized(&wire).len()).to_string())
+        .await;
+
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    assert_eq!(
+        only(&callbacks).body,
+        failed_body(&message_id, "stale-envelope-dropped")
+    );
+    assert_eq!(responder.calls(), 0);
+    assert!(infra.object(&key).await.is_none());
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+/// Bills one frame, then either fails (retryable) or answers, so the settled
+/// usage proves failed attempts stay in the hash.
+struct Recording {
+    ledger: UsageLedger,
+}
+
+impl Recording {
+    fn step(input: i64, output: i64, cost: f64) -> UsageFrame {
+        UsageFrame {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: input + output,
+            cost_usd: Some(cost),
+            cached_input_tokens: None,
+            cost_estimated: false,
+        }
+    }
+}
+
+impl Responder for Recording {
+    async fn respond(
+        &self,
+        envelope: &Envelope,
+        _cancel: CancellationToken,
+    ) -> Result<Reply, AttemptError> {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let id = envelope.message_id().to_owned();
+        if id.contains("-gap-") {
+            self.ledger.record_step(&id, None).await;
+            return Ok(Reply::text(STUB_REPLY_TEXT));
+        }
+        let n = CALLS.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        if n == 1 {
+            self.ledger
+                .record_step(&id, Some(Self::step(100, 50, 0.0015)))
+                .await;
+            return Err(AttemptError::Retryable(
+                "first attempt bills then fails".into(),
+            ));
+        }
+        self.ledger
+            .record_step(&id, Some(Self::step(120, 60, 0.0018)))
+            .await;
+        Ok(Reply::text(STUB_REPLY_TEXT))
+    }
+}
+
+#[tokio::test]
+async fn delivered_outcomes_carry_usage_only_when_every_step_reported() {
+    let infra = Infra::with_dlq_and_bucket(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let ledger = UsageLedger::memory();
+    let mut parts = infra.drain_parts(
+        &receiver.url(),
+        Recording {
+            ledger: ledger.clone(),
+        },
+    );
+    parts.usage = Some(ledger);
+    let drain = tessera::drain::start(parts, fast_knobs());
+
+    let full_id = id("usage-full");
+    infra.send_envelope(&envelope(&full_id)).await;
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    let mut expected = delivered_body(&full_id);
+    expected["usage"] = json!({
+        "inputTokens": 220,
+        "outputTokens": 110,
+        "totalTokens": 330,
+        "costUsd": 0.0033,
+    });
+    assert_eq!(only(&callbacks).body, expected);
+
+    let gap_id = id("usage-gap");
+    infra.send_envelope(&envelope(&gap_id)).await;
+    receiver.wait_for(2, SETTLE_WITHIN).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    assert_eq!(callbacks.len(), 2);
+    assert_eq!(only(&callbacks[1..]).body, delivered_body(&gap_id));
+
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+/// U3: a redelivery inside the settle window is absorbed, not registered or
+/// listed. The outlet holds the settle open for a second (under the
+/// two-second attempt timeout); a register racing that window must lose to
+/// the settling flag the settle wrote before the outlet ladder.
+#[tokio::test]
+async fn a_redelivery_inside_the_settle_window_is_absorbed() {
+    use tessera::task::{
+        EstimateSource, RegisterOutcome, TaskKnobs, TaskRegistration, TaskRegistry,
+    };
+    let infra = Infra::with_dlq(2).await;
+    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    receiver.set_delay(Duration::from_secs(1));
+    let drain = infra.start_drain(&receiver.url(), StubResponder::default(), fast_knobs());
+    let message_id = id("settle-window");
+    let wire = envelope(&message_id);
+    let env = tessera::envelope::validate_envelope(&wire, &it_support::inference().default_route)
+        .expect("the fixture is valid");
+    infra.send_envelope(&wire).await;
+
+    // The receiver holds the callback, so the settle is still on its outlet
+    // ladder: the flag the settle wrote on entry must already be visible.
+    receiver.wait_for(1, SETTLE_WITHIN).await;
+    let registry = TaskRegistry::new(
+        infra.redis.clone(),
+        infra.keys.clone(),
+        TaskKnobs::defaults(),
+    );
+    let registration = TaskRegistration {
+        description: "late work".into(),
+        estimated_turns: 5,
+        estimate_source: EstimateSource::Model,
+    };
+    assert_eq!(
+        registry.write(&env, &registration).await.unwrap(),
+        RegisterOutcome::AlreadySettling,
+        "a redelivery inside the settle window is absorbed, not registered"
+    );
+    assert!(
+        registry.list(&env).await.unwrap().is_empty(),
+        "a settling entry is not listed"
+    );
+
+    // Past the settle the flag is gone and the done tombstone absorbs instead.
+    receiver.settle_quietly(Duration::from_secs(2)).await;
+    infra.wait_queue_empty(Duration::from_secs(10)).await;
+    assert!(
+        !infra.exists(&infra.keys.task_settling(&message_id)).await,
+        "the settle MULTI deletes the flag"
+    );
+    assert_eq!(
+        registry.write(&env, &registration).await.unwrap(),
+        RegisterOutcome::AlreadyDone,
+        "past the settle the tombstone absorbs"
+    );
+    assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
