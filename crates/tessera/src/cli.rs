@@ -15,8 +15,9 @@ pub struct Cli {
 pub enum Command {
     /// Run the daemon: intake door, drain workers, and outlet.
     Run(Box<RunArgs>),
-    /// Run the post-processor that compacts stored Agent context.
-    Postprocess,
+    /// Run the post-processor that compacts stored Agent context from the
+    /// postprocess queue and delivers fresh summaries to the sink.
+    Postprocess(Box<crate::postprocess::consumer::PostprocessArgs>),
     /// Drive a local generation through the real intake with a loopback outlet.
     Simulate(Box<SimulateArgs>),
 }
@@ -64,10 +65,18 @@ pub struct SimulateArgs {
     #[arg(long, env = "OPENROUTER_BASE_URL")]
     pub base_url: Option<String>,
     /// Absolute backstop over one simulated generation.
-    #[arg(long, env = "GENERATION_TIMEOUT_MS", default_value_t = 60_000)]
+    #[arg(
+        long,
+        env = "GENERATION_TOTAL_TIMEOUT_DEFAULT_MS",
+        default_value_t = 60_000
+    )]
     pub timeout_ms: u64,
     /// Abort a silent stream after this silence; only ever tightens the wait.
-    #[arg(long, env = "GENERATION_IDLE_TIMEOUT_MS", default_value_t = 35_000)]
+    #[arg(
+        long,
+        env = "GENERATION_STREAM_IDLE_TIMEOUT_MS",
+        default_value_t = 35_000
+    )]
     pub idle_ms: u64,
     /// The envelope's `search` field as JSON, validated up front (e.g.
     /// `'{"provider":["exa"]}'`); unset omits the field.
@@ -167,22 +176,16 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Run(_) => "run",
-            Self::Postprocess => "postprocess",
+            Self::Postprocess(_) => "postprocess",
             Self::Simulate(_) => "simulate",
         }
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum CliError {
-    #[error("`{0}` is not implemented yet")]
-    NotImplemented(&'static str),
 }
 
 pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Run(args) => crate::daemon::run(*args).await,
         Command::Simulate(args) => crate::simulate::run(*args).await,
-        Command::Postprocess => Err(CliError::NotImplemented("postprocess").into()),
+        Command::Postprocess(args) => crate::postprocess::consumer::run(*args).await,
     }
 }

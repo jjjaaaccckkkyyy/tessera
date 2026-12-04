@@ -1,0 +1,6 @@
+#!/bin/sh
+# Fast doc guards: every backticked path/flag/config/ADR reference stays true.
+set -e
+for guard in check-adr-ledger check-cli-commands check-config-doc check-flags-doc check-mermaid check-paths check-section-refs; do
+  npx --yes tsx scripts/$guard/run.ts || exit 1
+done

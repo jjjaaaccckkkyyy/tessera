@@ -36,8 +36,11 @@ fn config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_threshold_bytes: 0,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -216,7 +219,7 @@ async fn an_unreachable_store_fails_retryable_never_blind() {
     )
     .with_context(unreachable_store());
     let err = responder
-        .respond(&envelope(base("m-blind")), CancellationToken::new())
+        .respond(&envelope(base("m-blind")), None, CancellationToken::new())
         .await
         .expect_err("no store, no generation");
     assert!(
@@ -242,7 +245,7 @@ async fn without_a_store_the_stack_keeps_its_shape() {
         config(),
     );
     responder
-        .respond(&envelope(base("m-shape")), CancellationToken::new())
+        .respond(&envelope(base("m-shape")), None, CancellationToken::new())
         .await
         .expect("generation succeeds");
     let (_, body) = server.recorded.last().await;
@@ -252,7 +255,11 @@ async fn without_a_store_the_stack_keeps_its_shape() {
         .iter()
         .map(|m| m["role"].as_str().unwrap())
         .collect();
-    assert_eq!(roles, vec!["system", "system", "system", "user"]);
+    assert_eq!(
+        roles,
+        vec!["system", "system", "system", "system", "system", "user"],
+        "core, persona, tools guide, identity, ambient, then the incoming message"
+    );
 }
 
 #[test]
@@ -360,6 +367,7 @@ fn a_skipped_compaction_writes_its_outcome_span() {
             routing: None,
             inference: Some(serde_json::json!(["mock/compact"])),
             attempt: 1,
+            parent: None,
         });
         let parent = attempt
             .span_context()
@@ -371,6 +379,7 @@ fn a_skipped_compaction_writes_its_outcome_span() {
             prompt: None,
             identity: None,
             persona: None,
+            tools_guide: None,
             dynamic: None,
             bounds: None,
             legs: vec![],

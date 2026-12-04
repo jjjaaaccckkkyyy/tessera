@@ -33,6 +33,7 @@ fn start(ambient: Option<&serde_json::Value>) -> AttemptStart<'_> {
         routing: None,
         inference: None,
         attempt: 1,
+        parent: None,
     }
 }
 

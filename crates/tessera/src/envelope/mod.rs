@@ -9,6 +9,7 @@ pub(crate) mod schema;
 
 use std::sync::LazyLock;
 
+use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
 use serde_json::{Map, Value, json};
 
 use schema::{
@@ -44,9 +45,27 @@ const REMOVED_ROOT_KEYS: [(&str, &str); 5] = [
     ),
 ];
 
-/// One OpenRouter route of an inference policy. Isoquant routes are deferred.
+/// Which service a route sends to. OpenRouter routes may carry a `:nitro`
+/// /`:floor` variant; Isoquant takes the bare model only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteService {
+    OpenRouter,
+    Isoquant,
+}
+
+impl RouteService {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RouteService::OpenRouter => "openrouter",
+            RouteService::Isoquant => "isoquant",
+        }
+    }
+}
+
+/// One route of an inference policy: the service plus the model it addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InferenceRoute {
+    pub service: RouteService,
     pub model: String,
     pub variant: Option<String>,
 }
@@ -54,18 +73,127 @@ pub struct InferenceRoute {
 impl InferenceRoute {
     pub fn openrouter(model: impl Into<String>) -> Self {
         Self {
+            service: RouteService::OpenRouter,
             model: model.into(),
             variant: None,
         }
     }
 
+    pub fn isoquant(model: impl Into<String>) -> Self {
+        Self {
+            service: RouteService::Isoquant,
+            model: model.into(),
+            variant: None,
+        }
+    }
+
+    /// `model` or `model:variant`, the identifier a leg is requested under.
+    pub fn identifier(&self) -> String {
+        match &self.variant {
+            Some(variant) => format!("{}:{variant}", self.model),
+            None => self.model.clone(),
+        }
+    }
+
     pub fn to_value(&self) -> Value {
-        let mut route = json!({"service": "openrouter", "model": self.model});
+        let mut route = json!({"service": self.service.as_str(), "model": self.model});
         if let Some(variant) = &self.variant {
             route["variant"] = json!(variant);
         }
         route
     }
+}
+
+/// Splits an `OPENROUTER_MODEL`-style `slug[:variant]` identifier: a trailing
+/// `:nitro` /`:floor` becomes the route variant, anything else stays in the
+/// slug. Source parity: `platform/inference.ts` `parseRoutingIdentifier`.
+pub fn parse_routing_identifier(value: &str) -> (String, Option<String>) {
+    match MODEL_VARIANTS
+        .iter()
+        .find(|variant| value.ends_with(&format!(":{variant}")))
+    {
+        Some(variant) => (
+            value[..value.len() - variant.len() - 1].to_owned(),
+            Some((*variant).to_owned()),
+        ),
+        None => (value.to_owned(), None),
+    }
+}
+
+/// The envelope's `inference` policy as operator routing input: `None` for
+/// an absent policy, like the source `openRouterOnly` for a bare slug.
+pub fn openrouter_only(value: &str) -> InferencePolicy {
+    let (slug, variant) = parse_routing_identifier(value);
+    vec![InferenceRoute {
+        service: RouteService::OpenRouter,
+        model: slug,
+        variant,
+    }]
+}
+
+/// Which Isoquant models take which effort levels. Unlisted models take any
+/// effort. Source parity: `platform/inference.ts` `isoquantEffort`.
+pub const ISOQUANT_EFFORT: &[(&str, &[&str])] = &[
+    ("deepseek-v4.1-flash-1017-fast", &["none", "low", "high"]),
+    ("glm-5.3-flash", &["low", "high", "max"]),
+];
+
+/// The intake/admission guard: the first leg whose key is missing names its
+/// service's variable, like the source `missingRouteCredential`. Every leg
+/// needs its key up front; a missing one is a 400/boot refusal, never a
+/// silent per-leg skip.
+pub fn missing_route_credential(
+    policy: &[InferenceRoute],
+    openrouter_key: Option<&str>,
+    isoquant_key: Option<&str>,
+) -> Option<String> {
+    let present = |key: Option<&str>| key.is_some_and(|key| !key.trim().is_empty());
+    for route in policy {
+        let key = match route.service {
+            RouteService::Isoquant => isoquant_key,
+            RouteService::OpenRouter => openrouter_key,
+        };
+        if !present(key) {
+            return Some(
+                match route.service {
+                    RouteService::Isoquant => {
+                        "ISOQUANT_API_KEY is required by the inference policy"
+                    }
+                    RouteService::OpenRouter => {
+                        "OPENROUTER_API_KEY is required by the inference policy"
+                    }
+                }
+                .to_owned(),
+            );
+        }
+    }
+    None
+}
+
+/// The intake/admission guard for Isoquant effort levels: the effective
+/// effort must sit in every selected Isoquant model's list, like the source
+/// `incompatibleEffort`.
+pub fn incompatible_effort(
+    policy: &[InferenceRoute],
+    effort: crate::generation::Effort,
+) -> Option<String> {
+    for route in policy {
+        if route.service != RouteService::Isoquant {
+            continue;
+        }
+        if let Some((_, supported)) = ISOQUANT_EFFORT
+            .iter()
+            .find(|(model, _)| *model == route.model)
+            && !supported.contains(&effort.as_str())
+        {
+            return Some(format!(
+                "effort: effective effort '{}' is not supported by the selected Isoquant model (use {})",
+                effort.as_str(),
+                supported.join(", ")
+            ));
+        }
+    }
+    None
 }
 
 /// Routes in fallback order; index 0 is tried first.
@@ -227,6 +355,21 @@ impl Envelope {
             .position(|entry| entry.get("actor") == Some(&Value::Bool(true)))
             .map(|i| format!("mcp.servers.{i}.actor"))
     }
+    /// The W3C trace-context header the push rode in on, when the
+    /// producer ferried one: the drain parents the attempt root onto it so
+    /// one trace spans intake, generation, and settle.
+    pub fn traceparent(&self) -> Option<&str> {
+        self.json.get("traceparent").and_then(Value::as_str)
+    }
+
+    /// Stamp the intake span's context after validation: the schema strips
+    /// unknown keys, so this runs on the normalized envelope.
+    pub fn set_traceparent(&mut self, value: String) {
+        if let Value::Object(map) = &mut self.json {
+            map.insert("traceparent".into(), Value::String(value));
+        }
+    }
+
     /// The per-envelope effort ask, when the producer chose one.
     pub fn effort(&self) -> Option<&str> {
         self.json.get("effort").and_then(Value::as_str)
@@ -509,7 +652,7 @@ impl PlanEvent {
         if trimmed.is_empty() {
             return Err("text must not be empty".into());
         }
-        if trimmed.as_bytes().len() > PLAN_TEXT_MAX_BYTES {
+        if trimmed.len() > PLAN_TEXT_MAX_BYTES {
             return Err(format!(
                 "text must not exceed {PLAN_TEXT_MAX_BYTES} UTF-8 bytes"
             ));
@@ -570,6 +713,7 @@ pub fn validate_envelope(
     if !map.contains_key("inference") {
         let policy = match model {
             Some(model) => vec![InferenceRoute {
+                service: RouteService::OpenRouter,
                 model: model["slug"].as_str().unwrap_or_default().to_owned(),
                 variant: model
                     .get("variant")
@@ -605,6 +749,10 @@ fn policy_routes(value: &Value) -> InferencePolicy {
             routes
                 .iter()
                 .map(|route| InferenceRoute {
+                    service: match route.get("service").and_then(Value::as_str) {
+                        Some("isoquant") => RouteService::Isoquant,
+                        _ => RouteService::OpenRouter,
+                    },
                     model: route["model"].as_str().unwrap_or_default().to_owned(),
                     variant: route
                         .get("variant")
@@ -698,6 +846,41 @@ pub fn is_iso_datetime(value: &str) -> bool {
     }
 }
 
+/// Parse a W3C trace-context `traceparent`: `version-traceid-spanid-flags`
+/// with all-zero trace/span ids and version `ff` refused. Future versions
+/// ride their first four fields; trailing fields stay rejected until the
+/// spec defines them. The context is remote: it crossed the intake boundary.
+pub fn parse_traceparent(value: &str) -> Option<SpanContext> {
+    let mut parts = value.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let span_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if version.len() != 2 || version == "ff" || !version.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let trace_id = TraceId::from_hex(trace_id).ok()?;
+    let span_id = SpanId::from_hex(span_id).ok()?;
+    if trace_id == TraceId::INVALID || span_id == SpanId::INVALID {
+        return None;
+    }
+    let flags = u8::from_str_radix(flags, 16).ok()?;
+    Some(SpanContext::new(
+        trace_id,
+        span_id,
+        TraceFlags::new(flags),
+        true,
+        TraceState::default(),
+    ))
+}
+
+fn valid_traceparent(value: &str) -> bool {
+    parse_traceparent(value).is_some()
+}
+
 /// JavaScript `String.prototype.trim` also strips U+FEFF.
 fn js_trim(value: &str) -> &str {
     value.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
@@ -769,33 +952,6 @@ fn removed_max_rounds(value: Option<&Value>) -> Vec<Issue> {
     }
 }
 
-fn isoquant_routes(value: Option<&Value>) -> Vec<Issue> {
-    let candidates: Vec<(Option<&Value>, Seg)> = match value {
-        Some(Value::Array(routes)) => routes
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (Some(r), Seg::Index(i)))
-            .collect(),
-        Some(Value::Object(map)) => vec![
-            (map.get("primary"), Seg::Key("primary".into())),
-            (map.get("fallback"), Seg::Key("fallback".into())),
-        ],
-        _ => Vec::new(),
-    };
-    candidates
-        .into_iter()
-        .filter(|(route, _)| {
-            route.and_then(|r| r.get("service")).and_then(Value::as_str) == Some("isoquant")
-        })
-        .map(|(_, seg)| {
-            Issue::custom(
-                vec![seg, Seg::Key("service".into())],
-                "isoquant routes are not supported; use openrouter",
-            )
-        })
-        .collect()
-}
-
 fn inline_operator_keys(value: Option<&Value>) -> Vec<Issue> {
     let Some(map) = object_keys(value) else {
         return Vec::new();
@@ -813,7 +969,11 @@ fn inline_operator_keys(value: Option<&Value>) -> Vec<Issue> {
 }
 
 fn legacy_policy_to_routes(value: Value) -> Value {
-    Value::Array(vec![value["primary"].clone()])
+    let mut routes = vec![value["primary"].clone()];
+    if !value["fallback"].is_null() {
+        routes.push(value["fallback"].clone());
+    }
+    Value::Array(routes)
 }
 
 fn has_any(map: &Map<String, Value>, keys: &[&str]) -> bool {
@@ -881,17 +1041,72 @@ fn openrouter_route() -> Schema {
     ])
 }
 
+fn isoquant_model(value: &Map<String, Value>) -> bool {
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .is_none_or(|model| {
+            !MODEL_VARIANTS
+                .iter()
+                .any(|variant| model.trim().ends_with(&format!(":{variant}")))
+        })
+}
+
+/// Isoquant takes the bare model: OpenRouter's `:nitro` /`:floor` suffixes
+/// are rejected here, like the source `isoquantRoute` refine.
+fn isoquant_route() -> Schema {
+    Schema::Object(
+        vec![
+            req("service", Schema::Literal(json!("isoquant"))),
+            req(
+                "model",
+                s(vec![StrCheck::Custom(
+                    not_blank,
+                    "model must not be empty".into(),
+                )]),
+            ),
+        ],
+        Keys::Strict,
+        Some((
+            isoquant_model,
+            "Isoquant does not accept OpenRouter variants",
+        )),
+    )
+}
+
 fn inference_policy() -> Schema {
-    let route = || Schema::Discriminated("service", vec![("openrouter", openrouter_route())]);
+    let route = || {
+        Schema::Discriminated(
+            "service",
+            vec![
+                ("openrouter", openrouter_route()),
+                ("isoquant", isoquant_route()),
+            ],
+        )
+    };
     let ordered = Schema::Tuple(vec![route()], Some(Box::new(route())));
-    let legacy = Schema::Map(
+    // The two legacy object shapes, like the source: an OpenRouter primary
+    // takes no fallback, while an Isoquant primary takes an optional
+    // OpenRouter one.
+    let legacy_openrouter = Schema::Map(
         Box::new(strict(vec![
             req("primary", openrouter_route()),
             req("fallback", Schema::Null),
         ])),
         legacy_policy_to_routes,
     );
-    pre(isoquant_routes, Schema::Union(vec![ordered, legacy]))
+    let legacy_isoquant = Schema::Map(
+        Box::new(strict(vec![
+            req("primary", isoquant_route()),
+            req(
+                "fallback",
+                Schema::Union(vec![Schema::Null, openrouter_route()]),
+            ),
+        ])),
+        legacy_policy_to_routes,
+    );
+    let legacy = Schema::Union(vec![legacy_openrouter, legacy_isoquant]);
+    Schema::Union(vec![ordered, legacy])
 }
 
 fn openrouter_provider() -> Schema {
@@ -1151,6 +1366,13 @@ fn envelope_schema() -> Schema {
         opt("mcp", mcp()),
         opt("actor", actor),
         opt("effort", Schema::Enum(EFFORT_VOCABULARY)),
+        opt(
+            "traceparent",
+            s(vec![StrCheck::Custom(
+                valid_traceparent,
+                "traceparent must be a W3C trace-context header (00-traceid-spanid-flags)".into(),
+            )]),
+        ),
         opt(
             "temperature",
             n(vec![NumCheck::Min(0.0), NumCheck::Max(2.0)]),

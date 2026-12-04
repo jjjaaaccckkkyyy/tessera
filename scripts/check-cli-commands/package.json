@@ -1,0 +1,7 @@
+{
+  "name": "tessera-check-cli-commands",
+  "private": true,
+  "type": "module",
+  "description": "Every backticked `tessera <word>` in current-facing docs is a registered CLI command",
+  "scripts": { "check": "node run.ts" }
+}

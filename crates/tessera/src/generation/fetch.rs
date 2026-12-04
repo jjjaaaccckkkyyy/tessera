@@ -6,7 +6,7 @@
 //! loop (T11) binds through [`bind_fetch`] and executes through
 //! [`execute_fetch_call`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -15,8 +15,13 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::fetch_retry::{
+    FETCH_RETRY_RESERVE_MS, FetchFailureClass, classify_fetch_failure, fetch_retry_allowance_ms,
+    production_retry_delay_ms,
+};
 use super::search::BindWarning;
-use super::search_providers::read_capped_text;
+use super::search_providers::{BodyReadError, read_capped_text};
+use super::shrink::{marked_cut, marked_markdown};
 use super::tools::{CallOutcome, error_observation};
 use crate::envelope::Envelope;
 
@@ -68,6 +73,9 @@ pub struct BoundFetch {
     pub max_hops: u64,
     pub timeout_ms: u64,
     pub max_response_bytes: u64,
+    /// HTML bodies above this size render as bounded Markdown (cut
+    /// fallback) after a successful read.
+    pub shrink_threshold_bytes: u64,
 }
 
 /// Lowercase, trim, and strip trailing dots so blocklist and allowlist
@@ -93,6 +101,7 @@ pub struct FetchConfig {
     pub max_hops: u64,
     pub timeout_ms: u64,
     pub max_response_bytes: u64,
+    pub shrink_threshold_bytes: u64,
     pub domain_blocklist: Vec<String>,
     pub domain_allowlist: Vec<String>,
     pub domain_allowlist_mode: bool,
@@ -109,6 +118,7 @@ impl std::fmt::Debug for FetchConfig {
             .field("max_hops", &self.max_hops)
             .field("timeout_ms", &self.timeout_ms)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("shrink_threshold_bytes", &self.shrink_threshold_bytes)
             .field("domain_blocklist", &self.domain_blocklist)
             .field("domain_allowlist", &self.domain_allowlist)
             .field("domain_allowlist_mode", &self.domain_allowlist_mode)
@@ -206,6 +216,7 @@ pub fn bind_fetch(
             max_hops,
             timeout_ms,
             max_response_bytes,
+            shrink_threshold_bytes: config.shrink_threshold_bytes,
         }),
         warnings,
     )
@@ -237,6 +248,7 @@ fn default_bound(config: &FetchConfig) -> BoundFetch {
         max_hops: config.max_hops,
         timeout_ms: config.timeout_ms,
         max_response_bytes: config.max_response_bytes,
+        shrink_threshold_bytes: config.shrink_threshold_bytes,
     }
 }
 
@@ -246,7 +258,7 @@ pub fn fetch_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "web_fetch",
-            "description": "Fetch one URL over the live web and read what it says — the page behind a link, a JSON API resource, an operations endpoint. One call carries exactly one request: name the method and the absolute http/https URL at the call's top level — for several pages make one call per page (a requests list is the retired batch shape and is refused). Each request names the method, the URL, an optional body string of at most 64 KB, and at most the Accept, Accept-Language and Content-Type headers — every other header is the daemon's own and is refused. Every HTTP status (404 and 500 included) is a readable result naming the final URL after redirects and the body — HTML as extracted text, text/plain, text/markdown, text/csv, application/json and application/xml verbatim, any other content refused; a transport failure (unknown host, refused connection, timeout, blocked target, oversized body) is an error object. A blocked-target error says retrying cannot succeed — use another source or answer from it. Answer from what returned.",
+            "description": "Fetch one URL over the live web and read what it says — the page behind a link, a JSON API resource, an operations endpoint. One call carries exactly one request: name the method and the absolute http/https URL at the call's top level — for several pages make one call per page (a requests list is the retired batch shape and is refused). Each request names the method, the URL, an optional body string of at most 64 KB, and at most the Accept, Accept-Language and Content-Type headers — every other header is the daemon's own and is refused. Every HTTP status (404 and 500 included) is a readable result naming the final URL after redirects and the body — HTML as extracted text, text/plain, text/markdown, text/csv, application/json and application/xml verbatim, any other content refused; a transport failure (unknown host, refused connection, timeout, blocked target, oversized body) is an error object. On GET or HEAD, a transport failure may first repeat the request once automatically inside the same call, so a failure that reaches you has already used that repeat. A blocked-target error says retrying cannot succeed — use another source or answer from it. Answer from what returned.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -292,6 +304,33 @@ pub enum FetchError {
     Transient(String),
 }
 
+/// Per-call chain telemetry for the outlet report: the source `fetch`
+/// dialect object (`requests`/`ok`/`error`/`bytes`/`statuses`, counted in
+/// chains like the source) plus the automatic retry's decision, kept for
+/// the trace spans. Scripted engines report nothing; the guarded engine
+/// records every chain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchCallStats {
+    /// Started engine chains, retry included.
+    pub chains: u64,
+    /// Chains that answered a complete response.
+    pub ok: u64,
+    /// Chains that failed.
+    pub error: u64,
+    /// The final attempt's complete response bytes.
+    pub bytes: u64,
+    /// The final attempt's complete response status, when it had one.
+    pub statuses: BTreeMap<String, u64>,
+    /// Whether the automatic retry ran.
+    pub retried: bool,
+    /// The first failure's class when the retry ran (`started`) or a skip
+    /// reason (`failure-not-retryable`, `method-ineligible`,
+    /// `insufficient-time`).
+    pub retry_note: Option<&'static str>,
+    /// `recovered`, `exhausted`, or `None` when the retry never ran.
+    pub retry_outcome: Option<&'static str>,
+}
+
 /// The fetch engine seam. Object-safe: the request runs on a boxed future so
 /// tests inject scripted engines beside the guarded one.
 pub trait FetchEngine: Send + Sync {
@@ -299,6 +338,10 @@ pub trait FetchEngine: Send + Sync {
         &'a self,
         request: FetchRequest,
     ) -> Pin<Box<dyn Future<Output = Result<FetchResponse, FetchError>> + Send + 'a>>;
+    /// The last call's chain telemetry, when the engine records any.
+    fn last_stats(&self) -> Option<FetchCallStats> {
+        None
+    }
 }
 
 fn refusal_of(blocklist: &HashSet<String>, allowlist_mode: bool, url: &str) -> Option<String> {
@@ -356,6 +399,7 @@ pub struct GuardedFetch {
     blocklist: HashSet<String>,
     allowed_hosts: Option<HashSet<String>>,
     skip_ssrf_check_for_allowed_hosts: bool,
+    stats: std::sync::Mutex<FetchCallStats>,
 }
 
 impl GuardedFetch {
@@ -367,7 +411,14 @@ impl GuardedFetch {
                 .domain_allowlist_mode
                 .then(|| config.domain_allowlist.iter().cloned().collect()),
             skip_ssrf_check_for_allowed_hosts: config.skip_ssrf_check_for_allowed_hosts,
+            stats: std::sync::Mutex::new(FetchCallStats::default()),
         }
+    }
+
+    /// The last call's chain telemetry. `fetch` stores a fresh record per
+    /// call, so this never mixes calls; scripted engines keep the default.
+    fn record(&self, stats: FetchCallStats) {
+        *self.stats.lock().expect("the stats lock holds") = stats;
     }
 
     fn hop_refusal(&self, url: &str) -> Option<FetchError> {
@@ -441,6 +492,10 @@ impl GuardedFetch {
 }
 
 impl FetchEngine for GuardedFetch {
+    fn last_stats(&self) -> Option<FetchCallStats> {
+        Some(self.stats.lock().expect("the stats lock holds").clone())
+    }
+
     fn fetch<'a>(
         &'a self,
         request: FetchRequest,
@@ -449,31 +504,85 @@ impl FetchEngine for GuardedFetch {
             if let Some(refusal) = self.hop_refusal(&request.url) {
                 return Err(refusal);
             }
-            let outcome = tokio::time::timeout(
+            let started = std::time::Instant::now();
+            let first = tokio::time::timeout(
                 Duration::from_millis(request.timeout_ms),
                 self.fetch_chain(request.clone()),
             )
             .await;
-            match outcome {
-                Err(_) => Err(FetchError::Transient(format!(
-                    "the request timed out after {}ms",
-                    request.timeout_ms
-                ))),
-                Ok(outcome) => outcome,
-            }
+            let mut stats = FetchCallStats::default();
+            let outcome = match first {
+                Ok(Ok(response)) => {
+                    stats.chains = 1;
+                    stats.ok = 1;
+                    stats.bytes = response.body_bytes;
+                    stats.statuses.insert(response.status.to_string(), 1);
+                    Ok(response)
+                }
+                Ok(Err(chain)) => {
+                    stats.chains = 1;
+                    stats.error = 1;
+                    self.maybe_retry(request, started, chain, &mut stats).await
+                }
+                // The outer timeout fires at exactly the request budget,
+                // so nothing remains for a retry: timeouts report without
+                // one. Inner send/body timeouts carry TransportTimeout with
+                // their remaining budget and retry through the chain path.
+                Err(_) => {
+                    stats.chains = 1;
+                    stats.error = 1;
+                    stats.retry_note = Some("insufficient-time");
+                    Err(FetchError::Transient(format!(
+                        "the request timed out after {}ms",
+                        request.timeout_ms
+                    )))
+                }
+            };
+            self.record(stats);
+            outcome
         })
     }
 }
 
+/// One chain attempt's failure: the error observation plus, when the
+/// failure is a positively identified transport failure on a GET/HEAD
+/// call, its retry class for the automatic single retry.
+struct ChainError {
+    error: FetchError,
+    retry: Option<FetchFailureClass>,
+}
+
+impl ChainError {
+    fn fatal(error: FetchError) -> Self {
+        Self { error, retry: None }
+    }
+
+    fn skip_reason(&self, method: &str) -> Option<&'static str> {
+        if self.retry.is_none() {
+            return Some("failure-not-retryable");
+        }
+        if !FLOOR_METHODS
+            .iter()
+            .any(|verb| method.eq_ignore_ascii_case(verb))
+        {
+            return Some("method-ineligible");
+        }
+        None
+    }
+}
+
 impl GuardedFetch {
-    async fn fetch_chain(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+    /// One guarded chain: redirects, SSRF re-validation, the send, and the
+    /// capped body read. Transport failures carry their retry class; every
+    /// refusal or malformed hop is fatal to the call.
+    async fn fetch_chain(&self, request: FetchRequest) -> Result<FetchResponse, ChainError> {
         let mut url = request.url.clone();
         let mut hops = 0_u64;
         loop {
             if let Some(refusal) = self.hop_refusal(&url) {
-                return Err(refusal);
+                return Err(ChainError::fatal(refusal));
             }
-            self.check_ssrf(&url).await?;
+            self.check_ssrf(&url).await.map_err(ChainError::fatal)?;
             let mut builder = match request.method.to_uppercase().as_str() {
                 "GET" => self.client.get(&url),
                 "HEAD" => self.client.head(&url),
@@ -481,7 +590,9 @@ impl GuardedFetch {
                 "PUT" => self.client.put(&url),
                 "DELETE" => self.client.delete(&url),
                 other => {
-                    return Err(FetchError::Transient(format!("unsupported method {other}")));
+                    return Err(ChainError::fatal(FetchError::Transient(format!(
+                        "unsupported method {other}"
+                    ))));
                 }
             };
             for (name, value) in &request.headers {
@@ -491,13 +602,15 @@ impl GuardedFetch {
                 builder = builder.body(body.to_owned());
             }
             let response = builder.send().await.map_err(|err| {
-                if err.is_timeout() {
-                    FetchError::Transient(format!(
-                        "the request timed out after {}ms",
-                        request.timeout_ms
-                    ))
+                let retry = classify_fetch_failure(&err);
+                let message = if err.is_timeout() {
+                    format!("the request timed out after {}ms", request.timeout_ms)
                 } else {
-                    FetchError::Transient(format!("the request failed: {err}"))
+                    format!("the request failed: {err}")
+                };
+                ChainError {
+                    error: FetchError::Transient(message),
+                    retry,
                 }
             })?;
             let status = response.status().as_u16();
@@ -510,24 +623,21 @@ impl GuardedFetch {
                     .map(str::to_owned);
                 match location {
                     Some(location) if hops < request.max_hops => {
-                        let next = url::Url::parse(&final_url)
+                        url = url::Url::parse(&final_url)
                             .and_then(|base| base.join(&location))
                             .map(|joined| joined.to_string())
                             .map_err(|_| {
-                                FetchError::Transient(format!(
+                                ChainError::fatal(FetchError::Transient(format!(
                                     "the request failed: redirect location is not a URL: {location}"
-                                ))
+                                )))
                             })?;
-                        url = next;
-                        // Drain the redirect body so the connection can be reused.
-                        let _ = response.bytes().await;
                         hops += 1;
                         continue;
                     }
                     Some(_) => {
-                        return Err(FetchError::Transient(format!(
+                        return Err(ChainError::fatal(FetchError::Transient(format!(
                             "the request failed: too many redirects (over {hops} hops)"
-                        )));
+                        ))));
                     }
                     // A 3xx with no location is terminal: the status and any
                     // body ride the readable response below.
@@ -542,7 +652,10 @@ impl GuardedFetch {
             }
             let body = read_capped_text(response, request.max_response_bytes)
                 .await
-                .map_err(FetchError::Transient)?;
+                .map_err(|err: BodyReadError| ChainError {
+                    error: FetchError::Transient(err.message),
+                    retry: err.retry,
+                })?;
             let body_bytes = body.len() as u64;
             return Ok(FetchResponse {
                 status,
@@ -551,6 +664,108 @@ impl GuardedFetch {
                 body,
                 body_bytes,
             });
+        }
+    }
+    /// The automatic single retry (source parity: `fetch.ts` the retry
+    /// block after the first chain): only for a classified failure on an
+    /// eligible call with enough request budget left for the allowance
+    /// plus the reserve. A spent retry resolves the call either way.
+    async fn maybe_retry(
+        &self,
+        request: FetchRequest,
+        started: std::time::Instant,
+        chain: ChainError,
+        stats: &mut FetchCallStats,
+    ) -> Result<FetchResponse, FetchError> {
+        if let Some(reason) = chain.skip_reason(&request.method) {
+            tracing::debug!(
+                narrative = "fetch-retry",
+                reason,
+                "web_fetch automatic retry skipped"
+            );
+            stats.retry_note = Some(reason);
+            return Err(chain.error);
+        }
+        let allowance = fetch_retry_allowance_ms(request.timeout_ms);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if request.timeout_ms.saturating_sub(elapsed_ms) < allowance + FETCH_RETRY_RESERVE_MS {
+            tracing::debug!(
+                narrative = "fetch-retry",
+                reason = "insufficient-time",
+                "web_fetch automatic retry skipped"
+            );
+            stats.retry_note = Some("insufficient-time");
+            return Err(chain.error);
+        }
+        stats.retried = true;
+        stats.retry_note = Some(match chain.retry {
+            Some(FetchFailureClass::ConnectionInterrupted) => "connection-interrupted",
+            Some(FetchFailureClass::TransferInterrupted) => "transfer-interrupted",
+            Some(FetchFailureClass::TransportTimeout) => "transport-timeout",
+            None => "other",
+        });
+        let delay_ms = production_retry_delay_ms();
+        tracing::info!(
+            narrative = "fetch-retry",
+            class = match chain.retry {
+                Some(FetchFailureClass::ConnectionInterrupted) => "connection-interrupted",
+                Some(FetchFailureClass::TransferInterrupted) => "transfer-interrupted",
+                Some(FetchFailureClass::TransportTimeout) => "transport-timeout",
+                None => "other",
+            },
+            delay_ms,
+            "web_fetch automatic retry running"
+        );
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let retry_timeout_ms = request
+            .timeout_ms
+            .saturating_sub(elapsed_ms)
+            .min(allowance)
+            .max(1);
+        let retry = tokio::time::timeout(
+            Duration::from_millis(retry_timeout_ms),
+            self.fetch_chain(request.clone()),
+        )
+        .await;
+        stats.chains += 1;
+        match retry {
+            Ok(Ok(response)) => {
+                tracing::info!(
+                    narrative = "fetch-retry",
+                    outcome = "recovered",
+                    "web_fetch automatic retry resolved"
+                );
+                stats.ok += 1;
+                stats.bytes = response.body_bytes;
+                stats.statuses.clear();
+                stats.statuses.insert(response.status.to_string(), 1);
+                stats.retry_outcome = Some("recovered");
+                Ok(response)
+            }
+            Ok(Err(retry_chain)) => {
+                tracing::warn!(
+                    narrative = "fetch-retry",
+                    outcome = "exhausted",
+                    "web_fetch automatic retry resolved — the error stands"
+                );
+                stats.error += 1;
+                stats.retry_outcome = Some("exhausted");
+                Err(retry_chain.error)
+            }
+            Err(_) => {
+                tracing::warn!(
+                    narrative = "fetch-retry",
+                    outcome = "exhausted",
+                    "web_fetch automatic retry resolved — the error stands"
+                );
+                stats.error += 1;
+                stats.retry_outcome = Some("exhausted");
+                Err(FetchError::Transient(format!(
+                    "the request timed out after {}ms",
+                    request.timeout_ms
+                )))
+            }
         }
     }
 }
@@ -736,7 +951,15 @@ pub async fn execute_fetch_call(
                 .as_deref()
                 == Some("text/html")
         }) {
-        extract_html_text(&response.body)
+        let markdown = extract_html_markdown(&response.body);
+        if response.body_bytes > bound.shrink_threshold_bytes {
+            let threshold = usize::try_from(bound.shrink_threshold_bytes).unwrap_or(usize::MAX);
+            marked_markdown(&markdown, threshold)
+                .or_else(|| marked_cut(&extract_html_text(&response.body), threshold))
+                .unwrap_or_default()
+        } else {
+            extract_html_text(&response.body)
+        }
     } else {
         response.body.clone()
     };
@@ -749,6 +972,89 @@ pub async fn execute_fetch_call(
     CallOutcome::Answered(Value::Object(envelope).to_string())
 }
 
+/// Render a page as Markdown: headings keep their level, list items keep
+/// their bullets, breaks and blocks keep their shape. Source parity:
+/// `fetch.ts` `extractHtmlMarkdown`, over this module's tag scanner.
+pub fn extract_html_markdown(html: &str) -> String {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'<' {
+            out.push(bytes[index] as char);
+            index += 1;
+            continue;
+        }
+        if html[index..].starts_with("<!--") {
+            index += 4;
+            while index < bytes.len() && !html[index..].starts_with("-->") {
+                index += 1;
+            }
+            index = (index + 3).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        let closing = html[index + 1..].starts_with('/');
+        let (name, past) = tag_name_at(bytes, index + 1, closing);
+        if !closing && name == "br" {
+            out.push('\n');
+            index = past;
+            continue;
+        }
+        if !closing
+            && name.len() == 2
+            && name.as_bytes()[0] == b'h'
+            && matches!(name.as_bytes()[1], b'1'..=b'6')
+        {
+            let level = name.as_bytes()[1] - b'0';
+            out.push_str("\n\n");
+            for _ in 0..level {
+                out.push('#');
+            }
+            out.push(' ');
+            index = past;
+            continue;
+        }
+        if !closing && name == "li" {
+            out.push_str("\n- ");
+            index = past;
+            continue;
+        }
+        if closing && name == "li" {
+            out.push(' ');
+            index = past;
+            continue;
+        }
+        if (!closing && name == "hr") || (closing && BLOCK_CLOSERS.contains(&name.as_str())) {
+            out.push_str("\n\n");
+            index = past;
+            continue;
+        }
+        if !closing && STRIP_TAGS.contains(&name.as_str()) {
+            // Skip to the matching close tag, case-insensitively.
+            let lower = html[past..].to_ascii_lowercase();
+            let needle = format!("</{name}");
+            match lower.find(&needle) {
+                Some(offset) => {
+                    let rest = &html[past + offset + needle.len()..];
+                    index = past
+                        + offset
+                        + needle.len()
+                        + rest
+                            .find('>')
+                            .map(|position| position + 1)
+                            .unwrap_or(rest.len());
+                }
+                None => index = bytes.len(),
+            }
+            out.push(' ');
+            continue;
+        }
+        index = past;
+        out.push(' ');
+    }
+    collapse_whitespace(&decode_entities(&out))
+}
 /// Strip a page to readable text: scripts, styles, and chrome go, block
 /// elements break lines, entities decode, and whitespace collapses.
 pub fn extract_html_text(html: &str) -> String {

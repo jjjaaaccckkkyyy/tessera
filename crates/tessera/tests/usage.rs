@@ -17,11 +17,14 @@ fn frame(input: i64, output: i64, cost_usd: Option<f64>) -> UsageFrame {
 }
 
 #[test]
-fn the_usage_key_lives_under_the_prefix() {
-    assert_eq!(Keys::default().usage("abc-123"), "tessera:usage:abc-123");
+fn the_record_key_lives_under_the_prefix() {
     assert_eq!(
-        Keys::with_prefix("tessera-test-x:").usage("abc-123"),
-        "tessera-test-x:usage:abc-123"
+        Keys::default().generation_record("abc-123"),
+        "tessera:gen:abc-123"
+    );
+    assert_eq!(
+        Keys::with_prefix("tessera-test-x:").generation_record("abc-123"),
+        "tessera-test-x:gen:abc-123"
     );
 }
 

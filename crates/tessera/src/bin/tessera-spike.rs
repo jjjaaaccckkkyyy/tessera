@@ -5,7 +5,9 @@
 use std::time::Duration;
 
 use clap::Parser;
-use tessera::generation::{Effort, GenSpec, Generator, OpenRouterConfig, ProviderRouting, Turn};
+use tessera::generation::{
+    Effort, GenSpec, Generator, OpenRouterConfig, ProviderRouting, RouteService, Turn,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,6 +40,7 @@ struct Args {
 
 fn canned(args: &Args) -> GenSpec {
     GenSpec {
+        service: RouteService::OpenRouter,
         model: args.model.clone(),
         messages: vec![
             Turn::system(

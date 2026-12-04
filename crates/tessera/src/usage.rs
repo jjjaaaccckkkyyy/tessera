@@ -49,8 +49,8 @@ pub enum UsageLedger {
 }
 
 impl UsageLedger {
-    /// Production: every step runs one MULTI (`HINCRBY`s plus the seen-TTL
-    /// `EXPIRE`) against `key_prefix`.
+    /// Production: every step runs one MULTI (`HINCRBY`s plus the record-TTL
+    /// `EXPIRE` plus a trailing field-scoped `HMGET`) against `key_prefix`.
     pub fn redis(redis: ConnectionManager, key_prefix: &str, ttl_seconds: u64) -> Self {
         Self::Redis(RedisUsageLedger::new(redis, key_prefix, ttl_seconds))
     }
@@ -61,8 +61,14 @@ impl UsageLedger {
     }
 
     /// Fails open: a Redis write error WARNs naming the messageId and taints
-    /// it, so no later read can emit an unverified sum.
-    pub async fn record_step(&self, message_id: &str, step: Option<UsageFrame>) {
+    /// it, so no later read can emit an unverified sum. The total rides the
+    /// write's own MULTI: `None` when the write failed, the id is tainted,
+    /// or the counters never parse whole.
+    pub async fn record_step(
+        &self,
+        message_id: &str,
+        step: Option<UsageFrame>,
+    ) -> Option<UsageTotal> {
         match self {
             Self::Redis(ledger) => ledger.record_step(message_id, step).await,
             Self::Memory(ledger) => ledger.record_step(message_id, step).await,
@@ -70,7 +76,8 @@ impl UsageLedger {
     }
 
     /// `None` when no step recorded, when any step lacked a frame, when the
-    /// message was tainted by a write error, or when the hash is corrupt.
+    /// message was tainted by a write error, or when the counters are
+    /// corrupt. Served from the write path's own snapshot — no extra I/O.
     pub async fn read_total(&self, message_id: &str) -> Option<UsageTotal> {
         match self {
             Self::Redis(ledger) => ledger.read_total(message_id).await,
@@ -79,13 +86,16 @@ impl UsageLedger {
     }
 }
 
-/// The production ledger over a Redis hash per messageId.
+/// The production ledger over the generation record: one hash per
+/// messageId, shared with pending steering and settle status, so the total
+/// read is field-scoped — never the whole hash.
 #[derive(Clone)]
 pub struct RedisUsageLedger {
     redis: ConnectionManager,
     key_prefix: String,
     ttl_seconds: u64,
     tainted: Arc<Mutex<HashSet<String>>>,
+    last: Arc<Mutex<HashMap<String, UsageTotal>>>,
 }
 
 impl RedisUsageLedger {
@@ -95,14 +105,19 @@ impl RedisUsageLedger {
             key_prefix: key_prefix.to_owned(),
             ttl_seconds,
             tainted: Arc::new(Mutex::new(HashSet::new())),
+            last: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     fn key(&self, message_id: &str) -> String {
-        format!("{}usage:{message_id}", self.key_prefix)
+        format!("{}gen:{message_id}", self.key_prefix)
     }
 
-    pub async fn record_step(&self, message_id: &str, step: Option<UsageFrame>) {
+    pub async fn record_step(
+        &self,
+        message_id: &str,
+        step: Option<UsageFrame>,
+    ) -> Option<UsageTotal> {
         let key = self.key(message_id);
         let mut pipe = redis::pipe();
         pipe.atomic();
@@ -169,19 +184,55 @@ impl RedisUsageLedger {
             }
         }
         pipe.cmd("EXPIRE").arg(&key).arg(self.ttl_seconds).ignore();
+        // The total read rides the same MULTI, last: field-scoped HMGET,
+        // never the whole hash — steering payloads share the record — and
+        // the snapshot lands after the queued increments.
+        let mut hmget = redis::cmd("HMGET");
+        hmget.arg(&key);
+        for field in crate::record::GENERATION_RECORD_USAGE_FIELDS {
+            hmget.arg(field);
+        }
+        pipe.add_command(hmget);
         let mut con = self.redis.clone();
-        let result: redis::RedisResult<()> = pipe.query_async(&mut con).await;
-        if let Err(error) = result {
-            self.tainted
-                .lock()
-                .expect("usage taint lock")
-                .insert(message_id.to_owned());
+        // The total read is the MULTI's own trailing HMGET — the only
+        // non-ignored reply, after the queued increments.
+        let (values,): (Vec<Option<String>>,) = match pipe.query_async(&mut con).await {
+            Ok(values) => values,
+            Err(error) => {
+                self.tainted
+                    .lock()
+                    .expect("usage taint lock")
+                    .insert(message_id.to_owned());
+                tracing::warn!(
+                    %error,
+                    message_id,
+                    "usage ledger write failed — the settled usage stays absent"
+                );
+                return None;
+            }
+        };
+        if self
+            .tainted
+            .lock()
+            .expect("usage taint lock")
+            .contains(message_id)
+        {
+            return None;
+        }
+        let total = total_from_fields(&values);
+        if total.is_none() {
             tracing::warn!(
-                %error,
                 message_id,
-                "usage ledger write failed — the settled usage stays absent"
+                "usage ledger total invalid — the settled usage stays absent"
             );
         }
+        if let Some(total) = total.clone() {
+            self.last
+                .lock()
+                .expect("usage totals lock")
+                .insert(message_id.to_owned(), total);
+        }
+        total
     }
 
     pub async fn read_total(&self, message_id: &str) -> Option<UsageTotal> {
@@ -193,32 +244,11 @@ impl RedisUsageLedger {
         {
             return None;
         }
-        let mut con = self.redis.clone();
-        let hash: HashMap<String, String> = match redis::cmd("HGETALL")
-            .arg(self.key(message_id))
-            .query_async(&mut con)
-            .await
-        {
-            Ok(hash) => hash,
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    message_id,
-                    "usage ledger read failed — the settled usage stays absent"
-                );
-                return None;
-            }
-        };
-        let mut counts = HashMap::with_capacity(hash.len());
-        for (field, value) in &hash {
-            match value.parse::<i64>() {
-                Ok(count) => {
-                    counts.insert(field.clone(), count);
-                }
-                Err(_) => return None,
-            }
-        }
-        total_from_counts(&counts)
+        self.last
+            .lock()
+            .expect("usage totals lock")
+            .get(message_id)
+            .cloned()
     }
 }
 
@@ -242,7 +272,11 @@ struct MemoryEntry {
 }
 
 impl MemoryUsageLedger {
-    pub async fn record_step(&self, message_id: &str, step: Option<UsageFrame>) {
+    pub async fn record_step(
+        &self,
+        message_id: &str,
+        step: Option<UsageFrame>,
+    ) -> Option<UsageTotal> {
         let mut totals = self.totals.lock().expect("usage totals lock");
         let entry = totals.entry(message_id.to_owned()).or_default();
         entry.steps += 1;
@@ -265,42 +299,71 @@ impl MemoryUsageLedger {
             }
             None => entry.missing_steps += 1,
         }
+        total_from_entry(entry)
     }
 
     pub async fn read_total(&self, message_id: &str) -> Option<UsageTotal> {
         let totals = self.totals.lock().expect("usage totals lock");
-        let entry = totals.get(message_id)?;
-        let mut counts = HashMap::new();
-        counts.insert("steps".to_owned(), entry.steps);
-        counts.insert("missingSteps".to_owned(), entry.missing_steps);
-        counts.insert("inputTokens".to_owned(), entry.input_tokens);
-        counts.insert("outputTokens".to_owned(), entry.output_tokens);
-        counts.insert("totalTokens".to_owned(), entry.total_tokens);
-        counts.insert("costNanoUsd".to_owned(), entry.cost_nano_usd);
-        counts.insert("costedSteps".to_owned(), entry.costed_steps);
-        if let Some(cached) = entry.cached_input_tokens {
-            counts.insert("cachedInputTokens".to_owned(), cached);
-        }
-        counts.insert("estimatedSteps".to_owned(), entry.estimated_steps);
-        total_from_counts(&counts)
+        totals.get(message_id).and_then(total_from_entry)
     }
 }
 
-/// The presence rule both ledgers share: steps from failed attempts stay in
-/// the hash, so a later delivered read reports all billed steps — but any
-/// missing frame, an empty hash, or a corrupt one omits the total (never
-/// zero, never partial).
-fn total_from_counts(counts: &HashMap<String, i64>) -> Option<UsageTotal> {
-    let at = |field: &str| counts.get(field).copied().unwrap_or(0);
-    if at("steps") < 1 || at("missingSteps") != 0 {
+/// One parser for both ledgers: the Redis field-scoped `HMGET` values and
+/// the memory counters stringify into the same record shape before
+/// validation. Absent optional fields stay absent — never zero-filled into
+/// a guessed sum.
+fn total_from_fields(values: &[Option<String>]) -> Option<UsageTotal> {
+    use crate::record::GENERATION_RECORD_USAGE_FIELDS;
+    if values.len() != GENERATION_RECORD_USAGE_FIELDS.len() {
         return None;
     }
+    let at = |index: usize| values[index].as_deref().unwrap_or("0");
+    let number = |index: usize| at(index).parse::<f64>().ok().filter(|n| n.is_finite());
+    let steps = number(3)?;
+    let missing = match values[8].as_deref() {
+        None => 0.0,
+        Some(raw) => raw.parse::<f64>().ok().filter(|n| n.is_finite())?,
+    };
+    if !matches!(
+        steps.partial_cmp(&1.0),
+        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+    ) || missing != 0.0
+    {
+        return None;
+    }
+    let input = number(0)?;
+    let output = number(1)?;
+    let total = number(2)?;
+    let cost_nano = number(4)?;
+    let costed = number(5)?;
+    let estimated = number(7)?;
+    let cached = match values[6].as_deref() {
+        None => None,
+        Some(raw) => Some(raw.parse::<f64>().ok().filter(|n| n.is_finite())?),
+    };
     Some(UsageTotal {
-        input_tokens: at("inputTokens"),
-        output_tokens: at("outputTokens"),
-        total_tokens: at("totalTokens"),
-        cost_usd: (at("costedSteps") > 0).then(|| at("costNanoUsd") as f64 / NANO_USD_PER_USD),
-        cached_input_tokens: counts.get("cachedInputTokens").copied(),
-        cost_estimated: (at("estimatedSteps") > 0).then_some(true),
+        input_tokens: input as i64,
+        output_tokens: output as i64,
+        total_tokens: total as i64,
+        cost_usd: (costed > 0.0).then(|| cost_nano / NANO_USD_PER_USD),
+        cached_input_tokens: cached.map(|n| n as i64),
+        cost_estimated: (estimated > 0.0).then_some(true),
     })
+}
+
+/// The memory entry through the same parser: counters stringify exactly as
+/// `HINCRBY` would store them.
+fn total_from_entry(entry: &MemoryEntry) -> Option<UsageTotal> {
+    let field = |count: i64| Some(count.to_string());
+    total_from_fields(&[
+        field(entry.input_tokens),
+        field(entry.output_tokens),
+        field(entry.total_tokens),
+        field(entry.steps),
+        field(entry.cost_nano_usd),
+        field(entry.costed_steps),
+        entry.cached_input_tokens.map(|cached| cached.to_string()),
+        field(entry.estimated_steps),
+        field(entry.missing_steps),
+    ])
 }

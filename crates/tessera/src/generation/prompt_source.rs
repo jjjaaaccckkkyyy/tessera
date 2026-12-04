@@ -16,13 +16,14 @@ use tokio::sync::Mutex;
 
 use crate::config::{
     DEFAULT_CORE_PROMPT_NAME, DEFAULT_IDENTITY_PROMPT_NAME, DEFAULT_PERSONA_PROMPT_NAME,
-    LangfuseConfig,
+    DEFAULT_TOOLS_GUIDE_PROMPT_NAME, LangfuseConfig,
 };
 use crate::envelope::PromptSelection;
 use crate::observability::{DynamicProvenance, PromptProvenance, PromptSourceKind};
 
 use super::prompts::{
-    BUNDLED_CORE_TEMPLATE, BUNDLED_IDENTITY_TEMPLATE, BUNDLED_PERSONA_TEMPLATE, render_identity,
+    BUNDLED_CORE_TEMPLATE, BUNDLED_IDENTITY_TEMPLATE, BUNDLED_PERSONA_TEMPLATE,
+    BUNDLED_TOOLS_GUIDE_TEMPLATE, render_identity,
 };
 
 /// How long a fetched prompt stays cached, like the source 60 s TTL.
@@ -40,6 +41,7 @@ pub struct PromptServingConfig {
     pub core_name: String,
     pub identity_name: String,
     pub persona_name: String,
+    pub tools_guide_name: String,
     pub label: String,
     pub budget: Duration,
 }
@@ -54,6 +56,7 @@ impl PromptServingConfig {
             core_name: config.core_name.clone(),
             identity_name: config.identity_name.clone(),
             persona_name: config.persona_name.clone(),
+            tools_guide_name: config.tools_guide_name.clone(),
             label: config.prompt_label.clone(),
             budget: config.fetch_budget,
         })
@@ -115,6 +118,24 @@ impl ResolvedPersona {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedToolsGuide {
+    pub body: String,
+    pub name: String,
+    pub version: u64,
+    pub source: PromptSourceKind,
+}
+
+impl ResolvedToolsGuide {
+    pub fn provenance(&self) -> PromptProvenance {
+        PromptProvenance {
+            name: self.name.clone(),
+            version: self.version,
+            source: self.source,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedDynamic {
     pub body: String,
     pub name: String,
@@ -136,6 +157,7 @@ impl ResolvedDynamic {
 pub struct ResolvedPrompts {
     pub core: ResolvedCore,
     pub persona: ResolvedPersona,
+    pub tools_guide: ResolvedToolsGuide,
     pub identity: ResolvedIdentity,
     pub dynamic: Option<ResolvedDynamic>,
 }
@@ -181,6 +203,7 @@ pub struct PromptSource {
     core_name: String,
     identity_name: String,
     persona_name: String,
+    tools_guide_name: String,
 }
 
 impl PromptSource {
@@ -191,15 +214,17 @@ impl PromptSource {
             DEFAULT_CORE_PROMPT_NAME,
             DEFAULT_IDENTITY_PROMPT_NAME,
             DEFAULT_PERSONA_PROMPT_NAME,
+            DEFAULT_TOOLS_GUIDE_PROMPT_NAME,
         )
     }
 
-    fn bundled_with_names(core: &str, identity: &str, persona: &str) -> Self {
+    fn bundled_with_names(core: &str, identity: &str, persona: &str, tools_guide: &str) -> Self {
         Self {
             inner: None,
             core_name: core.into(),
             identity_name: identity.into(),
             persona_name: persona.into(),
+            tools_guide_name: tools_guide.into(),
         }
     }
 
@@ -217,6 +242,7 @@ impl PromptSource {
             core_name: config.core_name,
             identity_name: config.identity_name,
             persona_name: config.persona_name,
+            tools_guide_name: config.tools_guide_name,
         }
     }
 
@@ -229,6 +255,7 @@ impl PromptSource {
                 &config.core_name,
                 &config.identity_name,
                 &config.persona_name,
+                &config.tools_guide_name,
             ),
         }
     }
@@ -256,40 +283,49 @@ impl PromptSource {
             return ResolvedPrompts {
                 core: bundled_core(&self.core_name),
                 persona: bundled_persona(&self.persona_name),
+                tools_guide: bundled_tools_guide(&self.tools_guide_name),
                 identity: bundled_identity(&self.identity_name, agent_name),
                 dynamic: None,
             };
         };
         let config = &inner.config;
         let walk_deadline = Instant::now() + config.budget;
-        let (core, persona, identity, dynamic) = tokio::join!(
+        let (core, persona, tools_guide, identity, dynamic) = tokio::join!(
             walk_core(inner, selection, walk_deadline),
             resolve_persona(inner),
+            resolve_tools_guide(inner),
             resolve_identity(inner, agent_name),
             resolve_dynamic(inner, dynamic_name, walk_deadline),
         );
         ResolvedPrompts {
             core,
             persona,
+            tools_guide,
             identity,
             dynamic,
         }
     }
 
-    /// Warm the core, persona, and identity fetches at boot. Each prompt
-    /// degrades behind its own WARN; warming never refuses boot.
+    /// Warm the core, persona, tools-guide, and identity fetches at boot.
+    /// Each prompt degrades behind its own WARN; warming never refuses boot.
     pub async fn warm(&self) {
         let Some(inner) = &self.inner else {
             return;
         };
-        let (core, persona, identity) = tokio::join!(
+        let (core, persona, tools_guide, identity) = tokio::join!(
             fetch_with_budget(inner, &inner.config.core_name, &inner.config.label),
             fetch_with_budget(inner, &inner.config.persona_name, &inner.config.label),
+            fetch_with_budget(inner, &inner.config.tools_guide_name, &inner.config.label),
             fetch_with_budget(inner, &inner.config.identity_name, &inner.config.label),
         );
         for (kind, name, outcome) in [
             ("core", inner.config.core_name.as_str(), core),
             ("persona", inner.config.persona_name.as_str(), persona),
+            (
+                "tools-guide",
+                inner.config.tools_guide_name.as_str(),
+                tools_guide,
+            ),
             ("identity", inner.config.identity_name.as_str(), identity),
         ] {
             match outcome {
@@ -340,6 +376,15 @@ fn bundled_identity(name: &str, agent_name: Option<&str>) -> ResolvedIdentity {
 fn bundled_persona(name: &str) -> ResolvedPersona {
     ResolvedPersona {
         body: BUNDLED_PERSONA_TEMPLATE.into(),
+        name: name.into(),
+        version: 0,
+        source: PromptSourceKind::Bundled,
+    }
+}
+
+fn bundled_tools_guide(name: &str) -> ResolvedToolsGuide {
+    ResolvedToolsGuide {
+        body: BUNDLED_TOOLS_GUIDE_TEMPLATE.into(),
         name: name.into(),
         version: 0,
         source: PromptSourceKind::Bundled,
@@ -591,6 +636,47 @@ async fn resolve_persona(inner: &LiveInner) -> ResolvedPersona {
                 "persona selection '{name}' @ '{label}' degraded, serving the bundled default ({error})"
             );
             bundled_persona(&inner.config.persona_name)
+        }
+    }
+}
+
+/// The tools-guide hop ignores the selection like the persona hop: one hop
+/// at the configured label, and the body serves verbatim — the operator
+/// authors it, an empty body leaves the level inert.
+async fn resolve_tools_guide(inner: &LiveInner) -> ResolvedToolsGuide {
+    let name = inner.config.tools_guide_name.clone();
+    let label = inner.config.label.clone();
+    match fetch_with_budget(inner, &name, &label).await {
+        Ok(fetched) => {
+            tracing::info!(
+                promptName = fetched.name,
+                promptVersion = fetched.version,
+                "tools-guide prompt resolved"
+            );
+            ResolvedToolsGuide {
+                body: fetched.body,
+                name: fetched.name,
+                version: fetched.version,
+                source: PromptSourceKind::Env,
+            }
+        }
+        Err(FetchError::Timeout) => {
+            tracing::warn!(
+                promptName = name,
+                label = label,
+                budgetMs = inner.config.budget.as_millis() as u64,
+                "tools-guide selection '{name}' @ '{label}' exceeded the tools-guide fetch budget"
+            );
+            bundled_tools_guide(&inner.config.tools_guide_name)
+        }
+        Err(error) => {
+            tracing::warn!(
+                promptName = name,
+                label = label,
+                err = %error,
+                "tools-guide selection '{name}' @ '{label}' degraded, serving the bundled default ({error})"
+            );
+            bundled_tools_guide(&inner.config.tools_guide_name)
         }
     }
 }

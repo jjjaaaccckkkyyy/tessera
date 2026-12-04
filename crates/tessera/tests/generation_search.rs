@@ -486,8 +486,11 @@ mod production {
             timeout_ms: 60_000,
             idle_timeout_ms: 35_000,
             total_ceiling_ms: 115_000,
-            recursion_limit: 17,
+            recursion_limit: Some(17),
+            compaction_enabled: false,
+            compaction_threshold_bytes: 0,
             has_openrouter_key: true,
+            has_isoquant_key: true,
         }
     }
 
@@ -528,6 +531,7 @@ mod production {
         let reply = responder
             .respond(
                 &search_push("m-prod-search"),
+                None,
                 tokio_util::sync::CancellationToken::new(),
             )
             .await
@@ -593,7 +597,7 @@ async fn a_failed_merge_tier_names_every_member_once() {
         ladder: vec![LadderEntry::Tier(vec!["a".into(), "b".into()])],
         ask: None,
     };
-    let (outcome, _) = execute_search(
+    let (execution, _) = execute_search(
         "what is new",
         &bound,
         &registry,
@@ -601,7 +605,7 @@ async fn a_failed_merge_tier_names_every_member_once() {
         &CancellationToken::new(),
     )
     .await;
-    let CallOutcome::Answered(text) = outcome else {
+    let CallOutcome::Answered(text) = execution.outcome else {
         panic!("a failed tier answers an error observation");
     };
     assert!(
@@ -617,5 +621,12 @@ async fn a_failed_merge_tier_names_every_member_once() {
         text.matches("b boom").count(),
         1,
         "no member double-lists: {text}"
+    );
+    assert_eq!(execution.result_count, 0, "a failed tier counts nothing");
+    assert_eq!(execution.provider, None, "a merge tier names no provider");
+    assert_eq!(
+        execution.tier,
+        Some(vec!["a".to_owned(), "b".to_owned()]),
+        "the failed merge tier rides the report"
     );
 }

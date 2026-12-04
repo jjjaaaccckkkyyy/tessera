@@ -116,7 +116,10 @@ impl<I: Inlet> Door<I> {
     }
 
     pub fn router(&self) -> Router {
-        Router::new().fallback(handle::<I>).with_state(self.clone())
+        Router::new()
+            .fallback(handle::<I>)
+            .layer(axum::middleware::from_fn(request_timeout))
+            .with_state(self.clone())
     }
 
     /// From now on every request answers `503 draining`.
@@ -160,10 +163,11 @@ impl<I: Inlet> Door<I> {
                 json!({"error": "draining"}),
             );
         }
-        if request.method() == Method::POST && request.uri().query().is_none() {
-            if let Some(route) = steering_route(request.uri().path()) {
-                return self.answer_steering(route, request).await;
-            }
+        if request.method() == Method::POST
+            && request.uri().query().is_none()
+            && let Some(route) = steering_route(request.uri().path())
+        {
+            return self.answer_steering(route, request).await;
         }
         if let Some(route) = tasks_route(request.uri()) {
             return self.answer_tasks(route, request).await;
@@ -217,10 +221,28 @@ impl<I: Inlet> Door<I> {
             Ok(wire) => wire,
             Err(error) => return schema_error(&error.to_string()),
         };
-        let envelope = match validate_envelope(&wire, &self.inner.inference.default_route) {
+        let mut envelope = match validate_envelope(&wire, &self.inner.inference.default_route) {
             Ok(envelope) => envelope,
             Err(detail) => return schema_error(&detail),
         };
+        // Ferry the intake span into the envelope when the producer did not
+        // bring its own: the drain parents the attempt root onto it so one
+        // trace spans intake, generation, and settle.
+        if envelope.traceparent().is_none() {
+            use opentelemetry::trace::TraceContextExt as _;
+            let context = opentelemetry::Context::current()
+                .span()
+                .span_context()
+                .clone();
+            if context.is_valid() {
+                envelope.set_traceparent(format!(
+                    "00-{}-{}-{:02x}",
+                    context.trace_id(),
+                    context.span_id(),
+                    context.trace_flags().to_u8()
+                ));
+            }
+        }
         if let Some(path) = envelope.actor_path()
             && !caller.actor
         {
@@ -232,16 +254,29 @@ impl<I: Inlet> Door<I> {
         if queued_in_future(envelope.queued_at(), Utc::now()) {
             return schema_error("queuedAt: queuedAt must be at most 60 seconds in the future");
         }
-        let has_credential = self
-            .inner
-            .inference
-            .openrouter_api_key
-            .as_deref()
-            .is_some_and(|key| !key.trim().is_empty());
-        if !has_credential {
-            return schema_error(
-                "inference: OPENROUTER_API_KEY is required by the inference policy",
-            );
+        // Every selected leg needs its key, and every selected Isoquant
+        // model must take the effective effort: per-leg 400s, like the
+        // source intake, never a blanket service rejection.
+        let inference = &self.inner.inference;
+        let policy = envelope.inference_policy();
+        if let Some(missing) = crate::envelope::missing_route_credential(
+            &policy,
+            inference.openrouter_api_key.as_deref(),
+            inference.isoquant_api_key.as_deref(),
+        ) {
+            return schema_error(&format!("inference: {missing}"));
+        }
+        if let Some(issue) = crate::envelope::incompatible_effort(
+            &policy,
+            crate::generation::resolve_effort(
+                envelope
+                    .effort()
+                    .and_then(|word| word.parse::<crate::generation::Effort>().ok()),
+                inference.effort_default,
+                inference.effort_max,
+            ),
+        ) {
+            return schema_error(&format!("inference: {issue}"));
         }
         let envelope_json = envelope.to_json();
         let bytes = envelope_json.len();
@@ -437,6 +472,30 @@ async fn handle<I: Inlet>(State(door): State<Door<I>>, request: Request) -> Resp
     door.answer(request).await
 }
 
+/// One request's ceiling: a slowloris body or a wedged downstream answers
+/// 408 instead of holding a connection forever. Past the cap the handler
+/// future is dropped; a claim already taken expires on its own lease, so a
+/// retry lands clean.
+async fn request_timeout(request: Request, next: axum::middleware::Next) -> Response {
+    match tokio::time::timeout(INTAKE_REQUEST_TIMEOUT, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            axum::Json(json!({"error": "request timeout"})),
+        )
+            .into_response(),
+    }
+}
+
+/// One request's ceiling: slowloris bodies and wedged downstreams answer
+/// 408 instead of holding a connection forever. Above the claim-check PUT
+/// cap so a slow 16 MiB upload still fits.
+pub const INTAKE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the door waits for in-flight requests after shutdown starts
+/// before abandoning open connections. Uploads already cancel at shutdown,
+/// so this only bounds slow bodies draining.
+pub const INTAKE_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What the tasks path parsed to: one decoded agent id, or a route that can
 /// only 404 (malformed encoding, an empty id, a nested path, or a query).
 enum TasksRoute {
@@ -532,12 +591,17 @@ pub async fn serve<I: Inlet>(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let draining = door.clone();
-    axum::serve(listener, door.router())
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            draining.start_draining();
-        })
-        .await
+    let serving = axum::serve(listener, door.router()).with_graceful_shutdown(async move {
+        shutdown.await;
+        draining.start_draining();
+    });
+    match tokio::time::timeout(INTAKE_SHUTDOWN_TIMEOUT, serving).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!("intake shutdown exceeded its cap; open connections are abandoned");
+            Ok(())
+        }
+    }
 }
 
 /// True when `queued_at` is more than 60 s ahead of `now`. An unparseable

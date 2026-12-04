@@ -163,12 +163,7 @@ async fn rehearsal_steering_lands_mid_generation() {
 async fn stub_absorbing_door() -> String {
     let app = axum::Router::new().route(
         "/v1/envelopes",
-        post(|| async {
-            (
-                StatusCode::ACCEPTED,
-                axum::Json(json!({"duplicate": true})),
-            )
-        }),
+        post(|| async { (StatusCode::ACCEPTED, axum::Json(json!({"duplicate": true}))) }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -361,8 +356,11 @@ fn memory_responder(
             timeout_ms: 60_000,
             idle_timeout_ms: 35_000,
             total_ceiling_ms: 115_000,
-            recursion_limit: 17,
+            recursion_limit: Some(17),
+            compaction_enabled: false,
+            compaction_threshold_bytes: 0,
             has_openrouter_key: true,
+            has_isoquant_key: true,
         },
     )
     .with_memory(memory)
@@ -407,6 +405,7 @@ async fn the_second_attempt_replays_the_first_turn() {
                 &[InferenceRoute::openrouter("operator/default")],
             )
             .unwrap(),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -424,6 +423,7 @@ async fn the_second_attempt_replays_the_first_turn() {
                 &[InferenceRoute::openrouter("operator/default")],
             )
             .unwrap(),
+            None,
             CancellationToken::new(),
         )
         .await

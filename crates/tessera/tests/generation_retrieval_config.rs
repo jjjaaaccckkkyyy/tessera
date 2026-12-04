@@ -30,7 +30,7 @@ fn run_with(extra: &[&str]) -> Result<RunConfig, String> {
     let mut owned: Vec<String> = vec![
         "--keys-json".into(),
         KEYS.into(),
-        "--sqs-queue-url".into(),
+        "--envelope-queue-url".into(),
         QUEUE.into(),
     ];
     owned.extend(extra.iter().map(|s| (*s).to_owned()));
@@ -71,7 +71,7 @@ fn retrieval_defaults_match_the_source_tier() {
 fn the_fetch_timeout_must_sit_under_the_search_tool_timeout() {
     let err = run_with(&["--fetch-timeout-ms", "15000"]).unwrap_err();
     assert!(
-        err.contains("FETCH_TIMEOUT_MS (15000) must be under SEARCH_TOOL_TIMEOUT_MS"),
+        err.contains("FETCH_TIMEOUT_MS (15000) must be under SEARCH_PROVIDER_TIMEOUT_MS"),
         "{err}"
     );
 }
@@ -91,8 +91,12 @@ fn provider_base_urls_must_parse() {
 #[test]
 fn retrieval_floors_refuse_boot() {
     for (flag, value, knob) in [
-        ("--search-tool-timeout-ms", "50", "SEARCH_TOOL_TIMEOUT_MS"),
-        ("--search-top-result-count", "0", "SEARCH_TOP_RESULT_COUNT"),
+        (
+            "--search-provider-timeout-ms",
+            "50",
+            "SEARCH_PROVIDER_TIMEOUT_MS",
+        ),
+        ("--search-max-results", "0", "SEARCH_MAX_RESULTS"),
         ("--fetch-timeout-ms", "50", "FETCH_TIMEOUT_MS"),
         (
             "--fetch-max-response-bytes",
@@ -107,16 +111,16 @@ fn retrieval_floors_refuse_boot() {
 
 #[test]
 fn on_off_gates_reject_anything_else() {
-    let err = run_with(&["--search-content-gate", "yes"]).unwrap_err();
-    assert!(err.contains("SEARCH_CONTENT_GATE"), "{err}");
-    let err = run_with(&["--fetch-bundle-enabled", "2"]).unwrap_err();
-    assert!(err.contains("FETCH_BUNDLE_ENABLED"), "{err}");
+    let err = run_with(&["--search-page-bodies-enabled", "yes"]).unwrap_err();
+    assert!(err.contains("SEARCH_PAGE_BODIES_ENABLED"), "{err}");
+    let err = run_with(&["--fetch-implicit-binding-enabled", "2"]).unwrap_err();
+    assert!(err.contains("FETCH_IMPLICIT_BINDING_ENABLED"), "{err}");
 }
 
 #[test]
 fn blank_lists_fall_back_to_defaults() {
-    let config = run_with(&["--fetch-methods", ""]).unwrap();
+    let config = run_with(&["--fetch-extra-methods", ""]).unwrap();
     assert_eq!(config.fetch.methods, vec!["POST", "PUT", "DELETE"]);
-    let config = run_with(&["--search-provider-allowlist", "octen,exa"]).unwrap();
+    let config = run_with(&["--search-allowed-provider-order", "octen,exa"]).unwrap();
     assert_eq!(config.search.provider_allowlist, vec!["octen", "exa"]);
 }

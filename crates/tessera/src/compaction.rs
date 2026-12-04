@@ -53,6 +53,31 @@ pub enum Compacted {
     Compacted { kept: u64 },
 }
 
+/// The trace detail behind one compaction run: the span outcome plus the
+/// model, prompt, usage, and gate that explain it.
+#[derive(Clone, Debug)]
+struct CompactionDetail {
+    outcome: crate::observability::CompactionOutcome,
+    model: Option<String>,
+    prompt: Option<crate::observability::CompactionPromptMeta>,
+    usage: Option<crate::generation::Usage>,
+    generation_id: Option<String>,
+    gate: Option<String>,
+}
+
+impl CompactionDetail {
+    fn skipped(gate: &str) -> Self {
+        Self {
+            outcome: crate::observability::CompactionOutcome::Skipped,
+            model: None,
+            prompt: None,
+            usage: None,
+            generation_id: None,
+            gate: Some(gate.into()),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CompactionError {
     /// The store could not be reached. The settle already completed, so the
@@ -214,14 +239,49 @@ impl Compactor {
         parent: Option<&opentelemetry::trace::SpanContext>,
     ) -> Result<Compacted, CompactionError> {
         let outcome = self.run(envelope, body).await;
-        if let Some(parent) = parent {
-            let label = match &outcome {
-                Ok(Compacted::Compacted { .. }) => "compacted",
-                _ => "skipped",
-            };
-            self.tracer.write_compaction(parent, label);
+        // The store write failed after the settle completed: the caller logs
+        // and the next settle retries, but the sink failure still rides a
+        // span, like the source outcome.
+        if let Err(error) = &outcome {
+            if parent.is_some() {
+                self.tracer
+                    .write_compaction(crate::observability::CompactionWrite {
+                        parent,
+                        trace_context: Some(crate::observability::CompactionTraceContext {
+                            agent_id: envelope.agent_id().into(),
+                            interface_id: envelope.interface_id().into(),
+                            message_id: envelope.message_id().into(),
+                        }),
+                        outcome: crate::observability::CompactionOutcome::SinkFailed,
+                        model: None,
+                        prompt: None,
+                        usage: None,
+                        generation_id: None,
+                        gate: Some("store-unavailable"),
+                    });
+            }
+            tracing::warn!(%error, "compaction store unavailable");
+            return outcome.map(|(compacted, _)| compacted);
         }
-        outcome
+        let (compacted, detail) = outcome.expect("checked Err above");
+        if parent.is_some() {
+            self.tracer
+                .write_compaction(crate::observability::CompactionWrite {
+                    parent,
+                    trace_context: Some(crate::observability::CompactionTraceContext {
+                        agent_id: envelope.agent_id().into(),
+                        interface_id: envelope.interface_id().into(),
+                        message_id: envelope.message_id().into(),
+                    }),
+                    outcome: detail.outcome,
+                    model: detail.model.as_deref(),
+                    prompt: detail.prompt.clone(),
+                    usage: detail.usage.as_ref(),
+                    generation_id: detail.generation_id.as_deref(),
+                    gate: detail.gate.as_deref(),
+                });
+        }
+        Ok(compacted)
     }
 
     /// The settle-triggered rewrite above, without the trace write.
@@ -229,76 +289,228 @@ impl Compactor {
         &self,
         envelope: &Envelope,
         body: &CallbackBody,
-    ) -> Result<Compacted, CompactionError> {
+    ) -> Result<(Compacted, CompactionDetail), CompactionError> {
+        // The bundled template is the only compaction prompt: it never
+        // resolves upstream, so the span marks it a fallback.
+        let prompt_meta = crate::observability::CompactionPromptMeta {
+            name: "tessera-bundled-compaction".into(),
+            version: 0,
+            source: crate::observability::PromptSourceKind::Bundled,
+            is_fallback: true,
+        };
         if body.outcome != Outcome::Delivered {
-            return Ok(Compacted::Skipped);
+            return Ok((
+                Compacted::Skipped,
+                CompactionDetail::skipped("non-delivered-outcome"),
+            ));
         }
         let agent_id = envelope.agent_id();
         let interface_id = envelope.interface_id();
         let context = self.store.load(agent_id, interface_id).await?;
-        if context.messages.len() <= CONTEXT_MESSAGE_CAP {
-            return Ok(Compacted::Skipped);
-        }
-        let resolved = resolve(envelope, &self.config);
-        if !self.config.has_openrouter_key {
-            tracing::warn!("compaction skipped: no OpenRouter key, store stays over cap");
-            return Ok(Compacted::Skipped);
-        }
-        let Some(model) = resolved.models.first() else {
-            tracing::warn!("compaction skipped: no inference routes, store stays over cap");
-            return Ok(Compacted::Skipped);
-        };
-        let messages = compaction_messages(envelope, &context, body, BUNDLED_COMPACTION_TEMPLATE);
-        let prompt = messages
-            .last()
-            .map(|turn| turn.text.clone())
-            .unwrap_or_default();
-        let spec = crate::generation::GenSpec {
-            model: model.clone(),
-            messages,
-            prompt,
-            temperature: self.config.temperature,
-            max_output_tokens: self.config.max_output_tokens,
-            effort: None,
-            routing: envelope.provider_routing(),
-            idle: resolved.idle,
-        };
-        let generated = match tokio::time::timeout(
-            resolved.total,
-            self.generator.generate(&spec, |_| {}),
+        match compact_loaded(
+            &self.generator,
+            &self.config,
+            &context,
+            envelope,
+            body,
+            BUNDLED_COMPACTION_TEMPLATE,
+            &prompt_meta,
         )
         .await
         {
-            Err(_) => {
-                tracing::warn!("compaction inference timed out — store stays over cap");
-                return Ok(Compacted::Skipped);
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "compaction inference failed — store stays over cap");
-                return Ok(Compacted::Skipped);
-            }
-            Ok(Ok(generated)) => generated,
-        };
-        let Some(summary) = parse_summary(&generated.text) else {
-            tracing::warn!("compaction output malformed — store stays over cap");
-            return Ok(Compacted::Skipped);
-        };
-        let read_len = u64::try_from(context.messages.len()).unwrap_or(u64::MAX);
-        let retain = u64::try_from(COMPACTION_RETAIN_MESSAGES).unwrap_or(0);
-        let drop_first = read_len.saturating_sub(retain);
-        match self
-            .store
-            .compact_rewrite(agent_id, interface_id, drop_first, &summary)
-            .await?
-        {
-            None => {
-                tracing::warn!("compaction rewrite found no stored value — nothing trimmed");
-                Ok(Compacted::Skipped)
-            }
-            Some(kept) => {
-                tracing::info!(kept, "compacted Agent context into a fresh summary");
-                Ok(Compacted::Compacted { kept })
+            LoadedCompaction::Skipped(skipped) => Ok((
+                Compacted::Skipped,
+                CompactionDetail {
+                    outcome: skipped.outcome,
+                    model: skipped.model,
+                    prompt: skipped.prompt,
+                    usage: skipped.usage,
+                    generation_id: skipped.generation_id,
+                    gate: skipped.gate,
+                },
+            )),
+            LoadedCompaction::Compacted(loaded) => {
+                let read_len = u64::try_from(context.messages.len()).unwrap_or(u64::MAX);
+                let retain = u64::try_from(COMPACTION_RETAIN_MESSAGES).unwrap_or(0);
+                let drop_first = read_len.saturating_sub(retain);
+                match self
+                    .store
+                    .compact_rewrite(agent_id, interface_id, drop_first, &loaded.summary)
+                    .await?
+                {
+                    None => {
+                        tracing::warn!(
+                            "compaction rewrite found no stored value — nothing trimmed"
+                        );
+                        Ok((
+                            Compacted::Skipped,
+                            CompactionDetail {
+                                outcome: crate::observability::CompactionOutcome::Skipped,
+                                model: Some(loaded.model),
+                                prompt: Some(prompt_meta),
+                                usage: Some(loaded.usage),
+                                generation_id: loaded.generation_id,
+                                gate: Some("rewrite-missed".into()),
+                            },
+                        ))
+                    }
+                    Some(kept) => {
+                        tracing::info!(kept, "compacted Agent context into a fresh summary");
+                        Ok((
+                            Compacted::Compacted { kept },
+                            CompactionDetail {
+                                outcome: crate::observability::CompactionOutcome::Compacted,
+                                model: Some(loaded.model),
+                                prompt: Some(prompt_meta),
+                                usage: Some(loaded.usage),
+                                generation_id: loaded.generation_id,
+                                gate: None,
+                            },
+                        ))
+                    }
+                }
             }
         }
     }
+}
+
+/// A fresh summary folded from one loaded conversation, before the rewrite.
+#[derive(Clone, Debug)]
+pub struct LoadedSummary {
+    pub summary: String,
+    pub usage: crate::generation::Usage,
+    pub generation_id: Option<String>,
+    pub model: String,
+}
+
+/// Why compacting one loaded conversation produced no summary.
+#[derive(Clone, Debug)]
+pub struct LoadedSkip {
+    pub outcome: crate::observability::CompactionOutcome,
+    pub model: Option<String>,
+    pub prompt: Option<crate::observability::CompactionPromptMeta>,
+    pub usage: Option<crate::generation::Usage>,
+    pub generation_id: Option<String>,
+    pub gate: Option<String>,
+}
+
+/// The compaction inference over one loaded conversation: what
+/// [`Compactor`] folds, without the load or the rewrite. The postprocess
+/// consumer shares it, so the queue path compacts exactly like the settle
+/// fast path; only the triggers and the sink delivery differ.
+#[derive(Clone, Debug)]
+pub enum LoadedCompaction {
+    Compacted(LoadedSummary),
+    Skipped(LoadedSkip),
+}
+
+fn loaded_skip(outcome: crate::observability::CompactionOutcome, gate: &str) -> LoadedCompaction {
+    LoadedCompaction::Skipped(LoadedSkip {
+        outcome,
+        model: None,
+        prompt: None,
+        usage: None,
+        generation_id: None,
+        gate: Some(gate.into()),
+    })
+}
+
+/// Runs the compaction inference over an already-loaded conversation and
+/// returns the fresh summary without touching the store; the caller applies
+/// the rewrite. Skips (never errors for settle purposes) on non-delivered
+/// outcomes, under-cap stores, missing credentials or routes, inference
+/// failures, and malformed outputs, with the same gates the settle fast
+/// path reports.
+pub async fn compact_loaded(
+    generator: &Generator,
+    config: &GenerationConfig,
+    context: &AgentContext,
+    envelope: &Envelope,
+    body: &CallbackBody,
+    prompt_body: &str,
+    prompt_meta: &crate::observability::CompactionPromptMeta,
+) -> LoadedCompaction {
+    use crate::observability::CompactionOutcome;
+    if body.outcome != Outcome::Delivered {
+        return loaded_skip(CompactionOutcome::Skipped, "non-delivered-outcome");
+    }
+    if context.messages.len() <= CONTEXT_MESSAGE_CAP {
+        return loaded_skip(CompactionOutcome::Skipped, "under-cap");
+    }
+    let resolved = resolve(envelope, config);
+    let Some(route) = resolved.routes.first() else {
+        tracing::warn!("compaction skipped: no inference routes, store stays over cap");
+        return loaded_skip(CompactionOutcome::Skipped, "no-inference-routes");
+    };
+    let has_key = match route.service {
+        crate::generation::RouteService::OpenRouter => config.has_openrouter_key,
+        crate::generation::RouteService::Isoquant => config.has_isoquant_key,
+    };
+    if !has_key {
+        tracing::warn!("compaction skipped: no key for the first route, store stays over cap");
+        return loaded_skip(CompactionOutcome::Skipped, "no-key-for-route");
+    }
+    let model = route.model.clone();
+    let messages = compaction_messages(envelope, context, body, prompt_body);
+    let prompt = messages
+        .last()
+        .map(|turn| turn.text.clone())
+        .unwrap_or_default();
+    let spec = crate::generation::GenSpec {
+        service: route.service,
+        model: route.model.clone(),
+        messages,
+        prompt,
+        temperature: config.temperature,
+        max_output_tokens: config.max_output_tokens,
+        effort: None,
+        routing: envelope.provider_routing(),
+        idle: resolved.idle,
+    };
+    let generated =
+        match tokio::time::timeout(resolved.total, generator.generate(&spec, |_| {})).await {
+            Err(_) => {
+                tracing::warn!("compaction inference timed out — store stays over cap");
+                return LoadedCompaction::Skipped(LoadedSkip {
+                    outcome: CompactionOutcome::DeadlineExceeded,
+                    model: Some(model),
+                    prompt: Some(prompt_meta.clone()),
+                    usage: None,
+                    generation_id: None,
+                    gate: Some("inference-timeout".into()),
+                });
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "compaction inference failed — store stays over cap");
+                let message = error.to_string();
+                return LoadedCompaction::Skipped(LoadedSkip {
+                    outcome: CompactionOutcome::InferenceFailed,
+                    model: Some(model),
+                    prompt: Some(prompt_meta.clone()),
+                    usage: None,
+                    generation_id: None,
+                    gate: Some(message),
+                });
+            }
+            Ok(Ok(generated)) => generated,
+        };
+    let usage = generated.usage.clone();
+    let generation_id = generated.generation_id.clone();
+    let Some(summary) = parse_summary(&generated.text) else {
+        tracing::warn!("compaction output malformed — store stays over cap");
+        return LoadedCompaction::Skipped(LoadedSkip {
+            outcome: CompactionOutcome::InferenceFailed,
+            model: Some(model),
+            prompt: Some(prompt_meta.clone()),
+            usage: Some(usage),
+            generation_id: None,
+            gate: Some("malformed-summary".into()),
+        });
+    };
+    LoadedCompaction::Compacted(LoadedSummary {
+        summary,
+        usage,
+        generation_id,
+        model,
+    })
 }

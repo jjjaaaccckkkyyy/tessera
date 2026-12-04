@@ -33,7 +33,7 @@ fn valid() -> Vec<String> {
     vec![
         "--keys-json".into(),
         KEYS.into(),
-        "--sqs-queue-url".into(),
+        "--envelope-queue-url".into(),
         QUEUE.into(),
     ]
 }
@@ -55,12 +55,12 @@ fn generation_defaults_match_the_source_tier() {
     assert_eq!(config.inference.temperature, 0.9);
     assert_eq!(config.inference.timeout_ms, 60_000);
     assert_eq!(config.inference.idle_timeout_ms, 35_000);
-    assert_eq!(config.inference.recursion_limit, 17);
+    assert_eq!(config.inference.recursion_limit, None);
     let resolved = config
         .inference
         .generation_config(config.worker.generation_total_ceiling_ms);
     assert_eq!(resolved.total_ceiling_ms, 115_000);
-    assert_eq!(resolved.recursion_limit, 17);
+    assert_eq!(resolved.recursion_limit, None);
     assert!(resolved.has_openrouter_key);
 }
 
@@ -74,29 +74,29 @@ fn an_explicit_effort_vocab_parses() {
 
 #[test]
 fn an_explicit_recursion_ceiling_parses() {
-    let args = with(&["--generation-recursion-limit", "25"]);
+    let args = with(&["--generation-graph-step-ceiling", "25"]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let config = run_config(&args).unwrap();
-    assert_eq!(config.inference.recursion_limit, 25);
+    assert_eq!(config.inference.recursion_limit, Some(25));
 }
 
 #[test]
 fn generation_knobs_refuse_out_of_band_values() {
     for (flag, value, fragment) in [
         (
-            "--generation-timeout-ms",
-            "999",
-            "GENERATION_TIMEOUT_MS must be at least 1000",
+            "--generation-total-timeout-default-ms",
+            "50",
+            "GENERATION_TOTAL_TIMEOUT_DEFAULT_MS must be at least 100",
         ),
         (
-            "--generation-timeout-ms",
+            "--generation-total-timeout-default-ms",
             "115000",
-            "GENERATION_TIMEOUT_MS (115000) must be below GENERATION_TOTAL_CEILING_MS",
+            "GENERATION_TOTAL_TIMEOUT_DEFAULT_MS (115000) must be below GENERATION_TOTAL_TIMEOUT_CEILING_MS",
         ),
         (
-            "--generation-idle-timeout-ms",
-            "999",
-            "GENERATION_IDLE_TIMEOUT_MS must be at least 1000",
+            "--generation-stream-idle-timeout-ms",
+            "50",
+            "GENERATION_STREAM_IDLE_TIMEOUT_MS must be at least 100",
         ),
         (
             "--generation-max-output-tokens",
@@ -114,9 +114,9 @@ fn generation_knobs_refuse_out_of_band_values() {
             "GENERATION_TEMPERATURE must be between 0 and 2",
         ),
         (
-            "--generation-recursion-limit",
+            "--generation-graph-step-ceiling",
             "16",
-            "GENERATION_RECURSION_LIMIT must be at least 17",
+            "GENERATION_GRAPH_STEP_CEILING (16) must cover the fixed graph recursion floor (17)",
         ),
     ] {
         let args = with(&[flag, value]);

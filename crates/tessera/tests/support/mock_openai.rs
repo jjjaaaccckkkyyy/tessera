@@ -21,7 +21,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -56,6 +56,7 @@ pub async fn start() -> MockServer {
     let recorded = Recorded::default();
     let app = Router::new()
         .route("/chat/completions", post(chat))
+        .route("/page", get(page))
         .with_state(recorded.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -64,6 +65,17 @@ pub async fn start() -> MockServer {
         base_url: format!("http://{addr}"),
         recorded,
     }
+}
+
+/// A stable fetch target the mock serves itself: the fetch-then-answer
+/// model points `web_fetch` here, so the outlet report pins real chain
+/// telemetry without an external page.
+async fn page() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain")],
+        "the mock page body",
+    )
 }
 
 fn chunk(delta: Value, finish: Option<&str>) -> Bytes {
@@ -89,6 +101,23 @@ fn usage() -> Bytes {
             "prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49,
             "completion_tokens_details": { "reasoning_tokens": 3 },
             "cost": 0.000123
+        }
+    }))
+}
+
+/// A usage frame with no provider cost: Isoquant legs estimate from the
+/// operator pricing and mark the step estimated.
+fn usage_without_cost() -> Bytes {
+    sse(&json!({
+        "id": "gen-mock-1",
+        "object": "chat.completion.chunk",
+        "created": 1_763_600_000,
+        "model": "mock",
+        "provider": "MockProvider",
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49,
+            "completion_tokens_details": { "reasoning_tokens": 3 }
         }
     }))
 }
@@ -138,6 +167,13 @@ async fn chat(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    // The self-fetch model builds its page URL from the Host the test
+    // reached, before the headers move into the recording.
+    let host = headers
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("127.0.0.1:9")
+        .to_owned();
     rec.0.lock().await.push((headers, body.clone()));
     let model = body["model"].as_str().unwrap_or_default().to_owned();
     match model.as_str() {
@@ -594,6 +630,49 @@ async fn chat(
         )
             .into_response();
     }
+    if model == "mock/fetch-self-then-answer" {
+        // Like `mock/fetch-then-answer`, but the fetched URL is this same
+        // mock server, so the call succeeds and the report pins the chain
+        // counts, bytes, and status.
+        let arguments = serde_json::json!({
+            "method": "GET",
+            "url": format!("http://{host}/page"),
+            "workingLines": "read the page",
+        })
+        .to_string();
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Fetched and done.");
+        }
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "web_fetch", "arguments": arguments},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
     if model == "mock/register-and-search-then-answer" {
         // A first batch in miniature: the first request registers the working
         // line and searches in one batch, every later request answers text.
@@ -766,10 +845,7 @@ async fn chat(
             .filter(|(_, body)| body["model"] == model)
             .count();
         let (name, arguments) = if seen > 1 {
-            (
-                "web_search",
-                serde_json::json!({"query": "x"}).to_string(),
-            )
+            ("web_search", serde_json::json!({"query": "x"}).to_string())
         } else {
             (
                 "register_task",
@@ -861,8 +937,7 @@ async fn chat(
             .into_response();
     }
 
-    if model == "mock/register-only-then-answer"
-        || model == "mock/register-only-empty-then-answer"
+    if model == "mock/register-only-then-answer" || model == "mock/register-only-empty-then-answer"
     {
         // Registration-only coverage: the first request carries a lone
         // valid registration, with or without answer text. The empty
@@ -903,6 +978,73 @@ async fn chat(
                         "id": "call_1",
                         "type": "function",
                         "function": {"name": "register_task", "arguments": registration},
+                    }],
+                }), None));
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(usage());
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
+            }),
+        )
+            .into_response();
+    }
+
+    if model == "mock/no-cost" {
+        // The default text stream with a costless usage frame, for Isoquant
+        // cost-estimation coverage.
+        let stream = async_stream::stream! {
+            let mut frames = vec![
+                Bytes::from_static(KEEPALIVE),
+                chunk(json!({"role":"assistant","content":"","reasoning":"Let me "}), None),
+                chunk(json!({"content":"","reasoning":"think."}), None),
+                text("Hello"),
+                text(" world"),
+            ];
+            frames.extend([chunk(json!({}), Some("stop")), usage_without_cost(), Bytes::from_static(b"data: [DONE]\n\n")]);
+            for f in frames {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                yield Ok::<Bytes, Infallible>(f);
+            }
+        };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(stream),
+        )
+            .into_response();
+    }
+
+    if model == "mock/reason-call-then-answer" {
+        // An Isoquant-shaped round: the first request pairs reasoning with
+        // a `lookup` call, every later request answers text. The second
+        // request must replay the reasoning as `reasoning_content`.
+        let seen = rec
+            .0
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, body)| body["model"] == model)
+            .count();
+        if seen > 1 {
+            return sse_text("Reasoned and done.");
+        }
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<Bytes, Infallible>(chunk(json!({"role":"assistant","content":"","reasoning":"Let me think."}), None));
+                yield Ok::<Bytes, Infallible>(chunk(json!({
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
                     }],
                 }), None));
                 yield Ok(chunk(json!({}), Some("tool_calls")));

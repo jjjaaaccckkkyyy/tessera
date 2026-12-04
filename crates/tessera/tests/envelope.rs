@@ -6,7 +6,11 @@
 
 use serde_json::{Value, json};
 use tessera::claim_check::claim_check_key;
-use tessera::envelope::{InferenceRoute, parse_inference_policy, validate_envelope};
+use tessera::envelope::{
+    InferenceRoute, RouteService, incompatible_effort, missing_route_credential, openrouter_only,
+    parse_inference_policy, parse_routing_identifier, validate_envelope,
+};
+use tessera::generation::Effort;
 
 fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/envelope_cases.json")).expect("fixture parses")
@@ -116,10 +120,85 @@ fn integral_floats_normalize_like_javascript_numbers() {
 #[test]
 fn inference_policy_option_rejects_non_policies() {
     assert!(parse_inference_policy(&json!([])).is_err());
-    assert!(parse_inference_policy(&json!([{"service": "isoquant", "model": "x"}])).is_err());
+    // Isoquant rides ordered and legacy policies beside OpenRouter legs.
+    assert_eq!(
+        parse_inference_policy(&json!([{"service": "isoquant", "model": "x"}])).unwrap(),
+        vec![InferenceRoute::isoquant("x")]
+    );
+    assert_eq!(
+        parse_inference_policy(&json!([
+            {"service": "isoquant", "model": "glm-5.3-flash"},
+            {"service": "openrouter", "model": "a", "variant": "nitro"},
+        ]))
+        .unwrap(),
+        vec![
+            InferenceRoute::isoquant("glm-5.3-flash"),
+            InferenceRoute {
+                service: RouteService::OpenRouter,
+                model: "a".into(),
+                variant: Some("nitro".into()),
+            },
+        ]
+    );
+    // The legacy object keeps an OpenRouter fallback behind an Isoquant
+    // primary; a bare variant suffix never reaches an Isoquant model.
+    assert_eq!(
+        parse_inference_policy(&json!({
+            "primary": {"service": "isoquant", "model": "x"},
+            "fallback": {"service": "openrouter", "model": "y"},
+        }))
+        .unwrap(),
+        vec![
+            InferenceRoute::isoquant("x"),
+            InferenceRoute::openrouter("y")
+        ]
+    );
+    assert!(parse_inference_policy(&json!([{"service": "isoquant", "model": "x:nitro"}])).is_err());
     assert_eq!(
         parse_inference_policy(&json!([{"service": "openrouter", "model": "x"}])).unwrap(),
         vec![InferenceRoute::openrouter("x")]
+    );
+}
+
+#[test]
+fn routing_identifiers_split_openrouter_variants_and_credence_per_service() {
+    assert_eq!(
+        parse_routing_identifier("a/b:nitro"),
+        ("a/b".to_owned(), Some("nitro".to_owned()))
+    );
+    assert_eq!(parse_routing_identifier("a/b"), ("a/b".to_owned(), None));
+    assert_eq!(
+        parse_routing_identifier("a/b:floor"),
+        ("a/b".to_owned(), Some("floor".to_owned()))
+    );
+    assert_eq!(
+        openrouter_only("a/b:nitro"),
+        vec![InferenceRoute {
+            service: RouteService::OpenRouter,
+            model: "a/b".into(),
+            variant: Some("nitro".into()),
+        }]
+    );
+    let policy = vec![
+        InferenceRoute::openrouter("a"),
+        InferenceRoute::isoquant("glm-5.3-flash"),
+    ];
+    assert_eq!(
+        missing_route_credential(&policy, Some("or"), None),
+        Some("ISOQUANT_API_KEY is required by the inference policy".to_owned())
+    );
+    assert_eq!(
+        missing_route_credential(&policy, Some("or"), Some("iq")),
+        None
+    );
+    assert_eq!(
+        incompatible_effort(&policy, Effort::Minimal),
+        Some("effort: effective effort 'minimal' is not supported by the selected Isoquant model (use low, high, max)".to_owned())
+    );
+    assert_eq!(incompatible_effort(&policy, Effort::Low), None);
+    assert_eq!(
+        incompatible_effort(&[InferenceRoute::openrouter("a")], Effort::Minimal),
+        None
     );
 }
 
@@ -246,4 +325,39 @@ fn report_plan_is_absent_by_default_and_passes_through() {
     );
     assert!(bad("ok".into(), vec![], 1).is_err());
     assert!(bad("ok".into(), vec![PlanSource::ReportPlan], 0).is_err());
+}
+
+#[test]
+fn a_producer_traceparent_survives_validation_and_parses() {
+    use tessera::envelope::parse_traceparent;
+    let route = vec![InferenceRoute::openrouter("a/b")];
+    let mut wire = base();
+    wire["traceparent"] = json!("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    let envelope = validate_envelope(&wire, &route).unwrap();
+    assert_eq!(
+        envelope.traceparent(),
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    );
+    let parent = parse_traceparent(envelope.traceparent().unwrap()).expect("parses");
+    assert!(parent.is_valid());
+    assert!(parent.is_remote());
+    assert!(parent.trace_flags().is_sampled());
+    assert_eq!(format!("{}", parent.trace_id()).len(), 32);
+}
+
+#[test]
+fn a_malformed_traceparent_is_a_400() {
+    let route = vec![InferenceRoute::openrouter("a/b")];
+    for bad in [
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+        "not-a-traceparent",
+    ] {
+        let mut wire = base();
+        wire["traceparent"] = json!(bad);
+        assert!(validate_envelope(&wire, &route).is_err(), "{bad} must 400");
+    }
 }

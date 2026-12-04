@@ -11,12 +11,14 @@ mod pool;
 mod responder;
 mod settle;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use redis::aio::ConnectionManager;
 use serde_json::{Map, Value};
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -39,7 +41,7 @@ pub use pool::DispatchPool;
 pub use responder::{
     AttemptError, GenerationResponder, Reply, Responder, STUB_REPLY_TEXT, StubResponder,
 };
-pub use settle::{Disposition, TaskDoneVerdict, settle_marks};
+pub use settle::{Disposition, TaskDoneVerdict, clear_stale_steering_marks, settle_marks};
 
 /// Deliveries up to the cap run; the next receive settles
 /// `delivery-cap-exceeded` without generating.
@@ -65,7 +67,7 @@ pub struct DrainKnobs {
     pub hold_deadline: Duration,
     pub receive_wait_seconds: i32,
     pub stale_envelope_ms: u64,
-    pub settled_ttl_seconds: u64,
+    pub record_ttl_seconds: u64,
     pub context_idle_ttl_seconds: u64,
     pub error_backoff: Duration,
     pub shutdown_grace: Duration,
@@ -81,7 +83,7 @@ impl DrainKnobs {
             hold_deadline: Duration::from_millis(config.worker.hold_deadline_ms),
             receive_wait_seconds: SQS_RECEIVE_WAIT_SECONDS,
             stale_envelope_ms: config.worker.stale_envelope_ms,
-            settled_ttl_seconds: config.worker.settled_ttl_seconds,
+            record_ttl_seconds: config.worker.record_ttl_seconds,
             context_idle_ttl_seconds: config.worker.context_idle_ttl_seconds,
             error_backoff: DRAIN_ERROR_BACKOFF,
             shutdown_grace: Duration::from_millis(config.worker.shutdown_grace_ms),
@@ -108,6 +110,10 @@ pub struct DrainParts<R> {
     /// Compacts the Agent context after over-cap delivered settles. `None`
     /// leaves the store to grow past the cap (compaction is T6's job).
     pub compactor: Option<Compactor>,
+    /// The settle-time postprocess feed. `Some` mints one job per settled
+    /// attempt onto the postprocess queue; `None` leaves the settle exactly
+    /// as it was.
+    pub postprocess: Option<crate::postprocess::PostprocessPublisher>,
 }
 
 struct Shared<R> {
@@ -121,9 +127,14 @@ struct Shared<R> {
     store: Option<ClaimCheckStore>,
     usage: Option<UsageLedger>,
     compactor: Option<Compactor>,
+    postprocess: Option<crate::postprocess::PostprocessPublisher>,
     knobs: DrainKnobs,
     context: ContextStore,
     cancel: CancellationToken,
+    /// Receipts with an attempt in flight, like the source
+    /// `unsettledReceipts`: grace expiry releases every still-tracked
+    /// receipt at visibility 0 for immediate redelivery.
+    unsettled: Arc<Mutex<HashSet<String>>>,
 }
 
 impl<R> Shared<R> {
@@ -142,6 +153,8 @@ pub struct DrainHandle {
     loops: Vec<JoinHandle<()>>,
     pool: DispatchPool,
     grace: Duration,
+    unsettled: Arc<Mutex<HashSet<String>>>,
+    fabric: SqsFabric,
 }
 
 pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHandle {
@@ -150,20 +163,23 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
     let cancel = CancellationToken::new();
     let grace = knobs.shutdown_grace;
     let loops_count = knobs.loops.max(1);
+    let unsettled = Arc::new(Mutex::new(HashSet::new()));
     let shared = Arc::new(Shared {
         redis: parts.redis.clone(),
         keys: parts.keys.clone(),
         extender: Arc::new(parts.fabric.clone()),
-        fabric: parts.fabric,
+        fabric: parts.fabric.clone(),
         outlet: parts.outlet,
         responder: parts.responder,
         default_route: parts.default_route,
         store: parts.store,
         usage: parts.usage,
         compactor: parts.compactor,
+        postprocess: parts.postprocess,
         context: ContextStore::new(parts.redis, parts.keys, knobs.context_idle_ttl_seconds),
         knobs,
         cancel: cancel.clone(),
+        unsettled: Arc::clone(&unsettled),
     });
     tracing::info!(
         loops = loops_count,
@@ -185,6 +201,8 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
         loops,
         pool,
         grace,
+        unsettled,
+        fabric: parts.fabric,
     }
 }
 
@@ -209,6 +227,21 @@ impl DrainHandle {
             "shutdown grace exceeded — cancelling unsettled attempts and releasing messages to SQS"
         );
         self.cancel.cancel();
+        // Release every still-unsettled receipt at visibility 0 for
+        // immediate redelivery, like the source grace-expiry path: settles
+        // racing the drain fail into the same best-effort release.
+        let receipts: Vec<String> = self.unsettled.lock().await.drain().collect();
+        if !receipts.is_empty() {
+            let _ = tokio::time::timeout(
+                CANCEL_RELEASE_BUDGET,
+                futures::future::join_all(
+                    receipts
+                        .iter()
+                        .map(|receipt| self.fabric.extend(receipt, 0)),
+                ),
+            )
+            .await;
+        }
         let _ = tokio::time::timeout(CANCEL_RELEASE_BUDGET, self.pool.quiesce()).await;
         tracing::info!("drain stopped");
         false
@@ -341,7 +374,7 @@ fn parse_pointer(wire: &Value) -> Option<Pointer> {
     if obj.get("v")?.as_u64()? != 1 {
         return None;
     }
-    if obj.get("claimCheck")?.as_bool()? != true {
+    if !obj.get("claimCheck")?.as_bool()? {
         return None;
     }
     for key in obj.keys() {
@@ -423,7 +456,7 @@ async fn process_pointer<R: Responder>(
         key: pointer.key.clone(),
     };
     let cancel = shared.cancel.child_token();
-    let hold = start_hold(shared, receipt, &cancel);
+    let hold = start_hold(shared, receipt, &cancel).await;
     let started = Instant::now();
     let fetched = tokio::select! {
         biased;
@@ -432,6 +465,13 @@ async fn process_pointer<R: Responder>(
     };
     let bytes = match fetched {
         None => {
+            // Daemon-cancelled while the S3 fetch rode the hold: release
+            // at visibility 0 for immediate redelivery when the hold is
+            // still intact, like the source finally path. A lost hold
+            // already stopped beating, so there is nothing to release.
+            if cancel.is_cancelled() && hold.loss().is_none() {
+                let _ = shared.fabric.extend(receipt, 0).await;
+            }
             hold.release().await;
             return;
         }
@@ -486,9 +526,16 @@ async fn process_pointer<R: Responder>(
         interface_id = %envelope.interface_id(),
         delivery,
     );
-    attempt_claimed(
-        shared, &envelope, message, delivery, hold, cancel, claim, started,
-    )
+    attempt_claimed(ClaimedAttempt {
+        shared,
+        envelope: &envelope,
+        message,
+        delivery,
+        hold,
+        cancel,
+        claim,
+        started,
+    })
     .instrument(span)
     .await;
 }
@@ -558,23 +605,25 @@ fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Env
 }
 
 /// A fetch that kept failing past the delivery cap: no outlet post, no SQS
-/// delete — only the settled-mark and the failed tombstone, leaving the
+/// delete — only the record's settled status and failed verdict, leaving the
 /// pointer for the DLQ. A marks failure leaves the message for redelivery.
 async fn mark_poison<R>(shared: &Shared<R>, message_id: &str) {
     let mut con = shared.redis.clone();
+    let record = shared.keys.generation_record(message_id);
     let result: redis::RedisResult<()> = redis::pipe()
         .atomic()
-        .cmd("SET")
-        .arg(shared.keys.settled(message_id))
-        .arg("1")
-        .arg("EX")
-        .arg(shared.knobs.settled_ttl_seconds)
+        .cmd("HSET")
+        .arg(&record)
+        .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
+        .arg(crate::record::GENERATION_RECORD_SETTLED_STATUS)
+        .arg(crate::record::GENERATION_RECORD_VERDICT_FIELD)
+        .arg(TaskDoneVerdict::Failed.as_str())
+        .arg(crate::record::GENERATION_RECORD_SETTLED_AT_FIELD)
+        .arg(crate::record::now_ms())
         .ignore()
-        .cmd("SET")
-        .arg(shared.keys.task_done(message_id))
-        .arg("failed")
-        .arg("EX")
-        .arg(shared.knobs.settled_ttl_seconds)
+        .cmd("EXPIRE")
+        .arg(&record)
+        .arg(shared.knobs.record_ttl_seconds)
         .ignore()
         .query_async(&mut con)
         .await;
@@ -652,23 +701,36 @@ async fn attempt_inline<R: Responder>(
     }
 
     let cancel = shared.cancel.child_token();
-    let hold = start_hold(shared, receipt, &cancel);
+    let hold = start_hold(shared, receipt, &cancel).await;
     let started = Instant::now();
     run_generation(shared, envelope, message, hold, cancel, None, started).await;
 }
 
-/// The claimed-envelope half of an attempt: the hold already covers the S3
-/// fetch, and the checks, generation, and settle run under it.
-async fn attempt_claimed<R: Responder>(
-    shared: &Shared<R>,
-    envelope: &Envelope,
-    message: &Received,
+/// The claimed-envelope half's inputs, bundled so `attempt_claimed` stays
+/// under the argument limit.
+struct ClaimedAttempt<'a, R> {
+    shared: &'a Shared<R>,
+    envelope: &'a Envelope,
+    message: &'a Received,
     delivery: u32,
     hold: Hold,
     cancel: CancellationToken,
     claim: Claim,
     started: Instant,
-) {
+}
+/// The claimed-envelope half of an attempt: the hold already covers the S3
+/// fetch, and the checks, generation, and settle run under it.
+async fn attempt_claimed<R: Responder>(params: ClaimedAttempt<'_, R>) {
+    let ClaimedAttempt {
+        shared,
+        envelope,
+        message,
+        delivery,
+        hold,
+        cancel,
+        claim,
+        started,
+    } = params;
     let receipt = message.receipt_handle.as_str();
     if let Some(bound) = stale_bound(
         envelope.queued_at(),
@@ -732,21 +794,30 @@ async fn attempt_claimed<R: Responder>(
 /// first-delivery steering that arrived before the push. `Err` abandons the
 /// message for redelivery.
 async fn clear_stale_steering<R>(shared: &Shared<R>, envelope: &Envelope) -> Result<(), ()> {
-    let cleared: redis::RedisResult<i64> = redis::cmd("DEL")
-        .arg(shared.keys.steering(envelope.message_id()))
-        .query_async(&mut shared.redis.clone())
-        .await;
-    if let Err(error) = cleared {
-        tracing::warn!(%error, "steering clear at claim failed — abandoning for redelivery");
-        return Err(());
+    let cleared: redis::RedisResult<(Vec<Option<String>>, i64)> =
+        settle::clear_stale_steering_marks(&shared.keys, envelope.message_id())
+            .query_async(&mut shared.redis.clone())
+            .await;
+    match cleared {
+        Ok((json, _)) => {
+            let dropped = crate::record::cleared_steering_count(json);
+            if dropped > 0 {
+                tracing::warn!(dropped, "redelivery dropped stale steering entries");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            tracing::warn!(%error, "steering clear at claim failed — abandoning for redelivery");
+            Err(())
+        }
     }
-    Ok(())
 }
 
 /// Starts the heartbeat hold that keeps one message invisible across
 /// hydration and generation. Losing it cancels `on_lost`.
-fn start_hold<R>(shared: &Shared<R>, receipt: &str, on_lost: &CancellationToken) -> Hold {
-    Hold::start(
+async fn start_hold<R>(shared: &Shared<R>, receipt: &str, on_lost: &CancellationToken) -> Hold {
+    shared.unsettled.lock().await.insert(receipt.to_owned());
+    let mut hold = Hold::start(
         Arc::clone(&shared.extender),
         receipt.to_owned(),
         HoldKnobs {
@@ -755,7 +826,9 @@ fn start_hold<R>(shared: &Shared<R>, receipt: &str, on_lost: &CancellationToken)
             deadline: shared.knobs.hold_deadline,
         },
         on_lost.clone(),
-    )
+    );
+    hold.unsettle = Some((Arc::clone(&shared.unsettled), receipt.to_owned()));
+    hold
 }
 
 /// Generates under the hold and settles, then releases the hold exactly once.
@@ -772,7 +845,7 @@ async fn run_generation<R: Responder>(
     let answer = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
-        answer = shared.responder.respond(envelope, cancel.clone()) => Some(answer),
+        answer = shared.responder.respond(envelope, message.receive_count, cancel.clone()) => Some(answer),
     };
     let generation_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match answer {
@@ -799,9 +872,12 @@ async fn run_generation<R: Responder>(
             )
             .await;
         }
-        Some(Err(AttemptError::Permanent(error))) => {
+        Some(Err(AttemptError::Permanent {
+            message: error,
+            span_context,
+        })) => {
             tracing::warn!(%error, generation_ms, "deterministic agent failure");
-            let body = CallbackBody::failed(envelope, error);
+            let body = CallbackBody::failed(envelope, &error);
             settle::settle(
                 shared,
                 envelope,
@@ -809,7 +885,7 @@ async fn run_generation<R: Responder>(
                 receipt,
                 Disposition::Delete,
                 claim.as_ref(),
-                None,
+                span_context.as_ref(),
             )
             .await;
         }
@@ -832,7 +908,7 @@ async fn release_tail<R>(shared: &Shared<R>, receipt: &str, hold: Hold) {
     hold.release().await;
     if shared.cancel.is_cancelled()
         && lost.is_none()
-        && let Err(error) = shared.fabric.change_visibility(receipt, 0).await
+        && let Err(error) = shared.fabric.extend(receipt, 0).await
     {
         tracing::warn!(%error, "releasing a cancelled attempt's message failed; it reappears at visibility expiry");
     }

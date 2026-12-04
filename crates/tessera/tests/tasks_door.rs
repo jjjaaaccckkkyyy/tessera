@@ -87,6 +87,9 @@ fn inference() -> InferenceConfig {
     InferenceConfig {
         openrouter_api_key: Some("sk-or-test".into()),
         openrouter_base_url: None,
+        isoquant_api_key: None,
+        isoquant_base_url: tessera::config::DEFAULT_ISOQUANT_BASE_URL.to_owned(),
+        isoquant_pricing: tessera::config::default_isoquant_pricing(),
         default_route: vec![InferenceRoute::openrouter(
             "deepseek/deepseek-v4.1-flash-1017",
         )],
@@ -96,7 +99,9 @@ fn inference() -> InferenceConfig {
         temperature: 0.9,
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        inflight_compaction_enabled: false,
+        inflight_compaction_threshold_bytes: 0,
     }
 }
 

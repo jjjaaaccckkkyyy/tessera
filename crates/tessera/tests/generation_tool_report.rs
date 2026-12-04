@@ -20,8 +20,11 @@ fn config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_threshold_bytes: 0,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -76,7 +79,7 @@ async fn a_delivered_tool_turn_carries_the_tool_report() {
     wire["search"] = json!({"provider": ["brave"]});
     let reply = responder(&server.base_url)
         .with_search(keyless_search())
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("the tool turn delivers");
     assert_eq!(reply.reply_text, "Searched and done.");
@@ -91,8 +94,28 @@ async fn a_delivered_tool_turn_carries_the_tool_report() {
         reply.extra
     );
     assert!(
-        report.get("latencyMs").is_some_and(|latency| latency.is_u64()),
+        report
+            .get("latencyMs")
+            .is_some_and(|latency| latency.is_u64()),
         "the failed call carries its latency: {:?}",
+        reply.extra
+    );
+    assert_eq!(
+        report.get("resultCount"),
+        Some(&json!(0)),
+        "a failed search counts no results: {:?}",
+        reply.extra
+    );
+    assert_eq!(
+        report.get("provider"),
+        Some(&json!("brave")),
+        "the serving provider rides the report: {:?}",
+        reply.extra
+    );
+    assert_eq!(
+        report.get("tier"),
+        Some(&json!(["brave"])),
+        "the ladder rung rides the report: {:?}",
         reply.extra
     );
     assert_eq!(
@@ -110,11 +133,63 @@ async fn a_delivered_tool_turn_carries_the_tool_report() {
 }
 
 #[tokio::test]
+async fn a_delivered_fetch_carries_the_fetch_dialect() {
+    let server = mock_openai::start().await;
+    let mut wire = base("m-fetch", "mock/fetch-self-then-answer");
+    wire["fetch"] = json!({});
+    let reply = responder(&server.base_url)
+        .with_fetch(tessera::generation::FetchConfig {
+            bundle_enabled: true,
+            methods: vec!["GET".into()],
+            max_hops: 3,
+            timeout_ms: 8_000,
+            max_response_bytes: 65_536,
+            shrink_threshold_bytes: 262_144,
+            domain_blocklist: vec![],
+            // The mock serves the page on loopback; the SSRF chain itself
+            // is pinned elsewhere.
+            domain_allowlist: vec!["127.0.0.1".into()],
+            domain_allowlist_mode: true,
+            skip_ssrf_check_for_allowed_hosts: true,
+            signer: "none".into(),
+            signer_key_ref: None,
+        })
+        .respond(&envelope(wire), None, CancellationToken::new())
+        .await
+        .expect("the fetch turn delivers");
+    assert_eq!(reply.reply_text, "Fetched and done.");
+    let tools = reply.extra.get("tools").expect("the fetch call ran");
+    assert_eq!(tools.as_array().map(Vec::len), Some(1));
+    let report = &tools[0];
+    assert_eq!(report.get("tool"), Some(&json!("web_fetch")));
+    assert_eq!(report.get("ok"), Some(&json!(true)));
+    assert_eq!(
+        report.get("fetch"),
+        Some(&json!({
+            "requests": 1,
+            "ok": 1,
+            "error": 0,
+            "bytes": 18,
+            "statuses": {"200": 1},
+        })),
+        "the chain dialect rides the report: {:?}",
+        reply.extra
+    );
+    assert_eq!(
+        report.get("provider"),
+        None,
+        "fetch names no provider: {:?}",
+        report
+    );
+}
+
+#[tokio::test]
 async fn a_tool_free_delivery_omits_the_tool_report() {
     let server = mock_openai::start().await;
     let reply = responder(&server.base_url)
         .respond(
             &envelope(base("m-plain", "mock/text")),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -156,6 +231,7 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
             .with_base_url(server.base_url.clone()),
     );
     let spec = tessera::generation::GenSpec {
+        service: tessera::generation::RouteService::OpenRouter,
         model: "mock/register-then-answer".into(),
         messages: vec![],
         prompt: "triage everything".into(),
@@ -172,15 +248,19 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
     }];
     let outcome = generator
         .generate_with_tools(
-            &spec,
-            &tools,
-            &AlwaysOk,
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec,
+                tools: &tools,
+                executor: &AlwaysOk,
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+                    max_steps: 17,
+                    compaction_enabled: false,
+                    compaction_threshold_bytes: 0,
+                },
+                boundary: None::<&mut NoBoundary>,
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -233,6 +313,7 @@ async fn an_unbacked_report_plan_round_skips_and_posts_nothing() {
         )
         .respond(
             &envelope(base("m-plan", "mock/report-then-answer")),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -247,7 +328,9 @@ async fn an_unbacked_report_plan_round_skips_and_posts_nothing() {
     );
     assert_eq!(tools[0].get("ok"), Some(&json!(true)));
     assert!(
-        tools[0].get("latencyMs").is_some_and(|latency| latency.is_u64()),
+        tools[0]
+            .get("latencyMs")
+            .is_some_and(|latency| latency.is_u64()),
         "the skipped call still reports its latency: {reply:?}"
     );
     let got = receiver.settle_quietly(Duration::from_millis(500)).await;
@@ -281,6 +364,7 @@ async fn a_disabled_knob_suppresses_plans() {
         )
         .respond(
             &envelope(base("m-plan-off", "mock/report-then-answer")),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -325,7 +409,7 @@ async fn an_envelope_opt_out_suppresses_plans_when_the_knob_is_on() {
             }),
             true,
         )
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("the report round delivers");
     assert_eq!(reply.reply_text, "Reported and done.");

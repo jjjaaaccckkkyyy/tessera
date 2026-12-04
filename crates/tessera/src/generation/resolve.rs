@@ -4,14 +4,14 @@
 //! Source parity: `platform/inference.ts` `resolveInferenceSettings` (effort
 //! clamps to its ceiling, tokens take the minimum, temperature rides
 //! verbatim) and `agent.ts` `clampGeneration` (total clamps to
-//! `GENERATION_TOTAL_CEILING_MS` with a WARN, idle only tightens the
+//! `GENERATION_TOTAL_TIMEOUT_CEILING_MS` with a WARN, idle only tightens the
 //! operator window with a WARN, idle folds under the total, recursion rides
 //! the ceiling with a WARN). The effective bounds ride into the callback so
 //! it records their effect.
 
 use std::time::Duration;
 
-use crate::envelope::{AskedBounds, Envelope};
+use crate::envelope::{AskedBounds, Envelope, RouteService};
 
 use super::Effort;
 
@@ -22,19 +22,31 @@ pub struct GenerationConfig {
     pub effort_max: Effort,
     pub max_output_tokens: u64,
     pub temperature: f64,
-    /// Silent pushes run this long: `GENERATION_TIMEOUT_MS`, boot-kept under
-    /// the ceiling.
+    /// Silent pushes run this long: `GENERATION_TOTAL_TIMEOUT_DEFAULT_MS`,
+    /// boot-kept under the ceiling.
     pub timeout_ms: u64,
-    /// Idle only ever tightens this window: `GENERATION_IDLE_TIMEOUT_MS`.
+    /// Idle only ever tightens this window:
+    /// `GENERATION_STREAM_IDLE_TIMEOUT_MS`.
     pub idle_timeout_ms: u64,
-    /// The widest total window any push may run: `GENERATION_TOTAL_CEILING_MS`.
+    /// The widest total window any push may run:
+    /// `GENERATION_TOTAL_TIMEOUT_CEILING_MS`.
     pub total_ceiling_ms: u64,
-    /// The widest recursion any push may ask for: `GENERATION_RECURSION_LIMIT`,
-    /// boot-floored at 17. An over-ask clamps to it with a WARN.
-    pub recursion_limit: u64,
+    /// The operator ceiling on a push graph-step budget:
+    /// `GENERATION_GRAPH_STEP_CEILING`. `None` leaves the runtime default:
+    /// over-asks run unclamped and unasked pushes run the floor. An explicit
+    /// ceiling under the fixed floor refuses boot; an over-ask clamps to it
+    /// with a WARN.
+    pub recursion_limit: Option<u64>,
     /// Whether an OpenRouter key is configured; without one every OpenRouter
     /// route fails closed before dispatch.
     pub has_openrouter_key: bool,
+    /// Whether an Isoquant key is configured; without one every Isoquant
+    /// route fails closed before dispatch.
+    pub has_isoquant_key: bool,
+    /// In-flight compaction beside tool execution; the serialized
+    /// transcript threshold that triggers a check.
+    pub compaction_enabled: bool,
+    pub compaction_threshold_bytes: u64,
 }
 
 /// The effective per-attempt bounds: what the callback `generation` field
@@ -51,6 +63,14 @@ pub struct EffectiveBounds {
 /// source `GENERATION_RECURSION_FLOOR`.
 pub const RECURSION_FLOOR: u64 = 17;
 
+/// One resolved leg: the service plus the model identifier (`model` or
+/// `model:variant`) the leg requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRoute {
+    pub service: RouteService,
+    pub model: String,
+}
+
 /// One envelope fully resolved: the route fallback order plus the settings
 /// each route attempt runs with.
 #[derive(Clone, Debug)]
@@ -58,8 +78,8 @@ pub struct Resolved {
     /// The loop's hard step bound: the asked-and-bounded recursion limit,
     /// or the floor-raised ceiling when the push asked nothing.
     pub recursion_steps: u64,
-    /// Model identifiers in fallback order (`model` or `model:variant`).
-    pub models: Vec<String>,
+    /// Routes in fallback order; index 0 is tried first.
+    pub routes: Vec<ResolvedRoute>,
     pub effort: Option<Effort>,
     pub temperature: f64,
     pub max_output_tokens: u64,
@@ -74,6 +94,28 @@ pub struct Resolved {
     pub asked: AskedBounds,
 }
 
+/// The effective effort without the clamp WARN: explicit asks stronger than
+/// the ceiling become the ceiling, like `resolve`. The intake guard reads
+/// this so the compatibility check sees what generation will run.
+pub fn resolve_effort(asked: Option<Effort>, default: Effort, max: Effort) -> Effort {
+    match asked {
+        None => default,
+        Some(asked) if asked > max => max,
+        Some(asked) => asked,
+    }
+}
+
+impl Resolved {
+    /// Model identifiers in fallback order (`model` or `model:variant`),
+    /// the trace echo of the resolved routes.
+    pub fn models(&self) -> Vec<String> {
+        self.routes
+            .iter()
+            .map(|route| route.model.clone())
+            .collect()
+    }
+}
+
 /// Resolve one envelope against the operator ceilings. Effort stronger than
 /// the ceiling clamps to it with a WARN; output tokens take the minimum with
 /// a WARN; temperature rides verbatim, including an explicit zero.
@@ -81,11 +123,11 @@ pub struct Resolved {
 /// echoes the effective value.
 pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
     let policy = envelope.inference_policy();
-    let models = policy
+    let routes = policy
         .iter()
-        .map(|route| match &route.variant {
-            Some(variant) => format!("{}:{variant}", route.model),
-            None => route.model.clone(),
+        .map(|route| ResolvedRoute {
+            service: route.service,
+            model: route.identifier(),
         })
         .collect();
 
@@ -153,15 +195,20 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
     };
     let idle_ms = idle_tightened.min(total_ms);
     let recursion_limit = match asked.recursion_limit {
-        Some(asked) if asked > config.recursion_limit => {
+        Some(asked)
+            if config
+                .recursion_limit
+                .is_some_and(|ceiling| asked > ceiling) =>
+        {
+            let ceiling = config.recursion_limit.expect("guarded by is_some_and");
             tracing::warn!(
                 warning = "generation-recursion-clamp",
                 asked_recursion_limit = asked,
-                effective_recursion_limit = config.recursion_limit,
-                ceiling = config.recursion_limit,
+                effective_recursion_limit = ceiling,
+                ceiling = ceiling,
                 "generation recursionLimit clamped to the operator recursion ceiling"
             );
-            Some(config.recursion_limit)
+            Some(ceiling)
         }
         Some(asked) if asked < RECURSION_FLOOR => {
             tracing::warn!(
@@ -176,9 +223,14 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
         asked => asked,
     };
     // The loop's hard step bound: the asked-and-bounded value, or the
-    // floor-raised ceiling when unasked — like the source, the advisory
-    // maxTurn never bounds it.
-    let recursion_steps = recursion_limit.unwrap_or(config.recursion_limit.max(RECURSION_FLOOR));
+    // floor-raised ceiling when unasked (the floor when no ceiling is set) —
+    // like the source, the advisory maxTurn never bounds it.
+    let recursion_steps = recursion_limit.unwrap_or_else(|| {
+        config
+            .recursion_limit
+            .map(|c| c.max(RECURSION_FLOOR))
+            .unwrap_or(RECURSION_FLOOR)
+    });
     let bounds = asked.present.then_some(EffectiveBounds {
         total_ms,
         idle_ms,
@@ -187,8 +239,8 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
     });
 
     Resolved {
+        routes,
         recursion_steps,
-        models,
         effort,
         temperature,
         max_output_tokens,

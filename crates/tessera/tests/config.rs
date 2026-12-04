@@ -43,13 +43,13 @@ const CALLBACK_SECRET: &str = "callback-secret-0123456789";
 
 #[test]
 fn outlet_and_drain_defaults_apply() {
-    let config = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE]).unwrap();
+    let config = run_config(&["--keys-json", KEYS, "--envelope-queue-url", QUEUE]).unwrap();
     assert_eq!(config.outlet.callback_url, CALLBACK);
     assert_eq!(config.outlet.callback_secret, CALLBACK_SECRET);
     assert_eq!(config.outlet.attempts, 3);
     assert_eq!(config.outlet.attempt_timeout, Duration::from_millis(5_000));
     assert_eq!(config.outlet.backoff_base, Duration::from_millis(1_000));
-    assert_eq!(config.worker.settled_ttl_seconds, 300);
+    assert_eq!(config.worker.record_ttl_seconds, 3600);
     assert_eq!(config.worker.generation_total_ceiling_ms, 115_000);
     // 115000 + (3 × 5000 + 1000 × (2² − 1)) + 5000
     assert_eq!(config.worker.hold_deadline_ms, 138_000);
@@ -59,11 +59,100 @@ fn outlet_and_drain_defaults_apply() {
 }
 
 #[test]
+fn an_isoquant_default_policy_refuses_boot_without_its_key() {
+    // The dev shell exports ISOQUANT_API_KEY; drop it so boot sees no key.
+    // No other test reads the ambient variable: every other Isoquant case
+    // passes an explicit flag, which wins over env.
+    unsafe { std::env::remove_var("ISOQUANT_API_KEY") };
+    let err = run_config_raw(&[
+        "--keys-json",
+        KEYS,
+        "--envelope-queue-url",
+        QUEUE,
+        "--callback-url",
+        CALLBACK,
+        "--callback-secret",
+        CALLBACK_SECRET,
+        "--generation-inference-routing",
+        r#"[{"service":"isoquant","model":"glm-5.3-flash"}]"#,
+        "--openrouter-api-key",
+        "test-openrouter-key",
+    ])
+    .unwrap_err();
+    assert!(
+        err.contains(
+            "missing required configuration: isoquantApiKey (ISOQUANT_API_KEY is required by the inference policy)"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn isoquant_pricing_merges_explicit_entries_over_the_builtins() {
+    let config = run_config(&[
+        "--keys-json",
+        KEYS,
+        "--envelope-queue-url",
+        QUEUE,
+        "--isoquant-api-key",
+        "test-isoquant-key",
+        "--isoquant-pricing",
+        r#"{"glm-5.3-flash":{"inputUsdPerMillion":1.0,"outputUsdPerMillion":2.0}}"#,
+    ])
+    .unwrap();
+    let pricing = &config.inference.isoquant_pricing;
+    assert_eq!(pricing["glm-5.3-flash"].input_usd_per_million, 1.0);
+    assert_eq!(
+        pricing["glm-5.3-flash"].cached_input_usd_per_million, None,
+        "an explicit entry replaces its whole row, like the source spread"
+    );
+    assert_eq!(
+        pricing["deepseek-v4.1-flash-1017-fast"].output_usd_per_million,
+        0.37
+    );
+    assert_eq!(
+        config.inference.isoquant_base_url,
+        "https://api.isoquant.ai/v1"
+    );
+}
+
+#[test]
+fn isoquant_pricing_rejects_malformed_rates() {
+    let err = run_config(&[
+        "--keys-json",
+        KEYS,
+        "--envelope-queue-url",
+        QUEUE,
+        "--isoquant-pricing",
+        r#"{"glm-5.3-flash":{"inputUsdPerMillion":"cheap","outputUsdPerMillion":2.0}}"#,
+    ])
+    .unwrap_err();
+    assert!(err.contains("isoquantPricing.glm-5.3-flash"), "{err}");
+}
+
+#[test]
+fn an_openrouter_model_variant_suffix_becomes_the_route_variant() {
+    let config = run_config(&[
+        "--keys-json",
+        KEYS,
+        "--envelope-queue-url",
+        QUEUE,
+        "--openrouter-model",
+        "a/b:nitro",
+    ])
+    .unwrap();
+    assert_eq!(config.inference.default_route.len(), 1);
+    let route = &config.inference.default_route[0];
+    assert_eq!(route.model, "a/b");
+    assert_eq!(route.variant.as_deref(), Some("nitro"));
+}
+
+#[test]
 fn run_refuses_boot_without_an_inference_key() {
     let err = run_config_raw(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
         "--callback-url",
         CALLBACK,
@@ -73,7 +162,7 @@ fn run_refuses_boot_without_an_inference_key() {
     .unwrap_err();
     assert!(
         err.contains(
-            "missing required configuration: OPENROUTER_API_KEY is required by the inference policy"
+            "missing required configuration: openrouterApiKey (OPENROUTER_API_KEY is required by the inference policy)"
         ),
         "{err}"
     );
@@ -81,7 +170,7 @@ fn run_refuses_boot_without_an_inference_key() {
 
 #[test]
 fn run_refuses_a_missing_or_malformed_outlet() {
-    let base = ["--keys-json", KEYS, "--sqs-queue-url", QUEUE];
+    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
     let err = run_config_raw(&base).unwrap_err();
     assert!(
         err.contains("missing required configuration: CALLBACK_URL"),
@@ -130,16 +219,16 @@ fn run_refuses_a_missing_or_malformed_outlet() {
             "CALLBACK_TIMEOUT_MS must be at least 100",
         ),
         (
-            ["--retry-backoff-base-ms", "9"],
-            "RETRY_BACKOFF_BASE_MS must be at least 10",
+            ["--callback-retry-backoff-base-ms", "9"],
+            "CALLBACK_RETRY_BACKOFF_BASE_MS must be at least 10",
         ),
         (
-            ["--steering-settled-ttl-seconds", "0"],
-            "STEERING_SETTLED_TTL_SECONDS must be at least 1",
+            ["--steering-settled-window-seconds", "0"],
+            "STEERING_SETTLED_WINDOW_SECONDS must be at least 1",
         ),
         (
-            ["--generation-total-ceiling-ms", "999"],
-            "GENERATION_TOTAL_CEILING_MS must be at least 1000",
+            ["--generation-total-timeout-ceiling-ms", "50"],
+            "GENERATION_TOTAL_TIMEOUT_CEILING_MS must be at least 100",
         ),
         (
             ["--shutdown-grace-ms", "137999"],
@@ -152,6 +241,15 @@ fn run_refuses_a_missing_or_malformed_outlet() {
         let err = run_config(&args).unwrap_err();
         assert!(err.contains(want), "{flags:?}: {err}");
     }
+    let mut args = base.to_vec();
+    args.extend([
+        "--generation-total-timeout-default-ms",
+        "200",
+        "--generation-total-timeout-ceiling-ms",
+        "500",
+    ]);
+    let config = run_config(&args).unwrap();
+    assert_eq!(config.worker.generation_total_ceiling_ms, 500);
     let mut args = base.to_vec();
     args.extend(["--shutdown-grace-ms", "200000"]);
     let config = run_config(&args).unwrap();
@@ -260,7 +358,7 @@ fn the_backlog_default_is_half_the_stale_budget_depth() {
 
 #[test]
 fn run_defaults_apply_when_neither_flag_nor_env_is_set() {
-    let config = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE]).unwrap();
+    let config = run_config(&["--keys-json", KEYS, "--envelope-queue-url", QUEUE]).unwrap();
     assert_eq!(config.intake.port, 8090);
     assert_eq!(config.intake.body_warn_bytes, 1_048_576);
     assert_eq!(config.intake.seen_ttl_seconds, 3600);
@@ -282,9 +380,9 @@ fn the_backlog_derives_from_the_drain_tier_unless_set_explicitly() {
     let derived = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--worker-concurrency",
+        "--generation-concurrency",
         "128",
     ])
     .unwrap();
@@ -292,11 +390,11 @@ fn the_backlog_derives_from_the_drain_tier_unless_set_explicitly() {
     let explicit = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--worker-concurrency",
+        "--generation-concurrency",
         "128",
-        "--max-backlog",
+        "--intake-queue-depth-limit",
         "3",
     ])
     .unwrap();
@@ -308,7 +406,7 @@ fn inference_routing_overrides_the_openrouter_model_default() {
     let config = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
         "--openrouter-model",
         "a/b",
@@ -321,9 +419,9 @@ fn inference_routing_overrides_the_openrouter_model_default() {
     let config = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--inference-routing",
+        "--generation-inference-routing",
         r#"[{"service":"openrouter","model":"c/d"}]"#,
     ])
     .unwrap();
@@ -334,14 +432,16 @@ fn inference_routing_overrides_the_openrouter_model_default() {
     let err = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--inference-routing",
+        "--generation-inference-routing",
         "[]",
     ])
     .unwrap_err();
     assert!(
-        err.contains("INFERENCE_ROUTING must be a non-empty JSON array of inference routes"),
+        err.contains(
+            "GENERATION_INFERENCE_ROUTING must be a non-empty JSON array of inference routes"
+        ),
         "{err}"
     );
 }
@@ -350,57 +450,57 @@ fn inference_routing_overrides_the_openrouter_model_default() {
 fn run_refuses_bad_queue_and_bucket_settings() {
     let err = run_config(&["--keys-json", KEYS]).unwrap_err();
     assert!(
-        err.contains("missing required configuration: SQS_QUEUE_URL"),
+        err.contains("missing required configuration: ENVELOPE_QUEUE_URL"),
         "{err}"
     );
     let err = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         "http://sqs.example/000/q",
     ])
     .unwrap_err();
     assert!(
-        err.contains("SQS_QUEUE_URL must be https (loopback http allowed)"),
+        err.contains("ENVELOPE_QUEUE_URL must be https (loopback http allowed)"),
         "{err}"
     );
     let err = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--sqs-claim-bucket",
+        "--s3-claim-check-bucket",
         "s3://bucket",
     ])
     .unwrap_err();
     assert!(
-        err.contains("SQS_CLAIM_BUCKET must be a bucket name"),
+        err.contains("S3_CLAIM_CHECK_BUCKET must be a bucket name"),
         "{err}"
     );
     let err = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--seen-ttl-seconds",
+        "--message-state-ttl-seconds",
         "0",
     ])
     .unwrap_err();
     assert!(
-        err.contains("INTAKE_SEEN_TTL_SECONDS must be at least 1"),
+        err.contains("MESSAGE_STATE_TTL_SECONDS must be at least 1"),
         "{err}"
     );
     let err = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--max-backlog",
+        "--intake-queue-depth-limit",
         "0",
     ])
     .unwrap_err();
     assert!(
-        err.contains("INTAKE_MAX_BACKLOG must be at least 1"),
+        err.contains("INTAKE_QUEUE_DEPTH_LIMIT must be at least 1"),
         "{err}"
     );
 }
@@ -410,35 +510,35 @@ fn run_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
     let err = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--worker-concurrency",
+        "--generation-concurrency",
         "0",
     ])
     .unwrap_err();
     assert!(
-        err.contains("WORKER_CONCURRENCY must be at least 1"),
+        err.contains("GENERATION_CONCURRENCY must be at least 1"),
         "{err}"
     );
     let err = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--stale-envelope-ms",
+        "--envelope-max-age-ms",
         "35000",
     ])
     .unwrap_err();
     assert!(
-        err.contains("STALE_ENVELOPE_MS must be greater than 35000"),
+        err.contains("ENVELOPE_MAX_AGE_MS must be greater than 35000"),
         "{err}"
     );
     let ok = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--stale-envelope-ms",
+        "--envelope-max-age-ms",
         "35001",
     ]);
     assert!(ok.is_ok(), "{:?}", ok.err());
@@ -450,10 +550,10 @@ fn tessera_run(env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     for key in [
         "INTAKE_KEYS_JSON",
         "INTAKE_PORT",
-        "SQS_QUEUE_URL",
-        "SQS_CLAIM_BUCKET",
-        "SQS_ENDPOINT_URL",
-        "INTAKE_MAX_BACKLOG",
+        "ENVELOPE_QUEUE_URL",
+        "S3_CLAIM_CHECK_BUCKET",
+        "RUN_SQS_S3_ENDPOINT_URL",
+        "INTAKE_QUEUE_DEPTH_LIMIT",
         "REDIS_URI",
         "CALLBACK_URL",
         "CALLBACK_SECRET",
@@ -470,7 +570,7 @@ fn a_flag_beats_the_environment() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("missing required configuration: SQS_QUEUE_URL"),
+        stderr.contains("missing required configuration: ENVELOPE_QUEUE_URL"),
         "{stderr}"
     );
 }
@@ -492,7 +592,7 @@ fn the_environment_beats_the_default() {
 
 #[test]
 fn run_without_keys_refuses_to_boot() {
-    let out = tessera_run(&[("SQS_QUEUE_URL", QUEUE)], &[]);
+    let out = tessera_run(&[("ENVELOPE_QUEUE_URL", QUEUE)], &[]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -503,7 +603,7 @@ fn run_without_keys_refuses_to_boot() {
 
 #[test]
 fn context_and_task_knob_defaults_apply() {
-    let config = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE]).unwrap();
+    let config = run_config(&["--keys-json", KEYS, "--envelope-queue-url", QUEUE]).unwrap();
     assert_eq!(config.worker.context_idle_ttl_seconds, 2_592_000);
     assert_eq!(config.worker.task_register_min_turns, 3);
     assert_eq!(config.worker.task_description_max_bytes, 512);
@@ -513,7 +613,7 @@ fn context_and_task_knob_defaults_apply() {
 
 #[test]
 fn task_entry_ttl_floor_clamps_to_the_generation_ceiling() {
-    let base = ["--keys-json", KEYS, "--sqs-queue-url", QUEUE];
+    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
     let floor = |args: &[&str]| {
         let mut full: Vec<&str> = base.to_vec();
         full.extend_from_slice(args);
@@ -527,9 +627,9 @@ fn task_entry_ttl_floor_clamps_to_the_generation_ceiling() {
     // A tighter ceiling lowers the floor (timeout stays under the ceiling).
     assert_eq!(
         floor(&[
-            "--generation-total-ceiling-ms",
+            "--generation-total-timeout-ceiling-ms",
             "60000",
-            "--generation-timeout-ms",
+            "--generation-total-timeout-default-ms",
             "30000",
             "--task-entry-ttl-seconds",
             "60"
@@ -542,13 +642,23 @@ fn task_entry_ttl_floor_clamps_to_the_generation_ceiling() {
 fn zero_knobs_refuse_with_the_env_name() {
     for (flag, env) in [
         ("--context-idle-ttl-seconds", "CONTEXT_IDLE_TTL_SECONDS"),
-        ("--task-register-min-turns", "TASK_REGISTER_MIN_TURNS"),
+        (
+            "--task-persist-estimated-turns-threshold",
+            "TASK_PERSIST_ESTIMATED_TURNS_THRESHOLD",
+        ),
         ("--task-description-max-bytes", "TASK_DESCRIPTION_MAX_BYTES"),
         ("--task-entry-ttl-seconds", "TASK_ENTRY_TTL_SECONDS"),
         ("--task-list-max", "TASK_LIST_MAX"),
     ] {
-        let error = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE, flag, "0"])
-            .expect_err(&format!("{env} of 0 must refuse"));
+        let error = run_config(&[
+            "--keys-json",
+            KEYS,
+            "--envelope-queue-url",
+            QUEUE,
+            flag,
+            "0",
+        ])
+        .expect_err(&format!("{env} of 0 must refuse"));
         assert!(
             error.contains(&format!("{env} must be at least 1")),
             "{error}"
@@ -558,7 +668,7 @@ fn zero_knobs_refuse_with_the_env_name() {
 
 #[test]
 fn langfuse_stays_off_without_the_key_pair_and_resolves_defaults() {
-    let config = run_config(&["--keys-json", KEYS, "--sqs-queue-url", QUEUE]).unwrap();
+    let config = run_config(&["--keys-json", KEYS, "--envelope-queue-url", QUEUE]).unwrap();
     assert!(config.langfuse.credentials.is_none());
     assert!(!config.langfuse.tracing_enabled());
     assert!(config.langfuse.mask_ambient);
@@ -572,7 +682,7 @@ fn langfuse_serving_knobs_need_the_key_pair() {
     let base = [
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
         "--langfuse-public-key",
         "pk-test",
@@ -585,14 +695,14 @@ fn langfuse_serving_knobs_need_the_key_pair() {
     let named = [
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
-        "--langfuse-prompt-name",
+        "--langfuse-core-prompt-name",
         "custom-core",
     ];
     let err = run_config(&named).unwrap_err();
     assert!(
-        err.contains("LANGFUSE_PROMPT_NAME requires LANGFUSE_PUBLIC_KEY"),
+        err.contains("LANGFUSE_CORE_PROMPT_NAME requires LANGFUSE_PUBLIC_KEY"),
         "{err}"
     );
 }
@@ -602,19 +712,19 @@ fn langfuse_resolves_names_label_mask_and_budget_with_the_pair() {
     let config = run_config(&[
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
         "--langfuse-public-key",
         "pk-test",
         "--langfuse-secret-key",
         "sk-test",
-        "--langfuse-prompt-name",
+        "--langfuse-core-prompt-name",
         "custom-core",
         "--langfuse-prompt-label",
         "staging",
         "--langfuse-mask-ambient",
         "off",
-        "--prompt-fetch-budget-ms",
+        "--langfuse-prompt-resolution-budget-ms",
         "500",
     ])
     .unwrap();
@@ -634,7 +744,7 @@ fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
     let base = [
         "--keys-json",
         KEYS,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         QUEUE,
         "--langfuse-public-key",
         "pk-test",
@@ -656,17 +766,232 @@ fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
 
 #[test]
 fn report_plan_defaults_on_and_parses_off() {
-    let base = ["--keys-json", KEYS, "--sqs-queue-url", QUEUE];
+    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
     let config = run_config(&base).unwrap();
     assert!(
         config.outlet.report_plan_enabled,
         "working lines default on"
     );
     let mut off = base.to_vec();
-    off.extend(["--report-plan-enabled", "off"]);
+    off.extend(["--working-line-reporting-enabled", "off"]);
     assert!(!run_config(&off).unwrap().outlet.report_plan_enabled);
     let mut bad = base.to_vec();
-    bad.extend(["--report-plan-enabled", "maybe"]);
+    bad.extend(["--working-line-reporting-enabled", "maybe"]);
     let err = run_config(&bad).unwrap_err();
-    assert!(err.contains("REPORT_PLAN_ENABLED must be"), "{err}");
+    assert!(
+        err.contains("WORKING_LINE_REPORTING_ENABLED must be"),
+        "{err}"
+    );
+}
+
+#[test]
+fn renamed_environment_variables_refuse_boot_with_a_pointer() {
+    for (old, new) in [
+        ("SQS_QUEUE_URL", "ENVELOPE_QUEUE_URL"),
+        ("SQS_CLAIM_BUCKET", "S3_CLAIM_CHECK_BUCKET"),
+        ("WORKER_CONCURRENCY", "GENERATION_CONCURRENCY"),
+        ("INFERENCE_ROUTING", "GENERATION_INFERENCE_ROUTING"),
+        ("MCP_SERVERS_JSON", "MCP_SERVER_REGISTRY_JSON"),
+        ("REPORT_PLAN_ENABLED", "WORKING_LINE_REPORTING_ENABLED"),
+        (
+            "GENERATION_RECURSION_LIMIT",
+            "GENERATION_GRAPH_STEP_CEILING",
+        ),
+        ("SEARCH_PROVIDER_ALLOWLIST", "SEARCH_ALLOWED_PROVIDER_ORDER"),
+        ("SEARCH_CONTENT_GATE", "SEARCH_PAGE_BODIES_ENABLED"),
+        (
+            "SEARCH_CONTENT_TOKEN_CEILING",
+            "SEARCH_PAGE_BODY_TOKEN_CEILING",
+        ),
+        (
+            "CONTEXT_COMPACTION_MAX_BYTES",
+            "INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES",
+        ),
+    ] {
+        let out = tessera_run(&[(old, "x"), ("INTAKE_KEYS_JSON", KEYS)], &[]);
+        assert!(!out.status.success(), "{old} must refuse boot");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("{old} was renamed; use {new} instead")),
+            "{old}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn retired_flag_spellings_refuse_boot_with_a_pointer() {
+    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    for (old_flag, new_flag) in [
+        ("--sqs-queue-url", "--envelope-queue-url"),
+        ("--max-backlog", "--intake-queue-depth-limit"),
+        ("--seen-ttl-seconds", "--message-state-ttl-seconds"),
+        ("--worker-concurrency", "--generation-concurrency"),
+        ("--inference-routing", "--generation-inference-routing"),
+        (
+            "--generation-recursion-limit",
+            "--generation-graph-step-ceiling",
+        ),
+        (
+            "--context-compaction-max-bytes",
+            "--inflight-context-compaction-threshold-bytes",
+        ),
+        (
+            "--context-compaction-enabled",
+            "--inflight-context-compaction-enabled",
+        ),
+    ] {
+        let mut args = base.to_vec();
+        args.extend([old_flag, "1"]);
+        let err = run_config(&args).unwrap_err();
+        assert!(
+            err.contains(&format!("{old_flag} was renamed; use {new_flag} instead")),
+            "{old_flag}: {err}"
+        );
+    }
+}
+
+#[test]
+fn inflight_compaction_knobs_default_off_with_a_threshold_floor() {
+    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let mut args = base.to_vec();
+    let config = run_config(&args).expect("defaults boot");
+    assert!(!config.inference.inflight_compaction_enabled);
+    assert_eq!(
+        config.inference.inflight_compaction_threshold_bytes,
+        262_144
+    );
+    args.extend([
+        "--inflight-context-compaction-enabled",
+        "on",
+        "--inflight-context-compaction-threshold-bytes",
+        "1024",
+    ]);
+    let config = run_config(&args).expect("explicit knobs boot");
+    assert!(config.inference.inflight_compaction_enabled);
+    assert_eq!(config.inference.inflight_compaction_threshold_bytes, 1024);
+    let mut args = base.to_vec();
+    args.extend(["--inflight-context-compaction-threshold-bytes", "0"]);
+    let err = run_config(&args).unwrap_err();
+    assert!(
+        err.contains("INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES must be at least 1"),
+        "{err}"
+    );
+    let mut args = base.to_vec();
+    args.extend(["--inflight-context-compaction-enabled", "yes"]);
+    let err = run_config(&args).unwrap_err();
+    assert!(
+        err.contains("INFLIGHT_CONTEXT_COMPACTION_ENABLED must be `on` or `off`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn retired_settings_refuse_boot_with_a_migration_pointer() {
+    for (setting, pointer) in [
+        (
+            "SEARCH_MAX_ROUNDS_DEFAULT",
+            "--tool-turn-suggestion-default / TOOL_TURN_SUGGESTION_DEFAULT",
+        ),
+        ("SEARCH_MAX_ROUNDS_HARD_CAP", "advisory suggestion"),
+        ("REPORT_PLAN_MIN_TURNS", "--working-line-reporting-enabled"),
+        (
+            "TASK_REGISTER_MIN_ROUNDS",
+            "--task-persist-estimated-turns-threshold",
+        ),
+        ("TASK_JOIN_ENABLED", "always enabled"),
+        ("MCP_BUNDLE_ENABLED", "--fetch-implicit-binding-enabled"),
+    ] {
+        let out = tessera_run(&[(setting, "1")], &[]);
+        assert!(!out.status.success(), "{setting} must refuse boot");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown retired setting")
+                && stderr.contains(setting)
+                && stderr.contains(pointer),
+            "{setting}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn generation_graph_step_ceiling_defaults_to_unset_with_a_floor() {
+    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let config = run_config(&base).unwrap();
+    assert_eq!(config.inference.recursion_limit, None);
+    let mut explicit = base.to_vec();
+    explicit.extend(["--generation-graph-step-ceiling", "25"]);
+    let config = run_config(&explicit).unwrap();
+    assert_eq!(config.inference.recursion_limit, Some(25));
+    let mut low = base.to_vec();
+    low.extend(["--generation-graph-step-ceiling", "16"]);
+    let err = run_config(&low).unwrap_err();
+    assert!(
+        err.contains(
+            "GENERATION_GRAPH_STEP_CEILING (16) must cover the fixed graph recursion floor (17)"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn legacy_openrouter_inputs_feed_the_canonical_knobs() {
+    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let mut args = base.to_vec();
+    args.extend([
+        "--openrouter-effort-default",
+        "low",
+        "--openrouter-effort-max",
+        "low",
+        "--openrouter-max-output-tokens",
+        "7000",
+        "--openrouter-temperature",
+        "0.2",
+    ]);
+    let config = run_config(&args).unwrap();
+    assert_eq!(
+        config.inference.effort_default,
+        tessera::generation::Effort::Low
+    );
+    assert_eq!(
+        config.inference.effort_max,
+        tessera::generation::Effort::Low
+    );
+    assert_eq!(config.inference.max_output_tokens, 7000);
+    assert_eq!(config.inference.temperature, 0.2);
+    // The canonical knob wins when both are set.
+    let mut both = args.clone();
+    both.extend(["--generation-temperature", "0.5"]);
+    let config = run_config(&both).unwrap();
+    assert_eq!(config.inference.temperature, 0.5);
+    // A legacy value outside the range refuses with the legacy name.
+    let mut bad = base.to_vec();
+    bad.extend(["--openrouter-temperature", "3"]);
+    let err = run_config(&bad).unwrap_err();
+    assert!(
+        err.contains("OPENROUTER_TEMPERATURE must be between 0 and 2"),
+        "{err}"
+    );
+}
+
+#[test]
+fn sub_hundred_millisecond_generation_timeouts_refuse_boot() {
+    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    for (flag, env) in [
+        (
+            "--generation-total-timeout-default-ms",
+            "GENERATION_TOTAL_TIMEOUT_DEFAULT_MS",
+        ),
+        (
+            "--generation-stream-idle-timeout-ms",
+            "GENERATION_STREAM_IDLE_TIMEOUT_MS",
+        ),
+    ] {
+        let mut args = base.to_vec();
+        args.extend([flag, "50"]);
+        let err = run_config(&args).unwrap_err();
+        assert!(
+            err.contains(&format!("{env} must be at least 100")),
+            "{err}"
+        );
+    }
 }

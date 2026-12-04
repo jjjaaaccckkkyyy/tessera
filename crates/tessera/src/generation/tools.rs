@@ -13,6 +13,16 @@ pub fn error_observation(message: &str) -> String {
         .unwrap_or_else(|_| r#"{"error":"tool failed"}"#.to_owned())
 }
 
+/// The shrink telemetry for an over-cap tool result that the ring cut
+/// down: the applied method (`cut`, `markdown`, `summary`, `refuse`) and
+/// the outcome (`shrunk`, `fallback-cut`, `refused`) — the source
+/// `ToolExecutionIo` `shrink` member.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolShrinkTelemetry {
+    pub method: String,
+    pub outcome: String,
+}
+
 /// One tool call's settled shape for the loop: an answered observation the
 /// model reads, or an expired attempt deadline the loop surfaces retryable.
 /// A tool failure never fails generation — it answers `{"error":"..."}`.
@@ -55,6 +65,28 @@ pub struct ToolOutcome {
     pub deadline_exceeded: bool,
     pub error: Option<String>,
     pub latency_ms: u64,
+    /// Result units the call produced (search hits, fused rows, MCP content
+    /// items); 0 for errors and for calls that count nothing.
+    pub result_count: usize,
+    /// The serving provider slug (`web_search`) or MCP server id; `None`
+    /// for fetch, task, and synthesized outcomes.
+    pub provider: Option<String>,
+    /// The search ladder entry that served the call (single slug or merge
+    /// tier); `None` outside `web_search`.
+    pub tier: Option<Vec<String>>,
+    /// The provider's escalated serving mode, when it named one.
+    pub served_mode: Option<String>,
+    /// The `web_fetch` chain telemetry (`requests`/`ok`/`error`/`bytes`/
+    /// `statuses`, counted in chains), `None` outside `web_fetch`. The
+    /// source `ToolExecutionReport` `fetch` dialect member.
+    pub fetch_stats: Option<super::fetch::FetchCallStats>,
+    /// The shrink the ring applied to an over-cap result, `None` when the
+    /// result fit. The source `ToolExecutionIo` `shrink` member.
+    pub shrink: Option<ToolShrinkTelemetry>,
+    /// The search ask features the call ran under (`content`, `since`,
+    /// `domains`, `snippets`, `native`), `None` outside `web_search`. The
+    /// source `ToolExecutionIo` `ask` member.
+    pub ask: Option<Vec<String>>,
 }
 
 impl ToolOutcome {
@@ -65,6 +97,13 @@ impl ToolOutcome {
             deadline_exceeded: false,
             error: None,
             latency_ms: 0,
+            result_count: 0,
+            provider: None,
+            tier: None,
+            served_mode: None,
+            fetch_stats: None,
+            shrink: None,
+            ask: None,
         }
     }
 
@@ -76,6 +115,13 @@ impl ToolOutcome {
             deadline_exceeded: false,
             error: Some(message),
             latency_ms: 0,
+            result_count: 0,
+            provider: None,
+            tier: None,
+            served_mode: None,
+            fetch_stats: None,
+            shrink: None,
+            ask: None,
         }
     }
 
@@ -87,6 +133,13 @@ impl ToolOutcome {
             deadline_exceeded: true,
             error: Some(message),
             latency_ms: 0,
+            result_count: 0,
+            provider: None,
+            tier: None,
+            served_mode: None,
+            fetch_stats: None,
+            shrink: None,
+            ask: None,
         }
     }
 }

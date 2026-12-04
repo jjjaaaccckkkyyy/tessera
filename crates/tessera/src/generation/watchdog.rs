@@ -21,7 +21,7 @@ pub(super) async fn drain<S>(
     stream: &mut S,
     idle: Duration,
     on_delta: &mut impl FnMut(Delta<'_>),
-) -> Result<(String, String), GenError>
+) -> Result<(String, String), Box<GenError>>
 where
     S: Stream<Item = Result<Item<StreamEvent>, ProviderError>> + Unpin,
 {
@@ -30,11 +30,11 @@ where
     let mut deadline = Instant::now() + idle;
     loop {
         let Ok(next) = tokio::time::timeout_at(deadline, stream.next()).await else {
-            return Err(GenError::Idle(idle));
+            return Err(Box::new(GenError::Idle(idle)));
         };
         match next {
             None => return Ok((text, reasoning)),
-            Some(Err(err)) => return Err(err.into()),
+            Some(Err(err)) => return Err(Box::new(err.into())),
             Some(Ok(Item::Event(StreamEvent::Text { text: t, .. }))) => {
                 deadline = Instant::now() + idle;
                 on_delta(Delta::Text(&t));
