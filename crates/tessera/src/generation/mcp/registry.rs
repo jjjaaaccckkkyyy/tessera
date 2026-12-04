@@ -37,6 +37,10 @@ pub struct ResolvedServer {
     pub pin: Option<String>,
     pub allowlist: Option<HashSet<String>>,
     pub tools: Vec<ListedTool>,
+    /// Per-tool shrink rules from the registry entry, in registry order.
+    pub tool_shrink: Vec<(String, super::McpToolShrinkPolicy)>,
+    /// The server-wide shrink rule for tools without a per-tool rule.
+    pub shrink_default: Option<super::McpToolShrinkPolicy>,
 }
 
 impl ResolvedServer {
@@ -89,7 +93,9 @@ pub struct BoundTool {
     pub definition: ToolSpec,
     pub secrets: Vec<String>,
     pub timeout: std::time::Duration,
-    pub result_cap: usize,
+    /// The resolved shrink rule for this tool: the per-tool rule, the
+    /// server default, or the blanket refusal at the fallback cap.
+    pub shrink: super::McpToolShrinkPolicy,
     /// The envelope's actor assertion, when this actor-enabled server
     /// carries the push on behalf of the caller.
     pub actor_assertion: Option<String>,
@@ -125,6 +131,50 @@ pub struct InlineServer {
 /// evicted when the flight completes so later pushes re-read the catalog.
 type SharedDiscovery = Arc<Result<Vec<ListedTool>, Arc<McpError>>>;
 
+/// What a probe reports, mirroring the source `McpServerProbeResult`:
+/// the negotiated revision and tool names on success, a machine reason
+/// plus detail on failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpProbe {
+    pub server_id: String,
+    pub url: String,
+    pub ok: bool,
+    pub revision: Option<String>,
+    pub tools: Vec<String>,
+    pub reason: Option<ProbeReason>,
+    pub detail: Option<String>,
+}
+
+/// Why a probe failed: the actor assertion the call omitted, the egress
+/// gate, the OAuth exchange, or anything else (unreachable, protocol,
+/// timeout — the detail names it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeReason {
+    ActorMissing,
+    EgressRefused,
+    AuthFailed,
+    Unreachable,
+}
+
+impl ProbeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActorMissing => "actor-missing",
+            Self::EgressRefused => "egress-refused",
+            Self::AuthFailed => "auth-failed",
+            Self::Unreachable => "unreachable",
+        }
+    }
+
+    fn from_error(error: &McpError) -> Self {
+        match error {
+            McpError::Egress(_) => Self::EgressRefused,
+            McpError::Auth { .. } => Self::AuthFailed,
+            _ => Self::Unreachable,
+        }
+    }
+}
+
 /// Cloneable handle over the registry: config, Redis catalog, token cache,
 /// and the env reader. Built once in the daemon, refreshed per push.
 /// Clones share the in-process discovery flights.
@@ -135,6 +185,7 @@ pub struct McpHandle {
     tokens: TokenCache,
     getenv: EnvReader,
     inflight: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<SharedDiscovery>>>>>,
+    summarizer: Option<super::super::ToolResultSummarizer>,
 }
 
 impl McpHandle {
@@ -160,7 +211,16 @@ impl McpHandle {
             tokens: TokenCache::new(),
             getenv,
             inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            summarizer: None,
         }
+    }
+
+    /// Attach the bounded auxiliary-model summarizer the `summary` shrink
+    /// policy asks through; without one those results ride the cut
+    /// fallback instead.
+    pub fn with_summarizer(mut self, summarizer: super::super::ToolResultSummarizer) -> Self {
+        self.summarizer = Some(summarizer);
+        self
     }
 
     pub fn config(&self) -> &McpConfig {
@@ -208,26 +268,21 @@ impl McpHandle {
         let mut auth = None;
         let mut auth_unset_reason = None;
         if let Some(spec) = &entry.auth {
-            if spec.method == AuthMethod::PrivateKeyJwt {
-                auth_unset_reason = Some(format!(
-                    "mcp server '{}' uses private-key-jwt, which this build does not sign — connecting without OAuth (a 401 degrades it to unbound tools)",
-                    entry.id
-                ));
-            } else {
-                match ResolvedAuth::resolve(spec, self.getenv.as_ref()) {
-                    Some(resolved) if resolved.secret.is_some() => auth = Some(resolved),
-                    Some(_) => {
-                        auth_unset_reason = Some(format!(
-                            "mcp server '{}' auth secretEnv names an unset environment variable — connecting without OAuth (the value never logs)",
-                            entry.id
-                        ));
-                    }
-                    None => {
-                        auth_unset_reason = Some(format!(
-                            "mcp server '{}' auth names an unset credential variable — connecting without OAuth (the value never logs)",
-                            entry.id
-                        ));
-                    }
+            match ResolvedAuth::resolve(spec, self.getenv.as_ref()) {
+                Some(resolved) if resolved.secret.is_some() || resolved.assertion_key.is_some() => {
+                    auth = Some(resolved)
+                }
+                Some(_) => {
+                    auth_unset_reason = Some(format!(
+                        "mcp server '{}' auth secretEnv names an unset environment variable — connecting without OAuth (the value never logs)",
+                        entry.id
+                    ));
+                }
+                None => {
+                    auth_unset_reason = Some(format!(
+                        "mcp server '{}' auth names an unset credential variable — connecting without OAuth (the value never logs)",
+                        entry.id
+                    ));
                 }
             }
         }
@@ -241,6 +296,8 @@ impl McpHandle {
             actor: entry.actor,
             pin: entry.protocol_version.clone(),
             allowlist: entry.tools.clone().map(|names| names.into_iter().collect()),
+            tool_shrink: entry.tool_shrink.clone(),
+            shrink_default: entry.shrink_default,
         }
     }
 
@@ -386,6 +443,8 @@ impl McpHandle {
             actor: false,
             pin: inline.protocol_version.clone(),
             allowlist: None,
+            tool_shrink: Vec::new(),
+            shrink_default: None,
         };
         match self.list_live(&server, None).await {
             Ok((tools, _)) => Some(server.with_tools(tools)),
@@ -447,6 +506,100 @@ impl McpHandle {
             server.pin.clone(),
             std::time::Duration::from_millis(self.config.tool_timeout_ms),
         )
+    }
+
+    /// Probe one registered server without touching the catalog: open a
+    /// session, list its tools, close. The negotiated revision and tool
+    /// names ride back on success; a machine reason plus the model's
+    /// wording on failure. Unknown ids probe as unreachable.
+    pub async fn probe_server(&self, server_id: &str, assertion: Option<&str>) -> McpProbe {
+        let Some(entry) = self
+            .config
+            .servers
+            .iter()
+            .find(|entry| entry.id == server_id)
+        else {
+            return McpProbe {
+                server_id: server_id.to_owned(),
+                url: String::new(),
+                ok: false,
+                revision: None,
+                tools: Vec::new(),
+                reason: Some(ProbeReason::Unreachable),
+                detail: Some(format!("unknown mcp server '{server_id}'")),
+            };
+        };
+        let server = self.resolve_static(entry);
+        self.probe_static(&server, assertion).await
+    }
+
+    /// Probe every registered server, in registry order.
+    pub async fn probe_all(&self, assertion: Option<&str>) -> Vec<McpProbe> {
+        let mut out = Vec::with_capacity(self.config.servers.len());
+        for entry in &self.config.servers {
+            out.push(
+                self.probe_static(&self.resolve_static(entry), assertion)
+                    .await,
+            );
+        }
+        out
+    }
+
+    /// Probe an inline server: the envelope's ephemeral endpoint, without
+    /// catalog or registry credentials.
+    pub async fn probe_inline(&self, inline: &InlineServer, assertion: Option<&str>) -> McpProbe {
+        let server = StaticServer {
+            id: inline.url.clone(),
+            url: inline.url.clone(),
+            headers: inline.headers.clone(),
+            bearer: None,
+            auth: None,
+            auth_unset_reason: None,
+            actor: false,
+            pin: inline.protocol_version.clone(),
+            allowlist: None,
+            tool_shrink: Vec::new(),
+            shrink_default: None,
+        };
+        self.probe_static(&server, assertion).await
+    }
+
+    async fn probe_static(&self, server: &StaticServer, assertion: Option<&str>) -> McpProbe {
+        let failed = |reason: ProbeReason, detail: String| McpProbe {
+            server_id: server.id.clone(),
+            url: server.url.clone(),
+            ok: false,
+            revision: None,
+            tools: Vec::new(),
+            reason: Some(reason),
+            detail: Some(detail),
+        };
+        if server.caller_token_only() && assertion.is_none() {
+            return failed(
+                ProbeReason::ActorMissing,
+                "actor-only mcp server requires an actor assertion".into(),
+            );
+        }
+        let outcome = async {
+            let client = self.client_for(server, assertion).await?;
+            let session = client.open_session("tessera-probe").await?;
+            let result = client.list_tools(&session).await;
+            client.close_session(&session).await;
+            result.map(|(tools, _)| (session.revision, tools))
+        }
+        .await;
+        match outcome {
+            Ok((revision, tools)) => McpProbe {
+                server_id: server.id.clone(),
+                url: server.url.clone(),
+                ok: true,
+                revision: Some(revision),
+                tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+                reason: None,
+                detail: None,
+            },
+            Err(error) => failed(ProbeReason::from_error(&error), error.wording()),
+        }
     }
 
     /// The per-push filter chain: inline servers (unless the kill-switch is
@@ -664,7 +817,13 @@ impl McpHandle {
                     },
                     secrets: server.secrets(),
                     timeout: std::time::Duration::from_millis(self.config.tool_timeout_ms),
-                    result_cap: self.config.tool_result_max_bytes,
+                    shrink: super::resolve_mcp_tool_shrink_policy(
+                        self.config.tool_result_shrink_enabled,
+                        self.config.tool_result_max_bytes as u64,
+                        &server.tool_shrink,
+                        server.shrink_default,
+                        &tool.name,
+                    ),
                     actor_assertion: assertion,
                 });
             }
@@ -716,6 +875,8 @@ impl McpHandle {
             actor: bound.actor,
             pin: bound.pin.clone(),
             allowlist: None,
+            tool_shrink: Vec::new(),
+            shrink_default: None,
         };
         let outcome = self.call_live(&server, bound, arguments).await;
         // Refresh the cached bearer once after a call-stage auth failure,
@@ -729,24 +890,173 @@ impl McpHandle {
         };
         match outcome {
             Ok(result) => {
+                let text = serde_json::to_string(&result.content).unwrap_or_default();
+                let bytes = text.len() as u64;
+                let policy = bound.shrink;
+                if bytes > policy.max_bytes {
+                    return self
+                        .shrunk_outcome(bound, policy, &result, &text, bytes)
+                        .await;
+                }
                 if result.is_error {
                     let wording = scrub(&error_wording(&result.content), &bound.secrets);
-                    return ToolOutcome::error(wording);
+                    let mut outcome = ToolOutcome::error(wording);
+                    outcome.result_count = result.content.len();
+                    outcome.provider = Some(bound.server_id.clone());
+                    return outcome;
                 }
-                let text = serde_json::to_string(&result.content).unwrap_or_default();
-                if text.len() > bound.result_cap {
-                    return ToolOutcome::error(format!(
-                        "mcp tool result exceeded MCP_TOOL_RESULT_MAX_BYTES ({} bytes)",
-                        bound.result_cap
-                    ));
-                }
-                ToolOutcome::ok(text)
+                let mut outcome = ToolOutcome::ok(text);
+                outcome.result_count = result.content.len();
+                outcome.provider = Some(bound.server_id.clone());
+                outcome
             }
             Err(err) => {
                 let failure = scrub(&err.wording(), &bound.secrets);
                 ToolOutcome::error(failure)
             }
         }
+    }
+
+    /// Shrink one over-cap MCP result per the bound policy: cut and
+    /// markdown previews answer `ok`, a refused or error result answers an
+    /// error observation naming the limit, and `summary` asks the
+    /// summarizer (falling back to the cut preview without one). The report
+    /// keeps the original content-item count and the server id, like the
+    /// source `toolReport` dialect.
+    async fn shrunk_outcome(
+        &self,
+        bound: &BoundTool,
+        policy: super::McpToolShrinkPolicy,
+        result: &super::client::CallResult,
+        text: &str,
+        bytes: u64,
+    ) -> ToolOutcome {
+        use super::{ShrinkDecision, ShrinkOutcome};
+        let started_at = std::time::Instant::now();
+        let secrets = &bound.secrets;
+        let decision = super::shrink_oversized_result(
+            policy,
+            result.is_error,
+            &result.content,
+            text,
+            bytes,
+            self.config.tool_result_max_bytes as u64,
+            &|text| scrub(text, secrets),
+        );
+        match decision {
+            ShrinkDecision::Refuse { error } => {
+                tracing::warn!(
+                    warning = "mcp-tool-result-refused",
+                    server_id = bound.server_id,
+                    tool = bound.tool_name,
+                    bytes,
+                    max_bytes = policy.max_bytes,
+                    err = error,
+                    "mcp tool result refused because it exceeded the size limit"
+                );
+                let mut outcome =
+                    ToolOutcome::error(scrub(&format!("the mcp call failed: {error}"), secrets));
+                outcome.provider = Some(bound.server_id.clone());
+                outcome.shrink = Some(super::super::ToolShrinkTelemetry {
+                    method: "refuse".into(),
+                    outcome: "refused".into(),
+                });
+                outcome
+            }
+            ShrinkDecision::Preview { content, outcome } => Self::shrunk_preview(
+                bound,
+                result,
+                content,
+                started_at,
+                policy.method,
+                match outcome {
+                    ShrinkOutcome::Shrunk => "shrunk",
+                    ShrinkOutcome::FallbackCut => "fallback-cut",
+                },
+            ),
+            ShrinkDecision::Summarize { source, fallback } => {
+                let max_output_bytes = policy
+                    .max_bytes
+                    .saturating_sub(super::SUMMARY_MARKER.len() as u64);
+                let summary = match &self.summarizer {
+                    Some(summarizer) if max_output_bytes > 0 => {
+                        summarizer
+                            .summarize(&source, Some(max_output_bytes), None)
+                            .await
+                    }
+                    _ => None,
+                };
+                match summary {
+                    Some(summary) => {
+                        let marked =
+                            format!("{}{}", super::SUMMARY_MARKER, scrub(&summary, secrets));
+                        if marked.len() as u64 <= policy.max_bytes {
+                            return Self::shrunk_preview(
+                                bound,
+                                result,
+                                marked,
+                                started_at,
+                                policy.method,
+                                "shrunk",
+                            );
+                        }
+                        Self::shrunk_preview(
+                            bound,
+                            result,
+                            fallback,
+                            started_at,
+                            policy.method,
+                            "fallback-cut",
+                        )
+                    }
+                    None => Self::shrunk_preview(
+                        bound,
+                        result,
+                        fallback,
+                        started_at,
+                        policy.method,
+                        "fallback-cut",
+                    ),
+                }
+            }
+        }
+    }
+
+    /// An `ok` preview keeps the original content-item count and the server
+    /// id on the report, and logs the shrink telemetry the trace spans
+    /// carry in the source.
+    fn shrunk_preview(
+        bound: &BoundTool,
+        result: &super::client::CallResult,
+        preview: String,
+        started_at: std::time::Instant,
+        method: super::ShrinkMethod,
+        outcome: &'static str,
+    ) -> ToolOutcome {
+        let telemetry = super::super::ToolShrinkTelemetry {
+            method: match method {
+                super::ShrinkMethod::Cut => "cut",
+                super::ShrinkMethod::Markdown => "markdown",
+                super::ShrinkMethod::Summary => "summary",
+                super::ShrinkMethod::Refuse => "refuse",
+            }
+            .into(),
+            outcome: outcome.into(),
+        };
+        tracing::debug!(
+            narrative = "tool-result-shrink",
+            tool = bound.tool_name,
+            server_id = bound.server_id,
+            method = ?method,
+            outcome,
+            elapsed_ms = started_at.elapsed().as_millis() as u64,
+            "mcp tool result shrunk to fit the policy budget"
+        );
+        let mut tool_outcome = ToolOutcome::ok(preview);
+        tool_outcome.result_count = result.content.len();
+        tool_outcome.provider = Some(bound.server_id.clone());
+        tool_outcome.shrink = Some(telemetry);
+        tool_outcome
     }
 
     async fn call_live(
@@ -776,6 +1086,18 @@ impl McpHandle {
             handle: self.clone(),
             bound,
         }
+    }
+
+    /// A per-push executor whose `summary` shrink policies ask through
+    /// `summarizer`; without it those results ride the cut fallback.
+    pub fn executor_with_summarizer(
+        &self,
+        bound: BoundTools,
+        summarizer: super::super::ToolResultSummarizer,
+    ) -> McpExecutor {
+        let mut handle = self.clone();
+        handle.summarizer = Some(summarizer);
+        McpExecutor { handle, bound }
     }
 }
 
@@ -836,6 +1158,8 @@ struct StaticServer {
     actor: bool,
     pin: Option<String>,
     allowlist: Option<HashSet<String>>,
+    tool_shrink: Vec<(String, super::McpToolShrinkPolicy)>,
+    shrink_default: Option<super::McpToolShrinkPolicy>,
 }
 
 impl StaticServer {
@@ -851,6 +1175,8 @@ impl StaticServer {
             pin: self.pin.clone(),
             allowlist: self.allowlist.clone(),
             tools,
+            tool_shrink: self.tool_shrink.clone(),
+            shrink_default: self.shrink_default,
         }
     }
 

@@ -2,10 +2,12 @@
 //! inline bound is uploaded to S3 and a small pointer rides the queue instead.
 
 use aws_config::SdkConfig;
+use aws_config::retry::RetryConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// The largest SQS message body; above it an envelope needs the claim-check.
 pub const SQS_INLINE_BYTES: usize = 1_048_576;
@@ -62,9 +64,13 @@ pub struct ClaimCheckStore {
 
 impl ClaimCheckStore {
     /// `force_path_style` is needed for custom endpoints such as LocalStack.
+    /// Retries stay capped at the client: three attempts, then the caller
+    /// sees the error — an unbounded SDK retry would wedge the intake door
+    /// and the drain behind one slow bucket.
     pub fn new(sdk: &SdkConfig, bucket: &str, force_path_style: bool) -> Self {
         let config = aws_sdk_s3::config::Builder::from(sdk)
             .force_path_style(force_path_style)
+            .retry_config(RetryConfig::standard().with_max_attempts(3))
             .build();
         Self {
             client: aws_sdk_s3::Client::from_conf(config),
@@ -72,20 +78,93 @@ impl ClaimCheckStore {
         }
     }
 
+    /// Build a store for `bucket`, deriving the bucket's region first: the
+    /// queue's region is not necessarily the bucket's, and S3 answers a
+    /// wrong-region client with a redirect error. The location probe runs
+    /// once here, never per request; when it fails (LocalStack answers
+    /// without one, the endpoint is down) the queue's region stands.
+    pub async fn resolve(sdk: &SdkConfig, bucket: &str, force_path_style: bool) -> Self {
+        let store = Self::new(sdk, bucket, force_path_style);
+        let derived = tokio::time::timeout(CLAIM_CHECK_REGION_PROBE_TIMEOUT, store.bucket_region())
+            .await
+            .ok()
+            .flatten();
+        match derived {
+            Some(region)
+                if sdk.region().map(aws_config::Region::as_ref) != Some(region.as_ref()) =>
+            {
+                let config = aws_sdk_s3::config::Builder::from(sdk)
+                    .force_path_style(force_path_style)
+                    .retry_config(RetryConfig::standard().with_max_attempts(3))
+                    .region(region)
+                    .build();
+                Self {
+                    client: aws_sdk_s3::Client::from_conf(config),
+                    bucket: bucket.to_owned(),
+                }
+            }
+            _ => store,
+        }
+    }
+
+    /// The bucket's home region from `GetBucketLocation`: empty means the
+    /// `us-east-1` default, `EU` the legacy `eu-west-1`. `None` leaves the
+    /// caller on the configured region.
+    async fn bucket_region(&self) -> Option<aws_config::Region> {
+        let out = self
+            .client
+            .get_bucket_location()
+            .bucket(&self.bucket)
+            .send()
+            .await
+            .ok()?;
+        let location = out
+            .location_constraint()
+            .map(|constraint| constraint.as_str().to_owned())
+            .unwrap_or_default();
+        let region = match location.as_str() {
+            "" => "us-east-1".to_owned(),
+            "EU" => "eu-west-1".to_owned(),
+            region => region.to_owned(),
+        };
+        Some(aws_config::Region::new(region))
+    }
+
     pub fn bucket(&self) -> &str {
         &self.bucket
     }
 
-    pub async fn put(&self, key: &str, body: Vec<u8>) -> anyhow::Result<()> {
-        self.client
+    /// Uploads `key`, giving up at the put cap and abandoning the
+    /// request when `cancel` fires: a wedged S3 must neither hold the intake
+    /// door past its timeout nor outlive daemon shutdown.
+    pub async fn put(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("claim-check S3 upload cancelled");
+        }
+        let send = self
+            .client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
             .content_type("application/json")
             .body(ByteStream::from(body))
-            .send()
-            .await?;
-        Ok(())
+            .send();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                anyhow::bail!("claim-check S3 upload cancelled");
+            }
+            result = tokio::time::timeout(CLAIM_CHECK_PUT_TIMEOUT, send) => {
+                result
+                    .map_err(|_| anyhow::anyhow!("claim-check S3 upload timed out"))??;
+                Ok(())
+            }
+        }
     }
 
     /// Deletes `key`, abandoning the wait after 5 s: every post-failure and
@@ -111,6 +190,12 @@ pub const CLAIM_CHECK_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the drain waits for one claim-check fetch before treating it as
 /// a transient failure and abandoning the message for redelivery.
 pub const CLAIM_CHECK_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an intake claim-check upload waits on S3 before failing the
+/// push: 16 MiB needs more headroom than a fetch.
+pub const CLAIM_CHECK_PUT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long region derivation waits on `GetBucketLocation` before keeping
+/// the queue's region.
+const CLAIM_CHECK_REGION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The drain-side fetch failure: the object grew past the bound (`Oversize`,
 /// deleted) or anything else (`Transient`, abandoned for redelivery and

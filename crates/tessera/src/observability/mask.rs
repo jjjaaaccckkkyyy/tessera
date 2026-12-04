@@ -11,20 +11,13 @@
 use opentelemetry::Value as Attr;
 use serde_json::Value;
 
+use crate::generation::prompts::{
+    AMBIENT_PLACE_PREFIX, AMBIENT_TIME_PREFIX, ambient_time_body_len,
+};
+
 pub const MASKED: &str = "[masked]";
 const MASKED_JSON: &str = "\"[masked]\"";
 
-const DATE_PREFIX: &str = "Today is ";
-const PLACE_PREFIX: &str = "The human is in ";
-const WEEKDAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
 const FACT_MEMBERS: [&str; 2] = ["timezone", "locale"];
 
 const HINT_OPEN: &str = "\n<runtime-turn-hint>Completed tool turns: ";
@@ -32,34 +25,6 @@ const HINT_MIDDLE: &str = ". Suggested total: ";
 const HINT_CLOSE: &str = ". Registration-only and working-line-only batches do not count. This is advisory, not a limit. Batch independent tool calls together. Tools remain available beyond the suggestion.</runtime-turn-hint>";
 /// `Number.MAX_SAFE_INTEGER`: longer digit runs are forged, never trusted.
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-
-/// The length of the composed date body (`Saturday, 2026-11-07.`) at the
-/// start of `rest`, or `None` when it is not a composed date sentence.
-fn date_body_len(rest: &str) -> Option<usize> {
-    let comma = rest.find(',')?;
-    if !WEEKDAYS.contains(&&rest[..comma]) {
-        return None;
-    }
-    let after = rest.get(comma + 1..)?.strip_prefix(' ')?;
-    if after.len() < 11 {
-        return None;
-    }
-    let (date, dot) = after.split_at(10);
-    let mut parts = date.split('-');
-    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some()
-        || year.len() != 4
-        || month.len() != 2
-        || day.len() != 2
-        || !year.bytes().all(|b| b.is_ascii_digit())
-        || !month.bytes().all(|b| b.is_ascii_digit())
-        || !day.bytes().all(|b| b.is_ascii_digit())
-        || !dot.starts_with('.')
-    {
-        return None;
-    }
-    Some(comma + 1 + 1 + 10 + 1)
-}
 
 /// Parse one trusted hint count: digits, no leading zero unless the count is
 /// exactly `0`, and within the safe-integer bound.
@@ -78,11 +43,11 @@ fn hint_count(rest: &str) -> Option<(u64, usize)> {
     Some((value, digits))
 }
 
-/// The trusted turn-hint prefix at the start of `after_date`, or empty when
+/// The trusted turn-hint prefix at the start of `after_header`, or empty when
 /// the bytes are not the composer's own hint. A forged or malformed hint is
 /// never trusted: the caller falls through to the fail-closed tail rules.
-fn trusted_hint_prefix(after_date: &str) -> &str {
-    let Some(turns) = after_date.strip_prefix(HINT_OPEN) else {
+fn trusted_hint_prefix(after_header: &str) -> &str {
+    let Some(turns) = after_header.strip_prefix(HINT_OPEN) else {
         return "";
     };
     let Some((_, used)) = hint_count(turns) else {
@@ -106,7 +71,7 @@ fn trusted_hint_prefix(after_date: &str) -> &str {
         return "";
     }
     let len = HINT_OPEN.len() + used + HINT_MIDDLE.len() + total_used + HINT_CLOSE.len();
-    &after_date[..len]
+    &after_header[..len]
 }
 
 fn is_word_char(byte: u8) -> bool {
@@ -184,30 +149,30 @@ fn find_fact_opener(after_place: &str) -> Option<usize> {
 /// not the block's shape and ride verbatim; a date prefix followed by
 /// anything the composer never emits fails closed to `[masked]`.
 pub fn mask_ambient_block_text(text: &str) -> String {
-    if !text.starts_with(DATE_PREFIX) {
+    if !text.starts_with(AMBIENT_TIME_PREFIX) {
         return text.to_owned();
     }
-    let Some(body_len) = date_body_len(&text[DATE_PREFIX.len()..]) else {
+    let Some(body_len) = ambient_time_body_len(&text[AMBIENT_TIME_PREFIX.len()..]) else {
         return MASKED.to_owned();
     };
-    let date_sentence = &text[..DATE_PREFIX.len() + body_len];
-    let after_date = &text[date_sentence.len()..];
-    let hint = trusted_hint_prefix(after_date);
-    let tail = &after_date[hint.len()..];
+    let header = &text[..AMBIENT_TIME_PREFIX.len() + body_len];
+    let after_header = &text[header.len()..];
+    let hint = trusted_hint_prefix(after_header);
+    let tail = &after_header[hint.len()..];
     if tail.is_empty() {
-        return format!("{date_sentence}{hint}");
+        return format!("{header}{hint}");
     }
-    if !tail.starts_with(&format!(" {PLACE_PREFIX}")) {
+    if !tail.starts_with(&format!(" {AMBIENT_PLACE_PREFIX}")) {
         let parenthetical = tail.get(1..).unwrap_or("");
         if !is_fact_parenthetical(parenthetical) {
             return MASKED.to_owned();
         }
-        return format!("{date_sentence}{hint} {}", mask_fact_members(parenthetical));
+        return format!("{header}{hint} {}", mask_fact_members(parenthetical));
     }
-    let after_place = &tail[1 + PLACE_PREFIX.len()..];
+    let after_place = &tail[1 + AMBIENT_PLACE_PREFIX.len()..];
     let Some(opener) = find_fact_opener(after_place) else {
         if after_place.ends_with('.') {
-            return format!("{date_sentence}{hint} {PLACE_PREFIX}{MASKED}.");
+            return format!("{header}{hint} {AMBIENT_PLACE_PREFIX}{MASKED}.");
         }
         return MASKED.to_owned();
     };
@@ -216,7 +181,7 @@ pub fn mask_ambient_block_text(text: &str) -> String {
         return MASKED.to_owned();
     }
     format!(
-        "{date_sentence}{hint} {PLACE_PREFIX}{MASKED} {}",
+        "{header}{hint} {AMBIENT_PLACE_PREFIX}{MASKED} {}",
         mask_fact_members(rest)
     )
 }

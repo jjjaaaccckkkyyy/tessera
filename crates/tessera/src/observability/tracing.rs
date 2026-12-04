@@ -23,6 +23,7 @@ use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanExporter,
 use serde_json::Value;
 
 use crate::config::LangfuseConfig;
+use crate::generation::ToolCallReport;
 
 /// The root span name. The source names it `gordon.generation`; Tessera owns
 /// its traces under its own name (ADR-0002/0006 renames).
@@ -33,6 +34,7 @@ pub const INFERENCE_SPAN_NAME: &str = "tessera.generation.inference";
 /// recorded for the call. Failed calls (error observations) end ERROR with
 /// the failure as their status; ok calls carry no level.
 pub const TOOL_SPAN_NAME: &str = "tessera.generation.tool";
+pub const TOOL_ROUND_SPAN_NAME: &str = "tessera.generation.tool_round";
 /// The post-settle compaction span: the compaction outcome, parented onto
 /// the settled attempt's root so one trace tells the push's whole story.
 pub const COMPACTION_SPAN_NAME: &str = "tessera.compaction";
@@ -47,6 +49,7 @@ const OBSERVATION_TYPE: &str = "langfuse.observation.type";
 const LEVEL: &str = "langfuse.observation.level";
 const STATUS_MESSAGE: &str = "langfuse.observation.status_message";
 const MODEL_NAME: &str = "langfuse.observation.model.name";
+const SERVED_MODEL: &str = "langfuse.observation.served_model";
 const USAGE_DETAILS: &str = "langfuse.observation.usage_details";
 
 /// Where one prompt body served from: the envelope's own selection, the
@@ -107,8 +110,15 @@ impl LegOutcome {
 /// beside the attempt outcome, so a reply reconstructs without Langfuse.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InferenceLeg {
+    pub requested_service: String,
     pub requested_model: String,
+    pub served_service: Option<String>,
+    pub served_model: Option<String>,
     pub served_provider: Option<String>,
+    pub request_id: Option<String>,
+    pub generation_id: Option<String>,
+    pub fallback_reason: Option<String>,
+    pub cost_estimated: bool,
     pub outcome: LegOutcome,
     pub reason: Option<String>,
     pub ttft_ms: Option<u64>,
@@ -131,6 +141,7 @@ pub struct AttemptSettlement {
     pub prompt: Option<PromptProvenance>,
     pub identity: Option<PromptProvenance>,
     pub persona: Option<PromptProvenance>,
+    pub tools_guide: Option<PromptProvenance>,
     pub dynamic: Option<DynamicProvenance>,
     /// The effective generation bounds, when the envelope asked any.
     pub bounds: Option<Value>,
@@ -152,6 +163,9 @@ pub struct AttemptStart<'a> {
     pub inference: Option<Value>,
     /// One-based: the envelope's retries plus one.
     pub attempt: u64,
+    /// The intake-side span context the envelope ferried in: the attempt
+    /// root parents onto it so one trace spans intake and generation.
+    pub parent: Option<&'a SpanContext>,
 }
 
 fn json_attr(key: &str, value: &Value) -> KeyValue {
@@ -394,13 +408,18 @@ impl Tracer {
         if let Some(inference) = &start.inference {
             attributes.push(json_attr("langfuse.trace.metadata.inference", inference));
         }
-        let root = inner
+        let builder = inner
             .tracer
             .span_builder(SPAN_NAME)
             .with_start_time(SystemTime::now())
-            .with_attributes(attributes)
-            .start(&inner.tracer);
-        let root_context = Context::current_with_span(root);
+            .with_attributes(attributes);
+        let root_context = match start.parent {
+            Some(parent) if parent.is_valid() => {
+                let parent_cx = Context::current().with_remote_span_context(parent.clone());
+                Context::current_with_span(inner.tracer.build_with_context(builder, &parent_cx))
+            }
+            _ => Context::current_with_span(builder.start(&inner.tracer)),
+        };
         Attempt {
             inner: Some(AttemptInner {
                 tracer: inner,
@@ -411,7 +430,7 @@ impl Tracer {
                 started_at: Instant::now(),
                 model_started_at: Mutex::new(None),
                 first_chunk_at: Mutex::new(None),
-                steering_applied: Mutex::new(Vec::new()),
+                steering_applied: Mutex::new((Vec::new(), 0)),
                 terminal: Mutex::new(None),
             }),
         }
@@ -429,24 +448,109 @@ impl Tracer {
 
     /// Writes one compaction span carrying the outcome, parented onto the
     /// attempt trace through the span context the owner carried out of
-    /// `Attempt::span_context`. The compactor calls this after a settle when
-    /// it rewrote (or skipped) the store, so one trace tells the push's
-    /// whole story. A disabled tracer drops the write.
-    pub fn write_compaction(&self, parent: &SpanContext, outcome: &str) {
+    /// `Attempt::span_context` — or onto a parentless root trace carrying
+    /// the trace context when the compaction ran without an attempt (the
+    /// postprocess mode). The compactor calls this after a settle when it
+    /// rewrote (or skipped) the store, so one trace tells the push's whole
+    /// story. Failure outcomes end ERROR with the failure as their status,
+    /// like the source outcome mapping. A disabled tracer drops the write.
+    /// The write force-flushes before returning: the job's spans must reach
+    /// the exporter even when the daemon moves on.
+    pub fn write_compaction(&self, write: CompactionWrite<'_>) {
         let Some(inner) = &self.inner else {
             return;
         };
-        let parent_cx = Context::current().with_remote_span_context(parent.clone());
+        // Without a parent the span starts a parentless root trace; the
+        // trace context attributes below still tie it to the push.
+        let parent_cx = match write.parent {
+            Some(parent) => Context::current().with_remote_span_context(parent.clone()),
+            None => Context::current(),
+        };
         let builder = inner
             .tracer
             .span_builder(COMPACTION_SPAN_NAME)
             .with_start_time(SystemTime::now());
         let mut span = inner.tracer.build_with_context(builder, &parent_cx);
+        if let Some(context) = &write.trace_context {
+            span.set_attribute(json_attr(
+                "langfuse.trace.metadata.agentId",
+                &Value::String(context.agent_id.clone()),
+            ));
+            span.set_attribute(json_attr(
+                "langfuse.trace.metadata.interfaceId",
+                &Value::String(context.interface_id.clone()),
+            ));
+            span.set_attribute(json_attr(
+                "langfuse.trace.metadata.messageId",
+                &Value::String(context.message_id.clone()),
+            ));
+        }
         span.set_attribute(json_attr(
             "langfuse.observation.metadata.outcome",
-            &Value::String(outcome.into()),
+            &Value::String(write.outcome.label().into()),
         ));
+        if let Some(message) = write.outcome.error_message() {
+            span.set_attribute(KeyValue::new(LEVEL, "ERROR"));
+            span.set_attribute(KeyValue::new(STATUS_MESSAGE, message.to_owned()));
+        }
+        if let Some(model) = write.model {
+            span.set_attribute(KeyValue::new(MODEL_NAME, model.to_owned()));
+        }
+        if let Some(prompt) = &write.prompt {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.promptName",
+                &Value::String(prompt.name.clone()),
+            ));
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.promptVersion",
+                &Value::from(prompt.version),
+            ));
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.promptSource",
+                &Value::String(prompt.source.as_str().into()),
+            ));
+            if prompt.is_fallback {
+                span.set_attribute(json_attr(
+                    "langfuse.observation.metadata.promptIsFallback",
+                    &Value::Bool(true),
+                ));
+            }
+        }
+        if let Some(usage) = write.usage {
+            let mut details = serde_json::Map::new();
+            if let Some(input) = usage.input_tokens {
+                details.insert("input".into(), Value::from(input));
+            }
+            if let Some(output) = usage.output_tokens {
+                details.insert("output".into(), Value::from(output));
+            }
+            if !details.is_empty() {
+                span.set_attribute(KeyValue::new(
+                    USAGE_DETAILS,
+                    Value::Object(details).to_string(),
+                ));
+            }
+            if let Some(cost) = usage.cost_usd {
+                span.set_attribute(json_attr(
+                    "langfuse.observation.metadata.costUsd",
+                    &Value::from(cost),
+                ));
+            }
+        }
+        if let Some(generation_id) = write.generation_id {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.generationId",
+                &Value::String(generation_id.into()),
+            ));
+        }
+        if let Some(gate) = write.gate {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.gate",
+                &Value::String(gate.into()),
+            ));
+        }
         span.end();
+        self.flush();
     }
 }
 
@@ -485,10 +589,87 @@ struct AttemptInner {
     /// Steering ids applied to the attempt, recorded pre-settle: the source
     /// settles them with the reply, but Tessera's settlement struct is built
     /// by the loop owner, so the attempt holds them until `settle` runs.
-    steering_applied: Mutex<Vec<String>>,
+    steering_applied: Mutex<(Vec<String>, u64)>,
     /// The terminal turn's provider generation id and measured spend,
     /// recorded pre-settle for the same reason.
     terminal: Mutex<Option<TerminalOutcome>>,
+}
+
+/// How a compaction job ended, for the compaction span. Failure outcomes
+/// end the span ERROR with the mapped status, like the source
+/// `COMPACTION_FAILURE_STATUS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionOutcome {
+    /// The rewrite landed.
+    Compacted,
+    /// Nothing to do: under cap, non-delivered, no route/key, or a missed
+    /// rewrite.
+    Skipped,
+    /// The compaction inference failed or timed out.
+    InferenceFailed,
+    /// The store write failed.
+    SinkFailed,
+    /// The job exceeded its deadline.
+    DeadlineExceeded,
+}
+
+impl CompactionOutcome {
+    /// The span outcome label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compacted => "compacted",
+            Self::Skipped => "skipped",
+            Self::InferenceFailed => "inference_failed",
+            Self::SinkFailed => "sink_failed",
+            Self::DeadlineExceeded => "deadline_exceeded",
+        }
+    }
+
+    /// The span ERROR status for failure outcomes, `None` when the span
+    /// stays at default level.
+    pub fn error_message(self) -> Option<&'static str> {
+        match self {
+            Self::Compacted | Self::Skipped => None,
+            Self::InferenceFailed => Some("compaction inference failed"),
+            Self::SinkFailed => Some("compaction summary sink delivery failed"),
+            Self::DeadlineExceeded => Some("compaction exceeded job deadline"),
+        }
+    }
+}
+
+/// The compaction prompt that produced the summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionPromptMeta {
+    pub name: String,
+    pub version: u64,
+    pub source: PromptSourceKind,
+    pub is_fallback: bool,
+}
+
+/// The push a parentless compaction root trace belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionTraceContext {
+    pub agent_id: String,
+    pub interface_id: String,
+    pub message_id: String,
+}
+
+/// One compaction span write: the outcome plus the model, prompt, usage,
+/// and gate metadata that explain it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionWrite<'a> {
+    /// The attempt root to parent onto, `None` for a parentless root trace.
+    pub parent: Option<&'a SpanContext>,
+    /// The push identity for a parentless root trace.
+    pub trace_context: Option<CompactionTraceContext>,
+    pub outcome: CompactionOutcome,
+    pub model: Option<&'a str>,
+    pub prompt: Option<CompactionPromptMeta>,
+    pub usage: Option<&'a crate::generation::Usage>,
+    pub generation_id: Option<&'a str>,
+    /// Why a skip (or failure) happened: `under-cap`, `non-delivered`,
+    /// `no-route`, `no-key`, `inference-timeout`, ...
+    pub gate: Option<&'a str>,
 }
 
 /// One open attempt. A disabled tracer's attempt records nothing.
@@ -548,15 +729,47 @@ impl Attempt {
         GenerationSpan { span: Some(span) }
     }
 
-    /// Records one executed tool call as a child observation of the attempt,
-    /// parented onto the root span. Ok calls carry the tool name; failed
-    /// calls (error observations) end ERROR with the failure as their
-    /// status. A disabled tracer drops the call. The loop owner records one
-    /// per executed call so the trace shows the turn's tool work.
-    pub fn record_tool_observation(&self, tool: &str, ok: bool, error: Option<&str>) {
+    /// Opens one tool round's span, parented onto the root: the loop
+    /// owner opens one per executed batch and records every member call
+    /// under it, mirroring the source round/member nesting. A disabled
+    /// tracer returns a no-op round.
+    pub fn start_tool_round(&self) -> ToolRound {
+        let Some(inner) = &self.inner else {
+            return ToolRound { span: None };
+        };
+        let builder = inner
+            .tracer
+            .tracer
+            .span_builder(TOOL_ROUND_SPAN_NAME)
+            .with_start_time(SystemTime::now())
+            .with_attributes(vec![
+                KeyValue::new("session.id", inner.session.clone()),
+                KeyValue::new("user.id", self.user_id()),
+                KeyValue::new(OBSERVATION_TYPE, "tool"),
+            ]);
+        let span = inner
+            .tracer
+            .tracer
+            .build_with_context(builder, &inner.root_context);
+        ToolRound { span: Some(span) }
+    }
+
+    /// Records one executed tool call as a member observation of the
+    /// attempt, parented under the round span when one executed it. The
+    /// span carries the call input and the answered observation as
+    /// input/output plus the serving dialect, latency, result count, and
+    /// shrink/retry telemetry as metadata — the source `updateToolObservation`
+    /// members. Failed calls (error observations) end ERROR with the
+    /// failure as their status. A disabled tracer drops the call. The loop
+    /// owner records one per executed call so the trace shows the turn's
+    /// tool work.
+    pub fn record_tool_observation(&self, report: &ToolCallReport, round: Option<&ToolRound>) {
         let Some(inner) = &self.inner else {
             return;
         };
+        let parent = round
+            .and_then(|round| round.context())
+            .unwrap_or_else(|| inner.root_context.clone());
         let builder = inner
             .tracer
             .tracer
@@ -566,18 +779,75 @@ impl Attempt {
                 KeyValue::new("session.id", inner.session.clone()),
                 KeyValue::new("user.id", self.user_id()),
                 KeyValue::new(OBSERVATION_TYPE, "tool"),
-                json_attr(
-                    "langfuse.observation.metadata.tool",
-                    &Value::String(tool.into()),
-                ),
             ]);
-        let mut span = inner
-            .tracer
-            .tracer
-            .build_with_context(builder, &inner.root_context);
-        if !ok {
+        let mut span = inner.tracer.tracer.build_with_context(builder, &parent);
+        if let Some(input) = report.input.as_deref() {
+            span.set_attribute(KeyValue::new(INPUT, input.to_owned()));
+        }
+        span.set_attribute(KeyValue::new(OUTPUT, report.output.clone()));
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("tool".into(), Value::String(report.tool.clone()));
+        if let Some(provider) = report.provider.as_deref() {
+            metadata.insert("provider".into(), Value::String(provider.into()));
+        }
+        if let Some(tier) = report.tier.as_deref() {
+            metadata.insert(
+                "tier".into(),
+                Value::Array(
+                    tier.iter()
+                        .map(|entry| Value::String(entry.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(mode) = report.served_mode.as_deref() {
+            metadata.insert("servedMode".into(), Value::String(mode.into()));
+        }
+        if let Some(ask) = report.ask.as_deref() {
+            metadata.insert(
+                "ask".into(),
+                Value::Array(
+                    ask.iter()
+                        .map(|feature| Value::String(feature.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(stats) = report.fetch.as_ref() {
+            let mut retry = serde_json::Map::new();
+            retry.insert("started".into(), Value::Bool(stats.retried));
+            if let Some(note) = stats.retry_note {
+                retry.insert("note".into(), Value::String(note.into()));
+            }
+            if let Some(outcome) = stats.retry_outcome {
+                retry.insert("outcome".into(), Value::String(outcome.into()));
+            }
+            metadata.insert("retry".into(), Value::Object(retry));
+        }
+        if let Some(shrink) = report.shrink.as_ref() {
+            metadata.insert(
+                "shrink".into(),
+                serde_json::json!({"method": shrink.method, "outcome": shrink.outcome}),
+            );
+        }
+        metadata.insert("latencyMs".into(), Value::from(report.latency_ms));
+        metadata.insert("resultCount".into(), Value::from(report.result_count));
+        metadata.insert("ok".into(), Value::Bool(report.ok));
+        span.set_attribute(json_attr(
+            "langfuse.observation.metadata.tool",
+            &Value::String(report.tool.clone()),
+        ));
+        for (name, value) in &metadata {
+            if name != "tool" {
+                span.set_attribute(json_attr(
+                    &format!("langfuse.observation.metadata.{name}"),
+                    value,
+                ));
+            }
+        }
+        if !report.ok {
             span.set_attribute(KeyValue::new(LEVEL, "ERROR"));
-            if let Some(error) = error {
+            if let Some(error) = report.error.as_deref() {
                 span.set_attribute(KeyValue::new(STATUS_MESSAGE, error.to_owned()));
             }
         }
@@ -585,11 +855,14 @@ impl Attempt {
     }
 
     /// Stages the steering ids the attempt applied: `settle` reports them as
-    /// `steeringApplied`, mirroring the source settle. The loop owner calls
-    /// this before settling with the attempt session's applied ids.
-    pub fn set_steering_applied(&self, applied: Vec<String>) {
+    /// `steeringApplied` with the `steeringBoundary` tool-turn count,
+    /// mirroring the source settle. The start drain precedes turn zero, so
+    /// the boundary is zero — like the source `state.toolTurns` at drain.
+    /// The loop owner calls this before settling with the attempt session's
+    /// applied ids.
+    pub fn set_steering_applied(&self, applied: Vec<String>, boundary: u64) {
         if let Some(inner) = &self.inner {
-            *inner.steering_applied.lock().unwrap() = applied;
+            *inner.steering_applied.lock().unwrap() = (applied, boundary);
         }
     }
 
@@ -659,6 +932,9 @@ impl Attempt {
         if let Some(persona) = &settlement.persona {
             provenance("personaPrompt", persona);
         }
+        if let Some(tools_guide) = &settlement.tools_guide {
+            provenance("toolsGuidePrompt", tools_guide);
+        }
         if let Some(dynamic) = &settlement.dynamic {
             metadata.push(json_attr(
                 "langfuse.observation.metadata.dynamicPromptName",
@@ -689,12 +965,16 @@ impl Attempt {
         }
         // Pre-settle staging the loop owner recorded: applied steering ids,
         // and the terminal turn's provider identity and measured spend.
-        let steering = std::mem::take(&mut *inner.steering_applied.lock().unwrap());
+        let (steering, boundary) = std::mem::take(&mut *inner.steering_applied.lock().unwrap());
         let terminal = inner.terminal.lock().unwrap().take().unwrap_or_default();
         if !steering.is_empty() {
             metadata.push(json_attr(
                 "langfuse.observation.metadata.steeringApplied",
                 &Value::Array(steering.into_iter().map(Value::String).collect()),
+            ));
+            metadata.push(json_attr(
+                "langfuse.observation.metadata.steeringBoundary",
+                &Value::from(boundary),
             ));
         }
         if let Some(generation_id) = &terminal.generation_id {
@@ -741,11 +1021,33 @@ impl Attempt {
 fn leg_json(leg: &InferenceLeg) -> Value {
     let mut leg_json = serde_json::Map::new();
     leg_json.insert(
+        "requestedService".into(),
+        Value::String(leg.requested_service.clone()),
+    );
+    leg_json.insert(
         "requestedModel".into(),
         Value::String(leg.requested_model.clone()),
     );
+    if let Some(service) = &leg.served_service {
+        leg_json.insert("servedService".into(), Value::String(service.clone()));
+    }
+    if let Some(model) = &leg.served_model {
+        leg_json.insert("servedModel".into(), Value::String(model.clone()));
+    }
     if let Some(provider) = &leg.served_provider {
         leg_json.insert("servedProvider".into(), Value::String(provider.clone()));
+    }
+    if let Some(request_id) = &leg.request_id {
+        leg_json.insert("requestId".into(), Value::String(request_id.clone()));
+    }
+    if let Some(generation_id) = &leg.generation_id {
+        leg_json.insert("generationId".into(), Value::String(generation_id.clone()));
+    }
+    if let Some(reason) = &leg.fallback_reason {
+        leg_json.insert("fallbackReason".into(), Value::String(reason.clone()));
+    }
+    if leg.cost_estimated {
+        leg_json.insert("costEstimated".into(), Value::Bool(true));
     }
     leg_json.insert("outcome".into(), Value::String(leg.outcome.as_str().into()));
     if let Some(reason) = &leg.reason {
@@ -763,21 +1065,63 @@ fn leg_json(leg: &InferenceLeg) -> Value {
     Value::Object(leg_json)
 }
 
+/// One open tool round. Ending it exports the round span; member tool
+/// spans parent onto its context. A round with no members still exports,
+/// marking an executed-but-empty batch.
+pub struct ToolRound {
+    span: Option<Span>,
+}
+
+impl ToolRound {
+    /// The context member spans parent onto, `None` without a tracer.
+    fn context(&self) -> Option<Context> {
+        self.span
+            .as_ref()
+            .map(|span| Context::current().with_remote_span_context(span.span_context().clone()))
+    }
+
+    /// End the round span.
+    pub fn end(mut self) {
+        if let Some(mut span) = self.span.take() {
+            span.end();
+        }
+    }
+}
+
 /// One open inference leg. The consuming finishers end the span; dropping
 /// without finishing exports nothing.
 pub struct GenerationSpan {
     span: Option<Span>,
 }
 
+/// How one leg attributed itself: the model the wire reported serving
+/// the turn, the upstream provider OpenRouter routed to, and the transport
+/// request id — the source `openRouterInferenceMetadata` capture members
+/// that survive without the SDK's response observation.
+pub struct GenerationAttribution<'a> {
+    pub served_model: Option<&'a str>,
+    pub served_provider: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    /// The provider's routing metadata object (`strategy`, `region`,
+    /// `endpoints`, ...), when the wire reported one.
+    pub router_metadata: Option<&'a Value>,
+    /// The priced breakdown behind the billed cost: a measured `{total}`
+    /// or an estimated `{input, output, input_cache_read?}`.
+    pub cost_details: Option<&'a crate::generation::CostDetails>,
+}
+
 impl GenerationSpan {
     /// End the leg with the reply and the usage the provider reported.
     /// Token counts ride only when the provider reported them: usage is
-    /// never zero-filled.
+    /// never zero-filled. Attribution and cost details ride beside the
+    /// usage, like the source leg capture: served model, upstream
+    /// provider, request id, router metadata, and the priced breakdown.
     pub fn finish_success(
         mut self,
         reply_text: &str,
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
+        attribution: GenerationAttribution<'_>,
     ) {
         if let Some(mut span) = self.span.take() {
             span.set_attribute(KeyValue::new(OUTPUT, reply_text.to_owned()));
@@ -793,6 +1137,36 @@ impl GenerationSpan {
                     USAGE_DETAILS,
                     Value::Object(usage).to_string(),
                 ));
+            }
+            if let Some(model) = attribution.served_model {
+                span.set_attribute(KeyValue::new(SERVED_MODEL, model.to_owned()));
+            }
+            if let Some(provider) = attribution.served_provider {
+                span.set_attribute(json_attr(
+                    "langfuse.observation.metadata.servedProvider",
+                    &Value::String(provider.into()),
+                ));
+            }
+            if let Some(request_id) = attribution.request_id {
+                span.set_attribute(json_attr(
+                    "langfuse.observation.metadata.requestId",
+                    &Value::String(request_id.into()),
+                ));
+            }
+            if let Some(router) = attribution.router_metadata {
+                span.set_attribute(json_attr(
+                    "langfuse.observation.metadata.openrouter",
+                    router,
+                ));
+            }
+            if let Some(details) = attribution.cost_details {
+                let members = details.to_json();
+                if !members.is_empty() {
+                    span.set_attribute(json_attr(
+                        "langfuse.observation.cost_details",
+                        &Value::Object(members),
+                    ));
+                }
             }
             span.end();
         }

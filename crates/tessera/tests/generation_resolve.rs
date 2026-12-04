@@ -22,8 +22,11 @@ fn config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_threshold_bytes: 0,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -49,7 +52,7 @@ fn with(wire: Value, key: &str, value: Value) -> Value {
 #[test]
 fn silent_pushes_run_the_operator_defaults() {
     let resolved = resolve(&envelope(base("m-defaults")), &config());
-    assert_eq!(resolved.models, vec!["operator/default"]);
+    assert_eq!(resolved.models(), vec!["operator/default"]);
     assert_eq!(resolved.effort, Some(Effort::High));
     assert_eq!(resolved.temperature, 0.9);
     assert_eq!(resolved.max_output_tokens, 3500);
@@ -117,7 +120,7 @@ fn bounds_inside_the_ceiling_ride_exactly_and_idle_folds_under_total() {
         json!({"totalMs": 20_000, "idleMs": 30_000, "maxTurn": 4, "recursionLimit": 20}),
     );
     let mut ceiling = config();
-    ceiling.recursion_limit = 50;
+    ceiling.recursion_limit = Some(50);
     let resolved = resolve(&envelope(wire), &ceiling);
     let bounds = resolved.bounds.expect("the push carried generation");
     assert_eq!(bounds.total_ms, 20_000);
@@ -152,6 +155,25 @@ fn an_unasked_recursion_limit_runs_the_floor_raised_ceiling() {
         resolved.recursion_steps, 17,
         "unasked runs the floor-raised operator ceiling as its step bound"
     );
+}
+
+#[test]
+fn an_unset_graph_step_ceiling_leaves_over_asks_unclamped() {
+    let wire = with(
+        base("m-recursion-unset"),
+        "generation",
+        json!({"totalMs": 20_000, "idleMs": 20_000, "recursionLimit": 50}),
+    );
+    let mut ceiling = config();
+    ceiling.recursion_limit = None;
+    let resolved = resolve(&envelope(wire), &ceiling);
+    let bounds = resolved.bounds.expect("the push carried generation");
+    assert_eq!(
+        bounds.recursion_limit,
+        Some(50),
+        "with no operator ceiling the over-ask runs as asked"
+    );
+    assert_eq!(resolved.recursion_steps, 50);
 }
 
 /// U7: an over-ceiling recursionLimit clamps to the operator ceiling and the
@@ -199,7 +221,7 @@ async fn a_clamped_recursion_ask_delivers_the_ceiling_value() {
         json!([{"service": "openrouter", "model": "mock/text"}]),
     );
     let reply = responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("a clamped recursion ask still delivers");
     assert_eq!(
@@ -225,7 +247,7 @@ fn the_first_inference_route_wins_with_its_variant() {
     );
     let resolved = resolve(&envelope(wire), &config());
     assert_eq!(
-        resolved.models,
+        resolved.models(),
         vec!["anthropic/claude-sonnet-4.5:nitro", "openai/gpt-5.5"]
     );
 }
@@ -241,7 +263,7 @@ async fn drained_envelope_generates_a_model_reply_end_to_end() {
         config(),
     );
     let reply = responder
-        .respond(&envelope(base("m-e2e")), CancellationToken::new())
+        .respond(&envelope(base("m-e2e")), None, CancellationToken::new())
         .await
         .expect("generation succeeds");
     assert_eq!(reply.reply_text, "Hello world");
@@ -257,17 +279,24 @@ async fn drained_envelope_generates_a_model_reply_end_to_end() {
         .collect();
     assert_eq!(
         roles,
-        vec!["system", "system", "system", "user"],
-        "core, identity, ambient, then the incoming message (persona blank omits)"
+        vec!["system", "system", "system", "system", "system", "user"],
+        "core, persona, tools guide, identity, ambient, then the incoming message"
     );
     assert!(first_text(&body, 0).starts_with("## Who you are\n"));
+    // The bundled persona and tools guide ride verbatim after the core;
+    // identity follows the dynamic level.
+    assert!(first_text(&body, 1).starts_with("## Who you are\n"));
     assert_eq!(
-        first_text(&body, 1),
+        first_text(&body, 2),
+        "use web_fetch for api calls.\nto create html use file_* tools"
+    );
+    assert_eq!(
+        first_text(&body, 3),
         "You are Atlas, an agent working for the person messaging you."
     );
-    assert_eq!(first_text(&body, 2), first_text(&body, 2).trim());
+    assert_eq!(first_text(&body, 4), first_text(&body, 4).trim());
     assert!(
-        first_text(&body, 2).starts_with("Today is "),
+        first_text(&body, 4).starts_with("Current time (UTC): "),
         "ambient is unconditional"
     );
     assert_eq!(body["temperature"], 0.9);
@@ -306,7 +335,7 @@ async fn per_envelope_overrides_reach_the_request_within_ceilings() {
     );
     let wire = with(wire, "prompt", json!({"name": "tessera-core"}));
     let reply = responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("generation succeeds");
     assert_eq!(reply.reply_text, "Hello world");
@@ -361,7 +390,7 @@ async fn every_accepted_provider_pref_reaches_the_wire_verbatim() {
     });
     let wire = with(base("m-prefs"), "openrouter_provider", prefs.clone());
     responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("a pref-pinned push generates");
 
@@ -389,7 +418,7 @@ async fn a_clamped_ask_still_generates_with_the_ceiling_value() {
     let wire = with(base("m-clamp"), "effort", json!("max"));
     let wire = with(wire, "maxOutputTokens", json!(9000));
     responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("a clamped ask still generates");
     let (_, body) = server.recorded.last().await;
@@ -416,7 +445,7 @@ async fn a_silent_stream_settles_retryable_for_redelivery() {
         json!([{"service": "openrouter", "model": "mock/silent"}]),
     );
     let err = responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect_err("a silent stream must abort");
     assert!(matches!(err, AttemptError::Retryable(_)), "{err:?}");
@@ -443,7 +472,7 @@ async fn the_total_deadline_is_retryable_even_when_the_stream_would_not_idle() {
     );
     let err = tokio::time::timeout(
         Duration::from_secs(10),
-        responder.respond(&envelope(wire), CancellationToken::new()),
+        responder.respond(&envelope(wire), None, CancellationToken::new()),
     )
     .await
     .expect("the deadline fires long before the test timeout")
@@ -470,7 +499,7 @@ async fn a_retryable_route_falls_back_and_a_permanent_one_does_not() {
         ]),
     );
     let reply = responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("the next route serves after a retryable failure");
     assert_eq!(reply.reply_text, "Hello world");
@@ -486,10 +515,10 @@ async fn a_retryable_route_falls_back_and_a_permanent_one_does_not() {
     );
     let before = server.recorded.bodies().await.len();
     let err = responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect_err("a permanent failure never falls back");
-    assert!(matches!(err, AttemptError::Permanent(_)), "{err:?}");
+    assert!(matches!(err, AttemptError::Permanent { .. }), "{err:?}");
     assert_eq!(server.recorded.bodies().await.len(), before + 1);
 }
 
@@ -509,10 +538,10 @@ async fn an_empty_reply_is_permanent() {
         json!([{"service": "openrouter", "model": "mock/empty-reply"}]),
     );
     let err = responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect_err("an empty reply is permanent");
-    assert!(matches!(err, AttemptError::Permanent(_)), "{err:?}");
+    assert!(matches!(err, AttemptError::Permanent { .. }), "{err:?}");
 }
 
 #[tokio::test]
@@ -525,14 +554,15 @@ async fn a_missing_credential_fails_closed_before_dispatch() {
         ),
         GenerationConfig {
             has_openrouter_key: false,
+            has_isoquant_key: false,
             ..config()
         },
     );
     let err = responder
-        .respond(&envelope(base("m-nokey")), CancellationToken::new())
+        .respond(&envelope(base("m-nokey")), None, CancellationToken::new())
         .await
         .expect_err("no key means no dispatch");
-    assert!(matches!(err, AttemptError::Permanent(_)), "{err:?}");
+    assert!(matches!(err, AttemptError::Permanent { .. }), "{err:?}");
     assert!(server.recorded.bodies().await.is_empty());
 }
 
@@ -554,6 +584,7 @@ async fn tool_failures_continue_as_error_observations() {
     let out = generator
         .generate(
             &GenSpec {
+                service: tessera::generation::RouteService::OpenRouter,
                 model: "mock/text".into(),
                 messages: vec![
                     Turn::system("You are Tessera."),

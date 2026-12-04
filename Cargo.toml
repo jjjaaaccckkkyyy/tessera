@@ -24,14 +24,19 @@ base64 = "0.22.1"
 bytes = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6", features = ["derive", "env"] }
+# MCP private-key-jwt: Ed25519 (EdDSA) and RSA (RS256) client assertions.
+ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem"] }
 futures = "0.3.34"
 hex = "0.4.3"
 # sha3 0.12 has no block-level core, so HMAC-SHA3-512 is `hmac::SimpleHmac`.
 hmac = "0.13.0"
+hyper = "1"
 opentelemetry = "0.33.0"
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-client", "reqwest-rustls", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["trace"] }
+pkcs8 = "0.10"
 redis = { version = "1.8.2", features = ["tokio-comp", "connection-manager"] }
+rsa = { version = "0.9", features = ["sha2"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # preserve_order keeps the normalized Envelope in schema field order on the wire.

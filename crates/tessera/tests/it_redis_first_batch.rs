@@ -76,8 +76,11 @@ fn generation_config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_threshold_bytes: 0,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -232,6 +235,7 @@ async fn a_long_generation_registers_its_first_batch() {
     let reply = responder
         .respond(
             &search_envelope("msg-long", "mock/register-then-answer"),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -276,6 +280,7 @@ async fn a_short_generation_stays_unregistered() {
     let reply = responder
         .respond(
             &envelope("msg-short-gen", "mock/direct"),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -379,6 +384,7 @@ async fn unregistered_tool_work_is_blocked_before_the_first_batch() {
     let reply = responder
         .respond(
             &search_envelope("msg-gated", "mock/search-then-answer"),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -388,7 +394,9 @@ async fn unregistered_tool_work_is_blocked_before_the_first_batch() {
     assert_eq!(bodies.len(), 2, "one gated round, then the answer");
     let second = bodies[1].to_string();
     assert!(
-        second.contains("initial tool work requires exactly one register_task call in the same batch"),
+        second.contains(
+            "initial tool work requires exactly one register_task call in the same batch"
+        ),
         "the search call is refused until the working line registers: {second}"
     );
     let hash: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
@@ -419,6 +427,7 @@ async fn registration_is_sent_before_same_batch_work() {
     let reply = responder
         .respond(
             &search_envelope("msg-ordered", "mock/register-and-search-then-answer"),
+            None,
             CancellationToken::new(),
         )
         .await

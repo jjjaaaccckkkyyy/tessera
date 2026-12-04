@@ -4,7 +4,8 @@
 
 use std::future::Future;
 
-use redis::aio::{ConnectionLike, ConnectionManager};
+use redis::aio::ConnectionManager;
+use tokio_util::sync::CancellationToken;
 
 use crate::claim_check::{ClaimCheckPointer, ClaimCheckStore, SQS_INLINE_BYTES, claim_check_key};
 use crate::config::IntakeConfig;
@@ -72,31 +73,43 @@ impl From<&IntakeConfig> for InletKnobs {
 #[derive(Clone)]
 pub struct SqsInlet {
     redis: ConnectionManager,
+    client: redis::Client,
     keys: Keys,
     fabric: SqsFabric,
     store: Option<ClaimCheckStore>,
     knobs: InletKnobs,
+    cancel: CancellationToken,
 }
 
-const RELEASE_CLAIM_LUA: &str = r"
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  return redis.call('DEL', KEYS[1])
-end
-return 0
-";
-
 /// Deletes `key` only while it still holds `token`, so a push whose lease
-/// expired never removes a newer owner's claim.
-pub async fn release_claim<C: ConnectionLike + Send>(
-    con: &mut C,
+/// expired never removes a newer owner's claim: WATCH the mark, re-read
+/// it, and DEL inside the watched MULTI only while the value is still this
+/// attempt's token. A fresh claim after the lease expired, or a promoted
+/// `1`, aborts the release so the stalled original never clobbers the live
+/// mark; a race lost between WATCH and EXEC leaves it alone. Plain commands
+/// and one transaction only — never a script.
+///
+/// The transaction runs on a dedicated connection: WATCH/MULTI/EXEC state
+/// is per-socket, so sharing the multiplexed manager could interleave with
+/// another task's transaction.
+pub async fn release_claim(
+    client: &redis::Client,
     key: &str,
     token: &str,
 ) -> redis::RedisResult<()> {
-    let _: i64 = redis::Script::new(RELEASE_CLAIM_LUA)
-        .key(key)
-        .arg(token)
-        .invoke_async(con)
-        .await?;
+    let mut con = client.get_multiplexed_async_connection().await?;
+    let _: () = redis::cmd("WATCH").arg(key).query_async(&mut con).await?;
+    let current: Option<String> = redis::cmd("GET").arg(key).query_async(&mut con).await?;
+    if current.as_deref() != Some(token) {
+        let _: () = redis::cmd("UNWATCH").query_async(&mut con).await?;
+        return Ok(());
+    }
+    let mut pipe = redis::pipe();
+    pipe.atomic().cmd("DEL").arg(key);
+    let executed: Option<Vec<i64>> = pipe.query_async(&mut con).await?;
+    if executed.is_none() {
+        tracing::warn!(%key, "claim release lost its race — the lease expires on its own");
+    }
     Ok(())
 }
 
@@ -113,6 +126,7 @@ fn lost_claim_verdict(current: Option<&str>) -> InletOutcome {
 impl SqsInlet {
     pub fn new(
         redis: ConnectionManager,
+        client: redis::Client,
         keys: Keys,
         fabric: SqsFabric,
         store: Option<ClaimCheckStore>,
@@ -120,15 +134,25 @@ impl SqsInlet {
     ) -> Self {
         Self {
             redis,
+            client,
             keys,
             fabric,
             store,
             knobs,
+            cancel: CancellationToken::new(),
         }
     }
 
-    async fn release(&self, con: &mut ConnectionManager, key: &str, token: &str) {
-        if let Err(error) = release_claim(con, key, token).await {
+    /// Abandon in-flight claim-check uploads when the token fires: daemon
+    /// shutdown cancels the door's uploads instead of letting them ride the
+    /// put cap.
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    async fn release(&self, key: &str, token: &str) {
+        if let Err(error) = release_claim(&self.client, key, token).await {
             tracing::warn!(%error, %key, "intake claim release failed; the lease expires on its own");
         }
     }
@@ -219,9 +243,12 @@ impl SqsInlet {
                     interface_id: push.interface_id.clone(),
                     bytes,
                 };
-                if let Err(error) = store.put(&key, push.envelope_json.into_bytes()).await {
+                if let Err(error) = store
+                    .put(&key, push.envelope_json.into_bytes(), &self.cancel)
+                    .await
+                {
                     tracing::warn!(error = %format!("{error:#}"), %key, "intake claim-check upload failed");
-                    self.release(&mut con, &seen_key, &token).await;
+                    self.release(&seen_key, &token).await;
                     return InletOutcome::Unreachable {
                         rollback_failed_key: None,
                     };
@@ -243,7 +270,7 @@ impl SqsInlet {
                 tracing::warn!(error = %format!("{error:#}"), %key, "intake claim-check delete failed");
                 rollback_failed_key = Some(key);
             }
-            self.release(&mut con, &seen_key, &token).await;
+            self.release(&seen_key, &token).await;
             return InletOutcome::Unreachable {
                 rollback_failed_key,
             };

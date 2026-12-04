@@ -41,22 +41,62 @@ pub enum AttemptError {
     #[error("{0}")]
     Retryable(String),
     /// Settle `failed-deterministic` with this error; retrying cannot help.
-    #[error("{0}")]
-    Permanent(String),
+    /// The attempt root's span context ferries along so the settle still
+    /// parents onto the attempt trace; `None` before the attempt opens.
+    #[error("{message}")]
+    Permanent {
+        message: String,
+        span_context: Option<opentelemetry::trace::SpanContext>,
+    },
 }
 
 impl AttemptError {
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Retryable(_))
     }
+
+    /// A deterministic failure without an attempt trace (yet).
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self::Permanent {
+            message: message.into(),
+            span_context: None,
+        }
+    }
+
+    /// The context the settle parents onto: the ferried attempt root,
+    /// or nothing before the attempt opens and never on retryable errors.
+    pub fn span_context(&self) -> Option<&opentelemetry::trace::SpanContext> {
+        match self {
+            Self::Permanent { span_context, .. } => span_context.as_ref(),
+            Self::Retryable(_) => None,
+        }
+    }
+
+    /// Attach the attempt root's span context for the settle to parent
+    /// onto. A no-op on retryable errors, which never settle.
+    pub fn with_span_context(
+        self,
+        span_context: Option<opentelemetry::trace::SpanContext>,
+    ) -> Self {
+        match self {
+            Self::Permanent { message, .. } => Self::Permanent {
+                message,
+                span_context,
+            },
+            other => other,
+        }
+    }
 }
 
 pub trait Responder: Send + Sync + 'static {
     /// `cancel` fires when the hold is lost or the daemon gives up on the
     /// attempt; the drain then discards the answer, so stop early.
+    /// `delivery_count` is the SQS `ApproximateReceiveCount` (1 on the
+    /// first delivery); `None` off the queue falls back to `retries + 1`.
     fn respond(
         &self,
         envelope: &Envelope,
+        delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> impl Future<Output = Result<Reply, AttemptError>> + Send;
 }
@@ -65,9 +105,10 @@ impl<T: Responder> Responder for std::sync::Arc<T> {
     fn respond(
         &self,
         envelope: &Envelope,
+        delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> impl Future<Output = Result<Reply, AttemptError>> + Send {
-        T::respond(self, envelope, cancel)
+        T::respond(self, envelope, delivery_count, cancel)
     }
 }
 
@@ -87,6 +128,7 @@ impl Responder for StubResponder {
     async fn respond(
         &self,
         _envelope: &Envelope,
+        _delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
         tokio::select! {
@@ -375,12 +417,14 @@ fn usage_frame(usage: &crate::generation::Usage) -> Option<crate::usage::UsageFr
         total_tokens: (input as i64).saturating_add(output as i64),
         cost_usd: usage.cost_usd,
         cached_input_tokens: usage.cached_input_tokens.map(|cached| cached as i64),
-        cost_estimated: false,
+        cost_estimated: usage.cost_estimated,
     })
 }
 
-/// Records every executed call on the attempt trace: ok calls carry the tool
-/// name, failed (error observation) calls end ERROR. Reports carry only the
+/// Records every executed call on the attempt trace: one round span per
+/// loop iteration, with each call a member span carrying its input, the
+/// answered observation, the serving dialect, and shrink/retry telemetry.
+/// Failed calls (error observations) end ERROR. Reports carry only the
 /// error mark, so failures ride without a status message. The loop owner
 /// calls this for every executed call, so the trace shows the turn's tool
 /// work even when the attempt later settles failed.
@@ -388,8 +432,20 @@ fn record_tool_calls(
     attempt: &crate::observability::Attempt,
     calls: &[crate::generation::ToolCallReport],
 ) {
-    for call in calls {
-        attempt.record_tool_observation(&call.tool, call.ok, None);
+    let mut index = 0;
+    while index < calls.len() {
+        let round_index = calls[index].round_index;
+        let end = calls[index..]
+            .iter()
+            .position(|call| call.round_index != round_index)
+            .map(|offset| index + offset)
+            .unwrap_or(calls.len());
+        let round = attempt.start_tool_round();
+        for call in &calls[index..end] {
+            attempt.record_tool_observation(call, Some(&round));
+        }
+        round.end();
+        index = end;
     }
 }
 
@@ -425,7 +481,7 @@ impl crate::generation::ToolExecutor for SearchExecutor {
             .get("query")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let (outcome, warnings) = crate::generation::search::execute_search(
+        let (execution, warnings) = crate::generation::search::execute_search(
             query,
             &self.bound,
             &self.registry,
@@ -434,7 +490,18 @@ impl crate::generation::ToolExecutor for SearchExecutor {
         )
         .await;
         crate::generation::search::log_bind_warnings(&warnings);
-        call_outcome_to_tool_outcome(outcome)
+        let mut outcome = call_outcome_to_tool_outcome(execution.outcome);
+        outcome.result_count = execution.result_count;
+        outcome.provider = execution.provider;
+        outcome.tier = execution.tier;
+        outcome.served_mode = execution.served_mode;
+        outcome.ask = self.bound.ask.as_ref().map(|ask| {
+            crate::generation::search::asked_features(ask)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        });
+        outcome
     }
 }
 
@@ -460,7 +527,11 @@ impl crate::generation::ToolExecutor for FetchExecutor {
         let outcome =
             crate::generation::fetch::execute_fetch_call(args, &self.bound, &engine, &self.cancel)
                 .await;
-        call_outcome_to_tool_outcome(outcome)
+        let mut outcome = call_outcome_to_tool_outcome(outcome);
+        // The engine counted the chains behind the observation text; the
+        // report carries the counts, never the text.
+        outcome.fetch_stats = crate::generation::fetch::FetchEngine::last_stats(&engine);
+        outcome
     }
 }
 
@@ -486,6 +557,13 @@ fn call_outcome_to_tool_outcome(
                 deadline_exceeded: false,
                 error: Some(message),
                 latency_ms: 0,
+                result_count: 0,
+                provider: None,
+                tier: None,
+                served_mode: None,
+                fetch_stats: None,
+                shrink: None,
+                ask: None,
             }
         }
         crate::generation::CallOutcome::Answered(text) => crate::generation::ToolOutcome {
@@ -494,6 +572,13 @@ fn call_outcome_to_tool_outcome(
             deadline_exceeded: false,
             error: None,
             latency_ms: 0,
+            result_count: 0,
+            provider: None,
+            tier: None,
+            served_mode: None,
+            fetch_stats: None,
+            shrink: None,
+            ask: None,
         },
         crate::generation::CallOutcome::DeadlineExceeded => {
             crate::generation::ToolOutcome::deadline("the attempt deadline expired during the call")
@@ -582,30 +667,38 @@ impl Responder for GenerationResponder {
     async fn respond(
         &self,
         envelope: &Envelope,
+        delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
         use crate::generation::{Turn, prompts};
         use crate::observability::{InferenceLeg, LegOutcome};
 
         let resolved = crate::generation::resolve(envelope, &self.config);
-        if !self.config.has_openrouter_key && !resolved.models.is_empty() {
-            // Every route is OpenRouter (the envelope schema admits no other
-            // service); without a key every attempt would 401.
-            return Err(AttemptError::Permanent(
-                "OPENROUTER_API_KEY is required by the inference policy".into(),
-            ));
+        // Every selected leg needs its key up front, like the source agent
+        // guard; without one every attempt on that service would 401.
+        if let Some(missing) = crate::envelope::missing_route_credential(
+            &envelope.inference_policy(),
+            self.config.has_openrouter_key.then_some("configured"),
+            self.config.has_isoquant_key.then_some("configured"),
+        ) {
+            return Err(AttemptError::permanent(missing));
         }
-        if resolved.models.is_empty() {
-            return Err(AttemptError::Permanent("no inference routes".into()));
+        if resolved.routes.is_empty() {
+            return Err(AttemptError::permanent("no inference routes"));
         }
-        let attempt_index = envelope.retries() + 1;
+        // Source parity: `agent.ts` `gordon` — the SQS delivery count is the
+        // attempt number across redeliveries; off the queue it stays
+        // `retries + 1`.
+        let attempt_index = delivery_count
+            .map(u64::from)
+            .unwrap_or(envelope.retries() + 1);
         tracing::debug!(
             narrative = "attempt-start",
             message_id = envelope.message_id(),
             agent_id = envelope.agent_id(),
             interface_id = envelope.interface_id(),
             attempt = attempt_index,
-            model = resolved.models[0],
+            model = resolved.routes[0].model,
             effort = resolved
                 .effort
                 .as_ref()
@@ -633,6 +726,11 @@ impl Responder for GenerationResponder {
                 Some(serde_json::Value::Object(snapshot))
             }
         };
+        // The intake span the envelope ferried in: without it the
+        // attempt root opens a fresh trace.
+        let ferry = envelope
+            .traceparent()
+            .and_then(crate::envelope::parse_traceparent);
         let attempt = self
             .tracer
             .begin_attempt(&crate::observability::AttemptStart {
@@ -642,10 +740,11 @@ impl Responder for GenerationResponder {
                 message_id: envelope.message_id(),
                 message_text: envelope.message_text(),
                 ambient: envelope.ambient(),
-                model: &resolved.models[0],
+                model: &resolved.routes[0].model,
                 routing,
-                inference: Some(serde_json::json!(resolved.models)),
+                inference: Some(serde_json::json!(resolved.models())),
                 attempt: attempt_index,
+                parent: ferry.as_ref(),
             });
 
         // The MCP binding for this push: registry refresh (catalog-backed),
@@ -727,6 +826,8 @@ impl Responder for GenerationResponder {
                 None => resolved.asked.max_turn.unwrap_or(6),
             },
             max_steps: resolved.recursion_steps,
+            compaction_enabled: self.config.compaction_enabled,
+            compaction_threshold_bytes: self.config.compaction_threshold_bytes,
         };
         // The assembled stack. With a store attached, the summary and
         // exchanges hydrate from it; without one the session memory replays
@@ -768,7 +869,7 @@ impl Responder for GenerationResponder {
             .iter()
             .map(|(role, text)| (role.as_str(), text.as_str()))
             .collect::<Vec<_>>();
-        // The served stack. The date stays fixed for the attempt: ambient is
+        // The served stack. The header stays fixed for the attempt: ambient is
         // unconditional and mid-array by construction.
         let served = self
             .prompts
@@ -778,19 +879,20 @@ impl Responder for GenerationResponder {
                 envelope.dynamic_prompt(),
             )
             .await;
-        let now = chrono::Utc::now();
-        let ambient = prompts::ambient_block(now, envelope.ambient());
+        let header = prompts::ambient_time_header(chrono::Utc::now());
+        let ambient = prompts::ambient_block(&header, envelope.ambient());
         let stack = prompts::assemble(
             &served.core.body,
             Some(served.persona.body.as_str()),
+            Some(served.tools_guide.body.as_str()),
             served
                 .dynamic
                 .as_ref()
                 .filter(|dynamic| !dynamic.body.trim().is_empty())
                 .map(|dynamic| dynamic.body.as_str()),
+            &served.identity.body,
             &summary,
             &exchange_refs,
-            &served.identity.body,
             &ambient,
             envelope.message_text(),
             !tools.is_empty(),
@@ -885,13 +987,14 @@ impl Responder for GenerationResponder {
             Some(reporter) if reporter.reporting() => reporter,
             _ => &crate::generation::plan::NoopPlanHook,
         };
-        for model in &resolved.models {
+        for route in &resolved.routes {
             attempt.mark_model_start();
             let leg_start = std::time::Instant::now();
             let mut leg_first_chunk: Option<std::time::Instant> = None;
-            let generation_span = attempt.start_generation(model, &stack_json);
+            let generation_span = attempt.start_generation(&route.model, &stack_json);
             let spec = crate::generation::GenSpec {
-                model: model.clone(),
+                service: route.service,
+                model: route.model.clone(),
                 messages: messages.clone(),
                 prompt: envelope.message_text().to_owned(),
                 temperature: resolved.temperature,
@@ -904,7 +1007,7 @@ impl Responder for GenerationResponder {
                 narrative = "inference-leg",
                 message_id = envelope.message_id(),
                 attempt = attempt_index,
-                requested_model = model,
+                requested_model = route.model,
                 "inference leg started"
             );
             let executor = CombinedExecutor {
@@ -928,10 +1031,20 @@ impl Responder for GenerationResponder {
                         cancel: cancel.clone(),
                     })
                 }),
-                mcp: self
-                    .mcp
-                    .as_ref()
-                    .map(|handle| handle.executor(bound.clone())),
+                mcp: self.mcp.as_ref().map(|handle| {
+                    handle.executor_with_summarizer(
+                        bound.clone(),
+                        crate::generation::ToolResultSummarizer::new(
+                            self.generator.clone(),
+                            crate::generation::SummaryRoute {
+                                service: route.service,
+                                model: route.model.clone(),
+                                routing: envelope.provider_routing(),
+                                temperature: resolved.temperature,
+                            },
+                        ),
+                    )
+                }),
             };
             let outcome = tokio::select! {
                 biased;
@@ -942,12 +1055,14 @@ impl Responder for GenerationResponder {
                 outcome = tokio::time::timeout_at(
                     deadline.into(),
                     self.generator.generate_with_tools_resumed(
-                        &spec,
-                        &tools,
-                        &executor,
-                        limits,
-                        boundary.as_mut(),
-                        plan_hook,
+                        crate::generation::GenerateWithToolsParams {
+                            spec: &spec,
+                            tools: &tools,
+                            executor: &executor,
+                            limits,
+                            boundary: boundary.as_mut(),
+                            hook: plan_hook,
+                        },
                         resume.take(),
                         |_| {
                             if leg_first_chunk.is_none() {
@@ -967,8 +1082,15 @@ impl Responder for GenerationResponder {
                     let message = "generation total deadline exceeded";
                     generation_span.finish_failure(message);
                     legs.push(InferenceLeg {
-                        requested_model: model.clone(),
+                        requested_service: route.service.as_str().into(),
+                        requested_model: route.model.clone(),
+                        served_service: None,
+                        served_model: None,
                         served_provider: None,
+                        request_id: None,
+                        generation_id: None,
+                        fallback_reason: last_error_message(&last_error),
+                        cost_estimated: false,
                         outcome: LegOutcome::FailedRetryable,
                         reason: Some(message.into()),
                         ttft_ms: leg_ttft_ms,
@@ -976,7 +1098,7 @@ impl Responder for GenerationResponder {
                         output_tokens: None,
                     });
                     self.record_step(envelope.message_id(), None).await;
-                    attempt.set_steering_applied(session.applied().to_vec());
+                    attempt.set_steering_applied(session.applied().to_vec(), 0);
                     attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, message));
                     tracing::debug!(
@@ -1003,14 +1125,21 @@ impl Responder for GenerationResponder {
                         narrative = "inference-leg",
                         message_id = envelope.message_id(),
                         attempt = attempt_index,
-                        requested_model = model,
+                        requested_model = route.model,
                         outcome = "failed-retryable",
                         reason = %message,
                         "inference leg failed, trying the next route"
                     );
                     legs.push(InferenceLeg {
-                        requested_model: model.clone(),
+                        requested_service: route.service.as_str().into(),
+                        requested_model: route.model.clone(),
+                        served_service: None,
+                        served_model: None,
                         served_provider: None,
+                        request_id: None,
+                        generation_id: None,
+                        fallback_reason: last_error_message(&last_error),
+                        cost_estimated: false,
                         outcome: LegOutcome::FailedRetryable,
                         reason: Some(message.clone()),
                         ttft_ms: leg_ttft_ms,
@@ -1021,12 +1150,19 @@ impl Responder for GenerationResponder {
                     last_error = Some(AttemptError::Retryable(message));
                 }
                 Ok(Err(error)) => {
-                    let mapped = map_generation_error(error);
+                    let mapped = map_generation_error(*error);
                     let message = mapped.to_string();
                     generation_span.finish_failure(&message);
                     legs.push(InferenceLeg {
-                        requested_model: model.clone(),
+                        requested_service: route.service.as_str().into(),
+                        requested_model: route.model.clone(),
+                        served_service: None,
+                        served_model: None,
                         served_provider: None,
+                        request_id: None,
+                        generation_id: None,
+                        fallback_reason: last_error_message(&last_error),
+                        cost_estimated: false,
                         outcome: LegOutcome::FailedDeterministic,
                         reason: Some(message.clone()),
                         ttft_ms: leg_ttft_ms,
@@ -1034,7 +1170,7 @@ impl Responder for GenerationResponder {
                         output_tokens: None,
                     });
                     self.record_step(envelope.message_id(), None).await;
-                    attempt.set_steering_applied(session.applied().to_vec());
+                    attempt.set_steering_applied(session.applied().to_vec(), 0);
                     attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, &message));
                     tracing::debug!(
@@ -1052,8 +1188,15 @@ impl Responder for GenerationResponder {
                         let message = "generation response has no usable replyText";
                         generation_span.finish_failure(message);
                         legs.push(InferenceLeg {
-                            requested_model: model.clone(),
+                            requested_service: route.service.as_str().into(),
+                            requested_model: route.model.clone(),
+                            served_service: Some(route.service.as_str().into()),
+                            served_model: generated.served_model.clone(),
                             served_provider: generated.upstream_provider.clone(),
+                            request_id: generated.request_id.clone(),
+                            generation_id: generated.generation_id.clone(),
+                            fallback_reason: last_error_message(&last_error),
+                            cost_estimated: generated.usage.cost_estimated,
                             outcome: LegOutcome::FailedDeterministic,
                             reason: Some(message.into()),
                             ttft_ms: leg_ttft_ms,
@@ -1067,7 +1210,7 @@ impl Responder for GenerationResponder {
                         self.record_steps(envelope.message_id(), &generated.usage_steps)
                             .await;
                         record_tool_calls(&attempt, &generated.tool_calls);
-                        attempt.set_steering_applied(session.applied().to_vec());
+                        attempt.set_steering_applied(session.applied().to_vec(), 0);
                         attempt.set_terminal_outcome(generated.generation_id.clone(), None);
                         attempt.settle(provenance.failed(&bounds_json, legs, message));
                         tracing::debug!(
@@ -1077,17 +1220,32 @@ impl Responder for GenerationResponder {
                             outcome = "failed-deterministic",
                             "generation attempt settled, deterministic failure"
                         );
-                        return Err(AttemptError::Permanent(message.into()));
+                        return Err(AttemptError::permanent(message)
+                            .with_span_context(attempt.span_context()));
                     }
                     generation_span.finish_success(
                         &reply_text,
                         generated.usage.input_tokens,
                         generated.usage.output_tokens,
+                        crate::observability::GenerationAttribution {
+                            served_model: generated.served_model.as_deref(),
+                            served_provider: generated.upstream_provider.as_deref(),
+                            request_id: generated.request_id.as_deref(),
+                            router_metadata: generated.usage.router_metadata.as_ref(),
+                            cost_details: generated.usage.cost_details.as_ref(),
+                        },
                     );
                     let served_provider = generated.upstream_provider.clone();
                     legs.push(InferenceLeg {
-                        requested_model: model.clone(),
+                        requested_service: route.service.as_str().into(),
+                        requested_model: route.model.clone(),
+                        served_service: Some(route.service.as_str().into()),
+                        served_model: generated.served_model.clone(),
                         served_provider: served_provider.clone(),
+                        request_id: generated.request_id.clone(),
+                        generation_id: generated.generation_id.clone(),
+                        fallback_reason: last_error_message(&last_error),
+                        cost_estimated: generated.usage.cost_estimated,
                         outcome: LegOutcome::Completed,
                         reason: None,
                         ttft_ms: leg_ttft_ms,
@@ -1110,10 +1268,13 @@ impl Responder for GenerationResponder {
                         extra.insert("steering".into(), applied);
                     }
                     // The tool report rides the delivered outcome only when
-                    // calls ran: per-tool outcomes in turn order, the turn
-                    // count only when nonzero, and the terminal turn's
-                    // provider generation id. A tool-free delivery omits
-                    // both, like the source reply.
+                    // calls ran: per-tool outcomes in turn order with the
+                    // result count and the serving dialect the ring named,
+                    // the turn count only when nonzero, and the terminal
+                    // turn's provider generation id. A tool-free delivery
+                    // omits both, like the source reply. Every field is
+                    // optional in the callback schema but the known ones, so
+                    // the additions never break the outlet contract.
                     if !generated.tool_calls.is_empty() {
                         extra.insert(
                             "tools".into(),
@@ -1122,17 +1283,49 @@ impl Responder for GenerationResponder {
                                     .tool_calls
                                     .iter()
                                     .map(|call| {
-                                        let mut report = serde_json::Map::with_capacity(4);
+                                        let mut report = serde_json::Map::with_capacity(8);
                                         report
                                             .insert("tool".into(), Value::from(call.tool.clone()));
-                                        report.insert("ok".into(), Value::from(call.ok));
-                                        if let Some(error) = call.error.as_deref() {
-                                            report.insert("error".into(), Value::from(error));
+                                        if let Some(provider) = call.provider.as_deref() {
+                                            report.insert("provider".into(), Value::from(provider));
+                                        }
+                                        if let Some(tier) = call.tier.as_deref() {
+                                            report.insert(
+                                                "tier".into(),
+                                                Value::Array(
+                                                    tier.iter()
+                                                        .map(|slug| Value::from(slug.clone()))
+                                                        .collect(),
+                                                ),
+                                            );
+                                        }
+                                        if let Some(mode) = call.served_mode.as_deref() {
+                                            report.insert("servedMode".into(), Value::from(mode));
+                                        }
+                                        if let Some(fetch) = call.fetch.as_ref() {
+                                            report.insert(
+                                                "fetch".into(),
+                                                serde_json::json!({
+                                                    "requests": fetch.chains,
+                                                    "ok": fetch.ok,
+                                                    "error": fetch.error,
+                                                    "bytes": fetch.bytes,
+                                                    "statuses": fetch.statuses,
+                                                }),
+                                            );
                                         }
                                         report.insert(
                                             "latencyMs".into(),
                                             Value::from(call.latency_ms),
                                         );
+                                        report.insert(
+                                            "resultCount".into(),
+                                            Value::from(call.result_count),
+                                        );
+                                        report.insert("ok".into(), Value::from(call.ok));
+                                        if let Some(error) = call.error.as_deref() {
+                                            report.insert("error".into(), Value::from(error));
+                                        }
                                         Value::Object(report)
                                     })
                                     .collect(),
@@ -1146,7 +1339,7 @@ impl Responder for GenerationResponder {
                         extra.insert("generationId".into(), Value::from(generation_id));
                     }
                     record_tool_calls(&attempt, &generated.tool_calls);
-                    attempt.set_steering_applied(session.applied().to_vec());
+                    attempt.set_steering_applied(session.applied().to_vec(), 0);
                     attempt.set_terminal_outcome(
                         generated.generation_id.clone(),
                         generated.usage.cost_usd,
@@ -1178,7 +1371,7 @@ impl Responder for GenerationResponder {
         if let Some(resume) = &resume {
             record_tool_calls(&attempt, &resume.tool_calls);
         }
-        attempt.set_steering_applied(session.applied().to_vec());
+        attempt.set_steering_applied(session.applied().to_vec(), 0);
         attempt.set_terminal_outcome(None, None);
         attempt.settle(provenance.failed(&bounds_json, legs, &message));
         tracing::debug!(
@@ -1192,6 +1385,12 @@ impl Responder for GenerationResponder {
     }
 }
 
+/// The previous leg's failure message, when this leg runs as its fallback:
+/// the source `fallbackReason` rides each leg after the first.
+fn last_error_message(last_error: &Option<AttemptError>) -> Option<String> {
+    last_error.as_ref().map(ToString::to_string)
+}
+
 fn map_generation_error(error: crate::generation::GenError) -> AttemptError {
     use crate::generation::GenError;
     match error {
@@ -1200,7 +1399,7 @@ fn map_generation_error(error: crate::generation::GenError) -> AttemptError {
         }
         GenError::Provider { message, retryable } if retryable => AttemptError::Retryable(message),
         GenError::Resume { message, .. } => AttemptError::Retryable(message),
-        GenError::Provider { message, .. } => AttemptError::Permanent(message),
+        GenError::Provider { message, .. } => AttemptError::permanent(message),
     }
 }
 
@@ -1212,6 +1411,7 @@ struct Provenance {
     prompt: Option<crate::observability::PromptProvenance>,
     identity: Option<crate::observability::PromptProvenance>,
     persona: Option<crate::observability::PromptProvenance>,
+    tools_guide: Option<crate::observability::PromptProvenance>,
     dynamic: Option<crate::observability::DynamicProvenance>,
 }
 
@@ -1224,6 +1424,11 @@ impl Provenance {
                 None
             } else {
                 Some(served.persona.provenance())
+            },
+            tools_guide: if served.tools_guide.body.trim().is_empty() {
+                None
+            } else {
+                Some(served.tools_guide.provenance())
             },
             dynamic: served.dynamic.as_ref().map(|dynamic| dynamic.provenance()),
         }
@@ -1242,6 +1447,7 @@ impl Provenance {
             prompt: self.prompt.clone(),
             identity: self.identity.clone(),
             persona: self.persona.clone(),
+            tools_guide: self.tools_guide.clone(),
             dynamic: self.dynamic.clone(),
             bounds: bounds.clone(),
             legs,
@@ -1261,9 +1467,52 @@ impl Provenance {
             prompt: self.prompt.clone(),
             identity: self.identity.clone(),
             persona: self.persona.clone(),
+            tools_guide: self.tools_guide.clone(),
             dynamic: self.dynamic.clone(),
             bounds: bounds.clone(),
             legs,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry::trace::{SpanId, TraceFlags, TraceId, TraceState};
+
+    fn context() -> opentelemetry::trace::SpanContext {
+        opentelemetry::trace::SpanContext::new(
+            TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+            SpanId::from_hex("00f067aa0ba902b7").unwrap(),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        )
+    }
+
+    #[test]
+    fn permanent_failures_ferry_their_span_context_to_settle() {
+        let carried = AttemptError::permanent("deterministic").with_span_context(Some(context()));
+        let AttemptError::Permanent {
+            message,
+            span_context,
+        } = &carried
+        else {
+            panic!("permanent stays permanent");
+        };
+        assert_eq!(message, "deterministic");
+        assert_eq!(span_context.as_ref(), Some(&context()));
+        // The drain's permanent arm forwards exactly this to settle: a
+        // regression to `None` breaks the compaction parenting.
+        assert_eq!(carried.span_context(), Some(&context()));
+    }
+
+    #[test]
+    fn attempts_without_a_trace_ferry_nothing() {
+        assert_eq!(AttemptError::permanent("early").span_context(), None);
+        assert_eq!(
+            AttemptError::Retryable("retry".into()).with_span_context(Some(context())),
+            AttemptError::Retryable("retry".into())
+        );
     }
 }

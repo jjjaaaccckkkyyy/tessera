@@ -1,29 +1,41 @@
 //! Settlement of one received message, in this order:
 //!
-//! 1. Outlet POST. An exhausted outlet logs "reply lost" and the settle goes
+//! 1. The record's `settling` status, before the outlet ladder: a redelivery
+//!    that lands while the outlet, the context append, or the marks MULTI is
+//!    still running loses its register to the task guards instead of
+//!    reviving the entry.
+//! 2. Outlet POST. An exhausted outlet logs "reply lost" and the settle goes
 //!    on: a duplicate generation is worse than a lost reply.
-//! 2. The context append, for delivered outcomes only: the human text plus
+//! 3. The context append, for delivered outcomes only: the human text plus
 //!    the AI reply, atomically, with a refreshed idle TTL. A failed append
 //!    leaves the message for redelivery; failed, stale, and cap-exceeded
 //!    settles skip this step and never touch the store.
-//! 3. The marks `MULTI`: settled-mark, steering delete, task retirement, and
-//!    the done tombstone, atomically.
-//! 4. SQS `DeleteMessage`, last, so a crash mid-settle redelivers to an
+//! 4. The marks `MULTI`: settled status, steering clear, task retirement,
+//!    and the record TTL refresh, atomically.
+//! 5. SQS `DeleteMessage`, last, so a crash mid-settle redelivers to an
 //!    idempotent receiver instead of losing the outcome. Delivery-cap
 //!    settles skip it so the queue-side redrive moves the message to the DLQ.
-//! 5. Compaction, for delivered outcomes only: when the store grew past the
+//! 6. Compaction, for delivered outcomes only: when the store grew past the
 //!    cap, one inference folds the dropped prefix into a fresh summary and
 //!    the rewrite trims the messages back under the cap.
+//!    Between the outlet POST and the marks MULTI, the settle also mints one
+//!    postprocess job when `POSTPROCESS_QUEUE_URL` is set: best-effort, never
+//!    gating the settle, skipped entirely when unset.
 
 use super::Claim;
 use crate::envelope::Envelope;
 use crate::keys::Keys;
 use crate::outlet::{CallbackBody, Outcome};
+use crate::record::{
+    GENERATION_RECORD_SETTLED_AT_FIELD, GENERATION_RECORD_SETTLED_STATUS,
+    GENERATION_RECORD_STATUS_FIELD, GENERATION_RECORD_STEERING_COUNT_FIELD,
+    GENERATION_RECORD_STEERING_JSON_FIELD, GENERATION_RECORD_VERDICT_FIELD,
+};
 
 use super::Shared;
 use super::responder::Responder;
 
-/// The task-done tombstone written with the settled-mark.
+/// The task-done verdict written to the record's `verdict` field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskDoneVerdict {
     Accomplished,
@@ -57,27 +69,39 @@ pub enum Disposition {
     KeepForRedrive,
 }
 
-/// The marks `MULTI`. The steering `DEL` is the only reply kept: how many
-/// unread steering entries the settle dropped (Redis drops empty sets, so
-/// any positive count means entries existed).
+/// Writes the record's settle status, clears its pending steering, and
+/// retires task state atomically. The drained count comes from the cleared
+/// array's length. The record expiry rides the same MULTI: an `HSET` on a
+/// missing key creates it TTL-less, and the settle paths below can be the
+/// record's first write (a stale drop with no steers or usage), so the TTL
+/// refreshes here rather than trusting an earlier write.
 pub fn settle_marks(
     keys: &Keys,
     envelope: &Envelope,
     verdict: TaskDoneVerdict,
-    settled_ttl_seconds: u64,
+    record_ttl_seconds: u64,
+    now_ms: u64,
 ) -> redis::Pipeline {
     let message_id = envelope.message_id();
     let agent_id = envelope.agent_id();
+    let record = keys.generation_record(message_id);
     let mut pipe = redis::pipe();
     pipe.atomic()
-        .cmd("SET")
-        .arg(keys.settled(message_id))
-        .arg("1")
-        .arg("EX")
-        .arg(settled_ttl_seconds)
-        .ignore()
-        .cmd("DEL")
-        .arg(keys.steering(message_id))
+        .cmd("HMGET")
+        .arg(&record)
+        .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
+        .cmd("HSET")
+        .arg(&record)
+        .arg(GENERATION_RECORD_STATUS_FIELD)
+        .arg(GENERATION_RECORD_SETTLED_STATUS)
+        .arg(GENERATION_RECORD_VERDICT_FIELD)
+        .arg(verdict.as_str())
+        .arg(GENERATION_RECORD_SETTLED_AT_FIELD)
+        .arg(now_ms)
+        .cmd("HDEL")
+        .arg(&record)
+        .arg(GENERATION_RECORD_STEERING_COUNT_FIELD)
+        .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
         .cmd("SREM")
         .arg(keys.task_index(agent_id))
         .arg(message_id)
@@ -85,15 +109,28 @@ pub fn settle_marks(
         .cmd("DEL")
         .arg(keys.task_entry(agent_id, message_id))
         .ignore()
-        .cmd("DEL")
-        .arg(keys.task_settling(message_id))
-        .ignore()
-        .cmd("SET")
-        .arg(keys.task_done(message_id))
-        .arg(verdict.as_str())
-        .arg("EX")
-        .arg(settled_ttl_seconds)
+        .cmd("EXPIRE")
+        .arg(&record)
+        .arg(record_ttl_seconds)
         .ignore();
+    pipe
+}
+
+/// The redelivery clear: what a failed attempt left unread, read back
+/// before the HDEL so the dropped total counts entries, not fields.
+/// `settle_marks` folds the same read into the settle MULTI; this one runs
+/// alone because the redelivery never settles here.
+pub fn clear_stale_steering_marks(keys: &crate::keys::Keys, message_id: &str) -> redis::Pipeline {
+    let record = keys.generation_record(message_id);
+    let mut pipe = redis::pipe();
+    pipe.atomic()
+        .cmd("HMGET")
+        .arg(&record)
+        .arg(crate::record::GENERATION_RECORD_STEERING_JSON_FIELD)
+        .cmd("HDEL")
+        .arg(&record)
+        .arg(crate::record::GENERATION_RECORD_STEERING_COUNT_FIELD)
+        .arg(crate::record::GENERATION_RECORD_STEERING_JSON_FIELD);
     pipe
 }
 
@@ -106,16 +143,29 @@ pub(super) async fn settle<R: Responder>(
     claim: Option<&Claim>,
     parent: Option<&opentelemetry::trace::SpanContext>,
 ) {
-    // The settling flag goes before the outlet ladder: a redelivery that
-    // lands while the outlet, the context append, or the marks MULTI is
-    // still running loses its register to the task guards instead of
-    // reviving the entry. The marks MULTI below deletes the flag.
-    crate::task::mark_task_settling(
-        &mut shared.redis.clone(),
-        &shared.keys,
-        envelope.message_id(),
-    )
-    .await;
+    // The list-versus-settle race closes here: from this write until the
+    // settle MULTI below confirms, the registry refuses late task writes
+    // and the live list skips this push. The write carries the record TTL
+    // in the same MULTI — a first-delivery settle can create the record
+    // here, and a crash between two separate writes would strand it without
+    // expiry. A write failure leaves the message for redelivery.
+    let record = shared.keys.generation_record(envelope.message_id());
+    let mut settling = redis::pipe();
+    settling
+        .atomic()
+        .cmd("HSET")
+        .arg(&record)
+        .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
+        .arg(crate::record::GENERATION_RECORD_SETTLING_STATUS)
+        .ignore()
+        .cmd("EXPIRE")
+        .arg(&record)
+        .arg(shared.knobs.record_ttl_seconds)
+        .ignore();
+    if let Err(error) = settling.query_async::<()>(&mut shared.redis.clone()).await {
+        tracing::error!(%error, "settling MULTI failed — message left for redelivery");
+        return;
+    }
     if let Err(error) = shared
         .outlet
         .post(&body, envelope.reply_to().as_ref())
@@ -132,16 +182,30 @@ pub(super) async fn settle<R: Responder>(
         tracing::error!(%error, "context append failed — message left for redelivery");
         return;
     }
+    // The postprocess feed: one job per settled attempt for the queued
+    // consumer, between the outcome POST and the settle ack. Best-effort
+    // like the trace export — any failure logs and the settle goes on, and
+    // an unset queue URL skips the mint entirely.
+    if let Some(publisher) = &shared.postprocess {
+        publisher.publish(envelope, &body).await;
+    }
     let verdict = TaskDoneVerdict::of(&body);
     let marks = settle_marks(
         &shared.keys,
         envelope,
         verdict,
-        shared.knobs.settled_ttl_seconds,
+        shared.knobs.record_ttl_seconds,
+        crate::record::now_ms(),
     );
     let mut con = shared.redis.clone();
-    match marks.query_async::<(i64,)>(&mut con).await {
-        Ok((dropped,)) => {
+    // SREM, DEL, and EXPIRE run `.ignore()`d, so only the HMGET array and
+    // the HSET/HDEL counts come back.
+    match marks
+        .query_async::<(Vec<Option<String>>, i64, i64)>(&mut con)
+        .await
+    {
+        Ok((json, ..)) => {
+            let dropped = crate::record::cleared_steering_count(json);
             if dropped > 0 {
                 tracing::warn!(dropped, "settle dropped steering entries");
             }

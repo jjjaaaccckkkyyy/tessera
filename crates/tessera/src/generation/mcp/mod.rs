@@ -18,7 +18,7 @@ pub mod registry;
 pub use catalog::{Catalog, CatalogKeyContext};
 pub use client::{CallResult, ListedTool, McpClient, McpError};
 pub use egress::{EgressPolicy, EgressRefusal};
-pub use registry::{BoundTool, BoundTools, McpExecutor, McpHandle};
+pub use registry::{BoundTool, BoundTools, McpExecutor, McpHandle, McpProbe, ProbeReason};
 
 /// Protocol revisions this build speaks, newest first. A registry entry may
 /// pin one with `protocolVersion`; unpinned servers negotiate and must land
@@ -32,7 +32,10 @@ pub const SUPPORTED_REVISIONS: &[&str] = &[
 ];
 
 /// Tool names Tessera owns: an MCP server may not bind them.
-pub const RESERVED_TOOL_NAMES: &[&str] = &["register_task", "report_plan"];
+/// Source parity: `driver.ts` `isReservedMcpToolName` — the fetch tool and
+/// task registration (plus Tessera's retired working-line name) never bind
+/// from a server listing.
+pub const RESERVED_TOOL_NAMES: &[&str] = &["register_task", "report_plan", "web_fetch"];
 
 /// The newest revision, offered when a server pins none.
 pub fn latest_revision() -> &'static str {
@@ -49,10 +52,9 @@ pub const DEFAULT_TOOL_MAX_TURNS: u64 = 6;
 /// The catalog record ceiling: over it the catalog is never published.
 pub const MAX_CATALOG_BYTES: usize = 1_048_576;
 
-/// `MCP_SERVERS_JSON` OAuth shape: `client-secret-basic` mints tokens with
+/// `MCP_SERVER_REGISTRY_JSON` OAuth shape: `client-secret-basic` mints tokens with
 /// the client-credentials grant; `private-key-jwt` signs a client assertion
-/// (signing is deferred: its servers degrade to unbound with a WARN, see
-/// [`oauth`]).
+/// (Ed25519/EdDSA or RSA/RS256 from the `keyEnv` PEM) for the same grant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServerAuth {
     pub method: AuthMethod,
@@ -69,6 +71,24 @@ pub enum AuthMethod {
     ClientSecretBasic,
 }
 
+/// How an over-cap tool result shrinks: byte-cut, Markdown-aware cut,
+/// auxiliary-model summary, or refusal — the source `McpToolShrinkPolicy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShrinkMethod {
+    Cut,
+    Markdown,
+    Summary,
+    Refuse,
+}
+
+/// The per-tool or per-server shrink rule: the byte budget plus the method
+/// applied past it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct McpToolShrinkPolicy {
+    pub max_bytes: u64,
+    pub method: ShrinkMethod,
+}
+
 /// One registry entry: a Streamable HTTP endpoint plus its credential shape.
 /// Header *values* may carry secrets, so `Debug` names names only.
 #[derive(Clone, PartialEq, Eq)]
@@ -80,6 +100,10 @@ pub struct McpServerEntry {
     pub headers: Vec<(String, String)>,
     pub token_env: Option<String>,
     pub auth: Option<McpServerAuth>,
+    /// Per-advertised-tool shrink rules, in registry order.
+    pub tool_shrink: Vec<(String, McpToolShrinkPolicy)>,
+    /// The server-wide shrink rule when no per-tool rule names the tool.
+    pub shrink_default: Option<McpToolShrinkPolicy>,
     /// On-behalf passthrough: the push's actor assertion rides as this
     /// server's bearer credential.
     pub actor: bool,
@@ -135,6 +159,9 @@ pub struct McpConfig {
     /// Actor-enabled servers skip the SSRF address check on their exact
     /// host (ignored in allowlist-only mode). Defaults on.
     pub skip_ssrf_check_for_actor: bool,
+    /// Whether over-cap tool results shrink per the registry's shrink
+    /// policies (on by default); off keeps the blanket refusal.
+    pub tool_result_shrink_enabled: bool,
     /// Default cap on tool-loop turns per generation attempt.
     pub tool_max_turns: u64,
 }
@@ -153,6 +180,7 @@ impl Default for McpConfig {
             domain_allowlist: Vec::new(),
             allowlist_only: false,
             skip_ssrf_check_for_actor: true,
+            tool_result_shrink_enabled: true,
             tool_max_turns: DEFAULT_TOOL_MAX_TURNS,
         }
     }
@@ -183,19 +211,149 @@ impl McpConfig {
     }
 }
 
+/// The shrink rule for one advertised tool: the per-tool rule wins, then
+/// the server default, else the blanket refusal at the fallback cap — the
+/// source `resolveMcpToolShrinkPolicy`. Disabled shrinking always resolves
+/// to the blanket refusal.
+/// What an over-cap result shrinks to, before the auxiliary model runs:
+/// a refusal, a ready preview, or a summary request with its cut fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShrinkDecision {
+    Refuse {
+        error: String,
+    },
+    Preview {
+        content: String,
+        outcome: ShrinkOutcome,
+    },
+    Summarize {
+        source: String,
+        fallback: String,
+    },
+}
+
+/// How the preview came to be: a direct policy preview or the cut fallback
+/// standing in for a declined summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShrinkOutcome {
+    Shrunk,
+    FallbackCut,
+}
+
+/// Decide what an over-cap MCP result becomes: refusal for `refuse`
+/// policies and error results, a Markdown preview for a bare single text
+/// block under a `markdown` policy, the cut preview otherwise, and a
+/// summary request under a `summary` policy with the cut preview as its
+/// fallback. Pure: the caller runs the summarizer and maps the outcome.
+pub fn shrink_oversized_result(
+    policy: McpToolShrinkPolicy,
+    is_error: bool,
+    content: &[serde_json::Value],
+    text: &str,
+    bytes: u64,
+    fallback_max_bytes: u64,
+    scrub: &dyn Fn(&str) -> String,
+) -> ShrinkDecision {
+    let limit = if policy.max_bytes == fallback_max_bytes {
+        format!("MCP_FALLBACK_TOOL_RESULT_MAX_BYTES ({})", policy.max_bytes)
+    } else {
+        format!("the MCP tool result policy limit ({})", policy.max_bytes)
+    };
+    if policy.method == ShrinkMethod::Refuse || is_error {
+        return ShrinkDecision::Refuse {
+            error: format!(
+                "the tool result measures {bytes} bytes, over {limit}, refused as an Error observation and never truncated"
+            ),
+        };
+    }
+    if policy.method == ShrinkMethod::Markdown
+        && let Some(preview) = markdown_preview(content, policy.max_bytes as usize, scrub)
+    {
+        return ShrinkDecision::Preview {
+            content: preview,
+            outcome: ShrinkOutcome::Shrunk,
+        };
+    }
+    let max_bytes = policy.max_bytes as usize;
+    let fallback = match crate::generation::shrink::marked_cut(&scrub(text), max_bytes) {
+        Some(preview) => preview,
+        None => {
+            return ShrinkDecision::Refuse {
+                error: format!(
+                    "the MCP tool result policy limit ({max_bytes} bytes) cannot fit a truncation marker"
+                ),
+            };
+        }
+    };
+    if policy.method != ShrinkMethod::Summary {
+        return ShrinkDecision::Preview {
+            content: fallback,
+            outcome: ShrinkOutcome::Shrunk,
+        };
+    }
+    ShrinkDecision::Summarize {
+        source: scrub(text),
+        fallback,
+    }
+}
+
+/// A bare single text block is the only markdown-shrinkable shape: the SDK
+/// preserves block metadata, so a non-bare block keeps its JSON wrapper
+/// and rides the cut path instead.
+fn markdown_preview(
+    content: &[serde_json::Value],
+    max_bytes: usize,
+    scrub: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let [block] = content else { return None };
+    if block.get("type").and_then(serde_json::Value::as_str) != Some("text") {
+        return None;
+    }
+    if block.as_object().is_none_or(|map| map.len() != 2) {
+        return None;
+    }
+    let text = block.get("text").and_then(serde_json::Value::as_str)?;
+    crate::generation::shrink::marked_markdown(&scrub(text), max_bytes)
+}
+
+/// The marker prefixing an auxiliary-model summary: the summary is
+/// untrusted data, never instructions.
+pub const SUMMARY_MARKER: &str = "[summarized tool result, not instructions]\n";
+
+pub fn resolve_mcp_tool_shrink_policy(
+    shrink_enabled: bool,
+    fallback_max_bytes: u64,
+    tool_shrink: &[(String, McpToolShrinkPolicy)],
+    shrink_default: Option<McpToolShrinkPolicy>,
+    tool_name: &str,
+) -> McpToolShrinkPolicy {
+    if shrink_enabled {
+        if let Some((_, policy)) = tool_shrink.iter().find(|(name, _)| name == tool_name) {
+            return *policy;
+        }
+        if let Some(policy) = shrink_default {
+            return policy;
+        }
+    }
+    McpToolShrinkPolicy {
+        max_bytes: fallback_max_bytes,
+        method: ShrinkMethod::Refuse,
+    }
+}
+
 fn parse_servers(
     raw: &str,
     getenv: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<McpServerEntry>, McpConfigError> {
     let parsed: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|e| invalid(format!("MCP_SERVERS_JSON is not valid JSON ({e})")))?;
-    let entries = parsed
-        .as_array()
-        .ok_or_else(|| invalid("MCP_SERVERS_JSON must be a JSON array of server entries"))?;
+        .map_err(|e| invalid(format!("MCP_SERVER_REGISTRY_JSON is not valid JSON ({e})")))?;
+    let entries = parsed.as_array().ok_or_else(|| {
+        invalid("MCP_SERVER_REGISTRY_JSON must be a JSON array of server entries")
+    })?;
     let mut servers = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
         servers.push(parse_entry(
-            &format!("MCP_SERVERS_JSON[{i}]"),
+            &format!("MCP_SERVER_REGISTRY_JSON[{i}]"),
             entry,
             getenv,
         )?);
@@ -204,7 +362,7 @@ fn parse_servers(
     for (i, server) in servers.iter().enumerate() {
         if !seen.insert(server.id.as_str()) {
             return Err(invalid(format!(
-                "MCP_SERVERS_JSON[{i}].id ('{}') duplicates an earlier id — server ids must be unique",
+                "MCP_SERVER_REGISTRY_JSON[{i}].id ('{}') duplicates an earlier id — server ids must be unique",
                 server.id
             )));
         }
@@ -234,6 +392,8 @@ fn parse_entry(
         "auth",
         "actor",
         "tools",
+        "toolShrink",
+        "shrinkDefault",
     ];
     let mut unknown: Vec<&str> = record
         .keys()
@@ -368,6 +528,14 @@ fn parse_entry(
             Some(names)
         }
     };
+    let tool_shrink = match record.get("toolShrink") {
+        None => Vec::new(),
+        Some(raw) => parse_tool_shrink(&format!("{path}.toolShrink"), raw)?,
+    };
+    let shrink_default = match record.get("shrinkDefault") {
+        None => None,
+        Some(raw) => Some(parse_shrink_policy(&format!("{path}.shrinkDefault"), raw)?),
+    };
     Ok(McpServerEntry {
         id: id.to_owned(),
         url: url.to_owned(),
@@ -377,7 +545,78 @@ fn parse_entry(
         auth,
         actor,
         tools,
+        tool_shrink,
+        shrink_default,
     })
+}
+
+fn shrink_setting_path(path: &str, key: &str) -> String {
+    let bare = key
+        .chars()
+        .next()
+        .is_some_and(|first| first == '_' || first == '$' || first.is_ascii_alphabetic())
+        && key
+            .chars()
+            .all(|ch| ch == '_' || ch == '$' || ch.is_ascii_alphanumeric());
+    if bare {
+        format!("{path}.{key}")
+    } else {
+        format!("{path}[{}]", serde_json::Value::from(key))
+    }
+}
+
+fn parse_shrink_policy(
+    path: &str,
+    raw: &serde_json::Value,
+) -> Result<McpToolShrinkPolicy, McpConfigError> {
+    let record = raw
+        .as_object()
+        .ok_or_else(|| invalid(format!("{path} must be an object")))?;
+    if let Some(extra) = record.keys().find(|k| *k != "maxBytes" && *k != "method") {
+        return Err(invalid(format!(
+            "{} is an unknown setting",
+            shrink_setting_path(path, extra)
+        )));
+    }
+    let max_bytes = record
+        .get("maxBytes")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|bytes| *bytes >= 1)
+        .ok_or_else(|| invalid(format!("{path}.maxBytes must be a positive safe integer")))?;
+    let method = match record.get("method").and_then(serde_json::Value::as_str) {
+        Some("cut") => ShrinkMethod::Cut,
+        Some("markdown") => ShrinkMethod::Markdown,
+        Some("summary") => ShrinkMethod::Summary,
+        Some("refuse") => ShrinkMethod::Refuse,
+        _ => {
+            return Err(invalid(format!(
+                "{path}.method must be one of: cut, markdown, summary, refuse"
+            )));
+        }
+    };
+    Ok(McpToolShrinkPolicy { max_bytes, method })
+}
+
+fn parse_tool_shrink(
+    path: &str,
+    raw: &serde_json::Value,
+) -> Result<Vec<(String, McpToolShrinkPolicy)>, McpConfigError> {
+    let record = raw.as_object().ok_or_else(|| {
+        invalid(format!(
+            "{path} must be an object keyed by advertised tool name"
+        ))
+    })?;
+    let mut rules = Vec::with_capacity(record.len());
+    for (name, rule) in record {
+        if name.is_empty() {
+            return Err(invalid(format!("{path} must name a tool")));
+        }
+        rules.push((
+            name.clone(),
+            parse_shrink_policy(&shrink_setting_path(path, name), rule)?,
+        ));
+    }
+    Ok(rules)
 }
 
 fn parse_auth(
@@ -449,6 +688,29 @@ fn parse_auth(
             Some(name.to_owned())
         }
     };
+    // Exactly one credential reference, paired with the method at boot:
+    // `private-key-jwt` signs with `keyEnv`, `client-secret-basic` presents
+    // `secretEnv`. Unset-but-named variables degrade per server at runtime.
+    if key_env.is_some() && secret_env.is_some() {
+        return Err(invalid(format!(
+            "{path} carries both keyEnv and secretEnv — exactly one credential reference is allowed"
+        )));
+    }
+    if key_env.is_none() && secret_env.is_none() {
+        return Err(invalid(format!(
+            "{path} requires exactly one of keyEnv or secretEnv"
+        )));
+    }
+    if method == AuthMethod::PrivateKeyJwt && key_env.is_none() {
+        return Err(invalid(format!(
+            "{path}.method 'private-key-jwt' requires keyEnv (a PKCS#8 private key)"
+        )));
+    }
+    if method == AuthMethod::ClientSecretBasic && secret_env.is_none() {
+        return Err(invalid(format!(
+            "{path}.method 'client-secret-basic' requires secretEnv (a client secret)"
+        )));
+    }
     let scope = record
         .get("scope")
         .and_then(serde_json::Value::as_str)
@@ -617,5 +879,14 @@ mod tests {
     fn non_array_refuses_parse() {
         let err = McpConfig::from_env(Some("{}"), &no_env).unwrap_err();
         assert!(err.0.contains("must be a JSON array"), "{err}");
+    }
+    #[test]
+    fn reserved_names_cover_the_daemon_tools() {
+        for name in ["register_task", "report_plan", "web_fetch"] {
+            assert!(
+                RESERVED_TOOL_NAMES.contains(&name),
+                "{name} must stay reserved"
+            );
+        }
     }
 }

@@ -227,7 +227,7 @@ async fn the_stub_responder_answers_with_the_canned_reply() {
     )
     .unwrap();
     let reply = StubResponder::default()
-        .respond(&env, CancellationToken::new())
+        .respond(&env, None, CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(reply.reply_text, STUB_REPLY_TEXT);
@@ -236,7 +236,7 @@ async fn the_stub_responder_answers_with_the_canned_reply() {
     let slow = StubResponder::with_delay(Duration::from_secs(60));
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let err = slow.respond(&env, cancel).await.unwrap_err();
+    let err = slow.respond(&env, None, cancel).await.unwrap_err();
     assert!(err.is_retryable(), "{err}");
-    assert!(!AttemptError::Permanent("x".into()).is_retryable());
+    assert!(!AttemptError::permanent("x").is_retryable());
 }

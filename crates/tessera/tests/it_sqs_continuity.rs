@@ -78,8 +78,11 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
             timeout_ms: 60_000,
             idle_timeout_ms: 35_000,
             total_ceiling_ms: 115_000,
-            recursion_limit: 17,
+            recursion_limit: Some(17),
+            compaction_enabled: false,
+            compaction_threshold_bytes: 0,
             has_openrouter_key: true,
+            has_isoquant_key: true,
         },
     )
     .with_context(store.clone());

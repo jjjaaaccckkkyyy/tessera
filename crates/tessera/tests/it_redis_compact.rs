@@ -35,8 +35,11 @@ fn config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_threshold_bytes: 0,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -165,6 +168,7 @@ async fn the_second_push_replays_the_first_pair_from_the_store_alone() {
     let reply = responder
         .respond(
             &h.envelope("msg-2", "second question", "mock/text"),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -203,6 +207,7 @@ async fn a_stored_summary_rides_as_a_system_message() {
     responder
         .respond(
             &h.envelope("msg-1", "hello", "mock/text"),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -227,7 +232,7 @@ async fn two_responds_chain_continuity_without_caller_state() {
 
     let first = h.envelope("msg-1", "hello", "mock/text");
     responder
-        .respond(&first, CancellationToken::new())
+        .respond(&first, None, CancellationToken::new())
         .await
         .expect("first turn generates");
     // The settle path appends the delivered pair; the next push loads it.
@@ -239,6 +244,7 @@ async fn two_responds_chain_continuity_without_caller_state() {
     responder
         .respond(
             &h.envelope("msg-2", "and then?", "mock/text"),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -286,6 +292,7 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
         routing: None,
         inference: Some(json!(["mock/compact"])),
         attempt: 1,
+        parent: None,
     });
     let parent = attempt
         .span_context()
@@ -488,6 +495,7 @@ fn delivered(text: &str) -> AttemptSettlement {
         prompt: None,
         identity: None,
         persona: None,
+        tools_guide: None,
         dynamic: None,
         bounds: None,
         legs: vec![],

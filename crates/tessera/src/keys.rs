@@ -31,16 +31,11 @@ impl Keys {
         format!("{}intake:seen:{message_id}", self.prefix)
     }
 
-    /// The Settled-mark: present while a settled push refuses steering.
-    pub fn settled(&self, message_id: &str) -> String {
-        format!("{}push:settled:{message_id}", self.prefix)
+    /// One generation record per push: usage counters, pending steering,
+    /// and settle status share one hash, refreshed under the seen TTL.
+    pub fn generation_record(&self, message_id: &str) -> String {
+        format!("{}gen:{message_id}", self.prefix)
     }
-
-    /// The per-message steering list, in append order.
-    pub fn steering(&self, message_id: &str) -> String {
-        format!("{}steering:{message_id}", self.prefix)
-    }
-
     /// The per-agent Task registry index (a set of messageIds).
     pub fn task_index(&self, agent_id: &str) -> String {
         format!("{}task:{agent_id}", self.prefix)
@@ -48,19 +43,6 @@ impl Keys {
 
     pub fn task_entry(&self, agent_id: &str, message_id: &str) -> String {
         format!("{}task:{agent_id}:{message_id}", self.prefix)
-    }
-
-    pub fn task_settling(&self, message_id: &str) -> String {
-        format!("{}task:settling:{message_id}", self.prefix)
-    }
-
-    /// The done tombstone: `accomplished`, `expired`, or `failed`.
-    pub fn task_done(&self, message_id: &str) -> String {
-        format!("{}task:done:{message_id}", self.prefix)
-    }
-    /// The per-message usage hash the ledger accrues billed model steps in.
-    pub fn usage(&self, message_id: &str) -> String {
-        format!("{}usage:{message_id}", self.prefix)
     }
 
     /// Server-owned Agent context: one JSON `{summary, messages[]}` value

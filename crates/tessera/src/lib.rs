@@ -15,6 +15,8 @@ pub mod intake;
 pub mod keys;
 pub mod observability;
 pub mod outlet;
+pub mod postprocess;
+pub mod record;
 pub mod redis_client;
 pub mod simulate;
 pub mod sqs;

@@ -80,6 +80,8 @@ async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
             auth: None,
             actor: true,
             tools: None,
+            tool_shrink: Vec::new(),
+            shrink_default: None,
         }],
         ..McpConfig::default()
     };

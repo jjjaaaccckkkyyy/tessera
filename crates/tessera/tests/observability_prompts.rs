@@ -25,6 +25,7 @@ fn serving_config(base_url: String) -> PromptServingConfig {
         core_name: "tessera-core".into(),
         identity_name: "tessera-identity".into(),
         persona_name: "tessera-persona".into(),
+        tools_guide_name: "tessera-tools-guide".into(),
         label: "production".into(),
         budget: Duration::from_millis(5_000),
     }
@@ -39,8 +40,11 @@ fn generation_config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_threshold_bytes: 0,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -64,7 +68,7 @@ fn with(wire: Value, key: &str, value: Value) -> Value {
 }
 
 #[tokio::test]
-async fn serving_off_serves_the_bundled_core_and_identity() {
+async fn serving_off_serves_the_bundled_levels() {
     let source = PromptSource::bundled();
     let resolved = source.resolve(Some("Atlas"), None, None).await;
     assert_eq!(
@@ -76,7 +80,14 @@ async fn serving_off_serves_the_bundled_core_and_identity() {
         tessera::generation::PromptSourceKind::Bundled
     );
     assert_eq!(resolved.core.version, 0);
-    assert_eq!(resolved.persona.body, "");
+    assert_eq!(
+        resolved.persona.body,
+        tessera::generation::prompts::BUNDLED_PERSONA_TEMPLATE
+    );
+    assert_eq!(
+        resolved.tools_guide.body,
+        tessera::generation::prompts::BUNDLED_TOOLS_GUIDE_TEMPLATE
+    );
     assert_eq!(
         resolved.identity.body,
         "You are Atlas, an agent working for the person messaging you."
@@ -206,6 +217,39 @@ async fn identity_renders_the_served_body_and_persona_serves_verbatim() {
 }
 
 #[tokio::test]
+async fn tools_guide_serves_verbatim_and_an_empty_body_stays_inert() {
+    let langfuse = mock_langfuse::start().await;
+    langfuse
+        .set(
+            "tessera-tools-guide",
+            mock_langfuse::ServedPrompt::text(3, "Guide body with {{placeholders}} literal."),
+        )
+        .await;
+    let source = PromptSource::new(serving_config(langfuse.base_url.clone()));
+    let resolved = source.resolve(Some("Atlas"), None, None).await;
+    assert_eq!(
+        resolved.tools_guide.body,
+        "Guide body with {{placeholders}} literal."
+    );
+    assert_eq!(resolved.tools_guide.version, 3);
+    assert_eq!(
+        resolved.tools_guide.source,
+        tessera::generation::PromptSourceKind::Env
+    );
+
+    // An empty served body is the level's inert state, not a drift to fix.
+    langfuse
+        .set(
+            "tessera-tools-guide",
+            mock_langfuse::ServedPrompt::text(4, "   "),
+        )
+        .await;
+    let source = PromptSource::new(serving_config(langfuse.base_url.clone()));
+    let resolved = source.resolve(Some("Atlas"), None, None).await;
+    assert!(resolved.tools_guide.body.trim().is_empty());
+}
+
+#[tokio::test]
 async fn an_expired_budget_serves_bundled_and_never_stalls_a_reply() {
     let langfuse = mock_langfuse::start_hanging().await;
     let openai = mock_openai::start().await;
@@ -220,7 +264,7 @@ async fn an_expired_budget_serves_bundled_and_never_stalls_a_reply() {
     )
     .with_prompts(PromptSource::new(config));
     let reply = responder
-        .respond(&envelope(base("m-budget")), CancellationToken::new())
+        .respond(&envelope(base("m-budget")), None, CancellationToken::new())
         .await
         .expect("an expired budget still delivers");
     assert_eq!(reply.reply_text, "Hello world");
@@ -254,7 +298,7 @@ async fn the_outcome_echoes_the_served_version_for_an_envelope_selection() {
         json!({"name": "materialized-x"}),
     );
     let reply = responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("generation succeeds");
     assert_eq!(reply.reply_text, "Hello world");

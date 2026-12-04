@@ -1,0 +1,7 @@
+{
+  "name": "tessera-check-adr-ledger",
+  "private": true,
+  "type": "module",
+  "description": "ADR numbering is dense from 0001 and every non-historical citation resolves",
+  "scripts": { "check": "node run.ts" }
+}

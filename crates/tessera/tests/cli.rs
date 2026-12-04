@@ -31,7 +31,7 @@ fn each_subcommand_parses() {
         Cli::try_parse_from(["tessera", "postprocess"])
             .unwrap()
             .command,
-        Sub::Postprocess
+        Sub::Postprocess(_)
     ));
     assert!(matches!(
         Cli::try_parse_from(["tessera", "simulate"])
@@ -54,12 +54,32 @@ fn an_unknown_subcommand_is_rejected() {
 }
 
 #[test]
-fn unimplemented_commands_refuse_loudly_with_a_nonzero_exit() {
+fn postprocess_help_lists_the_consumer_flags() {
+    let out = tessera(&["postprocess", "--help"]);
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    for flag in [
+        "--postprocess-queue-url",
+        "--postprocess-workers",
+        "--compaction-sink-url",
+        "--compaction-keep-messages",
+        "--compaction-token-threshold",
+        "--compaction-message-threshold",
+    ] {
+        assert!(
+            help.contains(flag),
+            "postprocess --help lacks `{flag}`:\n{help}"
+        );
+    }
+}
+
+#[test]
+fn postprocess_without_a_queue_url_refuses_loudly() {
     let out = tessera(&["postprocess"]);
     assert!(!out.status.success(), "`postprocess` exited zero");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("postprocess") && stderr.contains("not implemented"),
+        stderr.contains("POSTPROCESS_QUEUE_URL"),
         "`postprocess` stderr: {stderr}"
     );
 }

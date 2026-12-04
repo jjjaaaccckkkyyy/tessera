@@ -18,7 +18,8 @@ use it_support::{Infra, KEY, localstack_config, redis_url, run_suffix, sqs_endpo
 use serde_json::{Value, json};
 use support::outlet_receiver::{Callback, OutletReceiver};
 use tessera::drain::{
-    AttemptError, DrainKnobs, GenerationResponder, Reply, Responder, STUB_REPLY_TEXT, StubResponder,
+    AttemptError, DrainKnobs, GenerationResponder, Reply, Responder, STUB_REPLY_TEXT,
+    StubResponder, VisibilityExtender,
 };
 use tessera::envelope::Envelope;
 use tokio_util::sync::CancellationToken;
@@ -79,16 +80,17 @@ async fn a_queued_envelope_produces_exactly_one_verified_callback_through_the_do
     assert_eq!(callback.body, delivered_body(&message_id));
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(
-        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
-        Some("1")
+        infra.record_status(&message_id).await.as_deref(),
+        Some("settled")
     );
-    let ttl = infra.ttl(&infra.keys.settled(&message_id)).await;
-    assert!((290..=300).contains(&ttl), "settled-mark ttl {ttl}");
+    let ttl = infra.ttl(&infra.keys.generation_record(&message_id)).await;
+    assert!((3590..=3600).contains(&ttl), "record ttl {ttl}");
     assert_eq!(
         infra
-            .get(&infra.keys.task_done(&message_id))
+            .record(&message_id)
             .await
-            .as_deref(),
+            .get("verdict")
+            .map(String::as_str),
         Some("accomplished")
     );
     assert!(drain.shutdown().await);
@@ -120,6 +122,35 @@ async fn heartbeats_hold_a_slow_generation_without_redelivery() {
     assert_eq!(responder.calls(), 1, "no redelivery while held");
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+/// Twelve concurrent beats over real receipts resolve through the batcher
+/// (10 + 2 chunks against the loopback endpoint).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_beats_share_batch_calls() {
+    let infra = Infra::with_dlq(30).await;
+    let fabric = infra.fabric();
+    for i in 0..12 {
+        fabric
+            .send(&format!("beat-{i}"))
+            .await
+            .expect("loopback send works");
+    }
+    let mut receipts = Vec::new();
+    for _ in 0..12 {
+        let received = fabric
+            .receive(1, 30)
+            .await
+            .expect("loopback receive works")
+            .expect("a message is waiting");
+        receipts.push(received.receipt_handle);
+    }
+    let outcomes =
+        futures::future::join_all(receipts.iter().map(|receipt| fabric.extend(receipt, 30))).await;
+    for outcome in outcomes {
+        outcome.expect("every batched beat resolves");
+    }
     infra.teardown().await;
 }
 
@@ -158,6 +189,7 @@ async fn a_kill_mid_generation_redelivers_and_still_settles_exactly_once() {
             store: None,
             usage: None,
             compactor: None,
+            postprocess: None,
         };
         let _drain = tessera::drain::start(parts, fast_knobs());
         std::future::pending::<()>().await;
@@ -173,8 +205,8 @@ async fn a_kill_mid_generation_redelivers_and_still_settles_exactly_once() {
     assert_eq!(only(&callbacks).body, delivered_body(&message_id));
     assert_eq!((doomed.calls(), survivor.calls()), (1, 1));
     assert_eq!(
-        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
-        Some("1")
+        infra.record_status(&message_id).await.as_deref(),
+        Some("settled")
     );
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert!(drain.shutdown().await);
@@ -205,17 +237,16 @@ async fn the_ninth_delivery_settles_delivery_cap_exceeded_and_the_redrive_keeps_
         failed_body(&message_id, "delivery-cap-exceeded")
     );
     assert_eq!(responder.calls(), 8, "deliveries up to the cap run");
-    let settled = infra.keys.settled(&message_id);
-    wait_until(Duration::from_secs(5), "the settled-mark", || {
-        infra.exists(&settled)
+    wait_until(Duration::from_secs(5), "the settled status", || async {
+        infra.record_status(&message_id).await.as_deref() == Some("settled")
     })
     .await;
-    assert_eq!(infra.get(&settled).await.as_deref(), Some("1"));
     assert_eq!(
         infra
-            .get(&infra.keys.task_done(&message_id))
+            .record(&message_id)
             .await
-            .as_deref(),
+            .get("verdict")
+            .map(String::as_str),
         Some("failed")
     );
     // Not deleted: the next receive past maxReceiveCount moves it to the DLQ.
@@ -239,10 +270,12 @@ impl Responder for SteeringProbe {
     async fn respond(
         &self,
         _envelope: &Envelope,
+        _delivery_count: Option<u32>,
         _cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
-        let exists: i64 = redis::cmd("EXISTS")
+        let exists: i64 = redis::cmd("HEXISTS")
             .arg(&self.key)
+            .arg("steeringJson")
             .query_async(&mut self.infra_redis.clone())
             .await
             .unwrap();
@@ -261,16 +294,18 @@ async fn a_retryable_failure_settles_nothing_and_its_redelivery_clears_steering_
     let infra = Infra::with_dlq(2).await;
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
     let message_id = id("retry");
-    let steering = infra.keys.steering(&message_id);
-    let _: () = redis::cmd("RPUSH")
-        .arg(&steering)
-        .arg(r#"{"steeringId":"s1","text":"early"}"#)
+    let _: () = redis::cmd("HSET")
+        .arg(infra.keys.generation_record(&message_id))
+        .arg("steeringCount")
+        .arg(1)
+        .arg("steeringJson")
+        .arg(r#"["{\"steeringId\":\"s1\",\"text\":\"early\"}"]"#)
         .query_async(&mut infra.redis.clone())
         .await
         .unwrap();
     let probe = std::sync::Arc::new(SteeringProbe {
         infra_redis: infra.redis.clone(),
-        key: steering.clone(),
+        key: infra.keys.generation_record(&message_id),
         seen: std::sync::Mutex::default(),
     });
     let drain = infra.start_drain(&receiver.url(), probe.clone(), fast_knobs());
@@ -309,7 +344,10 @@ async fn poison_bodies_are_deleted_without_a_callback_or_a_mark() {
             .is_empty()
     );
     assert_eq!(responder.calls(), 0);
-    assert!(!infra.exists(&infra.keys.settled(&message_id)).await);
+    assert_ne!(
+        infra.record_status(&message_id).await.as_deref(),
+        Some("settled")
+    );
     assert!(drain.shutdown().await);
     infra.teardown().await;
 }
@@ -334,9 +372,10 @@ async fn a_stale_envelope_settles_stale_envelope_dropped_without_generating() {
     assert_eq!(responder.calls(), 0);
     assert_eq!(
         infra
-            .get(&infra.keys.task_done(&message_id))
+            .record(&message_id)
             .await
-            .as_deref(),
+            .get("verdict")
+            .map(String::as_str),
         Some("expired")
     );
     infra.wait_queue_empty(Duration::from_secs(10)).await;
@@ -362,9 +401,10 @@ async fn a_deterministic_failure_posts_its_error_then_deletes() {
     assert_eq!(responder.calls(), 1);
     assert_eq!(
         infra
-            .get(&infra.keys.task_done(&message_id))
+            .record(&message_id)
             .await
-            .as_deref(),
+            .get("verdict")
+            .map(String::as_str),
         Some("failed")
     );
     infra.wait_queue_empty(Duration::from_secs(10)).await;
@@ -385,8 +425,8 @@ async fn an_exhausted_outlet_loses_the_reply_but_the_mark_and_delete_still_land(
     receiver.wait_for(3, SETTLE_WITHIN).await;
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(
-        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
-        Some("1")
+        infra.record_status(&message_id).await.as_deref(),
+        Some("settled")
     );
     assert_eq!(
         receiver.settle_quietly(Duration::from_secs(3)).await.len(),
@@ -476,7 +516,10 @@ async fn past_the_grace_an_attempt_is_cancelled_unsettled_and_its_message_releas
         receiver.received().is_empty(),
         "a cancelled attempt never posts"
     );
-    assert!(!infra.exists(&infra.keys.settled(&message_id)).await);
+    assert_ne!(
+        infra.record_status(&message_id).await.as_deref(),
+        Some("settled")
+    );
     // Released to visibility 0, not left for its 30 s window.
     let (body, count) = infra.receive_raw(3).await.expect("released for redelivery");
     assert_eq!(
@@ -505,8 +548,8 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
         .arg("run")
         .env("INTAKE_PORT", "0")
         .env("INTAKE_KEYS_JSON", keys)
-        .env("SQS_QUEUE_URL", &queue_url)
-        .env("SQS_ENDPOINT_URL", sqs_endpoint())
+        .env("ENVELOPE_QUEUE_URL", &queue_url)
+        .env("RUN_SQS_S3_ENDPOINT_URL", sqs_endpoint())
         .env("AWS_REGION", "us-east-1")
         .env("AWS_ACCESS_KEY_ID", "test")
         .env("AWS_SECRET_ACCESS_KEY", "test")
@@ -517,7 +560,7 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
         .env("CALLBACK_URL", receiver.url())
         .env("CALLBACK_SECRET", OUTLET_SECRET)
         .env("RUST_LOG", "info")
-        .env_remove("SQS_CLAIM_BUCKET")
+        .env_remove("S3_CLAIM_CHECK_BUCKET")
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -573,8 +616,8 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(infra.seen(&message_id).await.as_deref(), Some("1"));
     assert_eq!(
-        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
-        Some("1")
+        infra.record_status(&message_id).await.as_deref(),
+        Some("settled")
     );
 
     let pid = child.id().expect("child pid").to_string();
@@ -612,8 +655,8 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         .arg("run")
         .env("INTAKE_PORT", "0")
         .env("INTAKE_KEYS_JSON", keys)
-        .env("SQS_QUEUE_URL", &queue_url)
-        .env("SQS_ENDPOINT_URL", sqs_endpoint())
+        .env("ENVELOPE_QUEUE_URL", &queue_url)
+        .env("RUN_SQS_S3_ENDPOINT_URL", sqs_endpoint())
         .env("AWS_REGION", "us-east-1")
         .env("AWS_ACCESS_KEY_ID", "test")
         .env("AWS_SECRET_ACCESS_KEY", "test")
@@ -627,7 +670,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         .env("CALLBACK_URL", receiver.url())
         .env("CALLBACK_SECRET", OUTLET_SECRET)
         .env("RUST_LOG", "info")
-        .env_remove("SQS_CLAIM_BUCKET")
+        .env_remove("S3_CLAIM_CHECK_BUCKET")
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -705,8 +748,8 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     assert_eq!(only(&callbacks).body, expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(
-        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
-        Some("1")
+        infra.record_status(&message_id).await.as_deref(),
+        Some("settled")
     );
     assert!(logs.contains("drain stopped"), "{logs}");
     // The shutdown really did land mid-generation: the drain logged the
@@ -741,8 +784,11 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
             timeout_ms: 60_000,
             idle_timeout_ms: 35_000,
             total_ceiling_ms: 115_000,
-            recursion_limit: 17,
+            recursion_limit: Some(17),
+            compaction_enabled: false,
+            compaction_threshold_bytes: 0,
             has_openrouter_key: true,
+            has_isoquant_key: true,
         },
     );
     let drain = infra.start_drain(&receiver.url(), responder, fast_knobs());
@@ -773,8 +819,8 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
         .collect();
     assert_eq!(
         roles,
-        vec!["system", "system", "system", "user"],
-        "core, identity, ambient, then the incoming message (blank persona omits)"
+        vec!["system", "system", "system", "system", "system", "user"],
+        "core, persona, tools guide, identity, ambient, then the incoming message"
     );
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert!(drain.shutdown().await);
@@ -839,9 +885,10 @@ async fn a_pointer_generates_from_rehydrated_bytes_then_cleans_up() {
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(
         infra
-            .get(&infra.keys.task_done(&message_id))
+            .record(&message_id)
             .await
-            .as_deref(),
+            .get("verdict")
+            .map(String::as_str),
         Some("accomplished")
     );
     assert!(drain.shutdown().await);
@@ -902,8 +949,9 @@ async fn bad_pointers_are_deleted_without_a_callback_or_a_mark() {
     );
     assert_eq!(responder.calls(), 0, "nothing rehydrated may generate");
     for message_id in [&schema_id, &untrusted_id, &corrupt_id, &mismatch_id] {
-        assert!(
-            !infra.exists(&infra.keys.settled(message_id)).await,
+        assert_ne!(
+            infra.record_status(message_id).await.as_deref(),
+            Some("settled"),
             "no mark for {message_id}"
         );
     }
@@ -984,8 +1032,9 @@ async fn a_pointer_without_a_matching_store_is_abandoned_for_redelivery() {
         "abandoned pointers post nothing"
     );
     for id in [&message_id, &mismatch_id] {
-        assert!(
-            !infra.exists(&infra.keys.settled(id)).await,
+        assert_ne!(
+            infra.record_status(id).await.as_deref(),
+            Some("settled"),
             "no mark for {id}"
         );
     }
@@ -1020,14 +1069,15 @@ async fn a_failing_fetch_is_abandoned_then_poisoned_past_the_cap() {
     infra.send_raw(&pointer_body).await;
 
     wait_until(Duration::from_secs(60), "the poison marks", || async {
-        infra.exists(&infra.keys.settled(&message_id)).await
+        infra.record_status(&message_id).await.as_deref() == Some("settled")
     })
     .await;
     assert_eq!(
         infra
-            .get(&infra.keys.task_done(&message_id))
+            .record(&message_id)
             .await
-            .as_deref(),
+            .get("verdict")
+            .map(String::as_str),
         Some("failed")
     );
     assert_eq!(infra.object(&key).await, None, "nothing was ever uploaded");
@@ -1132,6 +1182,7 @@ impl Responder for Recording {
     async fn respond(
         &self,
         envelope: &Envelope,
+        _delivery_count: Option<u32>,
         _cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
         static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -1236,12 +1287,13 @@ async fn a_redelivery_inside_the_settle_window_is_absorbed() {
         "a settling entry is not listed"
     );
 
-    // Past the settle the flag is gone and the done tombstone absorbs instead.
+    // Past the settle the record absorbs instead.
     receiver.settle_quietly(Duration::from_secs(2)).await;
     infra.wait_queue_empty(Duration::from_secs(10)).await;
-    assert!(
-        !infra.exists(&infra.keys.task_settling(&message_id)).await,
-        "the settle MULTI deletes the flag"
+    assert_ne!(
+        infra.record_status(&message_id).await.as_deref(),
+        Some("settling"),
+        "the settle MULTI moves past settling"
     );
     assert_eq!(
         registry.write(&env, &registration).await.unwrap(),
@@ -1249,5 +1301,30 @@ async fn a_redelivery_inside_the_settle_window_is_absorbed() {
         "past the settle the tombstone absorbs"
     );
     assert!(drain.shutdown().await);
+    infra.teardown().await;
+}
+
+#[tokio::test]
+async fn resolve_derives_a_working_region_for_the_claim_bucket() {
+    use tessera::claim_check::ClaimCheckStore;
+    let infra = Infra::with_dlq_and_bucket(2).await;
+    let bucket = infra.bucket.clone().expect("bucket");
+    // Derivation against the real bucket must yield a store that round-trips:
+    // a wrong region would answer every op with a redirect error.
+    let store = ClaimCheckStore::resolve(&infra.sdk, &bucket, true).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    store
+        .put(
+            "tessera-envelopes/region-probe.json",
+            b"{}".to_vec(),
+            &cancel,
+        )
+        .await
+        .expect("put through the derived region");
+    let back = store
+        .get("tessera-envelopes/region-probe.json", 1024)
+        .await
+        .expect("get through the derived region");
+    assert_eq!(back, b"{}");
     infra.teardown().await;
 }

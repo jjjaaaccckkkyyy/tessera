@@ -194,7 +194,7 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
         "test-openrouter-key",
         "--keys-json",
         r#"[{"name":"local","key":"change-me-intake-key"}]"#,
-        "--sqs-queue-url",
+        "--envelope-queue-url",
         "http://localhost:4566/000000000000/tessera-envelopes",
     ];
     argv.extend_from_slice(args);
@@ -208,14 +208,14 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
 #[test]
 fn steering_knobs_default_to_the_source_values() {
     let config = run_config(&[]).unwrap();
-    assert_eq!(config.steering.ttl_seconds, 900);
-    assert_eq!(config.steering.max_text_bytes, 8192);
+    assert_eq!(config.steering.settled_window_seconds, 300);
+    assert_eq!(config.steering.record_ttl_seconds, 3600);
 }
 
 #[test]
 fn steering_knobs_refuse_zero() {
     for args in [
-        vec!["--steering-ttl-seconds", "0"],
+        vec!["--steering-settled-window-seconds", "0"],
         vec!["--steering-max-text-bytes", "0"],
     ] {
         let err = run_config(&args).unwrap_err();

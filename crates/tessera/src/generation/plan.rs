@@ -19,7 +19,7 @@
 //! when reporting resolves off.
 //!
 //! GATING: the operator knob wins over the envelope ask —
-//! `REPORT_PLAN_ENABLED=off` drops every line, `reportPlan: false` drops the
+//! `WORKING_LINE_REPORTING_ENABLED=off` drops every line, `reportPlan: false` drops the
 //! push's lines, and an absent ask defaults on. A repeated iteration
 //! (redelivered round) submits once: the reporter remembers the newest
 //! submitted iteration per attempt.
@@ -221,16 +221,16 @@ impl PlanHook for PlanReporter {
         let Some((text, sources)) = round_line(round) else {
             return;
         };
-        let event = match plan_event(
-            &self.agent_id,
-            &self.interface_id,
-            &self.message_id,
-            &self.attempt_id,
-            round.iteration,
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        let event = match plan_event(PlanEventParams {
+            agent_id: &self.agent_id,
+            interface_id: &self.interface_id,
+            message_id: &self.message_id,
+            attempt_id: &self.attempt_id,
+            iteration: round.iteration,
+            emitted_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             text,
             sources,
-        ) {
+        }) {
             Ok(event) => event,
             Err(error) => {
                 tracing::debug!(%error, message_id = %self.message_id, "plan line invalid — the line is lost, generation continues");
@@ -268,23 +268,36 @@ impl PlanHook for PlanReporter {
     }
 }
 
-/// The working-line plan event body: wire-identical to the canonical
-/// `PlanEvent` until composition.
-fn plan_event(
-    agent_id: &str,
-    interface_id: &str,
-    message_id: &str,
-    attempt_id: &str,
+/// The working-line plan event's inputs, bundled so `plan_event` stays under
+/// the argument limit.
+struct PlanEventParams<'a> {
+    agent_id: &'a str,
+    interface_id: &'a str,
+    message_id: &'a str,
+    attempt_id: &'a str,
     iteration: u64,
     emitted_at: String,
     text: String,
     sources: Vec<PlanSource>,
-) -> Result<serde_json::Value, String> {
+}
+/// The working-line plan event body: wire-identical to the canonical
+/// `PlanEvent` until composition.
+fn plan_event(params: PlanEventParams<'_>) -> Result<serde_json::Value, String> {
+    let PlanEventParams {
+        agent_id,
+        interface_id,
+        message_id,
+        attempt_id,
+        iteration,
+        emitted_at,
+        text,
+        sources,
+    } = params;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("text must not be empty".into());
     }
-    if trimmed.as_bytes().len() > PLAN_TEXT_MAX_BYTES {
+    if trimmed.len() > PLAN_TEXT_MAX_BYTES {
         return Err(format!(
             "text must not exceed {PLAN_TEXT_MAX_BYTES} UTF-8 bytes"
         ));
@@ -339,16 +352,15 @@ pub fn round_line(round: &ToolRound<'_>) -> Option<(String, Vec<PlanSource>)> {
         return None;
     }
     let calls = round.calls;
-    if round.registered_now {
-        if let Some(description) = calls
+    if round.registered_now
+        && let Some(description) = calls
             .iter()
             .find(|call| call.name == "register_task")
             .and_then(|call| call.arguments)
             .and_then(|arguments| arguments.get("description"))
             .and_then(serde_json::Value::as_str)
-        {
-            return Some((bounded_preview(description), vec![PlanSource::RegisterTask]));
-        }
+    {
+        return Some((bounded_preview(description), vec![PlanSource::RegisterTask]));
     }
     let mut actions = Vec::new();
     let mut sources = Vec::new();
@@ -469,6 +481,13 @@ impl crate::generation::ToolExecutor for PlanToolExecutor {
                     "report_plan expected only text, at most 15 words and 1024 UTF-8 bytes".into(),
                 ),
                 latency_ms: 0,
+                result_count: 0,
+                provider: None,
+                tier: None,
+                served_mode: None,
+                fetch_stats: None,
+                shrink: None,
+                ask: None,
             },
         }
     }
@@ -479,7 +498,7 @@ impl crate::generation::ToolExecutor for PlanToolExecutor {
 pub fn bounded_preview(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.split_whitespace().count() <= PLAN_TEXT_MAX_WORDS
-        && collapsed.as_bytes().len() <= PLAN_TEXT_MAX_BYTES
+        && collapsed.len() <= PLAN_TEXT_MAX_BYTES
     {
         return collapsed;
     }
@@ -489,7 +508,7 @@ pub fn bounded_preview(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     const ELLIPSIS: &str = "…";
-    let budget = PLAN_TEXT_MAX_BYTES.saturating_sub(ELLIPSIS.as_bytes().len());
+    let budget = PLAN_TEXT_MAX_BYTES.saturating_sub(ELLIPSIS.len());
     let mut bytes = 0;
     let mut kept = String::new();
     for point in preview.chars() {

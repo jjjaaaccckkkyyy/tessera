@@ -7,6 +7,9 @@
 
 mod effort;
 pub mod fetch;
+pub mod fetch_retry;
+pub mod inflight;
+pub mod isoquant;
 pub mod mcp;
 mod openrouter;
 pub mod plan;
@@ -15,23 +18,41 @@ pub mod prompts;
 mod resolve;
 pub mod search;
 pub mod search_providers;
+pub mod shrink;
+pub mod summarize;
 mod tools;
 mod watchdog;
 use std::time::Duration;
 
-pub use crate::envelope::ProviderRouting;
+pub use crate::envelope::{ProviderRouting, RouteService};
 pub use crate::observability::PromptSourceKind;
 pub use effort::{Effort, ParseEffortError};
+pub use isoquant::{
+    CostDetails, DEFAULT_ISOQUANT_BASE_URL, IsoquantConfig, IsoquantModelPricing, IsoquantPricing,
+    default_isoquant_pricing, estimate_cost, estimate_cost_details,
+};
 pub use openrouter::OpenRouterConfig;
 pub use prompt_source::{
     PromptServingConfig, PromptSource, ResolvedCore, ResolvedDynamic, ResolvedIdentity,
-    ResolvedPersona, ResolvedPrompts,
+    ResolvedPersona, ResolvedPrompts, ResolvedToolsGuide,
 };
-pub use resolve::{EffectiveBounds, GenerationConfig, Resolved, resolve};
+pub use resolve::{
+    EffectiveBounds, GenerationConfig, RECURSION_FLOOR, Resolved, ResolvedRoute, resolve,
+    resolve_effort,
+};
 
 pub use fetch::FetchConfig;
+pub use inflight::{
+    COMPACTION_INSTRUCTIONS, COMPACTION_MARKER, COMPACTION_MAX_OUTPUT_TOKENS,
+    COMPACTION_MAX_SUMMARY_BYTES, COMPACTION_TIMEOUT, DEFAULT_COMPACTION_THRESHOLD_BYTES,
+    compaction_prefix, compaction_records, transcript_bytes, valid_summary,
+};
 pub use search::SearchConfig;
-pub use tools::{CallOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolSpec, error_observation};
+pub use summarize::{SUMMARY_INSTRUCTIONS, SummaryRoute, ToolResultSummarizer};
+pub use tools::{
+    CallOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolShrinkTelemetry, ToolSpec,
+    error_observation,
+};
 
 /// Who spoke one message of the assembled stack: a system level, or a
 /// replayed turn of Agent context.
@@ -76,7 +97,10 @@ impl Turn {
 /// defaults and ceilings.
 #[derive(Clone, Debug)]
 pub struct GenSpec {
-    /// OpenRouter model slug, e.g. `anthropic/claude-sonnet-4.5`.
+    /// The service this leg sends to.
+    pub service: RouteService,
+    /// Model slug, e.g. `anthropic/claude-sonnet-4.5` for OpenRouter or
+    /// `glm-5.3-flash` for Isoquant.
     pub model: String,
     /// The full ordered stack: system levels, replayed exchanges, ambient.
     pub messages: Vec<Turn>,
@@ -107,20 +131,58 @@ pub struct Usage {
     pub cost_usd: Option<f64>,
     /// Provider-cached input tokens, when the provider reports them.
     pub cached_input_tokens: Option<u64>,
+    /// The cost rode the operator's Isoquant pricing instead of a provider
+    /// report, like the source `costEstimated` leg flag.
+    pub cost_estimated: bool,
+    /// The provider's routing metadata object (`strategy`, `region`,
+    /// `endpoints`, ...), when the wire reported one. Trace-only, like the
+    /// source `openRouterInferenceMetadata` capture.
+    pub router_metadata: Option<serde_json::Value>,
+    /// The span-attribute breakdown behind `cost_usd`: a measured `{total}`
+    /// or an estimated `{input, output, input_cache_read?}`, like the source
+    /// `generation-cost.ts` detail members. Trace-only: the settled record
+    /// keeps the summed cost.
+    pub cost_details: Option<isoquant::CostDetails>,
 }
 
 /// One executed tool call's report for the delivered outcome: the
 /// model-facing tool name, whether the call failed, the raw error message
-/// when it did, and the call's own execution latency in milliseconds —
-/// the source `ToolExecutionReport` core (`tool`, `ok`, `error`,
-/// `latencyMs`). Provider, tier, and result-count dialects ride the rings'
-/// own telemetry, not this loop-level report.
+/// when it did, the call's own execution latency in milliseconds, the
+/// result count, and the serving dialect (search provider slug / MCP server
+/// id, search ladder tier, escalated serving mode) — the source
+/// `ToolExecutionReport` (`tool`, `latencyMs`, `resultCount`, `ok`,
+/// `error`, plus `provider` / `tier` / `servedMode` when the ring names
+/// them). The fetch stats object stays schema-only, like the source: no
+/// ring populates it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolCallReport {
     pub tool: String,
     pub ok: bool,
     pub error: Option<String>,
     pub latency_ms: u64,
+    pub result_count: usize,
+    pub provider: Option<String>,
+    pub tier: Option<Vec<String>>,
+    pub served_mode: Option<String>,
+    /// The `web_fetch` chain telemetry, `None` for every other tool. Rides
+    /// the outlet report as the source `fetch` dialect object; every field
+    /// stays optional, so the outlet contract never breaks.
+    pub fetch: Option<fetch::FetchCallStats>,
+    /// The model-facing call arguments as JSON, for the trace span input.
+    pub input: Option<String>,
+    /// The shrink the ring applied to an over-cap result, `None` when the
+    /// result fit. Trace-only, like the source `ToolExecutionIo` member:
+    /// the outlet report carries counts, never result bytes.
+    pub shrink: Option<ToolShrinkTelemetry>,
+    /// The search ask features the call ran under, `None` outside
+    /// `web_search`. Trace-only.
+    pub ask: Option<Vec<String>>,
+    /// The answered observation text, for the trace span output. The outlet
+    /// report carries counts and errors, never result bytes.
+    pub output: String,
+    /// The loop iteration that executed the call, so the trace groups one
+    /// round's member spans under one round parent.
+    pub round_index: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -142,6 +204,12 @@ pub struct GenOutcome {
     /// The terminal turn's provider response id (OpenRouter's `gen-...`
     /// generation id), when the provider reported one.
     pub generation_id: Option<String>,
+    /// The model the wire reported serving the terminal turn, when it named
+    /// one (the SSE `model` field on both services).
+    pub served_model: Option<String>,
+    /// The transport request id the provider reported, when it sent one
+    /// (HTTP header or SDK metadata, per-leg attribution).
+    pub request_id: Option<String>,
 }
 
 /// Executed tool-loop progress carried across fallback legs: the answered
@@ -215,6 +283,12 @@ pub struct LoopLimits {
     pub hint_turns: u64,
     /// Hard bound on executed tool rounds; exceeding it fails the attempt.
     pub max_steps: u64,
+    /// In-flight compaction beside tool execution (default off): an
+    /// over-threshold transcript summarizes older rounds through the same
+    /// route's model before the next request.
+    pub compaction_enabled: bool,
+    /// Serialized transcript content bytes that trigger a compaction check.
+    pub compaction_threshold_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -222,6 +296,19 @@ pub struct Generator {
     inner: openrouter::Client,
 }
 
+/// The tool-using generation's inputs, bundled so `generate_with_tools` and
+/// `generate_with_tools_resumed` stay under the argument limit. The delta
+/// callback rides separately so it keeps its original `impl Trait` bound.
+/// Public because the integration tests drive `generate_with_tools` from
+/// outside the crate.
+pub struct GenerateWithToolsParams<'a, E, B> {
+    pub spec: &'a GenSpec,
+    pub tools: &'a [ToolSpec],
+    pub executor: &'a E,
+    pub limits: LoopLimits,
+    pub boundary: Option<&'a mut B>,
+    pub hook: &'a dyn plan::PlanHook,
+}
 impl Generator {
     pub fn openrouter(config: OpenRouterConfig) -> Self {
         Self {
@@ -229,12 +316,20 @@ impl Generator {
         }
     }
 
+    /// Serve Isoquant legs through the same driver at the Isoquant base URL.
+    /// A generator without this fails every Isoquant leg closed, like an
+    /// OpenRouter leg without its key.
+    pub fn with_isoquant(mut self, config: IsoquantConfig) -> Self {
+        self.inner = self.inner.with_isoquant(&config);
+        self
+    }
+
     /// Stream one completion for `spec`, handing every fragment to `on_delta`.
     pub async fn generate(
         &self,
         spec: &GenSpec,
         on_delta: impl FnMut(Delta<'_>),
-    ) -> Result<GenOutcome, GenError> {
+    ) -> Result<GenOutcome, Box<GenError>> {
         self.inner.generate(spec, on_delta).await
     }
 
@@ -244,26 +339,35 @@ impl Generator {
     /// turns ride the next request, and replays until the model answers with
     /// text or `limits.max_steps` tool rounds run. With no tools this is
     /// `generate` and the boundary never runs.
-    pub async fn generate_with_tools(
+    pub async fn generate_with_tools<E, B>(
         &self,
-        spec: &GenSpec,
-        tools: &[ToolSpec],
-        executor: &impl ToolExecutor,
-        limits: LoopLimits,
-        boundary: Option<&mut impl BetweenTurns>,
-        hook: &dyn plan::PlanHook,
-        mut on_delta: impl FnMut(Delta<'_>),
-    ) -> Result<GenOutcome, GenError> {
+        params: GenerateWithToolsParams<'_, E, B>,
+        on_delta: impl FnMut(Delta<'_>),
+    ) -> Result<GenOutcome, Box<GenError>>
+    where
+        E: ToolExecutor,
+        B: BetweenTurns,
+    {
+        let GenerateWithToolsParams {
+            spec,
+            tools,
+            executor,
+            limits,
+            boundary,
+            hook,
+        } = params;
         self.inner
             .generate_loop(
-                spec,
-                tools,
-                executor,
-                limits,
-                boundary,
-                hook,
-                None,
-                &mut on_delta,
+                openrouter::GenerateLoopParams {
+                    spec,
+                    tools,
+                    executor,
+                    limits,
+                    boundary,
+                    hook,
+                    resume: None,
+                },
+                on_delta,
             )
             .await
     }
@@ -271,27 +375,36 @@ impl Generator {
     /// The fallback entry: `resume` carries a failed leg's executed rounds
     /// so this leg replays them as messages instead of re-executing. `None`
     /// starts a fresh attempt.
-    pub async fn generate_with_tools_resumed(
+    pub async fn generate_with_tools_resumed<E, B>(
         &self,
-        spec: &GenSpec,
-        tools: &[ToolSpec],
-        executor: &impl ToolExecutor,
-        limits: LoopLimits,
-        boundary: Option<&mut impl BetweenTurns>,
-        hook: &dyn plan::PlanHook,
+        params: GenerateWithToolsParams<'_, E, B>,
         resume: Option<LoopResume>,
-        mut on_delta: impl FnMut(Delta<'_>),
-    ) -> Result<GenOutcome, GenError> {
+        on_delta: impl FnMut(Delta<'_>),
+    ) -> Result<GenOutcome, Box<GenError>>
+    where
+        E: ToolExecutor,
+        B: BetweenTurns,
+    {
+        let GenerateWithToolsParams {
+            spec,
+            tools,
+            executor,
+            limits,
+            boundary,
+            hook,
+        } = params;
         self.inner
             .generate_loop(
-                spec,
-                tools,
-                executor,
-                limits,
-                boundary,
-                hook,
-                resume,
-                &mut on_delta,
+                openrouter::GenerateLoopParams {
+                    spec,
+                    tools,
+                    executor,
+                    limits,
+                    boundary,
+                    hook,
+                    resume,
+                },
+                on_delta,
             )
             .await
     }

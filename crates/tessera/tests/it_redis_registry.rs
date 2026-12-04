@@ -64,6 +64,8 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
             auth: None,
             actor: false,
             tools: None,
+            tool_shrink: Vec::new(),
+            shrink_default: None,
         }],
         tools_max_per_server: 2,
         ..McpConfig::default()
@@ -150,6 +152,8 @@ fn actor_config(url: &str) -> McpConfig {
             auth: None,
             actor: true,
             tools: None,
+            tool_shrink: Vec::new(),
+            shrink_default: None,
         }],
         ..McpConfig::default()
     }
@@ -272,6 +276,8 @@ async fn concurrent_pushes_share_one_live_discovery() {
             auth: None,
             actor: false,
             tools: None,
+            tool_shrink: Vec::new(),
+            shrink_default: None,
         }],
         domain_allowlist: vec!["127.0.0.1".into()],
         ..McpConfig::default()
@@ -328,4 +334,98 @@ async fn concurrent_pushes_share_one_live_discovery() {
         .await
         .unwrap();
     mock.abort();
+}
+
+fn probe_handle(redis: &redis::aio::ConnectionManager, prefix: &str, url: &str) -> McpHandle {
+    let config = McpConfig {
+        servers: vec![McpServerEntry {
+            id: "live".into(),
+            url: url.into(),
+            protocol_version: None,
+            headers: Vec::new(),
+            token_env: None,
+            auth: None,
+            actor: false,
+            tools: None,
+            tool_shrink: Vec::new(),
+            shrink_default: None,
+        }],
+        domain_allowlist: vec!["127.0.0.1".into()],
+        ..McpConfig::default()
+    };
+    McpHandle::new(config, redis.clone(), prefix.into())
+}
+
+#[tokio::test]
+async fn probe_server_reports_revision_and_tools() {
+    let redis = tessera::redis_client::connect(&redis_url())
+        .await
+        .expect("connect to test redis");
+    let prefix = format!("tessera-test-{}:", run_suffix());
+    let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, _mock) = mock_mcp_server(lists).await;
+    let handle = probe_handle(&redis, &prefix, &url);
+    let probe = handle.probe_server("live", None).await;
+    assert!(probe.ok, "unexpected failure: {:?}", probe.detail);
+    assert_eq!(probe.url, url);
+    assert_eq!(probe.revision.as_deref(), Some("2026-07-28"));
+    assert_eq!(probe.tools, vec!["t0"]);
+    assert!(probe.reason.is_none());
+}
+
+#[tokio::test]
+async fn probe_server_names_unknown_ids_unreachable() {
+    let redis = tessera::redis_client::connect(&redis_url())
+        .await
+        .expect("connect to test redis");
+    let prefix = format!("tessera-test-{}:", run_suffix());
+    let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, _mock) = mock_mcp_server(lists).await;
+    let handle = probe_handle(&redis, &prefix, &url);
+    let probe = handle.probe_server("missing", None).await;
+    assert!(!probe.ok);
+    assert_eq!(
+        probe.reason.map(|reason| reason.as_str()),
+        Some("unreachable")
+    );
+    assert!(probe.detail.unwrap().contains("unknown mcp server"));
+}
+
+#[tokio::test]
+async fn probe_all_covers_every_registered_server() {
+    let redis = tessera::redis_client::connect(&redis_url())
+        .await
+        .expect("connect to test redis");
+    let prefix = format!("tessera-test-{}:", run_suffix());
+    let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, _mock) = mock_mcp_server(lists).await;
+    let handle = probe_handle(&redis, &prefix, &url);
+    let probes = handle.probe_all(None).await;
+    assert_eq!(probes.len(), 1);
+    assert!(probes[0].ok);
+    assert_eq!(probes[0].server_id, "live");
+}
+
+#[tokio::test]
+async fn probe_inline_runs_the_ephemeral_endpoint() {
+    use tessera::generation::mcp::registry::InlineServer;
+    let redis = tessera::redis_client::connect(&redis_url())
+        .await
+        .expect("connect to test redis");
+    let prefix = format!("tessera-test-{}:", run_suffix());
+    let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, _mock) = mock_mcp_server(lists).await;
+    let handle = probe_handle(&redis, &prefix, &url);
+    let probe = handle
+        .probe_inline(
+            &InlineServer {
+                url: url.clone(),
+                headers: Vec::new(),
+                protocol_version: None,
+            },
+            None,
+        )
+        .await;
+    assert!(probe.ok, "unexpected failure: {:?}", probe.detail);
+    assert_eq!(probe.tools, vec!["t0"]);
 }

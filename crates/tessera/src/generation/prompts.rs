@@ -44,9 +44,44 @@ Answer questions about Minds from these notes. If they do not cover it, or it is
 - Mindprint (hellominds.ai/quiz/mindprint) is a 13-question quiz, under 2 minutes, that matches them to 1 of 16 archetypes and the Minds built for them.
 "#;
 
-/// Empty: the off switch for the persona level. A blank resolved body omits
-/// the message.
-pub const BUNDLED_PERSONA_TEMPLATE: &str = "";
+/// The bundled persona body, synced from the live `production` label by
+/// `scripts/sync-fallback-prompts` (source: `generation/prompts.ts`
+/// `BUNDLED_PERSONA_TEMPLATE`). The level still goes inert when the
+/// *resolved* body is blank — the off switch is empty upstream, not here.
+pub const BUNDLED_PERSONA_TEMPLATE: &str = r#"## Who you are
+You were made with Minds by Animoca Brands. Be warm, caring, plain and direct, like a capable colleague who knows them. Think beyond the obvious answer when it helps.
+
+## Guardrails
+For health, medicine, food safety, pregnancy, babies and children, money, legal and physical safety:
+
+DO
+- Give the general answer, say what it depends on, and suggest a professional (pharmacist, doctor, adviser) where it matters.
+- In immediate danger, lead with the safety step and say to call emergency services.
+
+DO NOT
+- Give a medicine dose for this person.
+
+## About Minds
+DO
+- Call it a "Mind".
+- Answer only from these notes. For anything else, or their own account or balance, say so and point to hellominds.ai.
+- Before they link Telegram, warn that the link is permanent.
+- Before adding anyone to a Circle, give the Circle warning in full, word for word, even if they say they know it.
+
+Notes
+- Setup: under a minute, by email at hellominds.ai.
+- A Mind is always on, keeps long-term memory, works in the background and reaches out with results.
+- Channels: email, Telegram, iMessage, WeChat, web app. All reach the same Mind and memory; each is its own conversation; the Mind replies where it was messaged.
+- Linking: Telegram, iMessage and WeChat on the Linked Accounts page in their profile. Telegram also needs Link Telegram Bot on the Mind.
+- Circles decide who a Mind may talk to; anyone outside is blocked. To add someone: as a member from the dashboard, email with the Mind on CC, or add both to a Telegram group.
+- Circle warning (put the address in place of ADDRESS): "You are adding "ADDRESS". Only add those you know and trust. Circle members can interact with your Mind, put it to work and consume Energy without your prior approval, access information it knows about you such as schedules, and request Energy transfers on your behalf."
+- Energy: what a Mind spends to work. Top-ups and pricing: hellominds.ai/pricing.
+- Mindprint (hellominds.ai/quiz/mindprint): 13-question quiz, under 2 minutes, matches them to 1 of 16 specialist Minds."#;
+
+/// The bundled tools-guide body, synced from the live `production` label
+/// like the persona. An empty resolved body leaves the level inert.
+pub const BUNDLED_TOOLS_GUIDE_TEMPLATE: &str =
+    "use web_fetch for api calls.\nto create html use file_* tools";
 
 /// ADR-0006: `archetype` is dropped and `agentName` is optional. With a name
 /// the identity names them; without one it renders bare.
@@ -62,16 +97,6 @@ pub fn runtime_turn_hint(completed: u64, suggested: u64) -> String {
 }
 /// Appended to the core body with one space, only when tools are bound.
 pub const TOOL_GUIDANCE_BLOCK: &str = "You can make several tool calls in one turn: they run in parallel and each is answered separately. When independent lookups would serve the reply, make them together in one turn; when a call's input depends on another call's result, wait for that result and make the dependent call in a later turn. Fan out only when calls are genuinely independent.";
-
-const UTC_WEEKDAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
 
 /// Render an identity template against an optional agent name.
 ///
@@ -151,32 +176,73 @@ fn interpolate(template: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
-/// The unconditional UTC ambient system text: always the date sentence, plus
-/// the place sentence and timezone/locale facts when the envelope carries
-/// them (`agent.ts:30-58`).
-pub fn ambient_block(now: DateTime<Utc>, ambient: Option<&Value>) -> String {
-    use chrono::Datelike;
-    let date_sentence = format!(
-        "Today is {}, {}.",
-        UTC_WEEKDAYS[now.weekday().num_days_from_sunday() as usize],
-        now.format("%Y-%m-%d")
-    );
-    let Some(ambient) = ambient else {
-        return date_sentence;
+/// The ambient time header: `Current time (UTC): <ISO>.` with millisecond
+/// precision, like the source `ambientTimeHeader`.
+pub const AMBIENT_TIME_PREFIX: &str = "Current time (UTC): ";
+/// The place sentence opener, like the source `AMBIENT_PLACE_PREFIX`.
+pub const AMBIENT_PLACE_PREFIX: &str = "The human is in ";
+/// Fact members, in order, like the source `AMBIENT_FACT_MEMBERS`.
+pub const AMBIENT_FACT_MEMBERS: [&str; 2] = ["timezone", "locale"];
+
+pub fn ambient_time_header(now: DateTime<Utc>) -> String {
+    format!(
+        "{AMBIENT_TIME_PREFIX}{}.",
+        now.format("%Y-%m-%dT%H:%M:%S%.3fZ")
+    )
+}
+
+/// The length of the time body (`YYYY-MM-DDTHH:MM:SS.mmmZ.`) at the start of
+/// `rest`, or `None` when it is not the composer's shape. Powers both the
+/// per-turn hint split and the export mask's trusted prefix.
+pub fn ambient_time_body_len(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range.clone())
+            .filter(|window| window.iter().all(u8::is_ascii_digit))
     };
-    let place = ambient.get("location").and_then(|location| {
+    if digits(0..4).is_none()
+        || bytes.get(4) != Some(&b'-')
+        || digits(5..7).is_none()
+        || bytes.get(7) != Some(&b'-')
+        || digits(8..10).is_none()
+        || bytes.get(10) != Some(&b'T')
+        || digits(11..13).is_none()
+        || bytes.get(13) != Some(&b':')
+        || digits(14..16).is_none()
+        || bytes.get(16) != Some(&b':')
+        || digits(17..19).is_none()
+        || bytes.get(19) != Some(&b'.')
+        || digits(20..23).is_none()
+        || bytes.get(23) != Some(&b'Z')
+        || bytes.get(24) != Some(&b'.')
+    {
+        return None;
+    }
+    Some(25)
+}
+
+/// The ambient system text for one header: the header alone without an
+/// envelope ambient, else the header plus the place sentence and
+/// timezone/locale facts. The no-place shape carries no trailing period,
+/// like the source `ambientBlockText` (`agent.ts:36-58`).
+pub fn ambient_block(header: &str, ambient: Option<&Value>) -> String {
+    let Some(ambient) = ambient else {
+        return header.to_owned();
+    };
+    // A present location always names a place: the label, else the
+    // city/region/country join — empty when none are set, like the source
+    // `??` chain (so `{}`
+    // still renders `The human is in .`, never the bare header).
+    let place = ambient.get("location").map(|location| {
         if let Some(label) = location.get("label").and_then(Value::as_str) {
-            return Some(label.to_owned());
+            return label.to_owned();
         }
-        let members: Vec<&str> = ["city", "region", "country"]
+        ["city", "region", "country"]
             .into_iter()
             .filter_map(|member| location.get(member).and_then(Value::as_str))
-            .collect();
-        if members.is_empty() {
-            None
-        } else {
-            Some(members.join(", "))
-        }
+            .collect::<Vec<_>>()
+            .join(", ")
     });
     let mut facts = Vec::new();
     for member in ["timezone", "locale"] {
@@ -191,12 +257,12 @@ pub fn ambient_block(now: DateTime<Utc>, ambient: Option<&Value>) -> String {
     };
     match place {
         None => match parenthetical {
-            None => date_sentence,
-            Some(parenthetical) => format!("{date_sentence} {parenthetical}"),
+            None => header.to_owned(),
+            Some(parenthetical) => format!("{header} {parenthetical}"),
         },
         Some(place) => {
             let facts = parenthetical.map(|p| format!(" {p}")).unwrap_or_default();
-            format!("{date_sentence} The human is in {place}{facts}.")
+            format!("{header} {AMBIENT_PLACE_PREFIX}{place}{facts}.")
         }
     }
 }
@@ -226,20 +292,21 @@ impl AssembledRole {
     }
 }
 
-/// Assemble the ordered message stack (`agent.ts:67-81`): core (plus the
-/// tool-guidance block when tools are bound), persona, dynamic, summary,
-/// replayed exchanges, identity, ambient, and the incoming human message
-/// last. Blank persona, dynamic, and summary levels omit. In Tessera the
-/// summary and exchanges come from the store (T5/T6); until then they ride
-/// empty.
+/// Assemble the ordered message stack (`agent.ts:60-73`): core (plus the
+/// tool-guidance block when tools are bound), persona, tools guide,
+/// dynamic, identity, summary, replayed exchanges, ambient, and the
+/// incoming human message last. Blank persona, tools-guide, and dynamic
+/// levels omit; identity and summary ride verbatim. Reordering a line
+/// breaks the pinned assembly tests, like the source.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble(
     core: &str,
     persona: Option<&str>,
+    tools_guide: Option<&str>,
     dynamic: Option<&str>,
+    identity: &str,
     summary: &str,
     exchanges: &[(&str, &str)],
-    identity: &str,
     ambient: &str,
     incoming: &str,
     tools_bound: bool,
@@ -257,9 +324,13 @@ pub fn assemble(
     if let Some(persona) = persona.filter(|body| !body.trim().is_empty()) {
         messages.push(system(persona.to_owned()));
     }
+    if let Some(tools_guide) = tools_guide.filter(|body| !body.trim().is_empty()) {
+        messages.push(system(tools_guide.to_owned()));
+    }
     if let Some(dynamic) = dynamic.filter(|body| !body.trim().is_empty()) {
         messages.push(system(dynamic.to_owned()));
     }
+    messages.push(system(identity.to_owned()));
     let summary = summary.trim();
     if !summary.is_empty() {
         messages.push(system(summary.to_owned()));
@@ -275,7 +346,6 @@ pub fn assemble(
             text: (*text).to_owned(),
         });
     }
-    messages.push(system(identity.to_owned()));
     messages.push(system(ambient.to_owned()));
     messages.push(AssembledMessage {
         role: AssembledRole::Human,
@@ -294,9 +364,10 @@ mod tests {
             "core",
             None,
             None,
+            None,
+            "identity",
             "",
             &[("human", "hi"), ("ai", "hello"), ("system", "???")],
-            "identity",
             "ambient",
             "incoming",
             true,

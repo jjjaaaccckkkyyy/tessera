@@ -8,6 +8,7 @@
 
 pub mod loopback;
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_config::SdkConfig;
@@ -226,6 +227,7 @@ impl Infra {
     pub fn inlet(&self, knobs: InletKnobs) -> SqsInlet {
         SqsInlet::new(
             self.redis.clone(),
+            redis::Client::open(redis_url()).expect("open test redis"),
             self.keys.clone(),
             self.fabric(),
             self.store(),
@@ -267,6 +269,20 @@ impl Infra {
             .query_async(&mut self.redis.clone())
             .await
             .unwrap()
+    }
+
+    /// The push's generation record: usage counters, pending steering, and
+    /// settle status share one hash.
+    pub async fn record(&self, message_id: &str) -> HashMap<String, String> {
+        redis::cmd("HGETALL")
+            .arg(self.keys.generation_record(message_id))
+            .query_async(&mut self.redis.clone())
+            .await
+            .unwrap()
+    }
+
+    pub async fn record_status(&self, message_id: &str) -> Option<String> {
+        self.record(message_id).await.remove("status")
     }
 
     /// Every body currently on the queue. Received messages stay invisible for
@@ -363,6 +379,9 @@ pub fn inference() -> InferenceConfig {
     InferenceConfig {
         openrouter_api_key: Some("sk-or-test".into()),
         openrouter_base_url: None,
+        isoquant_api_key: None,
+        isoquant_base_url: tessera::config::DEFAULT_ISOQUANT_BASE_URL.to_owned(),
+        isoquant_pricing: tessera::config::default_isoquant_pricing(),
         default_route: vec![InferenceRoute::openrouter(
             "deepseek/deepseek-v4.1-flash-1017",
         )],
@@ -372,6 +391,8 @@ pub fn inference() -> InferenceConfig {
         temperature: 0.9,
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        inflight_compaction_enabled: false,
+        inflight_compaction_threshold_bytes: 0,
     }
 }

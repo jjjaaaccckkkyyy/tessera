@@ -1,0 +1,12 @@
+{
+  "name": "tessera-mcp-reference-server",
+  "private": true,
+  "type": "module",
+  "description": "Reference MCP server with fixed deterministic tools for manual/exploratory testing (see run.ts)",
+  "scripts": { "start": "node run.ts" },
+  "dependencies": {
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "zod": "4.6.7"
+  }
+}

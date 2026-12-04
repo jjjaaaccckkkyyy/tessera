@@ -22,8 +22,11 @@ fn config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_threshold_bytes: 0,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -53,7 +56,7 @@ async fn a_delivered_turn_records_its_billed_step_on_the_production_path() {
     )
     .with_usage(ledger.clone());
     let reply = responder
-        .respond(&envelope(base("m-usage")), CancellationToken::new())
+        .respond(&envelope(base("m-usage")), None, CancellationToken::new())
         .await
         .expect("generation succeeds");
     assert_eq!(reply.reply_text, "Hello world");
@@ -82,7 +85,11 @@ async fn without_a_ledger_nothing_records_and_generation_still_delivers() {
         config(),
     );
     let reply = responder
-        .respond(&envelope(base("m-no-ledger")), CancellationToken::new())
+        .respond(
+            &envelope(base("m-no-ledger")),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("generation succeeds");
     assert_eq!(reply.reply_text, "Hello world");
@@ -120,6 +127,7 @@ async fn a_completed_step_bills_despite_the_post_hoc_failure() {
     let Err(error) = responder
         .respond(
             &envelope(failing("m-empty", "mock/empty-reply")),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -168,7 +176,7 @@ async fn a_mid_attempt_fallback_counts_its_failed_leg_as_missing() {
         "inference": [{"service": "openrouter", "model": "mock/http-500"}, {"service": "openrouter", "model": "mock/direct"}]
     });
     let reply = responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("the fallback leg delivers");
     assert_eq!(reply.reply_text, "Hello world");
@@ -200,6 +208,7 @@ async fn cached_tokens_reach_the_settled_total_on_the_production_path() {
     let reply = responder
         .respond(
             &envelope(failing("m-cached", "mock/cached")),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -252,7 +261,7 @@ async fn a_two_turn_loop_settles_the_sum_of_both_steps() {
         octen_base_url: "https://api.octen.ai".into(),
     });
     let reply = responder
-        .respond(&envelope(wire), CancellationToken::new())
+        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("the loop delivers");
     assert_eq!(reply.reply_text, "Searched and done.");

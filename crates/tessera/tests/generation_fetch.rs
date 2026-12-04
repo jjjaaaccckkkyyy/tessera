@@ -17,6 +17,7 @@ fn fetch_config() -> FetchConfig {
         max_hops: 8,
         timeout_ms: 8_000,
         max_response_bytes: 5_242_880,
+        shrink_threshold_bytes: 262_144,
         domain_blocklist: vec![],
         domain_allowlist: vec![],
         domain_allowlist_mode: false,
@@ -216,6 +217,7 @@ mod production {
             max_hops: 3,
             timeout_ms: 2_000,
             max_response_bytes: 65_536,
+            shrink_threshold_bytes: 262_144,
             domain_blocklist: vec![],
             domain_allowlist: vec![],
             domain_allowlist_mode: false,
@@ -234,8 +236,11 @@ mod production {
             timeout_ms: 60_000,
             idle_timeout_ms: 35_000,
             total_ceiling_ms: 115_000,
-            recursion_limit: 17,
+            recursion_limit: Some(17),
+            compaction_enabled: false,
+            compaction_threshold_bytes: 0,
             has_openrouter_key: true,
+            has_isoquant_key: true,
         }
     }
 
@@ -259,6 +264,7 @@ mod production {
         let reply = responder
             .respond(
                 &fetch_push("m-prod-fetch"),
+                None,
                 tokio_util::sync::CancellationToken::new(),
             )
             .await
@@ -296,5 +302,264 @@ mod production {
             second.contains("127.0.0.1"),
             "the refused fetch rides the next turn as an observation: {second}"
         );
+    }
+}
+
+/// The automatic single retry (source parity: `fetch-retry.ts`): a
+/// positively identified transport failure on GET/HEAD repeats once inside
+/// the same call; anything else reports immediately.
+mod retry {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tessera::generation::fetch::{
+        BoundFetch, FetchConfig, FetchEngine, GuardedFetch, execute_fetch_call,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn engine_config(timeout_ms: u64) -> (FetchConfig, reqwest::Client) {
+        (
+            FetchConfig {
+                bundle_enabled: true,
+                methods: vec!["GET".into(), "HEAD".into(), "POST".into()],
+                max_hops: 3,
+                timeout_ms,
+                max_response_bytes: 65_536,
+                shrink_threshold_bytes: 262_144,
+                domain_blocklist: vec![],
+                // Loopback test servers ride the documented allowlist
+                // bypass; the SSRF chain itself is pinned elsewhere.
+                domain_allowlist: vec!["127.0.0.1".into()],
+                domain_allowlist_mode: true,
+                skip_ssrf_check_for_allowed_hosts: true,
+                signer: "none".into(),
+                signer_key_ref: None,
+            },
+            reqwest::Client::new(),
+        )
+    }
+
+    fn bound(max_response_bytes: u64, timeout_ms: u64) -> BoundFetch {
+        BoundFetch {
+            methods: vec!["GET".into(), "HEAD".into(), "POST".into()],
+            max_hops: 3,
+            timeout_ms,
+            max_response_bytes,
+            shrink_threshold_bytes: 262_144,
+        }
+    }
+
+    fn args(method: &str, url: &str) -> serde_json::Map<String, serde_json::Value> {
+        json!({"method": method, "url": url, "workingLines": "read the page"})
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    /// The first connection dies unread; later ones serve `body`.
+    /// Dropping the accepted stream with the request unread resets the
+    /// client's read — the transfer-interrupted shape.
+    async fn flaky_once_server(body: String, content_type: &'static str) -> (String, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = format!("{url}/page");
+        tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                if first {
+                    first = false;
+                    drop(stream);
+                    continue;
+                }
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, served)
+    }
+
+    /// Accepts connections and never answers: every attempt times out.
+    async fn hang_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                std::mem::forget(stream);
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_reset_first_attempt_recovers_inside_the_same_call() {
+        let (_base, url) = flaky_once_server("recovered body".to_owned(), "text/plain").await;
+        let (config, client) = engine_config(8_000);
+        let engine = GuardedFetch::new(&config, &client);
+        let outcome = execute_fetch_call(
+            &args("GET", &url),
+            &bound(65_536, 8_000),
+            &engine,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        match outcome {
+            tessera::generation::CallOutcome::Answered(text) => {
+                assert!(
+                    text.contains("recovered body"),
+                    "the retry's response is the observation: {text}"
+                );
+            }
+            other => panic!("a retryable reset must recover, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timeout_without_remaining_budget_reports_without_retrying() {
+        // 100 ms cannot cover the 2 s allowance plus the 5 s reserve, so a
+        // transport timeout reports immediately: fast, with the timeout
+        // message intact.
+        let url = hang_server().await;
+        let (config, client) = engine_config(100);
+        let engine = GuardedFetch::new(&config, &client);
+        let started = std::time::Instant::now();
+        let outcome = execute_fetch_call(
+            &args("GET", &url),
+            &bound(65_536, 100),
+            &engine,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "no retry fits, so the call ends with the first timeout"
+        );
+        match outcome {
+            tessera::generation::CallOutcome::Answered(text) => {
+                assert!(
+                    text.contains("timed out after 100ms"),
+                    "the timeout observation survives: {text}"
+                );
+            }
+            other => panic!("a timeout reports as an observation, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_post_reports_without_retrying() {
+        // POST is method-ineligible and a refused host is not a transport
+        // interruption: no repeat, immediate error observation.
+        let url = "http://127.0.0.1:1/unreachable";
+        let (config, client) = engine_config(8_000);
+        let engine = GuardedFetch::new(&config, &client);
+        let outcome = execute_fetch_call(
+            &args("POST", url),
+            &bound(65_536, 8_000),
+            &engine,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        match outcome {
+            tessera::generation::CallOutcome::Answered(text) => {
+                assert!(
+                    text.contains("the request failed"),
+                    "the refusal is the observation: {text}"
+                );
+            }
+            other => panic!("a refused POST reports, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovered_retry_reports_two_chains_and_recovery() {
+        let (_base, url) = flaky_once_server("recovered body".to_owned(), "text/plain").await;
+        let (config, client) = engine_config(8_000);
+        let engine = GuardedFetch::new(&config, &client);
+        let outcome = execute_fetch_call(
+            &args("GET", &url),
+            &bound(65_536, 8_000),
+            &engine,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(outcome, tessera::generation::CallOutcome::Answered(_)),
+            "the retry recovers: {outcome:?}"
+        );
+        let stats = engine.last_stats().expect("the guarded engine records");
+        assert_eq!((stats.chains, stats.ok, stats.error), (2, 1, 1));
+        assert!(stats.retried, "the retry ran");
+        assert_eq!(stats.retry_outcome, Some("recovered"));
+        assert!(
+            stats
+                .retry_note
+                .is_some_and(|note| note.ends_with("interrupted") || note.ends_with("timeout")),
+            "the first failure class rides the note: {:?}",
+            stats.retry_note
+        );
+        assert_eq!(
+            stats.statuses,
+            [("200".to_owned(), 1)].into_iter().collect()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeout_without_retry_reports_zero_chains_past_the_first() {
+        let url = hang_server().await;
+        let (config, client) = engine_config(100);
+        let engine = GuardedFetch::new(&config, &client);
+        let outcome = execute_fetch_call(
+            &args("GET", &url),
+            &bound(65_536, 100),
+            &engine,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(outcome, tessera::generation::CallOutcome::Answered(_)),
+            "the timeout reports: {outcome:?}"
+        );
+        let stats = engine.last_stats().expect("the guarded engine records");
+        assert_eq!((stats.chains, stats.ok, stats.error), (1, 0, 1));
+        assert!(!stats.retried, "no budget remains for a retry");
+        assert_eq!(stats.retry_note, Some("insufficient-time"));
+    }
+
+    #[tokio::test]
+    async fn oversize_html_renders_bounded_markdown() {
+        // Above the shrink threshold the body renders as Markdown cut at a
+        // blank-line boundary instead of byte-cut text. The first
+        // connection resets, so the retry path runs before the shrink.
+        let filler = "word ".repeat(60_000);
+        let page = format!(
+            "<html><body><h1>Title</h1><p>intro text here</p><p>{filler}</p></body></html>"
+        );
+        let (_base, url) = flaky_once_server(page, "text/html").await;
+        let (config, client) = engine_config(8_000);
+        let engine = GuardedFetch::new(&config, &client);
+        let outcome = execute_fetch_call(
+            &args("GET", &url),
+            &bound(5_242_880, 8_000),
+            &engine,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        match outcome {
+            tessera::generation::CallOutcome::Answered(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["body"], "# Title\n\nintro text here\n\n[truncated]",);
+            }
+            other => panic!("a served page delivers, got {other:?}"),
+        }
     }
 }

@@ -164,7 +164,7 @@ struct DoorHarness {
 }
 
 impl DoorHarness {
-    async fn with_knobs(ttl_seconds: u64, max_text_bytes: usize) -> Self {
+    async fn with_knobs(record_ttl_seconds: u64, max_text_bytes: usize) -> Self {
         let redis = tessera::redis_client::connect(&redis_url())
             .await
             .expect("connect to test redis");
@@ -188,7 +188,8 @@ impl DoorHarness {
             redis: redis.clone(),
             keys: keys.clone(),
             knobs: SteeringKnobs {
-                ttl_seconds,
+                settled_window_seconds: 300,
+                record_ttl_seconds,
                 max_text_bytes,
             },
         });
@@ -269,19 +270,30 @@ impl DoorHarness {
     }
 
     async fn members(&self, message_id: &str) -> Vec<Value> {
-        let raw: Vec<String> = redis::cmd("LRANGE")
-            .arg(self.keys.steering(message_id))
-            .arg(0)
-            .arg(-1)
+        let raw: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg(self.keys.generation_record(message_id))
+            .arg("steeringJson")
             .query_async(&mut self.redis.clone())
             .await
             .unwrap();
-        let mut parsed: Vec<Value> = raw
+        let raw = raw.into_iter().next().flatten().unwrap_or_default();
+        let wires: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        let mut parsed: Vec<Value> = wires
             .iter()
             .map(|member| serde_json::from_str(member).unwrap())
             .collect();
-        parsed.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        parsed.sort_by_key(|a| a.to_string());
         parsed
+    }
+
+    async fn record_status(&self, message_id: &str) -> Option<String> {
+        let status: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg(self.keys.generation_record(message_id))
+            .arg("status")
+            .query_async(&mut self.redis.clone())
+            .await
+            .unwrap();
+        status.into_iter().next().flatten()
     }
 
     async fn ttl(&self, key: &str) -> i64 {
@@ -351,7 +363,9 @@ async fn accepted_steer_stores_one_member_with_a_refreshed_ttl_and_no_seen_mark(
         harness.members(&message_id).await,
         [json!({"steeringId": "steer-1", "text": "answer now"})]
     );
-    let ttl = harness.ttl(&harness.keys.steering(&message_id)).await;
+    let ttl = harness
+        .ttl(&harness.keys.generation_record(&message_id))
+        .await;
     assert!(
         ttl > 0 && ttl <= 900,
         "the append carries its expiry: {ttl}"
@@ -402,7 +416,12 @@ async fn identical_reposts_dedupe_byte_identically_and_refresh_the_ttl() {
         harness.members(&message_id).await,
         [json!({"steeringId": "steer-1", "text": "first post"})]
     );
-    assert!(harness.ttl(&harness.keys.steering(&message_id)).await > 0);
+    assert!(
+        harness
+            .ttl(&harness.keys.generation_record(&message_id))
+            .await
+            > 0
+    );
     let infos = harness
         .capture
         .with_message("INFO", "intake accepted steering");
@@ -488,7 +507,7 @@ async fn bad_key_401s_and_appends_nothing() {
         .await;
     assert_eq!(status, 401);
     assert_eq!(body, json!({"error": "unauthorized"}));
-    assert!(!harness.exists(&harness.keys.steering(&message_id)).await);
+    assert!(harness.members(&message_id).await.is_empty());
     harness.teardown().await;
 }
 
@@ -525,7 +544,7 @@ async fn pointed_400_table_for_malformed_steering_bodies() {
             (400, &json!({"error": "schema", "detail": detail})),
             "wire: {wire}"
         );
-        assert!(!harness.exists(&harness.keys.steering(&message_id)).await);
+        assert!(harness.members(&message_id).await.is_empty());
     }
     let message_id = id("badjson");
     let (status, body) = harness
@@ -544,7 +563,7 @@ async fn pointed_400_table_for_malformed_steering_bodies() {
             .is_some_and(|d| !d.is_empty()),
         "non-JSON voices a schema detail: {body}"
     );
-    assert!(!harness.exists(&harness.keys.steering(&message_id)).await);
+    assert!(harness.members(&message_id).await.is_empty());
     harness.teardown().await;
 }
 
@@ -559,11 +578,12 @@ async fn settled_mark_409s_before_dedupe_and_appends_nothing() {
             .0,
         202
     );
-    let _: () = redis::cmd("SET")
-        .arg(harness.keys.settled(&message_id))
-        .arg("1")
-        .arg("EX")
-        .arg(300)
+    let _: () = redis::cmd("HSET")
+        .arg(harness.keys.generation_record(&message_id))
+        .arg("status")
+        .arg("settled")
+        .arg("settledAtMs")
+        .arg(tessera::record::now_ms())
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
@@ -612,8 +632,13 @@ async fn unknown_message_id_accepts_silently() {
         harness.members(&message_id).await,
         [json!({"steeringId": "steer-1", "text": "anyone?"})]
     );
-    assert!(harness.ttl(&harness.keys.steering(&message_id)).await > 0);
-    assert!(!harness.exists(&harness.keys.settled(&message_id)).await);
+    assert!(
+        harness
+            .ttl(&harness.keys.generation_record(&message_id))
+            .await
+            > 0
+    );
+    assert!(harness.record_status(&message_id).await.is_none());
     assert!(harness.pushes.lock().unwrap().is_empty());
     harness.teardown().await;
 }
@@ -629,9 +654,19 @@ async fn every_accepted_append_refreshes_the_set_ttl() {
             .0,
         202
     );
-    assert_eq!(harness.ttl(&harness.keys.steering(&message_id)).await, 2);
+    assert_eq!(
+        harness
+            .ttl(&harness.keys.generation_record(&message_id))
+            .await,
+        2
+    );
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(harness.ttl(&harness.keys.steering(&message_id)).await <= 1);
+    assert!(
+        harness
+            .ttl(&harness.keys.generation_record(&message_id))
+            .await
+            <= 1
+    );
     assert_eq!(
         harness
             .steer(&message_id, &steer_body("steer-2", "two"))
@@ -639,7 +674,12 @@ async fn every_accepted_append_refreshes_the_set_ttl() {
             .0,
         202
     );
-    assert_eq!(harness.ttl(&harness.keys.steering(&message_id)).await, 2);
+    assert_eq!(
+        harness
+            .ttl(&harness.keys.generation_record(&message_id))
+            .await,
+        2
+    );
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(
         harness
@@ -649,7 +689,12 @@ async fn every_accepted_append_refreshes_the_set_ttl() {
         202,
         "a retried identical steer renews the window too"
     );
-    assert_eq!(harness.ttl(&harness.keys.steering(&message_id)).await, 2);
+    assert_eq!(
+        harness
+            .ttl(&harness.keys.generation_record(&message_id))
+            .await,
+        2
+    );
     assert_eq!(harness.members(&message_id).await.len(), 2);
     harness.teardown().await;
 }
@@ -739,8 +784,9 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
         16,
         "the rest hit the cap: {statuses:?}"
     );
-    let count: i64 = redis::cmd("LLEN")
-        .arg(harness.keys.steering(&message_id))
+    let count: i64 = redis::cmd("HGET")
+        .arg(harness.keys.generation_record(&message_id))
+        .arg("steeringCount")
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
@@ -771,7 +817,7 @@ async fn wrong_typed_key_fails_closed_with_503_and_stores_nothing() {
     let harness = DoorHarness::standard().await;
     let message_id = id("wrongtype");
     let _: () = redis::cmd("SET")
-        .arg(harness.keys.steering(&message_id))
+        .arg(harness.keys.generation_record(&message_id))
         .arg("not-a-set")
         .query_async(&mut harness.redis.clone())
         .await
@@ -782,7 +828,7 @@ async fn wrong_typed_key_fails_closed_with_503_and_stores_nothing() {
     assert_eq!(status, 503);
     assert_eq!(body, json!({"error": "inlet unreachable"}));
     let kind: String = redis::cmd("TYPE")
-        .arg(harness.keys.steering(&message_id))
+        .arg(harness.keys.generation_record(&message_id))
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
@@ -795,7 +841,8 @@ async fn append_outcomes_cover_the_lua_branches() {
     let harness = DoorHarness::standard().await;
     let message_id = id("lua");
     let knobs = SteeringKnobs {
-        ttl_seconds: 900,
+        settled_window_seconds: 300,
+        record_ttl_seconds: 900,
         max_text_bytes: 8192,
     };
     let mut con = harness.redis.clone();
@@ -815,11 +862,12 @@ async fn append_outcomes_cover_the_lua_branches() {
             .unwrap(),
         AppendOutcome::Duplicate
     );
-    let _: () = redis::cmd("SET")
-        .arg(harness.keys.settled(&message_id))
-        .arg("1")
-        .arg("EX")
-        .arg(300)
+    let _: () = redis::cmd("HSET")
+        .arg(harness.keys.generation_record(&message_id))
+        .arg("status")
+        .arg("settled")
+        .arg("settledAtMs")
+        .arg(tessera::record::now_ms())
         .query_async(&mut con)
         .await
         .unwrap();
@@ -843,9 +891,12 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
         json!({"steeringId": "", "text": secret}).to_string(),
         json!({"steeringId": "good-2", "text": "me too", "extra": 1}).to_string(),
     ];
-    let _: i64 = redis::cmd("RPUSH")
-        .arg(harness.keys.steering(&message_id))
-        .arg(&members)
+    let _: () = redis::cmd("HSET")
+        .arg(harness.keys.generation_record(&message_id))
+        .arg("steeringCount")
+        .arg(members.len())
+        .arg("steeringJson")
+        .arg(serde_json::to_string(&members).unwrap())
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
@@ -859,7 +910,7 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
             .collect::<Vec<_>>(),
         ["good-1", "good-2"]
     );
-    assert!(!harness.exists(&harness.keys.steering(&message_id)).await);
+    assert!(harness.members(&message_id).await.is_empty());
     let warns = harness
         .capture
         .with_message("WARN", "malformed steering entry skipped");
@@ -879,17 +930,23 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
         );
     }
     let all_bad = id("allbad");
-    let _: i64 = redis::cmd("RPUSH")
-        .arg(harness.keys.steering(&all_bad))
-        .arg(vec!["junk".to_owned()])
+    let _: () = redis::cmd("HSET")
+        .arg(harness.keys.generation_record(&all_bad))
+        .arg("steeringCount")
+        .arg(1)
+        .arg("steeringJson")
+        .arg(r#"["junk"]"#)
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
     let read = drain(&mut harness.redis.clone(), &harness.keys, &all_bad)
         .await
         .unwrap();
-    assert!(read.entries.is_empty(), "an all-malformed list drains clean");
-    assert!(!harness.exists(&harness.keys.steering(&all_bad)).await);
+    assert!(
+        read.entries.is_empty(),
+        "an all-malformed list drains clean"
+    );
+    assert!(harness.members(&all_bad).await.is_empty());
     harness.teardown().await;
 }
 
@@ -898,7 +955,7 @@ async fn drain_on_a_wrong_typed_key_errors_for_fail_open_boundaries() {
     let harness = DoorHarness::standard().await;
     let message_id = id("drainwrong");
     let _: () = redis::cmd("SET")
-        .arg(harness.keys.steering(&message_id))
+        .arg(harness.keys.generation_record(&message_id))
         .arg("not-a-set")
         .query_async(&mut harness.redis.clone())
         .await
@@ -948,8 +1005,11 @@ fn generation_config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 5_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_threshold_bytes: 0,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -972,12 +1032,13 @@ async fn start_boundary_injects_pending_steering_and_reports_applied() {
         redis: harness.redis.clone(),
         keys: harness.keys.clone(),
         knobs: SteeringKnobs {
-            ttl_seconds: 900,
+            settled_window_seconds: 300,
+            record_ttl_seconds: 900,
             max_text_bytes: 8192,
         },
     });
     let reply = responder
-        .respond(&envelope, CancellationToken::new())
+        .respond(&envelope, None, CancellationToken::new())
         .await
         .expect("generation succeeds");
     let (_, body) = server.recorded.last().await;
@@ -994,7 +1055,7 @@ async fn start_boundary_injects_pending_steering_and_reports_applied() {
         Some(&json!({"applied": ["s-mid"]})),
         "the outcome carries steering.applied"
     );
-    assert!(!harness.exists(&harness.keys.steering(&message_id)).await);
+    assert!(harness.members(&message_id).await.is_empty());
     harness.teardown().await;
 }
 
@@ -1013,12 +1074,13 @@ async fn empty_start_boundary_generates_without_steering_fields() {
         redis: harness.redis.clone(),
         keys: harness.keys.clone(),
         knobs: SteeringKnobs {
-            ttl_seconds: 900,
+            settled_window_seconds: 300,
+            record_ttl_seconds: 900,
             max_text_bytes: 8192,
         },
     });
     let reply = responder
-        .respond(&envelope, CancellationToken::new())
+        .respond(&envelope, None, CancellationToken::new())
         .await
         .expect("generation succeeds");
     assert!(
@@ -1035,52 +1097,83 @@ async fn settle_marks_write_the_mark_delete_the_list_and_count_leftovers() {
     let message_id = id("settle");
     let envelope =
         validate_envelope(&envelope_wire(&message_id), &inference().default_route).unwrap();
-    let _: i64 = redis::cmd("RPUSH")
-        .arg(harness.keys.steering(&message_id))
-        .arg(vec![
-            json!({"steeringId": "s1", "text": "one"}).to_string(),
-            json!({"steeringId": "s2", "text": "two"}).to_string(),
-        ])
+    let wires = vec![
+        json!({"steeringId": "s1", "text": "one"}).to_string(),
+        json!({"steeringId": "s2", "text": "two"}).to_string(),
+    ];
+    let _: () = redis::cmd("HSET")
+        .arg(harness.keys.generation_record(&message_id))
+        .arg("steeringCount")
+        .arg(wires.len())
+        .arg("steeringJson")
+        .arg(serde_json::to_string(&wires).unwrap())
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
-    let (dropped,) = settle_marks(&harness.keys, &envelope, TaskDoneVerdict::Accomplished, 300)
-        .query_async::<(i64,)>(&mut harness.redis.clone())
+    let before = tessera::record::now_ms();
+    let (json, _, _): (Vec<Option<String>>, i64, i64) = settle_marks(
+        &harness.keys,
+        &envelope,
+        TaskDoneVerdict::Accomplished,
+        300,
+        before,
+    )
+    .query_async(&mut harness.redis.clone())
+    .await
+    .unwrap();
+    let dropped = tessera::record::steering_array_length(
+        &json.into_iter().next().flatten().unwrap_or_default(),
+    );
+    assert_eq!(dropped, 2, "the cleared array's length counts members");
+    let record: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
+        .arg(harness.keys.generation_record(&message_id))
+        .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
+    assert_eq!(record.get("status").map(String::as_str), Some("settled"));
     assert_eq!(
-        dropped, 1,
-        "the DEL reply counts the dropped list, not members"
+        record.get("verdict").map(String::as_str),
+        Some("accomplished")
     );
-    assert_eq!(
+    let settled_at: u64 = record
+        .get("settledAtMs")
+        .expect("settledAtMs written")
+        .parse()
+        .unwrap();
+    assert!(
+        (before..=tessera::record::now_ms()).contains(&settled_at),
+        "settledAtMs is the settle MULTI's wall clock"
+    );
+    assert!(!record.contains_key("steeringJson"), "steering cleared");
+    assert!(
+        !record.contains_key("steeringCount"),
+        "steering count cleared"
+    );
+    assert!(
         harness
-            .get(&harness.keys.settled(&message_id))
+            .ttl(&harness.keys.generation_record(&message_id))
             .await
-            .as_deref(),
-        Some("1"),
-        "the settled-mark is the constant '1'"
+            > 0
     );
-    assert!(harness.ttl(&harness.keys.settled(&message_id)).await > 0);
-    assert!(!harness.exists(&harness.keys.steering(&message_id)).await);
+    assert!(harness.members(&message_id).await.is_empty());
     let empty_id = id("settleempty");
     let empty = validate_envelope(&envelope_wire(&empty_id), &inference().default_route).unwrap();
-    let (dropped,) = settle_marks(&harness.keys, &empty, TaskDoneVerdict::Failed, 300)
-        .query_async::<(i64,)>(&mut harness.redis.clone())
-        .await
-        .unwrap();
-    assert_eq!(dropped, 0, "an empty set settles silently");
+    let (empty_json, _, _): (Vec<Option<String>>, i64, i64) =
+        settle_marks(&harness.keys, &empty, TaskDoneVerdict::Failed, 300, before)
+            .query_async(&mut harness.redis.clone())
+            .await
+            .unwrap();
+    let empty_dropped = empty_json
+        .into_iter()
+        .next()
+        .flatten()
+        .map(|raw| tessera::record::steering_array_length(&raw))
+        .unwrap_or(0);
+    assert_eq!(empty_dropped, 0, "an empty set settles silently");
     harness.teardown().await;
 }
 
-impl DoorHarness {
-    async fn get(&self, key: &str) -> Option<String> {
-        redis::cmd("GET")
-            .arg(key)
-            .query_async(&mut self.redis.clone())
-            .await
-            .unwrap()
-    }
-}
+impl DoorHarness {}
 
 fn envelope_wire_for(message_id: &str, model: &str) -> Value {
     let mut wire = envelope_wire(message_id);
@@ -1122,8 +1215,7 @@ async fn mid_generation_steer_revises_the_registered_description() {
     let message_id = id("genrev");
     let mut wire = envelope_wire_for(&message_id, "mock/register-search-hold-then-answer");
     wire["search"] = json!({"provider": ["brave"]});
-    let envelope =
-        validate_envelope(&wire, &inference().default_route).unwrap();
+    let envelope = validate_envelope(&wire, &inference().default_route).unwrap();
     let registry = TaskRegistry::new(
         harness.redis.clone(),
         harness.keys.clone(),
@@ -1160,21 +1252,28 @@ async fn mid_generation_steer_revises_the_registered_description() {
         redis: harness.redis.clone(),
         keys: harness.keys.clone(),
         knobs: SteeringKnobs {
-            ttl_seconds: 900,
+            settled_window_seconds: 300,
+            record_ttl_seconds: 900,
             max_text_bytes: 8192,
         },
     });
-    let responding =
-        tokio::spawn(async move { responder.respond(&envelope, CancellationToken::new()).await });
+    let responding = tokio::spawn(async move {
+        responder
+            .respond(&envelope, None, CancellationToken::new())
+            .await
+    });
     tokio::time::timeout(Duration::from_secs(10), async {
-        while server.recorded.bodies().await.len() < 1 {
+        while server.recorded.bodies().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("the first model turn starts");
     let (status, _) = harness
-        .steer(&message_id, &steer_body("s-rev", "follow the revised scope"))
+        .steer(
+            &message_id,
+            &steer_body("s-rev", "follow the revised scope"),
+        )
         .await;
     assert_eq!(status, 202);
     let reply = tokio::time::timeout(Duration::from_secs(30), responding)
@@ -1234,16 +1333,20 @@ async fn mid_generation_steer_reaches_the_next_model_turn() {
         redis: harness.redis.clone(),
         keys: harness.keys.clone(),
         knobs: SteeringKnobs {
-            ttl_seconds: 900,
+            settled_window_seconds: 300,
+            record_ttl_seconds: 900,
             max_text_bytes: 8192,
         },
     });
-    let responding =
-        tokio::spawn(async move { responder.respond(&envelope, CancellationToken::new()).await });
+    let responding = tokio::spawn(async move {
+        responder
+            .respond(&envelope, None, CancellationToken::new())
+            .await
+    });
     // The first turn holds its tool call in flight: steer through that
     // window, after the start drain and before the next model request.
     tokio::time::timeout(Duration::from_secs(10), async {
-        while server.recorded.bodies().await.len() < 1 {
+        while server.recorded.bodies().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -1367,14 +1470,15 @@ async fn production_path_trace_carries_tools_steering_and_spend() {
         redis: harness.redis.clone(),
         keys: harness.keys.clone(),
         knobs: SteeringKnobs {
-            ttl_seconds: 900,
+            settled_window_seconds: 300,
+            record_ttl_seconds: 900,
             max_text_bytes: 8192,
         },
     })
     .with_tracer(tracer)
     .with_search(keyless_search());
     responder
-        .respond(&envelope, CancellationToken::new())
+        .respond(&envelope, None, CancellationToken::new())
         .await
         .expect("generation succeeds");
     let roots = exporter.roots("tessera.generation");
@@ -1389,11 +1493,59 @@ async fn production_path_trace_carries_tools_steering_and_spend() {
         roots[0].span_context.trace_id(),
         "tool observations parent onto the attempt trace"
     );
+    let rounds = exporter.roots(tessera::observability::TOOL_ROUND_SPAN_NAME);
+    assert_eq!(rounds.len(), 1, "one round span per executed batch");
+    assert_eq!(
+        rounds[0].parent_span_id,
+        roots[0].span_context.span_id(),
+        "rounds parent onto the attempt root"
+    );
     assert_eq!(
         tools[0].parent_span_id,
-        roots[0].span_context.span_id(),
-        "tool observations parent onto the attempt root"
+        rounds[0].span_context.span_id(),
+        "tool observations parent onto their round"
     );
     assert_eq!(trace_meta(&tools[0], "tool"), json!("web_search"));
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn redelivery_clear_counts_entries_not_fields() {
+    use tessera::drain::clear_stale_steering_marks;
+    let harness = DoorHarness::standard().await;
+    let message_id = id("redeliver");
+    let wires: Vec<String> = (1..=5)
+        .map(|n| json!({"steeringId": format!("s{n}"), "text": format!("t{n}")}).to_string())
+        .collect();
+    let _: () = redis::cmd("HSET")
+        .arg(harness.keys.generation_record(&message_id))
+        .arg("steeringCount")
+        .arg(wires.len())
+        .arg("steeringJson")
+        .arg(serde_json::to_string(&wires).unwrap())
+        .query_async(&mut harness.redis.clone())
+        .await
+        .unwrap();
+    let (json, hdel): (Vec<Option<String>>, i64) =
+        clear_stale_steering_marks(&harness.keys, &message_id)
+            .query_async(&mut harness.redis.clone())
+            .await
+            .unwrap();
+    assert_eq!(hdel, 2, "HDEL reports fields");
+    assert_eq!(
+        tessera::record::cleared_steering_count(json),
+        5,
+        "the dropped total counts entries"
+    );
+    let record: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
+        .arg(harness.keys.generation_record(&message_id))
+        .query_async(&mut harness.redis.clone())
+        .await
+        .unwrap();
+    assert!(!record.contains_key("steeringJson"), "steering cleared");
+    assert!(
+        !record.contains_key("steeringCount"),
+        "steering count cleared"
+    );
     harness.teardown().await;
 }

@@ -1,0 +1,7 @@
+{
+  "name": "tessera-check-section-refs",
+  "private": true,
+  "type": "module",
+  "description": "Every §N reference naming a numbered page points at an existing heading",
+  "scripts": { "check": "node run.ts" }
+}

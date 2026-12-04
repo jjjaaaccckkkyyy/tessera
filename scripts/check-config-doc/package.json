@@ -1,0 +1,7 @@
+{
+  "name": "tessera-check-config-doc",
+  "private": true,
+  "type": "module",
+  "description": "Clap long/env consistency for the operator knobs in config.rs and cli.rs",
+  "scripts": { "check": "node run.ts" }
+}

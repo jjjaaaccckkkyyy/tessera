@@ -81,6 +81,9 @@ fn inference() -> InferenceConfig {
     InferenceConfig {
         openrouter_api_key: Some("sk-or-test".into()),
         openrouter_base_url: None,
+        isoquant_api_key: None,
+        isoquant_base_url: tessera::config::DEFAULT_ISOQUANT_BASE_URL.to_owned(),
+        isoquant_pricing: tessera::config::default_isoquant_pricing(),
         default_route: vec![InferenceRoute::openrouter(
             "deepseek/deepseek-v4.1-flash-1017",
         )],
@@ -90,7 +93,9 @@ fn inference() -> InferenceConfig {
         temperature: 0.9,
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        inflight_compaction_enabled: false,
+        inflight_compaction_threshold_bytes: 0,
     }
 }
 
@@ -476,6 +481,67 @@ async fn actor_fields_need_an_actor_enabled_caller() {
 }
 
 #[tokio::test]
+async fn an_isoquant_route_without_its_key_is_a_400_before_the_inlet() {
+    let h = Harness::new();
+    let mut wire = envelope();
+    wire["inference"] = json!([
+        {"service": "isoquant", "model": "glm-5.3-flash"},
+        {"service": "openrouter", "model": "mock/model"},
+    ]);
+    let (status, _, body) = h.post_json(&wire).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        schema_400("inference: ISOQUANT_API_KEY is required by the inference policy")
+    );
+    assert!(h.inlet.pushes().is_empty());
+}
+
+#[tokio::test]
+async fn an_isoquant_route_with_its_key_passes_the_door() {
+    let h = Harness::with(
+        intake_config(),
+        InferenceConfig {
+            isoquant_api_key: Some("iq-test".into()),
+            ..inference()
+        },
+        false,
+    );
+    let mut wire = envelope();
+    wire["inference"] = json!([
+        {"service": "isoquant", "model": "glm-5.3-flash"},
+        {"service": "openrouter", "model": "mock/model"},
+    ]);
+    let (status, _, _) = h.post_json(&wire).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(h.inlet.pushes().len(), 1);
+}
+
+#[tokio::test]
+async fn an_isoquant_route_with_an_unsupported_effort_is_a_400() {
+    let h = Harness::with(
+        intake_config(),
+        InferenceConfig {
+            isoquant_api_key: Some("iq-test".into()),
+            ..inference()
+        },
+        false,
+    );
+    let mut wire = envelope();
+    wire["effort"] = json!("minimal");
+    wire["inference"] = json!([{"service": "isoquant", "model": "glm-5.3-flash"}]);
+    let (status, _, body) = h.post_json(&wire).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        schema_400(
+            "inference: effort: effective effort 'minimal' is not supported by the selected Isoquant model (use low, high, max)"
+        )
+    );
+    assert!(h.inlet.pushes().is_empty());
+}
+
+#[tokio::test]
 async fn a_missing_openrouter_credential_is_a_400_before_the_inlet() {
     let h = Harness::with(
         intake_config(),
@@ -554,4 +620,83 @@ async fn inlet_outcomes_map_onto_statuses_and_retry_after() {
         );
         assert!(headers.get("connection").is_none(), "{outcome:?}");
     }
+}
+
+#[tokio::test]
+async fn a_wedged_push_answers_408_inside_the_request_cap() {
+    use std::time::Duration as StdDuration;
+    use tessera::intake::INTAKE_REQUEST_TIMEOUT;
+    tokio::time::pause();
+    struct Hang;
+    impl Inlet for Hang {
+        fn claim_check_enabled(&self) -> bool {
+            false
+        }
+        async fn push(&self, _push: Push) -> InletOutcome {
+            std::future::pending().await
+        }
+    }
+    let door = Door::new(intake_config(), inference(), Hang);
+    let wire = serde_json::to_vec(&envelope()).unwrap();
+    let request = Request::post("/v1/envelopes")
+        .header("content-type", "application/json")
+        .header("x-api-key", KEY)
+        .body(Body::from(wire))
+        .unwrap();
+    let answering = tokio::spawn(async move { door.router().oneshot(request).await });
+    tokio::time::advance(INTAKE_REQUEST_TIMEOUT + StdDuration::from_secs(1)).await;
+    let response = answering.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"error": "request timeout"})
+    );
+}
+
+#[tokio::test]
+async fn shutdown_abandons_a_wedged_request_at_the_cap() {
+    use std::time::Duration as StdDuration;
+    use tessera::intake::{INTAKE_SHUTDOWN_TIMEOUT, serve};
+    tokio::time::pause();
+    struct Hang;
+    impl Inlet for Hang {
+        fn claim_check_enabled(&self) -> bool {
+            false
+        }
+        async fn push(&self, _push: Push) -> InletOutcome {
+            std::future::pending().await
+        }
+    }
+    let door = Door::new(intake_config(), inference(), Hang);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(async move {
+        serve(listener, door, async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    // One request wedges in the inlet; then shutdown starts the drain.
+    let wedged = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("{base}/v1/envelopes"))
+            .header("x-api-key", KEY)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&envelope()).unwrap())
+            .send()
+            .await
+    });
+    tokio::task::yield_now().await;
+    let _ = stop.send(());
+    tokio::time::advance(INTAKE_SHUTDOWN_TIMEOUT + StdDuration::from_secs(1)).await;
+    serving
+        .await
+        .unwrap()
+        .expect("the shutdown drain gives up at its cap");
+    // The wedged request never answered: the connection died with the drain.
+    assert!(wedged.await.unwrap().is_err());
 }

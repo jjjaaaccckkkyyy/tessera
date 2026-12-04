@@ -70,8 +70,11 @@ fn config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_threshold_bytes: 0,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -117,7 +120,7 @@ async fn a_delivered_attempt_traces_its_tool_round_and_terminal_spend() {
     )
     .with_tracer(tracer)
     .with_search(keyless_search())
-    .respond(&envelope, CancellationToken::new())
+    .respond(&envelope, None, CancellationToken::new())
     .await
     .expect("the tool turn delivers");
     // The mock's terminal usage frame carries the billed spend.
@@ -130,10 +133,17 @@ async fn a_delivered_attempt_traces_its_tool_round_and_terminal_spend() {
         roots[0].span_context.trace_id(),
         "tool observations parent onto the attempt trace"
     );
+    let rounds = exporter.roots(tessera::observability::TOOL_ROUND_SPAN_NAME);
+    assert_eq!(rounds.len(), 1, "one round span per executed batch");
+    assert_eq!(
+        rounds[0].parent_span_id,
+        roots[0].span_context.span_id(),
+        "rounds parent onto the attempt root"
+    );
     assert_eq!(
         tools[0].parent_span_id,
-        roots[0].span_context.span_id(),
-        "tool observations parent onto the attempt root"
+        rounds[0].span_context.span_id(),
+        "tool observations parent onto their round"
     );
     assert_eq!(own_meta(&tools[0], "tool"), json!("web_search"));
     assert_eq!(

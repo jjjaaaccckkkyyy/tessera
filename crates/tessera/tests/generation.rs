@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use support::mock_openai;
 use tessera::generation::{
-    Delta, Effort, GenError, GenSpec, Generator, OpenRouterConfig, ProviderRouting, Turn,
+    Delta, Effort, GenError, GenSpec, Generator, OpenRouterConfig, ProviderRouting, RouteService,
+    Turn,
 };
 
 fn generator(base_url: &str) -> Generator {
@@ -14,6 +15,7 @@ fn generator(base_url: &str) -> Generator {
 
 fn spec(model: &str) -> GenSpec {
     GenSpec {
+        service: RouteService::OpenRouter,
         model: model.into(),
         messages: vec![
             Turn::system("You are Tessera."),
@@ -197,13 +199,15 @@ async fn assert_idle_abort(model: &str) {
     };
     let started = Instant::now();
     let generator = generator(&server.base_url);
-    let err = tokio::time::timeout(Duration::from_secs(5), generator.generate(&s, |_| {}))
-        .await
-        .unwrap_or_else(|_| panic!("{model}: the watchdog never fired"))
-        .expect_err("a silent stream must abort");
+    let Ok(inner) =
+        tokio::time::timeout(Duration::from_secs(5), generator.generate(&s, |_| {})).await
+    else {
+        panic!("{model}: the watchdog never fired")
+    };
+    let err = inner.expect_err("a silent stream must abort");
     let elapsed = started.elapsed();
     assert!(
-        matches!(err, GenError::Idle(d) if d == idle),
+        matches!(err.as_ref(), GenError::Idle(d) if *d == idle),
         "{model}: {err:?}"
     );
     assert!(err.is_retryable());
@@ -263,13 +267,13 @@ async fn http_errors_are_classified_by_retryability() {
         .generate(&spec("mock/http-500"), |_| {})
         .await
         .unwrap_err();
-    assert!(matches!(err, GenError::Provider { .. }), "{err:?}");
+    assert!(matches!(err.as_ref(), GenError::Provider { .. }), "{err:?}");
     assert!(err.is_retryable(), "{err:?}");
 
     let err = generator
         .generate(&spec("mock/http-400"), |_| {})
         .await
         .unwrap_err();
-    assert!(matches!(err, GenError::Provider { .. }), "{err:?}");
+    assert!(matches!(err.as_ref(), GenError::Provider { .. }), "{err:?}");
     assert!(!err.is_retryable(), "{err:?}");
 }
