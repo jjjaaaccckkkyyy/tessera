@@ -8,7 +8,7 @@
 //! never fail a reply: the batch processor owns the only export path, and
 //! [`Tracer::flush`] swallows its result.
 
-use super::mask::mask_attribute_value;
+use super::mask::{mask_attribute_value, redact_data_url_attribute};
 
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -124,6 +124,8 @@ pub struct InferenceLeg {
     pub ttft_ms: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub tool_count: Option<usize>,
+    pub tool_definition_bytes: Option<usize>,
 }
 
 /// How an attempt settled: delivered with its reply text, or failed with the
@@ -156,6 +158,8 @@ pub struct AttemptStart<'a> {
     pub message_id: &'a str,
     pub message_text: &'a str,
     pub ambient: Option<&'a Value>,
+    pub system_message: Option<&'a str>,
+    pub attachments: Option<&'a [crate::envelope::AttachmentSummary]>,
     pub model: &'a str,
     /// The effective provider routing, when the envelope carried any.
     pub routing: Option<Value>,
@@ -198,16 +202,25 @@ impl<P: SpanProcessor> SpanProcessor for MaskingProcessor<P> {
     }
 
     fn on_end(&self, span: opentelemetry_sdk::trace::SpanData) {
-        if !self.enabled {
-            self.inner.on_end(span);
-            return;
-        }
         let mut span = span;
+        // Attachment base64 data-URL redaction always runs unconditionally
+        // before export, even when LANGFUSE_MASK_AMBIENT=off.
         for kv in span.attributes.iter_mut() {
-            if (kv.key.as_str() == INPUT || kv.key.as_str() == OUTPUT)
-                && let Some(masked) = mask_attribute_value(&kv.value)
+            if matches!(
+                kv.key.as_str(),
+                INPUT | OUTPUT | "langfuse.trace.input" | "langfuse.trace.output"
+            ) && let Some(redacted) = redact_data_url_attribute(&kv.value)
             {
-                kv.value = masked;
+                kv.value = redacted;
+            }
+        }
+        if self.enabled {
+            for kv in span.attributes.iter_mut() {
+                if (kv.key.as_str() == INPUT || kv.key.as_str() == OUTPUT)
+                    && let Some(masked) = mask_attribute_value(&kv.value)
+                {
+                    kv.value = masked;
+                }
             }
         }
         self.inner.on_end(span);
@@ -361,6 +374,15 @@ impl Tracer {
         input.insert("message".into(), Value::String(start.message_text.into()));
         if let Some(ambient) = start.ambient {
             input.insert("ambient".into(), ambient.clone());
+        }
+        if let Some(attachments) = start.attachments
+            && !attachments.is_empty()
+            && let Ok(summary_json) = serde_json::to_value(attachments)
+        {
+            input.insert("attachments".into(), summary_json);
+        }
+        if let Some(system_message) = start.system_message {
+            input.insert("systemMessage".into(), Value::String(system_message.into()));
         }
         let session = format!("{}:{}", start.agent_id, start.interface_id);
         let mut attributes = vec![
@@ -1061,6 +1083,15 @@ fn leg_json(leg: &InferenceLeg) -> Value {
     }
     if let Some(output_tokens) = leg.output_tokens {
         leg_json.insert("outputTokens".into(), Value::from(output_tokens));
+    }
+    if let Some(tool_count) = leg.tool_count {
+        leg_json.insert("toolCount".into(), Value::from(tool_count));
+    }
+    if let Some(tool_definition_bytes) = leg.tool_definition_bytes {
+        leg_json.insert(
+            "toolDefinitionBytes".into(),
+            Value::from(tool_definition_bytes),
+        );
     }
     Value::Object(leg_json)
 }

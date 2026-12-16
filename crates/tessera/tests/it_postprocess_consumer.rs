@@ -21,7 +21,7 @@ use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig}
 use tessera::postprocess::consumer::{Consumer, ProcessVerdict};
 use tessera::postprocess::{
     CompactionGateConfig, LoopbackSink, PostprocessPublisher, SummarySink, build_summary_delivery,
-    compaction_max_output_tokens, encode_job, mint_job, parse_claim_pointer, parse_postprocess_job,
+    encode_job, mint_job, parse_claim_pointer, parse_postprocess_job,
 };
 use tessera::sqs::SqsFabric;
 
@@ -53,16 +53,21 @@ fn delivered(envelope: &Envelope, reply: &str) -> tessera::outlet::CallbackBody 
 
 fn generation_config() -> GenerationConfig {
     GenerationConfig {
-        effort_default: Effort::High,
+        effort_default: Effort::Low,
         effort_max: Effort::Max,
-        max_output_tokens: compaction_max_output_tokens(1500),
+        max_output_tokens: 4096,
         temperature: 0.9,
         timeout_ms: 20_000,
         idle_timeout_ms: 10_000,
         total_ceiling_ms: 50_000,
         recursion_limit: None,
         compaction_enabled: false,
-        compaction_threshold_bytes: 0,
+        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+        compaction_summary_target_tokens:
+            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+        compaction_inference_routing: None,
         has_openrouter_key: true,
         has_isoquant_key: false,
     }

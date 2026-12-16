@@ -438,7 +438,24 @@ pub async fn compact_loaded(
         return loaded_skip(CompactionOutcome::Skipped, "under-cap");
     }
     let resolved = resolve(envelope, config);
-    let Some(route) = resolved.routes.first() else {
+    let compaction_route = config
+        .compaction_inference_routing
+        .as_ref()
+        .and_then(|policy| policy.first())
+        .map(|route| {
+            let settings = crate::envelope::resolve_compaction_route_settings(route);
+            crate::generation::ResolvedRoute {
+                service: route.service,
+                model: route.identifier(),
+                effort: settings.effort,
+                temperature: settings.temperature,
+                max_output_tokens: settings.max_output_tokens,
+            }
+        });
+    let route_ref = compaction_route
+        .as_ref()
+        .or_else(|| resolved.routes.first());
+    let Some(route) = route_ref else {
         tracing::warn!("compaction skipped: no inference routes, store stays over cap");
         return loaded_skip(CompactionOutcome::Skipped, "no-inference-routes");
     };
@@ -461,11 +478,14 @@ pub async fn compact_loaded(
         model: route.model.clone(),
         messages,
         prompt,
-        temperature: config.temperature,
-        max_output_tokens: config.max_output_tokens,
-        effort: None,
+        prompt_parts: Vec::new(),
+        temperature: route.temperature,
+        max_output_tokens: route.max_output_tokens,
+        effort: route.effort,
         routing: envelope.provider_routing(),
         idle: resolved.idle,
+        session_id: None,
+        cache_anchors: None,
     };
     let generated =
         match tokio::time::timeout(resolved.total, generator.generate(&spec, |_| {})).await {

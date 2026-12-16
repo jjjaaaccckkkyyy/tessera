@@ -238,7 +238,12 @@ mod production {
             total_ceiling_ms: 115_000,
             recursion_limit: Some(17),
             compaction_enabled: false,
-            compaction_threshold_bytes: 0,
+            compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+            compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+            compaction_summary_target_tokens:
+                tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+            compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+            compaction_inference_routing: None,
             has_openrouter_key: true,
             has_isoquant_key: true,
         }

@@ -22,7 +22,12 @@ fn config() -> GenerationConfig {
         total_ceiling_ms: 115_000,
         recursion_limit: Some(17),
         compaction_enabled: false,
-        compaction_threshold_bytes: 0,
+        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+        compaction_summary_target_tokens:
+            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+        compaction_inference_routing: None,
         has_openrouter_key: true,
         has_isoquant_key: true,
     }
@@ -235,11 +240,14 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
         model: "mock/register-then-answer".into(),
         messages: vec![],
         prompt: "triage everything".into(),
-        temperature: 0.9,
-        max_output_tokens: 3500,
+        prompt_parts: Vec::new(),
+        temperature: Some(0.9),
+        max_output_tokens: Some(3500),
         effort: None,
         routing: tessera::generation::ProviderRouting::default(),
         idle: std::time::Duration::from_secs(35),
+        session_id: None,
+        cache_anchors: None,
     };
     let tools = vec![tessera::generation::ToolSpec {
         name: "register_task".into(),
@@ -256,7 +264,14 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
                     hint_turns: 6,
                     max_steps: 17,
                     compaction_enabled: false,
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
                 boundary: None::<&mut NoBoundary>,
                 hook: &tessera::generation::plan::NoopPlanHook,

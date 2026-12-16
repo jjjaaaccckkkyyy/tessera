@@ -81,6 +81,10 @@ fn is_setext_underline(line: &str) -> bool {
 /// their text and fences closed, then append the marker. Falls back to
 /// [`marked_cut`] through the caller when this returns `None`.
 pub fn marked_markdown(text: &str, max_bytes: usize) -> Option<String> {
+    if text.len() <= max_bytes {
+        let trimmed = text.trim_end();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
     let body_bytes = max_bytes.checked_sub(TRUNCATED_MARKER.len() + 2)?;
     if body_bytes == 0 {
         return None;
@@ -88,11 +92,8 @@ pub fn marked_markdown(text: &str, max_bytes: usize) -> Option<String> {
     // One byte of lookahead proves a line ending exactly at the budget is
     // complete.
     let prefix = utf8_prefix(text, body_bytes + 1);
-    let complete = prefix.len() == text.len() && prefix.len() <= body_bytes;
     let mut lines: Vec<&str> = prefix.split('\n').collect();
-    if !complete {
-        lines.pop();
-    }
+    lines.pop();
     let mut fence: Option<(char, usize)> = None;
     let mut meaningful = false;
     let mut end = 0;
@@ -126,9 +127,6 @@ pub fn marked_markdown(text: &str, max_bytes: usize) -> Option<String> {
         } else {
             meaningful = !meaningful || !is_setext_underline(line);
         }
-    }
-    if complete && fence.is_none() && meaningful {
-        end = lines.len();
     }
     if end == 0 {
         return None;
@@ -181,10 +179,10 @@ mod tests {
     }
 
     #[test]
-    fn markdown_keeps_a_complete_short_body_whole() {
+    fn markdown_keeps_a_complete_short_body_whole_without_marker() {
         let body = "# Title\n\nSome text here.";
         let cut = marked_markdown(body, 10_000).unwrap();
-        assert_eq!(cut, format!("{body}\n\n[truncated]"));
+        assert_eq!(cut, body);
     }
 
     #[test]
@@ -212,8 +210,9 @@ mod tests {
 
     #[test]
     fn markdown_returns_none_when_nothing_meaningful_fits() {
-        assert_eq!(marked_markdown("```\n", 20), None);
+        assert_eq!(marked_markdown("```\n1234567890123456789012345", 20), None);
         assert_eq!(marked_markdown("", 20), None);
+        assert_eq!(marked_markdown("   \n\t ", 20), None);
     }
 
     #[test]

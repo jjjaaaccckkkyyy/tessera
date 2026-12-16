@@ -28,11 +28,14 @@ fn spec(model: &str) -> GenSpec {
         model: model.into(),
         messages: vec![],
         prompt: "go".into(),
-        temperature: 0.9,
-        max_output_tokens: 3500,
+        prompt_parts: Vec::new(),
+        temperature: Some(0.9),
+        max_output_tokens: Some(3500),
         effort: Some(Effort::High),
         routing: ProviderRouting::default(),
         idle: Duration::from_secs(35),
+        session_id: None,
+        cache_anchors: None,
     }
 }
 
@@ -97,7 +100,14 @@ async fn a_length_finish_runs_no_tool_calls_and_answers_truncated_text() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -151,7 +161,14 @@ async fn oversized_tool_output_clamps_into_a_budget_error() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -239,7 +256,14 @@ async fn a_batch_dispatches_concurrently_in_order() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -313,7 +337,14 @@ async fn the_second_request_carries_the_turn_hint() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -388,7 +419,14 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -434,7 +472,14 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -455,62 +500,34 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
 /// place/facts suffix kept behind it, and only when tools are offered:
 /// tool-free requests carry the ambient block untouched.
 #[tokio::test]
-async fn the_hint_rides_after_the_time_header_only_when_tools_are_offered() {
-    fn ambient_text(body: &serde_json::Value) -> String {
-        fn text_of(content: &serde_json::Value) -> String {
-            match content {
-                serde_json::Value::String(text) => text.clone(),
-                serde_json::Value::Array(parts) => parts
-                    .iter()
-                    .filter_map(|part| part["text"].as_str())
-                    .collect(),
-                _ => String::new(),
-            }
-        }
-        body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|message| message["role"] == "system")
-            .map(|message| text_of(&message["content"]))
-            .find(|text| text.contains("Current time (UTC): "))
-            .expect("the ambient block rides the request")
-    }
-
+async fn the_hint_rides_on_the_human_message_only_when_tools_are_offered() {
     let server = mock_openai::start().await;
-    let ambient = "Current time (UTC): 2026-11-27T00:00:00.000Z. The human is in Paris (timezone: Europe/Paris).";
     let mut offered = spec("mock/text");
-    offered.messages = vec![
-        tessera::generation::Turn::system("core"),
-        tessera::generation::Turn::system(ambient),
-    ];
+    offered.messages = vec![tessera::generation::Turn::system("core")];
     generator(server.base_url.clone())
         .generate_with_tools(
             tessera::generation::GenerateWithToolsParams {
                 spec: &offered,
-
                 tools: &lookup_tool(),
-
                 executor: &Counting {
                     count: Arc::new(AtomicUsize::new(0)),
-
                     answer: "ran".into(),
-
                     sleep: Duration::ZERO,
                 },
-
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
-
                     max_steps: 17,
-
                     compaction_enabled: false,
-
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
-
                 boundary: None::<&mut NoBoundary>,
-
                 hook: &tessera::generation::plan::NoopPlanHook,
             },
             |_| {},
@@ -518,30 +535,35 @@ async fn the_hint_rides_after_the_time_header_only_when_tools_are_offered() {
         .await
         .expect("the tool-bound turn delivers");
     let (_, with_tools) = server.recorded.last().await;
-    let text = ambient_text(&with_tools);
-    assert!(
-        text.starts_with("Current time (UTC): 2026-11-27T00:00:00.000Z.\n<runtime-turn-hint>"),
-        "the hint lands after the time header: {text}"
+    let messages = with_tools["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(
+        messages[0]["content"],
+        json!([{"type": "text", "text": "core"}])
     );
-    assert!(
-        text.ends_with("</runtime-turn-hint> The human is in Paris (timezone: Europe/Paris)."),
-        "the place/facts suffix stays behind the hint: {text}"
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let parts = last["content"]
+        .as_array()
+        .expect("user content becomes parts with hint");
+    assert_eq!(
+        parts.last().unwrap(),
+        &json!({
+            "type": "text",
+            "text": r#"<system-reminder type="runtime-turn-hint">Completed tool turns: 0. Suggested total: 6.</system-reminder>"#
+        })
     );
 
     let mut bare = spec("mock/text");
-    bare.messages = vec![
-        tessera::generation::Turn::system("core"),
-        tessera::generation::Turn::system(ambient),
-    ];
+    bare.messages = vec![tessera::generation::Turn::system("core")];
     generator(server.base_url)
         .generate(&bare, |_| {})
         .await
         .expect("the tool-free turn delivers");
     let (_, tool_free) = server.recorded.last().await;
-    assert_eq!(
-        ambient_text(&tool_free),
-        ambient,
-        "tool-free requests carry the ambient block untouched"
+    assert!(
+        !tool_free.to_string().contains("runtime-turn-hint"),
+        "tool-free requests carry no turn hint"
     );
 }
 
@@ -572,7 +594,14 @@ async fn the_step_bound_fails_past_it_while_the_hint_alone_never_stops() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -625,7 +654,14 @@ async fn a_registration_only_batch_consumes_no_turn() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -670,7 +706,14 @@ async fn a_mid_batch_deadline_resumes_instead_of_reporting() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -763,7 +806,14 @@ async fn the_first_batch_gate_holds_and_releases_atomically() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -826,7 +876,14 @@ async fn unregistered_batches_take_the_batch_error_and_run_nothing() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -883,7 +940,14 @@ async fn lone_registration_with_text_answers_without_executing() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -942,7 +1006,14 @@ async fn empty_lone_registration_recovers_without_tools() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -1009,7 +1080,14 @@ async fn recovery_tool_calls_fail_permanent() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,
@@ -1088,7 +1166,14 @@ async fn explicit_report_lines_accept_for_backed_mcp_only_rounds() {
 
                     compaction_enabled: false,
 
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
 
                 boundary: None::<&mut NoBoundary>,

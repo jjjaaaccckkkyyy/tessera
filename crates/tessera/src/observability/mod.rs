@@ -6,7 +6,10 @@
 mod mask;
 mod tracing;
 
-pub use mask::{mask_ambient_block_text, mask_attribute_value};
+pub use mask::{
+    mask_ambient_block_text, mask_attribute_value, redact_data_url_attribute,
+    redact_data_url_string, redact_json_data_urls,
+};
 pub use tracing::{
     Attempt, AttemptSettlement, AttemptStart, COMPACTION_SPAN_NAME, CompactionOutcome,
     CompactionPromptMeta, CompactionTraceContext, CompactionWrite, DynamicProvenance,

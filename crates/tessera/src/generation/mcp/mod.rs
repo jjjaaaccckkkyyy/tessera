@@ -18,7 +18,9 @@ pub mod registry;
 pub use catalog::{Catalog, CatalogKeyContext};
 pub use client::{CallResult, ListedTool, McpClient, McpError};
 pub use egress::{EgressPolicy, EgressRefusal};
-pub use registry::{BoundTool, BoundTools, McpExecutor, McpHandle, McpProbe, ProbeReason};
+pub use registry::{
+    BoundTool, BoundTools, McpExecutor, McpHandle, McpProbe, ProbeReason, cap_server_tools,
+};
 
 /// Protocol revisions this build speaks, newest first. A registry entry may
 /// pin one with `protocolVersion`; unpinned servers negotiate and must land
@@ -89,6 +91,31 @@ pub struct McpToolShrinkPolicy {
     pub method: ShrinkMethod,
 }
 
+/// Which configuration layer supplied a resolved MCP timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpToolTimeoutSource {
+    Tool,
+    Server,
+    Default,
+}
+
+impl McpToolTimeoutSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tool => "tool",
+            Self::Server => "server",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// The resolved MCP operation timeout and which layer set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct McpToolTimeoutPolicy {
+    pub timeout_ms: u64,
+    pub source: McpToolTimeoutSource,
+}
+
 /// One registry entry: a Streamable HTTP endpoint plus its credential shape.
 /// Header *values* may carry secrets, so `Debug` names names only.
 #[derive(Clone, PartialEq, Eq)]
@@ -104,6 +131,10 @@ pub struct McpServerEntry {
     pub tool_shrink: Vec<(String, McpToolShrinkPolicy)>,
     /// The server-wide shrink rule when no per-tool rule names the tool.
     pub shrink_default: Option<McpToolShrinkPolicy>,
+    /// Per-advertised-tool timeout overrides in ms, in registry order.
+    pub tool_timeouts_ms: Vec<(String, u64)>,
+    /// Server-wide timeout override in ms when no per-tool rule names the tool.
+    pub timeout_default_ms: Option<u64>,
     /// On-behalf passthrough: the push's actor assertion rides as this
     /// server's bearer credential.
     pub actor: bool,
@@ -129,6 +160,8 @@ impl std::fmt::Debug for McpServerEntry {
             .field("auth", &self.auth)
             .field("actor", &self.actor)
             .field("tools", &self.tools)
+            .field("tool_timeouts_ms", &self.tool_timeouts_ms)
+            .field("timeout_default_ms", &self.timeout_default_ms)
             .finish()
     }
 }
@@ -341,6 +374,35 @@ pub fn resolve_mcp_tool_shrink_policy(
     }
 }
 
+/// Resolve the timeout for an MCP operation: exact advertised tool name in
+/// `toolTimeoutsMs` wins, then `timeoutDefaultMs`, then global
+/// `MCP_OPERATION_TIMEOUT_MS`. Discovery passes `tool_name = None`.
+pub fn resolve_mcp_tool_timeout_policy(
+    operation_timeout_ms: u64,
+    tool_timeouts_ms: &[(String, u64)],
+    timeout_default_ms: Option<u64>,
+    tool_name: Option<&str>,
+) -> McpToolTimeoutPolicy {
+    if let Some(name) = tool_name
+        && let Some((_, ms)) = tool_timeouts_ms.iter().find(|(k, _)| k == name)
+    {
+        return McpToolTimeoutPolicy {
+            timeout_ms: *ms,
+            source: McpToolTimeoutSource::Tool,
+        };
+    }
+    if let Some(ms) = timeout_default_ms {
+        return McpToolTimeoutPolicy {
+            timeout_ms: ms,
+            source: McpToolTimeoutSource::Server,
+        };
+    }
+    McpToolTimeoutPolicy {
+        timeout_ms: operation_timeout_ms,
+        source: McpToolTimeoutSource::Default,
+    }
+}
+
 fn parse_servers(
     raw: &str,
     getenv: &dyn Fn(&str) -> Option<String>,
@@ -394,6 +456,8 @@ fn parse_entry(
         "tools",
         "toolShrink",
         "shrinkDefault",
+        "toolTimeoutsMs",
+        "timeoutDefaultMs",
     ];
     let mut unknown: Vec<&str> = record
         .keys()
@@ -536,6 +600,14 @@ fn parse_entry(
         None => None,
         Some(raw) => Some(parse_shrink_policy(&format!("{path}.shrinkDefault"), raw)?),
     };
+    let tool_timeouts_ms = match record.get("toolTimeoutsMs") {
+        None => Vec::new(),
+        Some(raw) => parse_tool_timeouts(&format!("{path}.toolTimeoutsMs"), raw)?,
+    };
+    let timeout_default_ms = match record.get("timeoutDefaultMs") {
+        None => None,
+        Some(raw) => Some(parse_timeout_ms(&format!("{path}.timeoutDefaultMs"), raw)?),
+    };
     Ok(McpServerEntry {
         id: id.to_owned(),
         url: url.to_owned(),
@@ -547,10 +619,12 @@ fn parse_entry(
         tools,
         tool_shrink,
         shrink_default,
+        tool_timeouts_ms,
+        timeout_default_ms,
     })
 }
 
-fn shrink_setting_path(path: &str, key: &str) -> String {
+fn mcp_setting_path(path: &str, key: &str) -> String {
     let bare = key
         .chars()
         .next()
@@ -575,7 +649,7 @@ fn parse_shrink_policy(
     if let Some(extra) = record.keys().find(|k| *k != "maxBytes" && *k != "method") {
         return Err(invalid(format!(
             "{} is an unknown setting",
-            shrink_setting_path(path, extra)
+            mcp_setting_path(path, extra)
         )));
     }
     let max_bytes = record
@@ -609,12 +683,43 @@ fn parse_tool_shrink(
     let mut rules = Vec::with_capacity(record.len());
     for (name, rule) in record {
         if name.is_empty() {
-            return Err(invalid(format!("{path} must name a tool")));
+            return Err(invalid(format!(
+                "{} must name a tool",
+                mcp_setting_path(path, name)
+            )));
         }
         rules.push((
             name.clone(),
-            parse_shrink_policy(&shrink_setting_path(path, name), rule)?,
+            parse_shrink_policy(&mcp_setting_path(path, name), rule)?,
         ));
+    }
+    Ok(rules)
+}
+
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn parse_timeout_ms(path: &str, raw: &serde_json::Value) -> Result<u64, McpConfigError> {
+    raw.as_u64()
+        .filter(|ms| (100..=MAX_SAFE_INTEGER).contains(ms))
+        .ok_or_else(|| invalid(format!("{path} must be a safe integer >= 100")))
+}
+
+fn parse_tool_timeouts(
+    path: &str,
+    raw: &serde_json::Value,
+) -> Result<Vec<(String, u64)>, McpConfigError> {
+    let record = raw.as_object().ok_or_else(|| {
+        invalid(format!(
+            "{path} must be an object keyed by advertised tool name"
+        ))
+    })?;
+    let mut rules = Vec::with_capacity(record.len());
+    for (name, value) in record {
+        let rule_path = mcp_setting_path(path, name);
+        if name.is_empty() {
+            return Err(invalid(format!("{rule_path} must name a tool")));
+        }
+        rules.push((name.clone(), parse_timeout_ms(&rule_path, value)?));
     }
     Ok(rules)
 }

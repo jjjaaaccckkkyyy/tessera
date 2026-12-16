@@ -49,9 +49,9 @@ fn generation_defaults_match_the_source_tier() {
     let args = with(&[]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let config = run_config(&args).unwrap();
-    assert_eq!(config.inference.effort_default, Effort::High);
+    assert_eq!(config.inference.effort_default, Effort::Low);
     assert_eq!(config.inference.effort_max, Effort::Max);
-    assert_eq!(config.inference.max_output_tokens, 3500);
+    assert_eq!(config.inference.max_output_tokens, 4096);
     assert_eq!(config.inference.temperature, 0.9);
     assert_eq!(config.inference.timeout_ms, 60_000);
     assert_eq!(config.inference.idle_timeout_ms, 35_000);

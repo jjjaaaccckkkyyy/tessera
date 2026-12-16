@@ -88,6 +88,8 @@ fn start(agent: &str) -> AttemptStart<'_> {
         message_id: "m-1",
         message_text: "hello",
         ambient: None,
+        system_message: None,
+        attachments: None,
         model: "operator/default",
         routing: None,
         inference: Some(json!(["operator/default"])),
@@ -242,6 +244,8 @@ fn a_failed_attempt_is_an_error_trace_with_the_status_message() {
             input_tokens: None,
             output_tokens: None,
             reason: None,
+            tool_count: None,
+            tool_definition_bytes: None,
         }],
     });
     tracer.flush();
@@ -268,6 +272,94 @@ fn a_failed_attempt_is_an_error_trace_with_the_status_message() {
         own_meta(root, "inferenceLegs"),
         json!([{"requestedService": "openrouter", "requestedModel": "operator/default", "outcome": "failed-retryable"}])
     );
+}
+
+#[test]
+fn inference_legs_include_tool_count_and_bytes_only_when_present() {
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let attempt = tracer.begin_attempt(&start("agent-tools-meta"));
+    let specs = vec![
+        tessera::generation::ToolSpec {
+            name: "inspect".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type": "object"}),
+        },
+        tessera::generation::ToolSpec {
+            name: "measure".into(),
+            description: "Größe in µm".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    let (count, bytes) = tessera::generation::tool_definitions_size(&specs).unwrap();
+    assert_eq!(count, 2);
+    assert!(tessera::generation::tool_definitions_size(&[]).is_none());
+    let expected_bytes: usize = specs
+        .iter()
+        .map(|spec| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.parameters,
+                }
+            })
+            .to_string()
+            .len()
+        })
+        .sum();
+    assert_eq!(bytes, expected_bytes);
+    attempt.settle(AttemptSettlement {
+        legs: vec![
+            InferenceLeg {
+                requested_service: "openrouter".into(),
+                requested_model: "primary/model".into(),
+                served_service: None,
+                served_model: None,
+                served_provider: None,
+                request_id: None,
+                generation_id: None,
+                fallback_reason: None,
+                cost_estimated: false,
+                outcome: LegOutcome::FailedRetryable,
+                reason: Some("http 503".into()),
+                ttft_ms: None,
+                input_tokens: None,
+                output_tokens: None,
+                tool_count: Some(count),
+                tool_definition_bytes: Some(bytes),
+            },
+            InferenceLeg {
+                requested_service: "openrouter".into(),
+                requested_model: "fallback/model".into(),
+                served_service: Some("openrouter".into()),
+                served_model: Some("fallback/model".into()),
+                served_provider: None,
+                request_id: None,
+                generation_id: None,
+                fallback_reason: Some("http 503".into()),
+                cost_estimated: false,
+                outcome: LegOutcome::Completed,
+                reason: None,
+                ttft_ms: Some(12),
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                tool_count: Some(count),
+                tool_definition_bytes: Some(bytes),
+            },
+        ],
+        ..delivered("ok")
+    });
+    tracer.flush();
+    let roots = exporter.roots("tessera.generation");
+    let legs = own_meta(&roots[0], "inferenceLegs");
+    let arr = legs.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    for leg in arr {
+        assert_eq!(leg["toolCount"], json!(2));
+        assert_eq!(leg["toolDefinitionBytes"], json!(expected_bytes));
+    }
 }
 
 #[test]
@@ -432,6 +524,30 @@ fn the_mask_on_posture_redacts_values_with_member_names_surviving() {
             "message": "hello",
             "ambient": {"timezone": "[masked]", "locale": "[masked]", "location": "[masked]"},
         })
+    );
+}
+
+#[test]
+fn attempt_input_forwards_system_message_without_root_metadata_key() {
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), false, None);
+    let attempt = tracer.begin_attempt(&AttemptStart {
+        system_message: Some("  Caller instruction  "),
+        ..start("agent-sysmsg")
+    });
+    attempt.settle(delivered("ok"));
+    tracer.flush();
+
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    let Attr::String(input) = attr(&roots[0], "langfuse.observation.input").unwrap() else {
+        panic!("input rides encoded");
+    };
+    let parsed: Value = serde_json::from_str(input.as_str()).unwrap();
+    assert_eq!(parsed["systemMessage"], json!("  Caller instruction  "));
+    assert!(
+        attr(&roots[0], "langfuse.trace.metadata.systemMessage").is_none(),
+        "systemMessage never adds a root metadata key"
     );
 }
 

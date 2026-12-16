@@ -54,7 +54,7 @@ async fn spike_replies_from_canned_context_with_per_run_overrides() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn spike_defaults_to_high_effort_and_temperature_point_nine() {
+async fn spike_defaults_to_low_effort_and_4096_max_tokens() {
     let server = mock_openai::start().await;
     let out = spike(&server.base_url).output().await.unwrap();
     assert!(
@@ -63,9 +63,9 @@ async fn spike_defaults_to_high_effort_and_temperature_point_nine() {
         String::from_utf8_lossy(&out.stderr)
     );
     let (_, body) = server.recorded.last().await;
-    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(body["reasoning"]["effort"], "low");
     assert_eq!(body["temperature"], 0.9);
-    assert_eq!(body["max_tokens"], 3500);
+    assert_eq!(body["max_tokens"], 4096);
 }
 
 #[tokio::test(flavor = "multi_thread")]

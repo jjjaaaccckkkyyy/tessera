@@ -24,7 +24,12 @@ fn config() -> GenerationConfig {
         total_ceiling_ms: 115_000,
         recursion_limit: Some(17),
         compaction_enabled: false,
-        compaction_threshold_bytes: 0,
+        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+        compaction_summary_target_tokens:
+            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+        compaction_inference_routing: None,
         has_openrouter_key: true,
         has_isoquant_key: true,
     }
@@ -54,8 +59,8 @@ fn silent_pushes_run_the_operator_defaults() {
     let resolved = resolve(&envelope(base("m-defaults")), &config());
     assert_eq!(resolved.models(), vec!["operator/default"]);
     assert_eq!(resolved.effort, Some(Effort::High));
-    assert_eq!(resolved.temperature, 0.9);
-    assert_eq!(resolved.max_output_tokens, 3500);
+    assert_eq!(resolved.temperature, Some(0.9));
+    assert_eq!(resolved.max_output_tokens, Some(3500));
     assert_eq!(resolved.total, Duration::from_millis(60_000));
     assert_eq!(resolved.idle, Duration::from_millis(35_000));
     assert_eq!(resolved.bounds, None, "no generation field, no bounds echo");
@@ -83,15 +88,21 @@ fn a_tightened_max_clamps_effort() {
 #[test]
 fn an_explicit_zero_temperature_survives() {
     let wire = with(base("m-zero"), "temperature", json!(0.0));
-    assert_eq!(resolve(&envelope(wire), &config()).temperature, 0.0);
+    assert_eq!(resolve(&envelope(wire), &config()).temperature, Some(0.0));
 }
 
 #[test]
 fn output_tokens_take_the_minimum() {
     let wire = with(base("m-tok"), "maxOutputTokens", json!(1200));
-    assert_eq!(resolve(&envelope(wire), &config()).max_output_tokens, 1200);
+    assert_eq!(
+        resolve(&envelope(wire), &config()).max_output_tokens,
+        Some(1200)
+    );
     let wire = with(base("m-tok-big"), "maxOutputTokens", json!(9000));
-    assert_eq!(resolve(&envelope(wire), &config()).max_output_tokens, 3500);
+    assert_eq!(
+        resolve(&envelope(wire), &config()).max_output_tokens,
+        Some(3500)
+    );
 }
 
 #[test]
@@ -279,8 +290,8 @@ async fn drained_envelope_generates_a_model_reply_end_to_end() {
         .collect();
     assert_eq!(
         roles,
-        vec!["system", "system", "system", "system", "system", "user"],
-        "core, persona, tools guide, identity, ambient, then the incoming message"
+        vec!["system", "system", "system", "system", "user"],
+        "core, persona, tools guide, identity, then the incoming message with ambient reminder"
     );
     assert!(first_text(&body, 0).starts_with("## Who you are\n"));
     // The bundled persona and tools guide ride verbatim after the core;
@@ -288,17 +299,22 @@ async fn drained_envelope_generates_a_model_reply_end_to_end() {
     assert!(first_text(&body, 1).starts_with("## Who you are\n"));
     assert_eq!(
         first_text(&body, 2),
-        "use web_fetch for api calls.\nto create html use file_* tools"
+        tessera::generation::prompts::BUNDLED_TOOLS_GUIDE_TEMPLATE
     );
     assert_eq!(
         first_text(&body, 3),
         "You are Atlas, an agent working for the person messaging you."
     );
-    assert_eq!(first_text(&body, 4), first_text(&body, 4).trim());
+    let user_parts = body["messages"][4]["content"]
+        .as_array()
+        .expect("incoming user message carries ambient reminder + text parts");
+    let ambient_part = user_parts[0]["text"].as_str().unwrap();
     assert!(
-        first_text(&body, 4).starts_with("Current time (UTC): "),
-        "ambient is unconditional"
+        ambient_part.starts_with(r#"<system-reminder type="ambient">Current time (UTC): "#)
+            && ambient_part.ends_with("</system-reminder>"),
+        "ambient is unconditional on the Human message: {ambient_part}"
     );
+    assert_eq!(body["session_id"], "agent-t4:web");
     assert_eq!(body["temperature"], 0.9);
     assert_eq!(body["max_tokens"], 3500);
     assert_eq!(body["reasoning"], json!({"effort": "high"}));
@@ -592,11 +608,14 @@ async fn tool_failures_continue_as_error_observations() {
                     Turn::assistant(format!("tool result: {observation}")),
                 ],
                 prompt: "what did the search say?".into(),
-                temperature: 0.9,
-                max_output_tokens: 3500,
+                prompt_parts: Vec::new(),
+                temperature: Some(0.9),
+                max_output_tokens: Some(3500),
                 effort: None,
                 routing: Default::default(),
                 idle: Duration::from_secs(5),
+                session_id: None,
+                cache_anchors: None,
             },
             |_| {},
         )

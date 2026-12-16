@@ -43,10 +43,14 @@ pub struct GenerationConfig {
     /// Whether an Isoquant key is configured; without one every Isoquant
     /// route fails closed before dispatch.
     pub has_isoquant_key: bool,
-    /// In-flight compaction beside tool execution; the serialized
-    /// transcript threshold that triggers a check.
+    /// In-flight compaction beside tool execution, aligned with postprocess
+    /// compaction controls.
     pub compaction_enabled: bool,
-    pub compaction_threshold_bytes: u64,
+    pub compaction_token_threshold: u64,
+    pub compaction_keep_messages: usize,
+    pub compaction_summary_target_tokens: u64,
+    pub compaction_timeout_ms: u64,
+    pub compaction_inference_routing: Option<crate::envelope::InferencePolicy>,
 }
 
 /// The effective per-attempt bounds: what the callback `generation` field
@@ -63,16 +67,19 @@ pub struct EffectiveBounds {
 /// source `GENERATION_RECURSION_FLOOR`.
 pub const RECURSION_FLOOR: u64 = 17;
 
-/// One resolved leg: the service plus the model identifier (`model` or
-/// `model:variant`) the leg requests.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One resolved leg: the service, model identifier (`model` or `model:variant`),
+/// and per-route resolved settings (`None` omits the field on the wire).
+#[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedRoute {
     pub service: RouteService,
     pub model: String,
+    pub effort: Option<Effort>,
+    pub temperature: Option<f64>,
+    pub max_output_tokens: Option<u64>,
 }
 
-/// One envelope fully resolved: the route fallback order plus the settings
-/// each route attempt runs with.
+/// One envelope fully resolved: the route fallback order plus the primary
+/// route settings and effective bounds.
 #[derive(Clone, Debug)]
 pub struct Resolved {
     /// The loop's hard step bound: the asked-and-bounded recursion limit,
@@ -81,8 +88,8 @@ pub struct Resolved {
     /// Routes in fallback order; index 0 is tried first.
     pub routes: Vec<ResolvedRoute>,
     pub effort: Option<Effort>,
-    pub temperature: f64,
-    pub max_output_tokens: u64,
+    pub temperature: Option<f64>,
+    pub max_output_tokens: Option<u64>,
     /// The attempt deadline: the effective total from now.
     pub total: Duration,
     /// The stream watchdog window: the effective idle.
@@ -93,7 +100,6 @@ pub struct Resolved {
     /// The raw asked bounds, driving advisory knobs like `maxTurn`.
     pub asked: AskedBounds,
 }
-
 /// The effective effort without the clamp WARN: explicit asks stronger than
 /// the ceiling become the ceiling, like `resolve`. The intake guard reads
 /// this so the compatibility check sees what generation will run.
@@ -122,48 +128,75 @@ impl Resolved {
 /// Recursion over the ceiling clamps to it with a WARN, and the callback
 /// echoes the effective value.
 pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
-    let policy = envelope.inference_policy();
-    let routes = policy
-        .iter()
-        .map(|route| ResolvedRoute {
-            service: route.service,
-            model: route.identifier(),
+    let asked_effort = envelope
+        .effort()
+        .and_then(|word| word.parse::<Effort>().ok());
+    if let Some(asked) = asked_effort
+        && asked > config.effort_max
+    {
+        tracing::warn!(
+            warning = "effort-ceiling-clamp",
+            asked_effort = asked.as_str(),
+            ceiling_effort = config.effort_max.as_str(),
+            "the push's effort ask clamped to the operator's ceiling"
+        );
+    }
+    let asked_max_tokens = envelope.max_output_tokens();
+    if let Some(asked) = asked_max_tokens
+        && asked > config.max_output_tokens
+    {
+        tracing::warn!(
+            warning = "max-output-tokens-ceiling-clamp",
+            asked = asked,
+            ceiling = config.max_output_tokens,
+            "the push's output token ask clamped to the operator's ceiling"
+        );
+    }
+    let asked_temperature = envelope.temperature();
+    let defaults = crate::envelope::InferenceSettingsDefaults {
+        effort_default: config.effort_default,
+        effort_max: config.effort_max,
+        max_output_tokens: config.max_output_tokens,
+        temperature: config.temperature,
+    };
+    let routes: Vec<ResolvedRoute> = envelope
+        .inference_policy()
+        .into_iter()
+        .map(|route| {
+            let settings = crate::envelope::resolve_route_settings(
+                &route,
+                asked_effort,
+                asked_max_tokens,
+                asked_temperature,
+                defaults,
+            );
+            ResolvedRoute {
+                service: route.service,
+                model: route.identifier(),
+                effort: settings.effort,
+                temperature: settings.temperature,
+                max_output_tokens: settings.max_output_tokens,
+            }
         })
         .collect();
-
-    let effort = match envelope
-        .effort()
-        .and_then(|word| word.parse::<Effort>().ok())
-    {
-        None => Some(config.effort_default),
-        Some(asked) if asked > config.effort_max => {
-            tracing::warn!(
-                warning = "effort-ceiling-clamp",
-                asked_effort = asked.as_str(),
-                ceiling_effort = config.effort_max.as_str(),
-                "the push's effort ask clamped to the operator's ceiling"
-            );
-            Some(config.effort_max)
-        }
-        Some(asked) => Some(asked),
+    let (effort, temperature, max_output_tokens) = match routes.first() {
+        Some(primary) => (
+            primary.effort,
+            primary.temperature,
+            primary.max_output_tokens,
+        ),
+        None => (
+            Some(resolve_effort(
+                asked_effort,
+                config.effort_default,
+                config.effort_max,
+            )),
+            Some(asked_temperature.unwrap_or(config.temperature)),
+            Some(asked_max_tokens.map_or(config.max_output_tokens, |v| {
+                v.min(config.max_output_tokens)
+            })),
+        ),
     };
-
-    let temperature = envelope.temperature().unwrap_or(config.temperature);
-
-    let max_output_tokens = match envelope.max_output_tokens() {
-        Some(asked) if asked > config.max_output_tokens => {
-            tracing::warn!(
-                warning = "max-output-tokens-ceiling-clamp",
-                asked = asked,
-                ceiling = config.max_output_tokens,
-                "the push's output token ask clamped to the operator's ceiling"
-            );
-            config.max_output_tokens
-        }
-        Some(asked) => asked,
-        None => config.max_output_tokens,
-    };
-
     let asked = envelope.generation_bounds();
     let total_ms = match asked.total_ms {
         Some(total) if total > config.total_ceiling_ms => {

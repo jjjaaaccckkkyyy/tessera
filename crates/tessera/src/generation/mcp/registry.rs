@@ -17,7 +17,10 @@ use super::catalog::{Catalog, CatalogKeyContext, key_digest};
 use super::client::{ListedTool, McpClient, McpError, scrub};
 use super::egress::{EgressPolicy, check_url};
 use super::oauth::{AuthServer, ResolvedAuth, TokenCache, bearer_for};
-use super::{AuthMethod, McpConfig, McpServerEntry, RESERVED_TOOL_NAMES};
+use super::{
+    AuthMethod, McpConfig, McpServerEntry, McpToolTimeoutPolicy, McpToolTimeoutSource,
+    RESERVED_TOOL_NAMES, resolve_mcp_tool_timeout_policy,
+};
 use crate::envelope::Envelope;
 use crate::generation::tools::{ToolCall, ToolExecutor, ToolOutcome, ToolSpec};
 /// Reads operator env vars (credential names resolve here, values never log).
@@ -41,6 +44,10 @@ pub struct ResolvedServer {
     pub tool_shrink: Vec<(String, super::McpToolShrinkPolicy)>,
     /// The server-wide shrink rule for tools without a per-tool rule.
     pub shrink_default: Option<super::McpToolShrinkPolicy>,
+    /// Per-tool timeout overrides from the registry entry, in registry order.
+    pub tool_timeouts_ms: Vec<(String, u64)>,
+    /// Server-wide timeout override when no per-tool rule names the tool.
+    pub timeout_default_ms: Option<u64>,
 }
 
 impl ResolvedServer {
@@ -93,6 +100,7 @@ pub struct BoundTool {
     pub definition: ToolSpec,
     pub secrets: Vec<String>,
     pub timeout: std::time::Duration,
+    pub timeout_source: McpToolTimeoutSource,
     /// The resolved shrink rule for this tool: the per-tool rule, the
     /// server default, or the blanket refusal at the fallback cap.
     pub shrink: super::McpToolShrinkPolicy,
@@ -298,6 +306,8 @@ impl McpHandle {
             allowlist: entry.tools.clone().map(|names| names.into_iter().collect()),
             tool_shrink: entry.tool_shrink.clone(),
             shrink_default: entry.shrink_default,
+            tool_timeouts_ms: entry.tool_timeouts_ms.clone(),
+            timeout_default_ms: entry.timeout_default_ms,
         }
     }
 
@@ -386,6 +396,25 @@ impl McpHandle {
     ) -> Result<Vec<ListedTool>, McpError> {
         let live_assertion = if server.actor { assertion } else { None };
         let (tools, _) = self.list_live(server, live_assertion).await?;
+        let (tools, dropped) = cap_server_tools(
+            tools,
+            self.config.tools_max_per_server,
+            server.allowlist.as_ref(),
+        );
+        if !dropped.is_empty() {
+            let order = if server.allowlist.is_some() {
+                "its allowlisted tools first, then the rest in tools/list order"
+            } else {
+                "first-N in tools/list order"
+            };
+            tracing::warn!(
+                warning = "mcp-tools-trimmed-server",
+                server_id = server.id,
+                kept = self.config.tools_max_per_server,
+                dropped = dropped.join(", "),
+                "mcp per-server tool cap trims the server to {order}"
+            );
+        }
         let secrets = server.secrets();
         self.catalog
             .put(ctx, &tools, Self::now_ms(), &secrets)
@@ -414,6 +443,11 @@ impl McpHandle {
             skip_ssrf_check_for_actor: self.config.skip_ssrf_check_for_actor,
             tools_max_per_server: self.config.tools_max_per_server,
             tool_definition_max_bytes: self.config.tool_definition_max_bytes,
+            allowlist: server.allowlist.as_ref().map(|names| {
+                let mut sorted: Vec<String> = names.iter().cloned().collect();
+                sorted.sort();
+                sorted
+            }),
         }
     }
 
@@ -423,7 +457,15 @@ impl McpHandle {
         server: &StaticServer,
         actor_assertion: Option<&str>,
     ) -> Result<(Vec<ListedTool>, Option<u64>), McpError> {
-        let client = self.client_for(server, actor_assertion).await?;
+        let discovery_timeout = resolve_mcp_tool_timeout_policy(
+            self.config.tool_timeout_ms,
+            &server.tool_timeouts_ms,
+            server.timeout_default_ms,
+            None,
+        );
+        let client = self
+            .client_for(server, actor_assertion, discovery_timeout)
+            .await?;
         let session = client.open_session("tessera").await?;
         let result = client.list_tools(&session).await;
         client.close_session(&session).await;
@@ -445,6 +487,8 @@ impl McpHandle {
             allowlist: None,
             tool_shrink: Vec::new(),
             shrink_default: None,
+            tool_timeouts_ms: Vec::new(),
+            timeout_default_ms: None,
         };
         match self.list_live(&server, None).await {
             Ok((tools, _)) => Some(server.with_tools(tools)),
@@ -461,7 +505,9 @@ impl McpHandle {
         &self,
         server: &StaticServer,
         actor_assertion: Option<&str>,
+        timeout_policy: McpToolTimeoutPolicy,
     ) -> Result<McpClient, McpError> {
+        let timeout = std::time::Duration::from_millis(timeout_policy.timeout_ms);
         check_url(&server.url, &self.policy(), server.actor)
             .await
             .map_err(McpError::Egress)?;
@@ -478,7 +524,6 @@ impl McpHandle {
         } else if bearer.is_none()
             && let Some(auth) = &server.auth
         {
-            let timeout = std::time::Duration::from_millis(self.config.tool_timeout_ms);
             let http = oauth_http_client(timeout)?;
             let url = server.url.clone();
             let policy = self.policy();
@@ -504,8 +549,9 @@ impl McpHandle {
             self.policy(),
             server.actor,
             server.pin.clone(),
-            std::time::Duration::from_millis(self.config.tool_timeout_ms),
+            timeout,
         )
+        .map(|client| client.with_timeout_source(timeout_policy.source))
     }
 
     /// Probe one registered server without touching the catalog: open a
@@ -560,6 +606,8 @@ impl McpHandle {
             allowlist: None,
             tool_shrink: Vec::new(),
             shrink_default: None,
+            tool_timeouts_ms: Vec::new(),
+            timeout_default_ms: None,
         };
         self.probe_static(&server, assertion).await
     }
@@ -580,8 +628,16 @@ impl McpHandle {
                 "actor-only mcp server requires an actor assertion".into(),
             );
         }
+        let discovery_timeout = resolve_mcp_tool_timeout_policy(
+            self.config.tool_timeout_ms,
+            &server.tool_timeouts_ms,
+            server.timeout_default_ms,
+            None,
+        );
         let outcome = async {
-            let client = self.client_for(server, assertion).await?;
+            let client = self
+                .client_for(server, assertion, discovery_timeout)
+                .await?;
             let session = client.open_session("tessera-probe").await?;
             let result = client.list_tools(&session).await;
             client.close_session(&session).await;
@@ -735,21 +791,33 @@ impl McpHandle {
         }
         ordered.extend(inline_servers.iter());
         for server in ordered {
-            let mut tools: Vec<&ListedTool> = server.tools.iter().collect();
-            // Per-server cap first: first-N in tools/list order, before the
-            // allowlist and wanted filters, so a beyond-cap tool stays
-            // unbound even when the push names it.
+            let mut tools: Vec<&ListedTool> = match &server.allowlist {
+                None => server.tools.iter().collect(),
+                Some(allow) => {
+                    let (mut preferred, rest): (Vec<_>, Vec<_>) = server
+                        .tools
+                        .iter()
+                        .partition(|tool| allow.contains(&tool.name));
+                    preferred.extend(rest);
+                    preferred
+                }
+            };
             if tools.len() > self.config.tools_max_per_server {
                 let dropped: Vec<String> = tools[self.config.tools_max_per_server..]
                     .iter()
                     .map(|t| t.name.clone())
                     .collect();
+                let order = if server.allowlist.is_some() {
+                    "its allowlisted tools first, then the rest in tools/list order"
+                } else {
+                    "first-N in tools/list order"
+                };
                 tracing::warn!(
                     warning = "mcp-tools-trimmed-server",
                     server_id = server.id,
                     kept = self.config.tools_max_per_server,
                     dropped = dropped.join(", "),
-                    "mcp per-server tool cap trims the binding to first-N in tools/list order"
+                    "mcp per-server tool cap trims the binding to {order}"
                 );
                 tools.truncate(self.config.tools_max_per_server);
             }
@@ -800,6 +868,12 @@ impl McpHandle {
                 } else {
                     None
                 };
+                let timeout_policy = resolve_mcp_tool_timeout_policy(
+                    self.config.tool_timeout_ms,
+                    &server.tool_timeouts_ms,
+                    server.timeout_default_ms,
+                    Some(&tool.name),
+                );
                 kept_by.insert(tool.name.clone(), server.id.clone());
                 bound.tools.push(BoundTool {
                     server_id: server.id.clone(),
@@ -816,7 +890,8 @@ impl McpHandle {
                         parameters: tool.input_schema.clone(),
                     },
                     secrets: server.secrets(),
-                    timeout: std::time::Duration::from_millis(self.config.tool_timeout_ms),
+                    timeout: std::time::Duration::from_millis(timeout_policy.timeout_ms),
+                    timeout_source: timeout_policy.source,
                     shrink: super::resolve_mcp_tool_shrink_policy(
                         self.config.tool_result_shrink_enabled,
                         self.config.tool_result_max_bytes as u64,
@@ -877,6 +952,8 @@ impl McpHandle {
             allowlist: None,
             tool_shrink: Vec::new(),
             shrink_default: None,
+            tool_timeouts_ms: Vec::new(),
+            timeout_default_ms: None,
         };
         let outcome = self.call_live(&server, bound, arguments).await;
         // Refresh the cached bearer once after a call-stage auth failure,
@@ -1065,18 +1142,30 @@ impl McpHandle {
         bound: &BoundTool,
         arguments: &serde_json::Value,
     ) -> Result<super::client::CallResult, McpError> {
-        let client = self
-            .client_for(server, bound.actor_assertion.as_deref())
-            .await?;
-        let session = client.open_session("tessera").await?;
-        let result = tokio::time::timeout(
-            bound.timeout,
-            client.call_tool(&session, &bound.tool_name, arguments),
-        )
-        .await
-        .map_err(|_| McpError::timeout(bound.timeout))?;
-        client.close_session(&session).await;
-        result
+        let policy = McpToolTimeoutPolicy {
+            timeout_ms: u64::try_from(bound.timeout.as_millis()).unwrap_or(u64::MAX),
+            source: bound.timeout_source,
+        };
+        let deadline = tokio::time::Instant::now() + bound.timeout;
+        let outcome = tokio::time::timeout_at(deadline, async {
+            let client = self
+                .client_for(server, bound.actor_assertion.as_deref(), policy)
+                .await?;
+            let session = client.open_session("tessera").await?;
+            let result = client
+                .call_tool(&session, &bound.tool_name, arguments)
+                .await;
+            client.close_session(&session).await;
+            result
+        })
+        .await;
+        match outcome {
+            Ok(result) => result,
+            Err(_) => Err(McpError::timeout_with_source(
+                bound.timeout,
+                bound.timeout_source,
+            )),
+        }
     }
 
     /// The [`ToolExecutor`] the generation loop drives: dispatches by bare
@@ -1099,6 +1188,33 @@ impl McpHandle {
         handle.summarizer = Some(summarizer);
         McpExecutor { handle, bound }
     }
+}
+
+/// Order a server's `tools/list` output ahead of `MCP_TOOLS_MAX_PER_SERVER`:
+/// when a registry entry carries a `tools` allowlist, allowlisted tools come
+/// first, then the rest, each group in `tools/list` order; then keep the first
+/// `cap`. Returns `(kept, dropped_names)`.
+pub fn cap_server_tools(
+    tools: Vec<ListedTool>,
+    cap: usize,
+    allowlist: Option<&HashSet<String>>,
+) -> (Vec<ListedTool>, Vec<String>) {
+    let ordered = match allowlist {
+        None => tools,
+        Some(allow) => {
+            let (mut preferred, rest): (Vec<_>, Vec<_>) = tools
+                .into_iter()
+                .partition(|tool| allow.contains(&tool.name));
+            preferred.extend(rest);
+            preferred
+        }
+    };
+    if ordered.len() <= cap {
+        return (ordered, Vec::new());
+    }
+    let mut kept = ordered;
+    let dropped = kept.split_off(cap).into_iter().map(|t| t.name).collect();
+    (kept, dropped)
 }
 
 fn error_wording(content: &[serde_json::Value]) -> String {
@@ -1160,6 +1276,8 @@ struct StaticServer {
     allowlist: Option<HashSet<String>>,
     tool_shrink: Vec<(String, super::McpToolShrinkPolicy)>,
     shrink_default: Option<super::McpToolShrinkPolicy>,
+    tool_timeouts_ms: Vec<(String, u64)>,
+    timeout_default_ms: Option<u64>,
 }
 
 impl StaticServer {
@@ -1177,6 +1295,8 @@ impl StaticServer {
             tools,
             tool_shrink: self.tool_shrink.clone(),
             shrink_default: self.shrink_default,
+            tool_timeouts_ms: self.tool_timeouts_ms.clone(),
+            timeout_default_ms: self.timeout_default_ms,
         }
     }
 

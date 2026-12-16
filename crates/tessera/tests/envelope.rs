@@ -137,6 +137,9 @@ fn inference_policy_option_rejects_non_policies() {
                 service: RouteService::OpenRouter,
                 model: "a".into(),
                 variant: Some("nitro".into()),
+                temperature: tessera::envelope::RouteOverride::Inherit,
+                effort: tessera::envelope::RouteOverride::Inherit,
+                max_output_tokens: tessera::envelope::RouteOverride::Inherit,
             },
         ]
     );
@@ -177,6 +180,9 @@ fn routing_identifiers_split_openrouter_variants_and_credence_per_service() {
             service: RouteService::OpenRouter,
             model: "a/b".into(),
             variant: Some("nitro".into()),
+            temperature: tessera::envelope::RouteOverride::Inherit,
+            effort: tessera::envelope::RouteOverride::Inherit,
+            max_output_tokens: tessera::envelope::RouteOverride::Inherit,
         }]
     );
     let policy = vec![
@@ -200,6 +206,137 @@ fn routing_identifiers_split_openrouter_variants_and_credence_per_service() {
         incompatible_effort(&[InferenceRoute::openrouter("a")], Effort::Minimal),
         None
     );
+}
+
+#[test]
+fn per_route_overrides_null_omissions_and_inline_compact_validate() {
+    use tessera::envelope::{
+        InferenceSettingsDefaults, RouteOverride, compaction_output_budget_issue,
+        resolve_compaction_route_settings, resolve_route_settings,
+    };
+    let policy = parse_inference_policy(&json!([
+        {
+            "service": "openrouter",
+            "model": "anthropic/claude-sonnet-4.5",
+            "temperature": null,
+            "effort": "high",
+            "maxOutputTokens": 12000
+        },
+        {
+            "service": "isoquant",
+            "model": "glm-5.3-flash",
+            "temperature": 0.2,
+            "effort": null,
+            "maxOutputTokens": null
+        }
+    ]))
+    .expect("per-route overrides parse");
+    assert_eq!(policy[0].temperature, RouteOverride::Omit);
+    assert_eq!(policy[0].effort, RouteOverride::Set("high".into()));
+    assert_eq!(policy[0].max_output_tokens, RouteOverride::Set(12000));
+    assert_eq!(policy[1].temperature, RouteOverride::Set(0.2));
+    assert_eq!(policy[1].effort, RouteOverride::Omit);
+    assert_eq!(policy[1].max_output_tokens, RouteOverride::Omit);
+
+    let defaults = InferenceSettingsDefaults {
+        effort_default: Effort::Low,
+        effort_max: Effort::Medium,
+        max_output_tokens: 4096,
+        temperature: 0.9,
+    };
+    let s0 = resolve_route_settings(&policy[0], None, None, None, defaults);
+    assert_eq!(s0.temperature, None);
+    assert_eq!(
+        s0.effort,
+        Some(Effort::Medium),
+        "route effort clamps to effort_max"
+    );
+    assert_eq!(
+        s0.max_output_tokens,
+        Some(4096),
+        "route maxOutputTokens clamps to daemon ceiling"
+    );
+    let s1_ask = resolve_route_settings(
+        &policy[1],
+        Some(Effort::High),
+        Some(2000),
+        Some(0.5),
+        defaults,
+    );
+    assert_eq!(
+        s1_ask.temperature,
+        Some(0.5),
+        "envelope ask wins over route override"
+    );
+    assert_eq!(
+        s1_ask.effort,
+        Some(Effort::Medium),
+        "envelope ask wins over route null and clamps"
+    );
+    assert_eq!(
+        s1_ask.max_output_tokens,
+        Some(2000),
+        "envelope ask wins over route null"
+    );
+    let s1_route = resolve_route_settings(&policy[1], None, None, None, defaults);
+    assert_eq!(s1_route.temperature, Some(0.2));
+    assert_eq!(s1_route.effort, None, "route null omits effort");
+    assert_eq!(
+        s1_route.max_output_tokens, None,
+        "route null omits maxOutputTokens"
+    );
+
+    let c_default = resolve_compaction_route_settings(&InferenceRoute::openrouter("a/b"));
+    assert_eq!(c_default.max_output_tokens, Some(8_000));
+    assert_eq!(c_default.effort, Some(Effort::Low));
+    assert_eq!(c_default.temperature, Some(0.9));
+    assert!(
+        compaction_output_budget_issue("INLINE", &policy, 10_000, "TARGET").is_none(),
+        "null maxOutputTokens is unconstrained and 12000 >= 10000"
+    );
+    let tight = parse_inference_policy(&json!([
+        {"service": "openrouter", "model": "a/b", "maxOutputTokens": 4000}
+    ]))
+    .unwrap();
+    assert!(compaction_output_budget_issue("INLINE", &tight, 8000, "TARGET").is_some());
+
+    let mut body = json!({
+        "v": 1,
+        "agentId": "a",
+        "interfaceId": "web",
+        "messageText": "hi",
+        "messageId": "m-1",
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": "2026-11-20T00:00:00.000Z",
+        "inlineCompact": true,
+    });
+    let env = validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).unwrap();
+    assert_eq!(env.inline_compact(), Some(true));
+    body["inlineCompact"] = json!("on");
+    assert!(validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).is_err());
+}
+
+#[test]
+fn system_message_validates_non_blank_and_preserves_verbatim_whitespace() {
+    let mut body = json!({
+        "v": 1,
+        "agentId": "a",
+        "interfaceId": "web",
+        "messageText": "hi",
+        "messageId": "m-sysmsg",
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": "2026-11-20T00:00:00.000Z",
+        "systemMessage": "  Keep leading/trailing whitespace.  ",
+    });
+    let env = validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).unwrap();
+    assert_eq!(
+        env.system_message(),
+        Some("  Keep leading/trailing whitespace.  ")
+    );
+    body["systemMessage"] = json!("   \n\t  ");
+    assert!(validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).is_err());
+    body["systemMessage"] = json!("");
+    assert!(validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).is_err());
 }
 
 #[test]

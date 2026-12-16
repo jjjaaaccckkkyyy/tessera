@@ -29,6 +29,8 @@ fn start(ambient: Option<&serde_json::Value>) -> AttemptStart<'_> {
         message_id: "m-ambient-1",
         message_text: "hello",
         ambient,
+        system_message: None,
+        attachments: None,
         model: "operator/default",
         routing: None,
         inference: None,

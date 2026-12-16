@@ -80,7 +80,12 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
             total_ceiling_ms: 115_000,
             recursion_limit: Some(17),
             compaction_enabled: false,
-            compaction_threshold_bytes: 0,
+            compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+            compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+            compaction_summary_target_tokens:
+                tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+            compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+            compaction_inference_routing: None,
             has_openrouter_key: true,
             has_isoquant_key: true,
         },
@@ -118,10 +123,11 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
         .position(|t| t == "first question")
         .expect("the second generation replays the first human turn from the store alone");
     assert_eq!(second[first_at + 1], "Hello world", "pairs replay in order");
-    assert_eq!(
-        second.last().unwrap(),
-        "second questionsecond question",
-        "the incoming text stays last (rig batches the duplicate prompt)"
+    let incoming = second.last().unwrap();
+    assert!(
+        incoming.starts_with(r#"<system-reminder type="ambient">"#)
+            && incoming.ends_with("second question"),
+        "the incoming text stays last behind the ambient reminder: {incoming}"
     );
 
     let loaded = store.load("agent-it", "web").await.unwrap();

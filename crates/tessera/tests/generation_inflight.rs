@@ -29,11 +29,14 @@ fn spec(model: &str) -> GenSpec {
         model: model.into(),
         messages: vec![],
         prompt: "go".into(),
-        temperature: 0.9,
-        max_output_tokens: 3500,
+        prompt_parts: Vec::new(),
+        temperature: Some(0.9),
+        max_output_tokens: Some(3500),
         effort: Some(Effort::High),
         routing: ProviderRouting::default(),
         idle: Duration::from_secs(35),
+        session_id: None,
+        cache_anchors: None,
     }
 }
 
@@ -79,7 +82,12 @@ async fn an_over_threshold_transcript_compacts_older_rounds_mid_loop() {
                     hint_turns: 6,
                     max_steps: 17,
                     compaction_enabled: true,
-                    compaction_threshold_bytes: 1,
+                    compaction_token_threshold: 1,
+                    compaction_keep_messages: 2,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
                 boundary: None::<&mut NoBoundary>,
                 hook: &tessera::generation::plan::NoopPlanHook,
@@ -132,7 +140,14 @@ async fn a_gated_check_leaves_history_untouched() {
                     hint_turns: 6,
                     max_steps: 17,
                     compaction_enabled: false,
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
                 boundary: None::<&mut NoBoundary>,
                 hook: &tessera::generation::plan::NoopPlanHook,

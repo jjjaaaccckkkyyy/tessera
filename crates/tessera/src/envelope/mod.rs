@@ -5,6 +5,7 @@
 //! and human ids, and a leftover `context` or `conversationId` gets a pointed
 //! 400 instead of being stripped.
 
+pub mod attachments;
 pub(crate) mod schema;
 
 use std::sync::LazyLock;
@@ -16,6 +17,14 @@ use schema::{
     Issue, Keys, NumCheck, Presence, Schema, Seg, SizeCheck, StrCheck, canonical_numbers,
 };
 
+pub use attachments::{
+    ATTACHMENT_FILENAME_MAX_CHARS, ATTACHMENT_MAX_COUNT, ATTACHMENT_MAX_RAW_BYTES,
+    ATTACHMENT_MAX_TOTAL_RAW_BYTES, ATTACHMENT_TEXT_MAX_RAW_BYTES, AttachmentKind,
+    AttachmentSummary, ClassifiedAttachment, EnvelopeAttachment, SUPPORTED_IMAGE_MIME_TYPES,
+    SUPPORTED_PDF_MIME_TYPE, classify_attachment, classify_attachment_mime, decode_utf8_attachment,
+    decoded_base64_bytes, format_attachment_history_text, format_byte_size, is_bare_lowercase_mime,
+    is_canonical_base64, is_text_mime_type, sniff_magic_mime, summarize_attachments,
+};
 pub const AGENT_ID_MAX: usize = 256;
 pub const ACTOR_ASSERTION_CAP: usize = 8192;
 pub const MCP_SERVERS_CAP: usize = 16;
@@ -62,12 +71,28 @@ impl RouteService {
     }
 }
 
-/// One route of an inference policy: the service plus the model it addresses.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Tri-state per-route inference override: absent inherits the daemon/envelope
+/// default, `null` omits the parameter on the wire, and a value overrides it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RouteOverride<T> {
+    #[default]
+    Inherit,
+    Omit,
+    Set(T),
+}
+
+impl<T: Eq> Eq for RouteOverride<T> {}
+
+/// One route of an inference policy: the service, model, optional OpenRouter
+/// variant, and optional per-route inference overrides (`null` omits on wire).
+#[derive(Clone, Debug, PartialEq)]
 pub struct InferenceRoute {
     pub service: RouteService,
     pub model: String,
     pub variant: Option<String>,
+    pub temperature: RouteOverride<f64>,
+    pub effort: RouteOverride<String>,
+    pub max_output_tokens: RouteOverride<u64>,
 }
 
 impl InferenceRoute {
@@ -76,6 +101,9 @@ impl InferenceRoute {
             service: RouteService::OpenRouter,
             model: model.into(),
             variant: None,
+            temperature: RouteOverride::Inherit,
+            effort: RouteOverride::Inherit,
+            max_output_tokens: RouteOverride::Inherit,
         }
     }
 
@@ -84,6 +112,9 @@ impl InferenceRoute {
             service: RouteService::Isoquant,
             model: model.into(),
             variant: None,
+            temperature: RouteOverride::Inherit,
+            effort: RouteOverride::Inherit,
+            max_output_tokens: RouteOverride::Inherit,
         }
     }
 
@@ -99,6 +130,21 @@ impl InferenceRoute {
         let mut route = json!({"service": self.service.as_str(), "model": self.model});
         if let Some(variant) = &self.variant {
             route["variant"] = json!(variant);
+        }
+        match self.temperature {
+            RouteOverride::Inherit => {}
+            RouteOverride::Omit => route["temperature"] = Value::Null,
+            RouteOverride::Set(v) => route["temperature"] = json!(v),
+        }
+        match &self.effort {
+            RouteOverride::Inherit => {}
+            RouteOverride::Omit => route["effort"] = Value::Null,
+            RouteOverride::Set(v) => route["effort"] = json!(v),
+        }
+        match self.max_output_tokens {
+            RouteOverride::Inherit => {}
+            RouteOverride::Omit => route["maxOutputTokens"] = Value::Null,
+            RouteOverride::Set(v) => route["maxOutputTokens"] = json!(v),
         }
         route
     }
@@ -128,9 +174,11 @@ pub fn openrouter_only(value: &str) -> InferencePolicy {
         service: RouteService::OpenRouter,
         model: slug,
         variant,
+        temperature: RouteOverride::Inherit,
+        effort: RouteOverride::Inherit,
+        max_output_tokens: RouteOverride::Inherit,
     }]
 }
-
 /// Which Isoquant models take which effort levels. Unlisted models take any
 /// effort. Source parity: `platform/inference.ts` `isoquantEffort`.
 pub const ISOQUANT_EFFORT: &[(&str, &[&str])] = &[
@@ -170,17 +218,117 @@ pub fn missing_route_credential(
     None
 }
 
-/// The intake/admission guard for Isoquant effort levels: the effective
-/// effort must sit in every selected Isoquant model's list, like the source
-/// `incompatibleEffort`.
-pub fn incompatible_effort(
+/// Effective per-route inference settings after applying envelope asks, route
+/// overrides (`null` omits on wire), and operator defaults/ceilings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedInferenceSettings {
+    pub effort: Option<crate::generation::Effort>,
+    pub max_output_tokens: Option<u64>,
+    pub temperature: Option<f64>,
+}
+
+/// Operator reply-generation defaults and ceilings for `resolve_route_settings`.
+#[derive(Clone, Copy, Debug)]
+pub struct InferenceSettingsDefaults {
+    pub effort_default: crate::generation::Effort,
+    pub effort_max: crate::generation::Effort,
+    pub max_output_tokens: u64,
+    pub temperature: f64,
+}
+
+/// Default compaction inference settings when a compaction route omits a field.
+pub const COMPACTION_INFERENCE_DEFAULT_TEMPERATURE: f64 = 0.9;
+pub const COMPACTION_INFERENCE_DEFAULT_EFFORT: crate::generation::Effort =
+    crate::generation::Effort::Low;
+pub const COMPACTION_INFERENCE_DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8_000;
+
+/// Resolve one reply route against envelope asks and operator defaults/ceilings.
+/// Envelope ask > route override (`null` omits) > operator default.
+pub fn resolve_route_settings(
+    route: &InferenceRoute,
+    asked_effort: Option<crate::generation::Effort>,
+    asked_max_output_tokens: Option<u64>,
+    asked_temperature: Option<f64>,
+    defaults: InferenceSettingsDefaults,
+) -> ResolvedInferenceSettings {
+    let clamp_effort = |v: crate::generation::Effort| {
+        if v > defaults.effort_max {
+            defaults.effort_max
+        } else {
+            v
+        }
+    };
+    let effort = match asked_effort {
+        Some(asked) => Some(clamp_effort(asked)),
+        None => match &route.effort {
+            RouteOverride::Omit => None,
+            RouteOverride::Set(word) => word
+                .parse::<crate::generation::Effort>()
+                .ok()
+                .map(clamp_effort),
+            RouteOverride::Inherit => Some(defaults.effort_default),
+        },
+    };
+    let max_output_tokens = match asked_max_output_tokens {
+        Some(asked) => Some(asked.min(defaults.max_output_tokens)),
+        None => match route.max_output_tokens {
+            RouteOverride::Omit => None,
+            RouteOverride::Set(v) => Some(v.min(defaults.max_output_tokens)),
+            RouteOverride::Inherit => Some(defaults.max_output_tokens),
+        },
+    };
+    let temperature = match asked_temperature {
+        Some(asked) => Some(asked),
+        None => match route.temperature {
+            RouteOverride::Omit => None,
+            RouteOverride::Set(v) => Some(v),
+            RouteOverride::Inherit => Some(defaults.temperature),
+        },
+    };
+    ResolvedInferenceSettings {
+        effort,
+        max_output_tokens,
+        temperature,
+    }
+}
+
+/// Resolve one compaction route against `COMPACTION_INFERENCE_DEFAULT_*`.
+/// Route `null` omits the field on the wire; absent inherits the compaction default.
+pub fn resolve_compaction_route_settings(route: &InferenceRoute) -> ResolvedInferenceSettings {
+    let temperature = match route.temperature {
+        RouteOverride::Omit => None,
+        RouteOverride::Set(v) => Some(v),
+        RouteOverride::Inherit => Some(COMPACTION_INFERENCE_DEFAULT_TEMPERATURE),
+    };
+    let effort = match &route.effort {
+        RouteOverride::Omit => None,
+        RouteOverride::Set(word) => word.parse::<crate::generation::Effort>().ok(),
+        RouteOverride::Inherit => Some(COMPACTION_INFERENCE_DEFAULT_EFFORT),
+    };
+    let max_output_tokens = match route.max_output_tokens {
+        RouteOverride::Omit => None,
+        RouteOverride::Set(v) => Some(v),
+        RouteOverride::Inherit => Some(COMPACTION_INFERENCE_DEFAULT_MAX_OUTPUT_TOKENS),
+    };
+    ResolvedInferenceSettings {
+        effort,
+        max_output_tokens,
+        temperature,
+    }
+}
+
+/// Check every selected Isoquant route's effective effort against its supported list.
+pub fn incompatible_effort_for(
     policy: &[InferenceRoute],
-    effort: crate::generation::Effort,
+    effort_for_route: impl Fn(&InferenceRoute) -> Option<crate::generation::Effort>,
 ) -> Option<String> {
     for route in policy {
         if route.service != RouteService::Isoquant {
             continue;
         }
+        let Some(effort) = effort_for_route(route) else {
+            continue;
+        };
         if let Some((_, supported)) = ISOQUANT_EFFORT
             .iter()
             .find(|(model, _)| *model == route.model)
@@ -190,6 +338,34 @@ pub fn incompatible_effort(
                 "effort: effective effort '{}' is not supported by the selected Isoquant model (use {})",
                 effort.as_str(),
                 supported.join(", ")
+            ));
+        }
+    }
+    None
+}
+
+/// Check a uniform effective effort across every Isoquant route in `policy`.
+pub fn incompatible_effort(
+    policy: &[InferenceRoute],
+    effort: crate::generation::Effort,
+) -> Option<String> {
+    incompatible_effort_for(policy, |_| Some(effort))
+}
+
+/// Refuse compaction routes whose resolved `maxOutputTokens` cap sits below
+/// `target_tokens` (leaving no room for the summary target).
+pub fn compaction_output_budget_issue(
+    setting_name: &str,
+    policy: &[InferenceRoute],
+    target_tokens: u64,
+    target_setting_name: &str,
+) -> Option<String> {
+    for (index, route) in policy.iter().enumerate() {
+        if let Some(cap) = resolve_compaction_route_settings(route).max_output_tokens
+            && cap < target_tokens
+        {
+            return Some(format!(
+                "{setting_name} route[{index}].maxOutputTokens ({cap}) must be >= {target_setting_name} ({target_tokens})"
             ));
         }
     }
@@ -380,6 +556,11 @@ impl Envelope {
         self.json.get("temperature").and_then(Value::as_f64)
     }
 
+    /// Per-push inline compaction override; `None` keeps the daemon default.
+    pub fn inline_compact(&self) -> Option<bool> {
+        self.json.get("inlineCompact").and_then(Value::as_bool)
+    }
+
     /// The per-envelope output-token ask, when the producer chose one.
     pub fn max_output_tokens(&self) -> Option<u64> {
         self.json.get("maxOutputTokens").and_then(Value::as_u64)
@@ -522,9 +703,28 @@ impl Envelope {
         self.json.get("dynamicPrompt").and_then(Value::as_str)
     }
 
+    /// Caller-authored inline system message, served verbatim as the seventh
+    /// system-message level (after dynamic, before identity and summary).
+    pub fn system_message(&self) -> Option<&str> {
+        self.json.get("systemMessage").and_then(Value::as_str)
+    }
+
     /// The ambient facts the push rode in with, when it carried any.
     pub fn ambient(&self) -> Option<&Value> {
         self.json.get("ambient")
+    }
+
+    /// Native attachments carried by the envelope, when present.
+    pub fn attachments(&self) -> Option<Vec<EnvelopeAttachment>> {
+        self.json
+            .get("attachments")
+            .and_then(attachments::parse_validated_attachments)
+    }
+
+    /// Redaction-safe attachment metadata summaries for logs and Langfuse traces.
+    pub fn attachment_summaries(&self) -> Option<Vec<AttachmentSummary>> {
+        self.attachments()
+            .map(|items| summarize_attachments(&items))
     }
 
     /// Whether the push asks for working-line plan events: the envelope's
@@ -719,6 +919,9 @@ pub fn validate_envelope(
                     .get("variant")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                temperature: RouteOverride::Inherit,
+                effort: RouteOverride::Inherit,
+                max_output_tokens: RouteOverride::Inherit,
             }],
             None => default_route.to_vec(),
         };
@@ -742,6 +945,18 @@ pub fn parse_inference_policy(value: &Value) -> Result<InferencePolicy, String> 
     Ok(policy_routes(&parsed.value))
 }
 
+fn parse_override<T>(
+    route: &Value,
+    key: &str,
+    parse: impl Fn(&Value) -> Option<T>,
+) -> RouteOverride<T> {
+    match route.get(key) {
+        None => RouteOverride::Inherit,
+        Some(Value::Null) => RouteOverride::Omit,
+        Some(value) => parse(value).map_or(RouteOverride::Inherit, RouteOverride::Set),
+    }
+}
+
 fn policy_routes(value: &Value) -> InferencePolicy {
     value
         .as_array()
@@ -758,6 +973,9 @@ fn policy_routes(value: &Value) -> InferencePolicy {
                         .get("variant")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    temperature: parse_override(route, "temperature", Value::as_f64),
+                    effort: parse_override(route, "effort", |v| v.as_str().map(str::to_owned)),
+                    max_output_tokens: parse_override(route, "maxOutputTokens", Value::as_u64),
                 })
                 .collect()
         })
@@ -1027,8 +1245,35 @@ fn pre(check: schema::Preprocess, inner: Schema) -> Schema {
     Schema::Pre(check, Box::new(inner))
 }
 
+fn route_settings_fields() -> Vec<(&'static str, Presence, Schema)> {
+    vec![
+        opt(
+            "temperature",
+            Schema::Union(vec![
+                Schema::Null,
+                n(vec![NumCheck::Min(0.0), NumCheck::Max(2.0)]),
+            ]),
+        ),
+        opt(
+            "effort",
+            Schema::Union(vec![Schema::Null, Schema::Enum(EFFORT_VOCABULARY)]),
+        ),
+        opt(
+            "maxOutputTokens",
+            Schema::Union(vec![
+                Schema::Null,
+                n(vec![
+                    NumCheck::Int,
+                    NumCheck::Min(1.0),
+                    NumCheck::Max(9_007_199_254_740_991.0),
+                ]),
+            ]),
+        ),
+    ]
+}
+
 fn openrouter_route() -> Schema {
-    strict(vec![
+    let mut fields = vec![
         req("service", Schema::Literal(json!("openrouter"))),
         req(
             "model",
@@ -1038,7 +1283,9 @@ fn openrouter_route() -> Schema {
             )]),
         ),
         opt("variant", Schema::Enum(MODEL_VARIANTS)),
-    ])
+    ];
+    fields.extend(route_settings_fields());
+    strict(fields)
 }
 
 fn isoquant_model(value: &Map<String, Value>) -> bool {
@@ -1055,17 +1302,19 @@ fn isoquant_model(value: &Map<String, Value>) -> bool {
 /// Isoquant takes the bare model: OpenRouter's `:nitro` /`:floor` suffixes
 /// are rejected here, like the source `isoquantRoute` refine.
 fn isoquant_route() -> Schema {
+    let mut fields = vec![
+        req("service", Schema::Literal(json!("isoquant"))),
+        req(
+            "model",
+            s(vec![StrCheck::Custom(
+                not_blank,
+                "model must not be empty".into(),
+            )]),
+        ),
+    ];
+    fields.extend(route_settings_fields());
     Schema::Object(
-        vec![
-            req("service", Schema::Literal(json!("isoquant"))),
-            req(
-                "model",
-                s(vec![StrCheck::Custom(
-                    not_blank,
-                    "model must not be empty".into(),
-                )]),
-            ),
-        ],
+        fields,
         Keys::Strict,
         Some((
             isoquant_model,
@@ -1362,6 +1611,13 @@ fn envelope_schema() -> Schema {
         opt("fetch", fetch()),
         opt("prompt", prompt),
         opt("dynamicPrompt", dynamic_prompt),
+        opt(
+            "systemMessage",
+            s(vec![StrCheck::Custom(
+                not_blank,
+                "must not be empty or whitespace-only".into(),
+            )]),
+        ),
         opt("generation", generation_bounds()),
         opt("mcp", mcp()),
         opt("actor", actor),
@@ -1386,6 +1642,11 @@ fn envelope_schema() -> Schema {
             ]),
         ),
         opt("ambient", ambient()),
+        opt(
+            "attachments",
+            pre(attachments::validate_attachments_pre, Schema::Unknown),
+        ),
+        opt("inlineCompact", Schema::Bool),
     ];
     pre(removed_root_keys, Schema::Object(shape, Keys::Strip, None))
 }

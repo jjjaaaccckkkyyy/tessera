@@ -80,24 +80,22 @@ Notes
 
 /// The bundled tools-guide body, synced from the live `production` label
 /// like the persona. An empty resolved body leaves the level inert.
-pub const BUNDLED_TOOLS_GUIDE_TEMPLATE: &str =
-    "use web_fetch for api calls.\nto create html use file_* tools";
+pub const BUNDLED_TOOLS_GUIDE_TEMPLATE: &str = "use web_fetch for api calls or fetching raw content directly.\nuse extract_document with a prompt to extract information from a web page, pdf, image, or text url using an llm.\nto create html use file_* tools";
 
 /// ADR-0006: `archetype` is dropped and `agentName` is optional. With a name
 /// the identity names them; without one it renders bare.
 pub const BUNDLED_IDENTITY_TEMPLATE: &str = "{{#agentName}}You are {{agentName}}, an{{/agentName}}{{^agentName}}You are an{{/agentName}} agent working for the person messaging you.";
 
-/// The per-turn hint rewritten onto the ambient message every tool-loop
-/// turn: completed tool turns and the suggested total. Advisory, never a
-/// limit. Source parity: `platform/ambient.ts` `runtimeTurnHint`.
+/// The per-turn hint attached transiently as a `<system-reminder>` on every
+/// tool-loop turn: completed tool turns and the suggested total. Advisory,
+/// never a limit. Source parity: `platform/ambient.ts` `runtimeTurnHint`.
 pub fn runtime_turn_hint(completed: u64, suggested: u64) -> String {
     format!(
-        "<runtime-turn-hint>Completed tool turns: {completed}. Suggested total: {suggested}. Registration-only and working-line-only batches do not count. This is advisory, not a limit. Batch independent tool calls together. Tools remain available beyond the suggestion.</runtime-turn-hint>"
+        r#"<system-reminder type="runtime-turn-hint">Completed tool turns: {completed}. Suggested total: {suggested}.</system-reminder>"#
     )
 }
 /// Appended to the core body with one space, only when tools are bound.
-pub const TOOL_GUIDANCE_BLOCK: &str = "You can make several tool calls in one turn: they run in parallel and each is answered separately. When independent lookups would serve the reply, make them together in one turn; when a call's input depends on another call's result, wait for that result and make the dependent call in a later turn. Fan out only when calls are genuinely independent.";
-
+pub const TOOL_GUIDANCE_BLOCK: &str = "You can make several tool calls in one turn: they run in parallel and each is answered separately. When independent lookups would serve the reply, make them together in one turn; when a call's input depends on another call's result, wait for that result and make the dependent call in a later turn. Fan out only when calls are genuinely independent. Registration-only and working-line-only batches do not count toward tool turns. Suggested tool turn totals are advisory, not a limit; tools remain available beyond the suggestion.";
 /// Render an identity template against an optional agent name.
 ///
 /// `{{#agentName}}...{{/agentName}}` keeps its body only when the trimmed
@@ -176,6 +174,19 @@ fn interpolate(template: &str, vars: &[(&str, &str)]) -> String {
     out
 }
 
+/// Opening tag wrapping the ambient block on the Human message.
+pub const AMBIENT_OPEN_TAG: &str = r#"<system-reminder type="ambient">"#;
+/// Closing tag wrapping the ambient block on the Human message.
+pub const AMBIENT_CLOSE_TAG: &str = "</system-reminder>";
+
+pub fn wrap_ambient_block(body: &str) -> String {
+    format!("{AMBIENT_OPEN_TAG}{body}{AMBIENT_CLOSE_TAG}")
+}
+
+pub fn is_ambient_block_text(text: &str) -> bool {
+    text.starts_with(AMBIENT_OPEN_TAG) && text.ends_with(AMBIENT_CLOSE_TAG)
+}
+
 /// The ambient time header: `Current time (UTC): <ISO>.` with millisecond
 /// precision, like the source `ambientTimeHeader`.
 pub const AMBIENT_TIME_PREFIX: &str = "Current time (UTC): ";
@@ -185,15 +196,11 @@ pub const AMBIENT_PLACE_PREFIX: &str = "The human is in ";
 pub const AMBIENT_FACT_MEMBERS: [&str; 2] = ["timezone", "locale"];
 
 pub fn ambient_time_header(now: DateTime<Utc>) -> String {
-    format!(
-        "{AMBIENT_TIME_PREFIX}{}.",
-        now.format("%Y-%m-%dT%H:%M:%S%.3fZ")
-    )
+    format!("{AMBIENT_TIME_PREFIX}{}.", now.format("%Y-%m-%dT%H:%MZ"))
 }
 
-/// The length of the time body (`YYYY-MM-DDTHH:MM:SS.mmmZ.`) at the start of
-/// `rest`, or `None` when it is not the composer's shape. Powers both the
-/// per-turn hint split and the export mask's trusted prefix.
+/// The length of the minute-precision UTC time body (`YYYY-MM-DDTHH:MMZ.`) at
+/// the start of `rest`, or `None` when it is not the composer's shape.
 pub fn ambient_time_body_len(rest: &str) -> Option<usize> {
     let bytes = rest.as_bytes();
     let digits = |range: std::ops::Range<usize>| {
@@ -210,16 +217,12 @@ pub fn ambient_time_body_len(rest: &str) -> Option<usize> {
         || digits(11..13).is_none()
         || bytes.get(13) != Some(&b':')
         || digits(14..16).is_none()
-        || bytes.get(16) != Some(&b':')
-        || digits(17..19).is_none()
-        || bytes.get(19) != Some(&b'.')
-        || digits(20..23).is_none()
-        || bytes.get(23) != Some(&b'Z')
-        || bytes.get(24) != Some(&b'.')
+        || bytes.get(16) != Some(&b'Z')
+        || bytes.get(17) != Some(&b'.')
     {
         return None;
     }
-    Some(25)
+    Some(18)
 }
 
 /// The ambient system text for one header: the header alone without an
@@ -292,25 +295,37 @@ impl AssembledRole {
     }
 }
 
-/// Assemble the ordered message stack (`agent.ts:60-73`): core (plus the
-/// tool-guidance block when tools are bound), persona, tools guide,
-/// dynamic, identity, summary, replayed exchanges, ambient, and the
-/// incoming human message last. Blank persona, tools-guide, and dynamic
-/// levels omit; identity and summary ride verbatim. Reordering a line
-/// breaks the pinned assembly tests, like the source.
+/// Full prompt assembly result including the wrapped ambient reminder part
+/// and prefix-caching breakpoint anchors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssembledPrompt {
+    pub messages: Vec<AssembledMessage>,
+    pub ambient_part: String,
+    pub cache_anchors: super::PromptCacheAnchors,
+}
+
+/// Assemble the ordered message stack along with prefix-caching anchors and
+/// the wrapped ambient `<system-reminder>` part for the incoming Human turn.
+///
+/// Order: core (plus tool guidance when tools are bound), persona, tools guide,
+/// dynamic, caller-authored envelope `systemMessage`, identity, summary,
+/// replayed exchanges, and the incoming human message last. Ambient rides as
+/// the first `<system-reminder type="ambient">` part on the Human message,
+/// never as a separate mid-array system message.
 #[allow(clippy::too_many_arguments)]
-pub fn assemble(
+pub fn assemble_with_anchors(
     core: &str,
     persona: Option<&str>,
     tools_guide: Option<&str>,
     dynamic: Option<&str>,
+    system_message: Option<&str>,
     identity: &str,
     summary: &str,
     exchanges: &[(&str, &str)],
     ambient: &str,
     incoming: &str,
     tools_bound: bool,
-) -> Vec<AssembledMessage> {
+) -> AssembledPrompt {
     let system = |text: String| AssembledMessage {
         role: AssembledRole::System,
         text,
@@ -321,15 +336,22 @@ pub fn assemble(
     } else {
         core.to_owned()
     }));
+    let mut global_system_idx = 0usize;
     if let Some(persona) = persona.filter(|body| !body.trim().is_empty()) {
+        global_system_idx = messages.len();
         messages.push(system(persona.to_owned()));
     }
     if let Some(tools_guide) = tools_guide.filter(|body| !body.trim().is_empty()) {
+        global_system_idx = messages.len();
         messages.push(system(tools_guide.to_owned()));
     }
     if let Some(dynamic) = dynamic.filter(|body| !body.trim().is_empty()) {
         messages.push(system(dynamic.to_owned()));
     }
+    if let Some(system_message) = system_message {
+        messages.push(system(system_message.to_owned()));
+    }
+    let mind_system_idx = messages.len();
     messages.push(system(identity.to_owned()));
     let summary = summary.trim();
     if !summary.is_empty() {
@@ -346,12 +368,51 @@ pub fn assemble(
             text: (*text).to_owned(),
         });
     }
-    messages.push(system(ambient.to_owned()));
+    let current_turn_idx = messages.len();
     messages.push(AssembledMessage {
         role: AssembledRole::Human,
         text: incoming.to_owned(),
     });
-    messages
+    AssembledPrompt {
+        messages,
+        ambient_part: wrap_ambient_block(ambient),
+        cache_anchors: super::PromptCacheAnchors {
+            global_system_idx: Some(global_system_idx),
+            mind_system_idx: Some(mind_system_idx),
+            current_turn_idx: Some(current_turn_idx),
+        },
+    }
+}
+
+/// Assemble the ordered message stack (convenience wrapper returning only messages).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble(
+    core: &str,
+    persona: Option<&str>,
+    tools_guide: Option<&str>,
+    dynamic: Option<&str>,
+    system_message: Option<&str>,
+    identity: &str,
+    summary: &str,
+    exchanges: &[(&str, &str)],
+    ambient: &str,
+    incoming: &str,
+    tools_bound: bool,
+) -> Vec<AssembledMessage> {
+    assemble_with_anchors(
+        core,
+        persona,
+        tools_guide,
+        dynamic,
+        system_message,
+        identity,
+        summary,
+        exchanges,
+        ambient,
+        incoming,
+        tools_bound,
+    )
+    .messages
 }
 
 #[cfg(test)]
@@ -362,6 +423,7 @@ mod tests {
     fn unknown_exchange_roles_replay_as_the_assistant() {
         let exchanges: Vec<(String, String)> = assemble(
             "core",
+            None,
             None,
             None,
             None,

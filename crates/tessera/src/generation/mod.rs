@@ -5,14 +5,17 @@
 //! swapped without touching intake, drain, outlet, or store code. The rig
 //! version is pinned exactly in the workspace manifest.
 
+pub mod attachments;
 mod effort;
 pub mod fetch;
+pub mod fetch_content;
 pub mod fetch_retry;
 pub mod inflight;
 pub mod isoquant;
 pub mod mcp;
 mod openrouter;
 pub mod plan;
+pub mod prompt_cache;
 mod prompt_source;
 pub mod prompts;
 mod resolve;
@@ -41,17 +44,29 @@ pub use resolve::{
     resolve_effort,
 };
 
+pub use attachments::{
+    InvalidAttachmentError, RenderedUserContent, UserContentPart, estimate_content_bytes,
+    estimate_parts_bytes, estimate_rig_message_bytes, render_user_content,
+    sanitize_content_for_compaction,
+};
 pub use fetch::FetchConfig;
 pub use inflight::{
-    COMPACTION_INSTRUCTIONS, COMPACTION_MARKER, COMPACTION_MAX_OUTPUT_TOKENS,
+    BYTES_PER_TOKEN, COMPACTION_INSTRUCTIONS, COMPACTION_MARKER, COMPACTION_MAX_OUTPUT_TOKENS,
     COMPACTION_MAX_SUMMARY_BYTES, COMPACTION_TIMEOUT, DEFAULT_COMPACTION_THRESHOLD_BYTES,
-    compaction_prefix, compaction_records, transcript_bytes, valid_summary,
+    DEFAULT_INLINE_COMPACT_KEEP_MESSAGES, DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+    DEFAULT_INLINE_COMPACT_TIMEOUT_MS, DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+    compaction_instructions, compaction_prefix, compaction_prefix_with_keep, compaction_records,
+    compaction_target_words, estimate_transcript_tokens, transcript_bytes, valid_summary,
+    valid_summary_for_budget,
+};
+pub use prompt_cache::{
+    PromptCacheAnchors, apply_prompt_cache_breakpoints, supports_explicit_cache_control,
 };
 pub use search::SearchConfig;
 pub use summarize::{SUMMARY_INSTRUCTIONS, SummaryRoute, ToolResultSummarizer};
 pub use tools::{
     CallOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolShrinkTelemetry, ToolSpec,
-    error_observation,
+    error_observation, tool_definitions_size,
 };
 
 /// Who spoke one message of the assembled stack: a system level, or a
@@ -106,14 +121,23 @@ pub struct GenSpec {
     pub messages: Vec<Turn>,
     /// The incoming human message; always sent last.
     pub prompt: String,
-    pub temperature: f64,
-    pub max_output_tokens: u64,
-    /// `None` leaves reasoning to the model's default.
+    /// Optional multimodal content parts for the incoming human message.
+    /// When non-empty, these replace `prompt` on the wire verbatim.
+    pub prompt_parts: Vec<UserContentPart>,
+    /// `None` omits `temperature` on the wire (route `temperature: null`).
+    pub temperature: Option<f64>,
+    /// `None` omits `max_tokens` on the wire (route `maxOutputTokens: null`).
+    pub max_output_tokens: Option<u64>,
+    /// `None` leaves reasoning to the model's default (route `effort: null`).
     pub effort: Option<Effort>,
     pub routing: ProviderRouting,
     /// Idle watchdog window: the stream aborts when no content or reasoning
     /// arrives for this long.
     pub idle: Duration,
+    /// Optional OpenRouter sticky-routing session identifier.
+    pub session_id: Option<String>,
+    /// Optional prefix-caching breakpoint anchors for supported OpenRouter models.
+    pub cache_anchors: Option<PromptCacheAnchors>,
 }
 
 /// A streamed fragment, handed to the caller as it lands.
@@ -277,20 +301,41 @@ pub trait BetweenTurns: Send {
 /// suggestion rides the ambient hint only, while the hard step bound fails
 /// the attempt past it. Registration-only and working-line-only batches
 /// consume neither.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct LoopLimits {
     /// Advisory suggested total; hint text only, never a stop.
     pub hint_turns: u64,
     /// Hard bound on executed tool rounds; exceeding it fails the attempt.
     pub max_steps: u64,
-    /// In-flight compaction beside tool execution (default off): an
-    /// over-threshold transcript summarizes older rounds through the same
-    /// route's model before the next request.
+    /// In-flight compaction beside tool execution (default off).
     pub compaction_enabled: bool,
-    /// Serialized transcript content bytes that trigger a compaction check.
-    pub compaction_threshold_bytes: u64,
+    /// Estimated transcript token threshold above which in-flight compaction triggers.
+    pub compaction_token_threshold: u64,
+    /// Minimum recent non-system messages kept verbatim when in-flight compaction runs.
+    pub compaction_keep_messages: usize,
+    /// Target summary token budget for inline compaction.
+    pub compaction_summary_target_tokens: u64,
+    /// Per-check timeout for auxiliary in-flight compaction inference in milliseconds.
+    pub compaction_timeout_ms: u64,
+    /// Optional dedicated compaction route(s); `None` reuses the reply route with
+    /// `max_output_tokens = Some(8_000)`.
+    pub compaction_routes: Option<Vec<ResolvedRoute>>,
 }
 
+impl Default for LoopLimits {
+    fn default() -> Self {
+        Self {
+            hint_turns: 6,
+            max_steps: RECURSION_FLOOR,
+            compaction_enabled: false,
+            compaction_token_threshold: DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+            compaction_keep_messages: DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+            compaction_summary_target_tokens: DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+            compaction_timeout_ms: DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+            compaction_routes: None,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Generator {
     inner: openrouter::Client,

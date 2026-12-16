@@ -61,10 +61,12 @@ fn postprocess_help_lists_the_consumer_flags() {
     for flag in [
         "--postprocess-queue-url",
         "--postprocess-workers",
-        "--compaction-sink-url",
-        "--compaction-keep-messages",
-        "--compaction-token-threshold",
-        "--compaction-message-threshold",
+        "--postprocess-compact-inference-routing",
+        "--postprocess-compact-sink-url",
+        "--postprocess-compact-keep-messages",
+        "--postprocess-compact-token-threshold",
+        "--postprocess-compact-message-threshold",
+        "--postprocess-compact-summary-target-tokens",
     ] {
         assert!(
             help.contains(flag),

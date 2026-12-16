@@ -392,7 +392,12 @@ pub fn inference() -> InferenceConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         recursion_limit: Some(17),
-        inflight_compaction_enabled: false,
-        inflight_compaction_threshold_bytes: 0,
+        inline_compact_enabled: false,
+        inline_compact_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+        inline_compact_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+        inline_compact_summary_target_tokens:
+            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+        inline_compact_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+        inline_compact_inference_routing: None,
     }
 }

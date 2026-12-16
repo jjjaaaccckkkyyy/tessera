@@ -48,6 +48,7 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
         skip_ssrf_check_for_actor: true,
         tools_max_per_server: 2,
         tool_definition_max_bytes: 16_384,
+        allowlist: None,
     };
     assert!(
         Catalog::new(redis.clone(), prefix.clone(), DEFAULT_TOOL_CACHE_TTL_MS)
@@ -66,6 +67,8 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
             tools: None,
             tool_shrink: Vec::new(),
             shrink_default: None,
+            tool_timeouts_ms: Vec::new(),
+            timeout_default_ms: None,
         }],
         tools_max_per_server: 2,
         ..McpConfig::default()
@@ -154,6 +157,8 @@ fn actor_config(url: &str) -> McpConfig {
             tools: None,
             tool_shrink: Vec::new(),
             shrink_default: None,
+            tool_timeouts_ms: Vec::new(),
+            timeout_default_ms: None,
         }],
         ..McpConfig::default()
     }
@@ -173,6 +178,7 @@ fn actor_ctx(url: &'static str) -> CatalogKeyContext<'static> {
         skip_ssrf_check_for_actor: true,
         tools_max_per_server: 32,
         tool_definition_max_bytes: 16_384,
+        allowlist: None,
     }
 }
 
@@ -278,6 +284,8 @@ async fn concurrent_pushes_share_one_live_discovery() {
             tools: None,
             tool_shrink: Vec::new(),
             shrink_default: None,
+            tool_timeouts_ms: Vec::new(),
+            timeout_default_ms: None,
         }],
         domain_allowlist: vec!["127.0.0.1".into()],
         ..McpConfig::default()
@@ -326,6 +334,7 @@ async fn concurrent_pushes_share_one_live_discovery() {
         skip_ssrf_check_for_actor: true,
         tools_max_per_server: 32,
         tool_definition_max_bytes: 16_384,
+        allowlist: None,
     };
     let key = tessera::generation::mcp::catalog::key_for(&prefix, &ctx);
     let _: i64 = redis::cmd("UNLINK")
@@ -349,6 +358,8 @@ fn probe_handle(redis: &redis::aio::ConnectionManager, prefix: &str, url: &str) 
             tools: None,
             tool_shrink: Vec::new(),
             shrink_default: None,
+            tool_timeouts_ms: Vec::new(),
+            timeout_default_ms: None,
         }],
         domain_allowlist: vec!["127.0.0.1".into()],
         ..McpConfig::default()

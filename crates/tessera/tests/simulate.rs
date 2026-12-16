@@ -226,6 +226,7 @@ fn simulate_args() -> SimulateArgs {
         fetch_json: None,
         fetch_off: false,
         dynamic_prompt: None,
+        system_message: None,
         inference_json: None,
         mcp_json: None,
         actor_json: None,
@@ -234,6 +235,8 @@ fn simulate_args() -> SimulateArgs {
         ambient_json: Some(r#"{"timezone":"Europe/Paris"}"#.into()),
         generation_json: Some(r#"{"idleMs":10000}"#.into()),
         report_plan: "off".into(),
+        inline_compact: None,
+        files: Vec::new(),
         steer_after_ms: None,
         steer_text: None,
         intake_url: None,
@@ -257,6 +260,56 @@ fn envelope_knobs_attach_and_report_plan_off_carries_false() {
     assert_eq!(wire["generation"], json!({"idleMs": 10000}));
     assert_eq!(wire["reportPlan"], json!(false));
     assert!(wire.get("fetch").is_none(), "unset knobs omit the field");
+}
+
+#[test]
+fn inline_compact_knob_and_slash_command_parse() {
+    use tessera::simulate::{
+        CompactCommandMode, SessionLine, inline_compact_notice, parse_session_line,
+    };
+    let mut args = simulate_args();
+    args.inline_compact = Some("on".into());
+    let mut wire = json!({"v": 1});
+    apply_envelope_knobs(&mut wire, &args).expect("inline-compact on parses");
+    assert_eq!(wire["inlineCompact"], json!(true));
+
+    args.inline_compact = Some("off".into());
+    let mut wire = json!({"v": 1});
+    apply_envelope_knobs(&mut wire, &args).expect("inline-compact off parses");
+    assert_eq!(wire["inlineCompact"], json!(false));
+
+    assert_eq!(
+        parse_session_line("/compact"),
+        SessionLine::Compact(CompactCommandMode::Toggle)
+    );
+    assert_eq!(
+        parse_session_line("/compact on"),
+        SessionLine::Compact(CompactCommandMode::Set(true))
+    );
+    assert_eq!(
+        parse_session_line("/compact off"),
+        SessionLine::Compact(CompactCommandMode::Set(false))
+    );
+    assert_eq!(
+        parse_session_line("/compact default"),
+        SessionLine::Compact(CompactCommandMode::Default)
+    );
+    assert!(inline_compact_notice(Some(true)).contains("inlineCompact: true"));
+    assert!(inline_compact_notice(Some(false)).contains("inlineCompact: false"));
+    assert!(inline_compact_notice(None).contains("omitted"));
+}
+
+#[test]
+fn system_message_flag_attaches_verbatim_and_rejects_blank() {
+    let mut args = simulate_args();
+    args.system_message = Some("  Be concise.  ".into());
+    let mut wire = json!({"v": 1});
+    apply_envelope_knobs(&mut wire, &args).expect("non-blank system-message parses");
+    assert_eq!(wire["systemMessage"], json!("  Be concise.  "));
+
+    args.system_message = Some("   ".into());
+    let mut wire = json!({"v": 1});
+    assert!(apply_envelope_knobs(&mut wire, &args).is_err());
 }
 
 #[test]
@@ -358,7 +411,12 @@ fn memory_responder(
             total_ceiling_ms: 115_000,
             recursion_limit: Some(17),
             compaction_enabled: false,
-            compaction_threshold_bytes: 0,
+            compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+            compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+            compaction_summary_target_tokens:
+                tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+            compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+            compaction_inference_routing: None,
             has_openrouter_key: true,
             has_isoquant_key: true,
         },

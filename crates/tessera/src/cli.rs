@@ -93,6 +93,9 @@ pub struct SimulateArgs {
     /// The envelope's dynamic prompt level; unset omits the field.
     #[arg(long)]
     pub dynamic_prompt: Option<String>,
+    /// Caller-authored inline system message served verbatim (must not be blank).
+    #[arg(long)]
+    pub system_message: Option<String>,
     /// The envelope's inference policy as JSON (e.g.
     /// `'[{"service":"openrouter","model":"mock/direct"}]'`); unset keeps
     /// --model, and a non-default --model alongside it is refused.
@@ -121,6 +124,13 @@ pub struct SimulateArgs {
     /// `reportPlan: false`).
     #[arg(long, env = "REPORT_PLAN", default_value = "on")]
     pub report_plan: String,
+    /// Override inline compaction on each push (`on` or `off`; omitted uses
+    /// the daemon default).
+    #[arg(long)]
+    pub inline_compact: Option<String>,
+    /// Attach one or more local files to the simulated push (repeatable).
+    #[arg(long = "file")]
+    pub files: Vec<String>,
     /// On one-shot runs, POST one steering entry this long after the push is
     /// accepted — the caller-steering rehearsal (requires --message and
     /// --steer-text; the session steers with /steer).

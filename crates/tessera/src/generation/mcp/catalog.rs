@@ -31,6 +31,8 @@ pub struct CatalogKeyContext<'a> {
     pub skip_ssrf_check_for_actor: bool,
     pub tools_max_per_server: usize,
     pub tool_definition_max_bytes: usize,
+    /// Sorted registry tool allowlist, omitted when the entry has no `tools`.
+    pub allowlist: Option<Vec<String>>,
 }
 
 /// Hash the catalog key's identity half: stable across restarts, blind to
@@ -53,19 +55,26 @@ pub fn key_digest(ctx: &CatalogKeyContext<'_>) -> String {
         Some(pin) => serde_json::json!(pin),
         None => serde_json::json!(SUPPORTED_REVISIONS),
     };
-    let canonical = serde_json::json!([
-        normalized_url(ctx.url),
+    let mut elements = vec![
+        serde_json::json!(normalized_url(ctx.url)),
         protocol,
-        ctx.actor,
-        headers,
-        ctx.auth_identity,
-        [
+        serde_json::json!(ctx.actor),
+        serde_json::json!(headers),
+        serde_json::json!(ctx.auth_identity),
+        serde_json::json!([
             ctx.trusted_hosts_only,
             trusted,
             !ctx.trusted_hosts_only && ctx.actor && ctx.skip_ssrf_check_for_actor,
-        ],
-        [ctx.tools_max_per_server, ctx.tool_definition_max_bytes],
-    ]);
+        ]),
+        serde_json::json!([ctx.tools_max_per_server, ctx.tool_definition_max_bytes]),
+    ];
+    if let Some(allowlist) = &ctx.allowlist {
+        let mut sorted: Vec<&str> = allowlist.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        elements.push(serde_json::json!(sorted));
+    }
+    let canonical = serde_json::Value::Array(elements);
     let mut hasher = Sha256::new();
     hasher.update(canonical.to_string().as_bytes());
     hex::encode(hasher.finalize())
@@ -264,6 +273,7 @@ mod tests {
             skip_ssrf_check_for_actor: true,
             tools_max_per_server: 32,
             tool_definition_max_bytes: 16_384,
+            allowlist: None,
         }
     }
 
@@ -320,6 +330,26 @@ mod tests {
                 "the resolution context change must rekey"
             );
         }
+    }
+
+    #[test]
+    fn allowlist_rekeys_and_ignores_input_order() {
+        let none = plain("https://x/mcp");
+        let ab = CatalogKeyContext {
+            allowlist: Some(vec!["a".into(), "b".into()]),
+            ..plain("https://x/mcp")
+        };
+        let ba = CatalogKeyContext {
+            allowlist: Some(vec!["b".into(), "a".into()]),
+            ..plain("https://x/mcp")
+        };
+        let ac = CatalogKeyContext {
+            allowlist: Some(vec!["a".into(), "c".into()]),
+            ..plain("https://x/mcp")
+        };
+        assert_ne!(key_digest(&none), key_digest(&ab));
+        assert_eq!(key_digest(&ab), key_digest(&ba));
+        assert_ne!(key_digest(&ab), key_digest(&ac));
     }
 
     #[test]

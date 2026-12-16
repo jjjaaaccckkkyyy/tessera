@@ -26,6 +26,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 clap = { version = "4.6", features = ["derive", "env"] }
 # MCP private-key-jwt: Ed25519 (EdDSA) and RSA (RS256) client assertions.
 ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem"] }
+encoding_rs = "0.8.44"
 futures = "0.3.34"
 hex = "0.4.3"
 # sha3 0.12 has no block-level core, so HMAC-SHA3-512 is `hmac::SimpleHmac`.

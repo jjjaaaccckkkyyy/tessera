@@ -22,7 +22,7 @@ fn bundled_bodies_match_the_source_contract() {
     assert!(BUNDLED_PERSONA_TEMPLATE.contains("hellominds.ai"));
     assert_eq!(
         BUNDLED_TOOLS_GUIDE_TEMPLATE,
-        "use web_fetch for api calls.\nto create html use file_* tools"
+        "use web_fetch for api calls or fetching raw content directly.\nuse extract_document with a prompt to extract information from a web page, pdf, image, or text url using an llm.\nto create html use file_* tools"
     );
     assert!(BUNDLED_IDENTITY_TEMPLATE.contains("{{agentName}}"));
     assert!(!BUNDLED_IDENTITY_TEMPLATE.contains("mindName"));
@@ -80,7 +80,7 @@ fn ambient_matches_the_source_header_place_and_facts() {
         .unwrap()
         .with_timezone(&chrono::Utc);
     let header = ambient_time_header(monday);
-    assert_eq!(header, "Current time (UTC): 2026-11-16T10:00:00.000Z.");
+    assert_eq!(header, "Current time (UTC): 2026-11-16T10:00Z.");
     assert_eq!(ambient_block(&header, None), header);
     let friday = chrono::DateTime::parse_from_rfc3339("2026-11-20T00:00:00.000Z")
         .unwrap()
@@ -91,7 +91,7 @@ fn ambient_matches_the_source_header_place_and_facts() {
     // period, like the source.
     assert_eq!(
         ambient_block(&friday_header, Some(&ambient)),
-        "Current time (UTC): 2026-11-20T00:00:00.000Z. (timezone: Asia/Hong_Kong; locale: en-HK)"
+        "Current time (UTC): 2026-11-20T00:00Z. (timezone: Asia/Hong_Kong; locale: en-HK)"
     );
     let placed = json!({
         "location": {"city": "Paris", "country": "France"},
@@ -99,27 +99,27 @@ fn ambient_matches_the_source_header_place_and_facts() {
     });
     assert_eq!(
         ambient_block(&friday_header, Some(&placed)),
-        "Current time (UTC): 2026-11-20T00:00:00.000Z. The human is in Paris, France (timezone: Europe/Paris)."
+        "Current time (UTC): 2026-11-20T00:00Z. The human is in Paris, France (timezone: Europe/Paris)."
     );
     let labelled = json!({"location": {"label": "home"}});
     assert_eq!(
         ambient_block(&friday_header, Some(&labelled)),
-        "Current time (UTC): 2026-11-20T00:00:00.000Z. The human is in home."
+        "Current time (UTC): 2026-11-20T00:00Z. The human is in home."
     );
     // A present but empty location still names a place, like the source
     // `??` chain: never the bare header.
     let empty_place = json!({"location": {}});
     assert_eq!(
         ambient_block(&friday_header, Some(&empty_place)),
-        "Current time (UTC): 2026-11-20T00:00:00.000Z. The human is in ."
+        "Current time (UTC): 2026-11-20T00:00Z. The human is in ."
     );
-    // A sub-second instant truncates (never rounds) to milliseconds.
+    // Seconds and sub-seconds truncate (never round) to minute precision.
     let truncated = ambient_time_header(
-        chrono::DateTime::parse_from_rfc3339("2026-11-16T10:00:00.123456789Z")
+        chrono::DateTime::parse_from_rfc3339("2026-11-16T10:00:59.999999999Z")
             .unwrap()
             .with_timezone(&chrono::Utc),
     );
-    assert_eq!(truncated, "Current time (UTC): 2026-11-16T10:00:00.123Z.");
+    assert_eq!(truncated, "Current time (UTC): 2026-11-16T10:00Z.");
 }
 
 #[test]
@@ -128,6 +128,7 @@ fn assembly_keeps_the_source_order_and_omits_blank_levels() {
     // and exchanges — never at the tail.
     let messages = assemble(
         "CORE",
+        None,
         None,
         None,
         None,
@@ -144,12 +145,7 @@ fn assembly_keeps_the_source_order_and_omits_blank_levels() {
         .collect();
     assert_eq!(
         texts,
-        vec![
-            ("system", "CORE"),
-            ("system", "IDENTITY"),
-            ("system", "AMBIENT"),
-            ("human", "hi"),
-        ]
+        vec![("system", "CORE"), ("system", "IDENTITY"), ("human", "hi"),]
     );
 
     // Blank persona, tools guide, and dynamic omit; a whitespace summary
@@ -159,6 +155,7 @@ fn assembly_keeps_the_source_order_and_omits_blank_levels() {
         Some(""),
         Some("  "),
         Some("   "),
+        None,
         "IDENTITY",
         "  \n ",
         &[],
@@ -166,7 +163,7 @@ fn assembly_keeps_the_source_order_and_omits_blank_levels() {
         "hi",
         false,
     );
-    assert_eq!(messages.len(), 4);
+    assert_eq!(messages.len(), 3);
 
     // Full stack with replayed exchanges in order.
     let messages = assemble(
@@ -174,6 +171,7 @@ fn assembly_keeps_the_source_order_and_omits_blank_levels() {
         Some("PERSONA"),
         Some("GUIDE"),
         Some("DYNAMIC"),
+        Some("  CALLER SYSTEM  "),
         "IDENTITY",
         "  SUMMARY  ",
         &[("human", "first"), ("ai", "second")],
@@ -192,11 +190,11 @@ fn assembly_keeps_the_source_order_and_omits_blank_levels() {
             ("system", "PERSONA"),
             ("system", "GUIDE"),
             ("system", "DYNAMIC"),
+            ("system", "  CALLER SYSTEM  "),
             ("system", "IDENTITY"),
             ("system", "SUMMARY"),
             ("human", "first"),
             ("ai", "second"),
-            ("system", "AMBIENT"),
             ("human", "third"),
         ]
     );
@@ -204,9 +202,33 @@ fn assembly_keeps_the_source_order_and_omits_blank_levels() {
 
 #[test]
 fn tool_guidance_appends_to_the_core_only_when_tools_are_bound() {
-    let plain = assemble("CORE", None, None, None, "ID", "", &[], "AMB", "hi", false);
+    let plain = assemble(
+        "CORE",
+        None,
+        None,
+        None,
+        None,
+        "ID",
+        "",
+        &[],
+        "AMB",
+        "hi",
+        false,
+    );
     assert_eq!(plain[0].text, "CORE");
-    let bound = assemble("CORE", None, None, None, "ID", "", &[], "AMB", "hi", true);
+    let bound = assemble(
+        "CORE",
+        None,
+        None,
+        None,
+        None,
+        "ID",
+        "",
+        &[],
+        "AMB",
+        "hi",
+        true,
+    );
     assert_eq!(
         bound[0].text,
         format!("CORE {TOOL_GUIDANCE_BLOCK}"),

@@ -15,12 +15,14 @@ use rig_core::completion::{
     AssistantContent, AssistantMessage, CompletionRequest, Message, ToolDefinition,
 };
 use rig_core::driver::Model;
+use rig_core::error::EncodeError;
 use rig_core::error::ProviderError;
 use rig_core::message::{CallId, ToolCall as RigToolCall, ToolName};
 use rig_core::providers::openai::wire::{Chat, OPENROUTER};
 use rig_core::providers::openai::{OpenAI, OpenAIConfig};
 use rig_core::providers::openrouter::extension::OpenRouterExt;
 use rig_core::providers::registry::ProviderId;
+use rig_core::wire::{Body, Descriptor, Encoded, Mode, Wire};
 
 use serde_json::{Value, json};
 
@@ -39,6 +41,140 @@ const DEFAULT_STALL_BACKSTOP: Duration = Duration::from_secs(300);
 /// clamps into a budget-naming error observation. Source parity:
 /// `toolset/turn.ts` `TOOL_CONTEXT_MAX_BYTES`.
 const TOOL_CONTEXT_MAX_BYTES: u64 = 1_048_576;
+/// Internal sentinel replaced by `TesseraWire` with exact multimodal content
+/// parts (`UserContentPart::to_wire_json`) right before HTTP transmission.
+const PROMPT_PARTS_SENTINEL: &str = "\u{0000}__TESSERA_PROMPT_PARTS__";
+
+/// Wrapper around rig's OpenAI Chat Completions wire that splices exact
+/// multimodal content parts, injects transient `<system-reminder>` turn hints,
+/// attaches route-gated OpenRouter `cache_control` breakpoints, and adds
+/// OpenRouter `session_id` sticky routing right before HTTP transmission.
+#[derive(Clone, Debug)]
+struct TesseraWire {
+    inner: Chat,
+    service: RouteService,
+    model: String,
+    prompt_parts: Option<Vec<Value>>,
+    turn_hint: Option<String>,
+    session_id: Option<String>,
+    cache_anchors: Option<super::PromptCacheAnchors>,
+}
+
+impl Wire for TesseraWire {
+    type Op = <Chat as Wire>::Op;
+    type Payload = <Chat as Wire>::Payload;
+    type Frame = <Chat as Wire>::Frame;
+    type Event = <Chat as Wire>::Event;
+    type Decoder<'id> = <Chat as Wire>::Decoder<'id>;
+    type Reassembler = <Chat as Wire>::Reassembler;
+
+    fn describe(&self) -> Descriptor<'_> {
+        self.inner.describe()
+    }
+
+    fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
+        let mut encoded = self.inner.encode(request, mode)?;
+        let needs_cache = self.cache_anchors.is_some()
+            && super::supports_explicit_cache_control(self.service, &self.model);
+        let needs_session = self.service == RouteService::OpenRouter && self.session_id.is_some();
+        if (self.prompt_parts.is_some() || self.turn_hint.is_some() || needs_cache || needs_session)
+            && let Body::Bytes(bytes) = encoded.request.body_mut()
+            && let Ok(mut body) = serde_json::from_slice::<Value>(bytes)
+        {
+            if let Some(parts) = &self.prompt_parts {
+                patch_prompt_parts(&mut body, parts);
+            }
+            if let Some(hint) = &self.turn_hint {
+                patch_turn_hint(&mut body, hint);
+            }
+            if needs_cache
+                && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
+            {
+                super::apply_prompt_cache_breakpoints(
+                    messages,
+                    self.service,
+                    &self.model,
+                    self.cache_anchors,
+                );
+            }
+            if needs_session
+                && let Some(session_id) = &self.session_id
+                && let Some(map) = body.as_object_mut()
+            {
+                map.insert("session_id".into(), Value::String(session_id.clone()));
+            }
+            if let Ok(serialized) = serde_json::to_vec(&body) {
+                *bytes = serialized;
+            }
+        }
+        Ok(encoded)
+    }
+
+    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+        self.inner.decoder()
+    }
+
+    fn reassembler(&self) -> Self::Reassembler {
+        self.inner.reassembler()
+    }
+}
+
+fn patch_prompt_parts(body: &mut Value, parts: &[Value]) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(content) = message.get_mut("content") else {
+            continue;
+        };
+        if content.as_str() == Some(PROMPT_PARTS_SENTINEL) {
+            *content = Value::Array(parts.to_vec());
+            return;
+        }
+        if let Some(arr) = content.as_array_mut()
+            && let Some(pos) = arr.iter().position(|item| {
+                item.get("type").and_then(Value::as_str) == Some("text")
+                    && item.get("text").and_then(Value::as_str) == Some(PROMPT_PARTS_SENTINEL)
+            })
+        {
+            arr.splice(pos..=pos, parts.iter().cloned());
+            return;
+        }
+    }
+}
+
+fn patch_turn_hint(body: &mut Value, hint: &str) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+    {
+        let Some(content) = last.get_mut("content") else {
+            return;
+        };
+        match content {
+            Value::String(text) => {
+                let owned = std::mem::take(text);
+                *content = json!([
+                    { "type": "text", "text": owned },
+                    { "type": "text", "text": hint }
+                ]);
+            }
+            Value::Array(parts) => {
+                parts.push(json!({ "type": "text", "text": hint }));
+            }
+            _ => {
+                *content = json!([{ "type": "text", "text": hint }]);
+            }
+        }
+    } else {
+        messages.push(json!({ "role": "user", "content": hint }));
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct OpenRouterConfig {
@@ -138,24 +274,42 @@ impl Client {
         })
     }
 
-    fn model(&self, spec: &GenSpec) -> Model<Chat> {
-        match spec.service {
-            RouteService::OpenRouter => self
-                .openrouter
-                .chat(spec.model.clone())
-                .with_idle_timeout(Some(self.stall_backstop.max(spec.idle))),
+    fn model(&self, spec: &GenSpec) -> Model<TesseraWire> {
+        self.model_with_hint(spec, None)
+    }
+
+    fn model_with_hint(&self, spec: &GenSpec, turn_hint: Option<String>) -> Model<TesseraWire> {
+        let base = match spec.service {
+            RouteService::OpenRouter => self.openrouter.chat(spec.model.clone()),
             RouteService::Isoquant => {
                 let (client, _) = self
                     .isoquant
                     .as_ref()
                     .expect("the unservable guard serves every Isoquant leg");
-                let mut model = client
-                    .chat(spec.model.clone())
-                    .with_idle_timeout(Some(self.stall_backstop.max(spec.idle)));
+                let mut model = client.chat(spec.model.clone());
                 model.wire = model.wire.with_facts(Self::isoquant_facts(&spec.model));
                 model
             }
-        }
+        };
+        let prompt_parts = (!spec.prompt_parts.is_empty()).then(|| {
+            spec.prompt_parts
+                .iter()
+                .map(super::UserContentPart::to_wire_json)
+                .collect()
+        });
+        Model::new(
+            TesseraWire {
+                inner: base.wire,
+                service: spec.service,
+                model: spec.model.clone(),
+                prompt_parts,
+                turn_hint,
+                session_id: spec.session_id.clone(),
+                cache_anchors: spec.cache_anchors,
+            },
+            base.transport,
+        )
+        .with_idle_timeout(Some(self.stall_backstop.max(spec.idle)))
     }
 
     /// One turn's billed usage: the provider's reported cost wins; an
@@ -273,43 +427,61 @@ impl Client {
         if !limits.compaction_enabled {
             return;
         }
-        let Some(prefix) =
-            super::inflight::compaction_prefix(history, limits.compaction_threshold_bytes)
-        else {
+        let Some(prefix) = super::inflight::compaction_prefix_with_keep(
+            history,
+            limits.compaction_token_threshold,
+            limits.compaction_keep_messages,
+        ) else {
             return;
         };
         let started = std::time::Instant::now();
-        let transcript_bytes: u64 = history
-            .iter()
-            .map(|message| super::inflight::transcript_bytes(message) as u64)
-            .sum();
+        let (transcript_bytes, estimated_tokens) =
+            super::inflight::estimate_transcript_tokens(history);
         let span = tracing::info_span!(
             "inflight-context-compaction",
             transcriptBytes = transcript_bytes,
+            estimatedTokens = estimated_tokens,
             eligibleMessages = prefix,
         );
         let _guard = span.enter();
         let records = super::inflight::compaction_records(&history[..prefix]);
-        // The system instruction rides the stack with the records as the
-        // incoming message, like the source prompt pair.
-        let summary_spec = GenSpec {
-            service: spec.service,
-            model: spec.model.clone(),
-            messages: vec![super::Turn::system(
-                super::inflight::COMPACTION_INSTRUCTIONS,
-            )],
-            prompt: records,
-            temperature: spec.temperature,
-            max_output_tokens: super::inflight::COMPACTION_MAX_OUTPUT_TOKENS,
-            effort: None,
-            routing: spec.routing.clone(),
-            idle: super::inflight::COMPACTION_TIMEOUT,
+        let timeout = Duration::from_millis(limits.compaction_timeout_ms);
+        let target_tokens = limits.compaction_summary_target_tokens;
+        let instructions = super::inflight::compaction_instructions(target_tokens);
+        let compaction_route = limits.compaction_routes.as_ref().and_then(|r| r.first());
+        let summary_spec = match compaction_route {
+            Some(route) => GenSpec {
+                service: route.service,
+                model: route.model.clone(),
+                messages: vec![super::Turn::system(instructions)],
+                prompt: records,
+                prompt_parts: Vec::new(),
+                temperature: route.temperature,
+                max_output_tokens: route.max_output_tokens,
+                effort: route.effort,
+                routing: spec.routing.clone(),
+                idle: timeout,
+                session_id: None,
+                cache_anchors: None,
+            },
+            None => GenSpec {
+                service: spec.service,
+                model: spec.model.clone(),
+                messages: vec![super::Turn::system(instructions)],
+                prompt: records,
+                prompt_parts: Vec::new(),
+                temperature: spec.temperature,
+                max_output_tokens: Some(
+                    crate::envelope::COMPACTION_INFERENCE_DEFAULT_MAX_OUTPUT_TOKENS,
+                ),
+                effort: spec.effort,
+                routing: spec.routing.clone(),
+                idle: timeout,
+                session_id: None,
+                cache_anchors: None,
+            },
         };
-        let summary = tokio::time::timeout(
-            super::inflight::COMPACTION_TIMEOUT,
-            self.generate(&summary_spec, |_| {}),
-        )
-        .await;
+        let summary = tokio::time::timeout(timeout, self.generate(&summary_spec, |_| {})).await;
         let text = summary
             .ok()
             .and_then(|outcome| outcome.ok())
@@ -318,9 +490,9 @@ impl Client {
                 outcome.text
             })
             .unwrap_or_default();
-        if !super::inflight::valid_summary(&text) {
+        if !super::inflight::valid_summary_for_budget(&text, target_tokens) {
             tracing::warn!(
-                outcome = if started.elapsed() >= super::inflight::COMPACTION_TIMEOUT {
+                outcome = if started.elapsed() >= timeout {
                     "timeout"
                 } else {
                     "invalid_summary"
@@ -408,43 +580,28 @@ impl Client {
         let mut steps = resumed.steps;
         let mut usage_steps: Vec<super::Usage> = resumed.usage_steps;
         let mut answer_only = false;
-        // The ambient slot is the last system message of the assembled
-        // stack: rewrite its hint every turn so the model sees the live
-        // completed/suggested counts, like the source projection. The hint
-        // lands after the date sentence with the place/facts suffix kept
-        // behind it, and only when tools are offered at all.
-        let ambient_slot = spec
-            .messages
-            .iter()
-            .rposition(|turn| turn.role == Role::System);
-        let ambient_base = ambient_slot.map(|slot| spec.messages[slot].text.clone());
         loop {
             // Answer-only recovery re-prompts with no tools bound: the model
             // must answer directly, like the source steer without tools.
             let offered: &[ToolSpec] = if answer_only { &[] } else { tools };
-            let mut spec = spec.clone();
-            if !offered.is_empty()
-                && let (Some(slot), Some(base)) = (ambient_slot, &ambient_base)
-            {
-                let (header, suffix) = split_ambient_head(base);
-                spec.messages[slot].text = format!(
-                    "{header}\n{}{suffix}",
-                    super::prompts::runtime_turn_hint(tool_turns, limits.hint_turns)
-                );
-            }
-            let request = request(&spec, offered, &history);
-            let mut stream = self.model(&spec).stream(request).map_err(|error| {
-                Box::new(resume_err(ResumeErrParams {
-                    error: error.into(),
-                    history: &history,
-                    reasoning: &reasoning_all,
-                    tool_turns,
-                    tool_calls: &tool_calls,
-                    tool_budget_used,
-                    steps,
-                    usage_steps: &usage_steps,
-                }))
-            })?;
+            let turn_hint = (!offered.is_empty())
+                .then(|| super::prompts::runtime_turn_hint(tool_turns, limits.hint_turns));
+            let request = request(spec, offered, &history);
+            let mut stream = self
+                .model_with_hint(spec, turn_hint)
+                .stream(request)
+                .map_err(|error| {
+                    Box::new(resume_err(ResumeErrParams {
+                        error: error.into(),
+                        history: &history,
+                        reasoning: &reasoning_all,
+                        tool_turns,
+                        tool_calls: &tool_calls,
+                        tool_budget_used,
+                        steps,
+                        usage_steps: &usage_steps,
+                    }))
+                })?;
             let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta)
                 .await
                 .map_err(|error| {
@@ -480,7 +637,7 @@ impl Client {
                 .is_some_and(|finish| finish.truncated_output());
             // The terminal turn's usage feeds the trace and reply; every
             // turn's usage also bills, summed below into the settled total.
-            let usage = self.turn_usage(&spec, &response);
+            let usage = self.turn_usage(spec, &response);
             usage_steps.push(usage.clone());
             // Upstream routing attribution rides OpenRouter legs only, like
             // the source `openRouter` leg field; Isoquant legs attribute
@@ -916,7 +1073,7 @@ impl Client {
             // request carries the summary instead of the replayed rounds. A
             // gated check returns before any inference; only checks that
             // reach inference trace.
-            self.maybe_compact(&mut history, &mut usage_steps, &spec, &limits)
+            self.maybe_compact(&mut history, &mut usage_steps, spec, &limits)
                 .await;
         }
     }
@@ -965,25 +1122,6 @@ fn resume_err(params: ResumeErrParams<'_>) -> GenError {
         },
     }
 }
-/// Splits an ambient block into its time header and the trailing
-/// place/facts suffix, mirroring the source projection (`header` +
-/// `suffix`). The header is the composer's fixed shape
-/// `Current time (UTC): <ISO>.`; anything unrecognized falls back
-/// to the whole block with an empty suffix.
-fn split_ambient_head(base: &str) -> (&str, &str) {
-    let Some(rest) = base.strip_prefix(super::prompts::AMBIENT_TIME_PREFIX) else {
-        return (base, "");
-    };
-    let Some(body_len) = super::prompts::ambient_time_body_len(rest) else {
-        return (base, "");
-    };
-    let cut = super::prompts::AMBIENT_TIME_PREFIX.len() + body_len;
-    let suffix = &base[cut..];
-    if suffix.is_empty() || suffix.starts_with(' ') {
-        return (&base[..cut], suffix);
-    }
-    (base, "")
-}
 fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> CompletionRequest {
     // Isoquant continues a chain from the prior turn's reasoning: ask rig to
     // keep foreign reasoning blocks as reasoning (rebuilt under the bound
@@ -997,11 +1135,20 @@ fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> Completio
         Role::User => Message::user(turn.text.clone()),
         Role::Assistant => Message::assistant(turn.text.clone()),
     });
-    let mut req = CompletionRequest::new(Message::user(spec.prompt.clone()))
-        .messages(messages)
-        .messages(history.iter().cloned())
-        .temperature(spec.temperature)
-        .max_tokens(spec.max_output_tokens);
+    let prompt_msg = if !spec.prompt_parts.is_empty() {
+        Message::user(PROMPT_PARTS_SENTINEL)
+    } else {
+        Message::user(spec.prompt.clone())
+    };
+    let mut req = CompletionRequest::new(prompt_msg).messages(messages);
+    req.chat_history
+        .extend(history.iter().cloned().map(std::sync::Arc::new));
+    if let Some(temperature) = spec.temperature {
+        req = req.temperature(temperature);
+    }
+    if let Some(max_output_tokens) = spec.max_output_tokens {
+        req = req.max_tokens(max_output_tokens);
+    }
     req.foreign_reasoning = foreign_reasoning;
     if !tools.is_empty() {
         let definitions = tools

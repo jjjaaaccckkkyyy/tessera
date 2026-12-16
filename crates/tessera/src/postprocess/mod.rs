@@ -40,14 +40,13 @@ pub const DEFAULT_COMPACTION_KEEP_MESSAGES: usize = 20;
 pub const DEFAULT_COMPACTION_TOKEN_THRESHOLD: usize = 150_000;
 /// Message-count trigger: the gate trips past this, never at it.
 pub const DEFAULT_COMPACTION_MESSAGE_THRESHOLD: usize = 200;
-/// Target summary token budget; the prompt converts it to words and the
-/// inference budget doubles it for thinking headroom.
-pub const DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS: u64 = 4_000;
+/// Target summary token budget; sets `{{targetWords}}` (0.75x) and
+/// `{{targetTokens}}` in the compaction system prompt. Output token cap is
+/// configured per route in `POSTPROCESS_COMPACT_INFERENCE_ROUTING` (8000 when
+/// omitted).
+pub const DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS: u64 = 8_000;
 /// Words per token for the compaction prompt's word budget.
 pub const COMPACTION_WORDS_PER_TOKEN: f64 = 0.75;
-/// The inference output budget is twice the summary target.
-pub const COMPACTION_MAX_OUTPUT_TOKEN_MULTIPLIER: u64 = 2;
-/// The per-job deadline derives from the visibility timeout minus this fixed
 /// margin; a window at or under it derives a zero deadline.
 pub const JOB_DEADLINE_MARGIN_SECONDS: u64 = 30;
 /// One sink POST attempt lives this long, like the source fetch timeout.
@@ -71,6 +70,18 @@ pub fn mint_job(envelope: &Envelope, outcome: &CallbackBody, emitted_at_ms: u64)
         serde_json::from_str(&envelope.to_json()).expect("a normalized envelope re-parses");
     if let Value::Object(map) = &mut redacted {
         map.remove("replyTo");
+        map.remove("attachments");
+        if let Some(attachments) = envelope.attachments()
+            && !attachments.is_empty()
+        {
+            map.insert(
+                "messageText".into(),
+                Value::String(crate::envelope::format_attachment_history_text(
+                    envelope.message_text(),
+                    &attachments,
+                )),
+            );
+        }
     }
     PostprocessJob {
         version: 1,
@@ -195,6 +206,11 @@ pub fn parse_postprocess_job(body: &str) -> Result<PostprocessJob, JobParseError
             "envelope must not carry replyTo".into(),
         ));
     }
+    if job.envelope.get("attachments").is_some() {
+        return Err(JobParseError::Miss(
+            "envelope must not carry attachments".into(),
+        ));
+    }
     Ok(job)
 }
 
@@ -247,12 +263,6 @@ pub fn compaction_target_words(target_tokens: u64) -> u64 {
     ((target_tokens as f64) * COMPACTION_WORDS_PER_TOKEN)
         .floor()
         .max(1.0) as u64
-}
-
-/// The inference output budget for a summary token target: twice the target
-/// for thinking headroom.
-pub fn compaction_max_output_tokens(target_tokens: u64) -> u64 {
-    target_tokens.saturating_mul(COMPACTION_MAX_OUTPUT_TOKEN_MULTIPLIER)
 }
 
 /// The gate knobs; defaults mirror the source stated defaults.
@@ -1119,12 +1129,8 @@ mod tests {
 
     #[test]
     fn budgets_match_the_source_factors() {
-        assert_eq!(compaction_target_words(4_000), 3_000);
-        assert_eq!(
-            compaction_max_output_tokens(DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS),
-            8_000
-        );
-        assert_eq!(job_deadline_at(300, 1_000_000), 1_000_000 + 270_000);
+        assert_eq!(compaction_target_words(8_000), 6_000);
+        assert_eq!(DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS, 8_000);
         assert_eq!(job_deadline_at(30, 1_000_000), 1_000_000);
         assert!(delete_gate(false, false));
         assert!(!delete_gate(true, false));

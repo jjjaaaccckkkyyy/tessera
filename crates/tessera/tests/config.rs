@@ -805,7 +805,15 @@ fn renamed_environment_variables_refuse_boot_with_a_pointer() {
         ),
         (
             "CONTEXT_COMPACTION_MAX_BYTES",
+            "INLINE_COMPACT_TOKEN_THRESHOLD",
+        ),
+        (
+            "INFLIGHT_CONTEXT_COMPACTION_ENABLED",
+            "INLINE_COMPACT_ENABLED",
+        ),
+        (
             "INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES",
+            "INLINE_COMPACT_TOKEN_THRESHOLD",
         ),
     ] {
         let out = tessera_run(&[(old, "x"), ("INTAKE_KEYS_JSON", KEYS)], &[]);
@@ -833,11 +841,16 @@ fn retired_flag_spellings_refuse_boot_with_a_pointer() {
         ),
         (
             "--context-compaction-max-bytes",
-            "--inflight-context-compaction-threshold-bytes",
+            "--inline-compact-token-threshold",
+        ),
+        ("--context-compaction-enabled", "--inline-compact-enabled"),
+        (
+            "--inflight-context-compaction-enabled",
+            "--inline-compact-enabled",
         ),
         (
-            "--context-compaction-enabled",
-            "--inflight-context-compaction-enabled",
+            "--inflight-context-compaction-threshold-bytes",
+            "--inline-compact-token-threshold",
         ),
     ] {
         let mut args = base.to_vec();
@@ -851,36 +864,68 @@ fn retired_flag_spellings_refuse_boot_with_a_pointer() {
 }
 
 #[test]
-fn inflight_compaction_knobs_default_off_with_a_threshold_floor() {
+fn inline_compact_knobs_and_reply_defaults_match_contract() {
     let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
     let mut args = base.to_vec();
     let config = run_config(&args).expect("defaults boot");
-    assert!(!config.inference.inflight_compaction_enabled);
     assert_eq!(
-        config.inference.inflight_compaction_threshold_bytes,
-        262_144
+        config.inference.effort_default,
+        tessera::generation::Effort::Low
     );
+    assert_eq!(config.inference.max_output_tokens, 4096);
+    assert!(!config.inference.inline_compact_enabled);
+    assert_eq!(config.inference.inline_compact_token_threshold, 150_000);
+    assert_eq!(config.inference.inline_compact_keep_messages, 20);
+    assert_eq!(config.inference.inline_compact_summary_target_tokens, 8_000);
+    assert_eq!(config.inference.inline_compact_timeout_ms, 30_000);
+    assert!(config.inference.inline_compact_inference_routing.is_none());
+
     args.extend([
-        "--inflight-context-compaction-enabled",
+        "--inline-compact-enabled",
         "on",
-        "--inflight-context-compaction-threshold-bytes",
-        "1024",
+        "--inline-compact-token-threshold",
+        "0",
+        "--inline-compact-keep-messages",
+        "10",
+        "--inline-compact-summary-target-tokens",
+        "4000",
+        "--inline-compact-timeout-ms",
+        "5000",
+        "--inline-compact-inference-routing",
+        r#"[{"service":"openrouter","model":"mock/compact","maxOutputTokens":6000}]"#,
     ]);
     let config = run_config(&args).expect("explicit knobs boot");
-    assert!(config.inference.inflight_compaction_enabled);
-    assert_eq!(config.inference.inflight_compaction_threshold_bytes, 1024);
+    assert!(config.inference.inline_compact_enabled);
+    assert_eq!(config.inference.inline_compact_token_threshold, 0);
+    assert_eq!(config.inference.inline_compact_keep_messages, 10);
+    assert_eq!(config.inference.inline_compact_summary_target_tokens, 4000);
+    assert_eq!(config.inference.inline_compact_timeout_ms, 5000);
+    assert!(config.inference.inline_compact_inference_routing.is_some());
+
     let mut args = base.to_vec();
-    args.extend(["--inflight-context-compaction-threshold-bytes", "0"]);
+    args.extend(["--inline-compact-keep-messages", "0"]);
     let err = run_config(&args).unwrap_err();
     assert!(
-        err.contains("INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES must be at least 1"),
+        err.contains("INLINE_COMPACT_KEEP_MESSAGES must be at least 1"),
         "{err}"
     );
     let mut args = base.to_vec();
-    args.extend(["--inflight-context-compaction-enabled", "yes"]);
+    args.extend(["--inline-compact-enabled", "yes"]);
     let err = run_config(&args).unwrap_err();
     assert!(
-        err.contains("INFLIGHT_CONTEXT_COMPACTION_ENABLED must be `on` or `off`"),
+        err.contains("INLINE_COMPACT_ENABLED must be `on` or `off`"),
+        "{err}"
+    );
+    let mut args = base.to_vec();
+    args.extend([
+        "--inline-compact-summary-target-tokens",
+        "8000",
+        "--inline-compact-inference-routing",
+        r#"[{"service":"openrouter","model":"mock/compact","maxOutputTokens":4000}]"#,
+    ]);
+    let err = run_config(&args).unwrap_err();
+    assert!(
+        err.contains("must be >= INLINE_COMPACT_SUMMARY_TARGET_TOKENS"),
         "{err}"
     );
 }

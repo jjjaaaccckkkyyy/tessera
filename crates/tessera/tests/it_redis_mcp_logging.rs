@@ -82,6 +82,8 @@ async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
             tools: None,
             tool_shrink: Vec::new(),
             shrink_default: None,
+            tool_timeouts_ms: Vec::new(),
+            timeout_default_ms: None,
         }],
         ..McpConfig::default()
     };
@@ -128,6 +130,7 @@ async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
         skip_ssrf_check_for_actor: true,
         tools_max_per_server: 32,
         tool_definition_max_bytes: 16_384,
+        allowlist: None,
     };
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

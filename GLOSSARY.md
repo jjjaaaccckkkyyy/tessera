@@ -133,7 +133,7 @@ The per-push prompt lookup: envelope selection, then environment default, then b
 _Avoid_: Template render
 
 **Ambient block**:
-The system message between replayed exchanges and the incoming message. Its UTC date stays fixed for an attempt. It carries facts, never instructions.
+The `<system-reminder>` block prepended onto the incoming human message with a minute-precision UTC timestamp (`YYYY-MM-DD HH:MM UTC`) fixed at attempt start, optional ambient fields, and optional runtime turn hint. Keeping it off the system messages preserves prompt-cache prefixes. It carries facts, never instructions.
 _Avoid_: Date header, context preamble
 
 **Idle watchdog**:

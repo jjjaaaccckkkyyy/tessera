@@ -154,13 +154,13 @@ pub struct RunArgs {
     /// explicit entries override the built-in defaults per model.
     #[arg(long, env = "ISOQUANT_PRICING")]
     pub isoquant_pricing: Option<String>,
-    /// Reasoning effort when the envelope omits `effort` (default high).
+    /// Reasoning effort when the envelope omits `effort` (default low).
     #[arg(long, env = "GENERATION_EFFORT_DEFAULT")]
     pub generation_effort_default: Option<crate::generation::Effort>,
     /// Ceiling on an explicit `effort` ask; stronger asks clamp to it (default max).
     #[arg(long, env = "GENERATION_EFFORT_MAX")]
     pub generation_effort_max: Option<crate::generation::Effort>,
-    /// Output-token default and ceiling per model call (default 3500).
+    /// Output-token default and ceiling per model call (default 4096).
     #[arg(long, env = "GENERATION_MAX_OUTPUT_TOKENS")]
     pub generation_max_output_tokens: Option<u64>,
     /// Sampling temperature when the envelope omits it (default 0.9).
@@ -266,8 +266,9 @@ pub struct RunArgs {
     /// Per-request response byte-cap hard cap (bytes, >=1024).
     #[arg(long, env = "FETCH_MAX_RESPONSE_BYTES", default_value_t = 5_242_880)]
     pub fetch_max_response_bytes: u64,
-    /// HTML bodies above this size render as bounded Markdown after a
-    /// successful read (bytes, >=11; default 262144).
+    /// Extracted HTML, Markdown, and text responses above this UTF-8 size
+    /// shrink with `[truncated]` (SVG capped at 64 KiB) when shrinking is on
+    /// (bytes, >=11; default 262144).
     #[arg(long, env = "FETCH_SHRINK_THRESHOLD_BYTES", default_value_t = 262_144)]
     pub fetch_shrink_threshold_bytes: u64,
     /// Comma-separated hostnames the engine denies before the chain runs.
@@ -399,7 +400,7 @@ pub struct RunArgs {
     )]
     pub langfuse_prompt_resolution_budget_ms: u64,
     /// The MCP server registry: a strict JSON array of entries
-    /// `{id, url, protocolVersion?, headers? | tokenEnv? | auth?, actor?, tools?}`.
+    /// `{id, url, protocolVersion?, headers? | tokenEnv? | auth?, actor?, tools?, toolShrink?, shrinkDefault?, toolTimeoutsMs?, timeoutDefaultMs?}`.
     /// Malformed shapes fail boot; stdio shapes name the out-of-scope ruling.
     /// Unset means the empty registry.
     #[arg(long = "mcp-server-registry-json", env = "MCP_SERVER_REGISTRY_JSON")]
@@ -434,7 +435,8 @@ pub struct RunArgs {
     #[arg(long, env = "MCP_TOOL_DEFINITION_MAX_BYTES", default_value_t = 16_384)]
     pub mcp_tool_definition_max_bytes: usize,
     /// Per-server tool-count cap (>= 1); first-N in tools/list order bind,
-    /// the WARN names the trim.
+    /// with a registry entry's allowlisted tools kept first, the WARN names
+    /// the trim.
     #[arg(long, env = "MCP_TOOLS_MAX_PER_SERVER", default_value_t = 32)]
     pub mcp_tools_max_per_server: usize,
     /// Retired spelling of `--message-state-ttl-seconds`; using it refuses boot
@@ -577,12 +579,22 @@ pub struct RunArgs {
     /// using it refuses boot with a pointer to the canonical flag.
     #[arg(long = "context-compaction-max-bytes", hide = true, num_args = 0..=1, default_missing_value = "")]
     pub retired_context_compaction_max_bytes: Option<String>,
-    /// Retired spelling of `--inflight-context-compaction-enabled`; using it
-    /// refuses boot with a pointer to the canonical flag, like the source
-    /// `run`-command `rejectFlag`.
+    /// Retired spelling of `--inline-compact-enabled`; using it refuses boot
+    /// with a pointer to the canonical flag.
     #[arg(long = "context-compaction-enabled", hide = true, num_args = 0..=1, default_missing_value = "")]
     pub retired_context_compaction_enabled: Option<String>,
-    /// Retired spelling of `--langfuse-core-prompt-name`; using it refuses boot
+    #[arg(long = "inflight-context-compaction-enabled", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_inflight_context_compaction_enabled: Option<String>,
+    #[arg(long = "inflight-context-compaction-threshold-bytes", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_inflight_context_compaction_threshold_bytes: Option<String>,
+    #[arg(long = "inflight-context-compaction-token-threshold", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_inflight_context_compaction_token_threshold: Option<String>,
+    #[arg(long = "inflight-context-compaction-keep-messages", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_inflight_context_compaction_keep_messages: Option<String>,
+    #[arg(long = "inflight-context-compaction-summary-target-tokens", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_inflight_context_compaction_summary_target_tokens: Option<String>,
+    #[arg(long = "inflight-context-compaction-timeout-ms", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_inflight_context_compaction_timeout_ms: Option<String>,
     /// with a pointer to the canonical flag.
     #[arg(long = "langfuse-prompt-name", hide = true, num_args = 0..=1, default_missing_value = "")]
     pub retired_langfuse_prompt_name: Option<String>,
@@ -606,23 +618,45 @@ pub struct RunArgs {
     /// Default cap on tool-loop turns per generation attempt (>= 1).
     #[arg(long, env = "TOOL_TURN_SUGGESTION_DEFAULT", default_value_t = 6)]
     pub tool_turn_suggestion_default: u64,
-    /// Allow in-flight context compaction beside tool execution
-    /// (`on` by default `off`): an over-threshold transcript summarizes
-    /// older rounds through the same route's model before the next request.
+    /// Default for in-flight history compaction beside tool execution when
+    /// Envelope `inlineCompact` is omitted (`on` or `off`, default `off`).
+    #[arg(long, env = "INLINE_COMPACT_ENABLED", default_value = "off")]
+    pub inline_compact_enabled: String,
+    /// Estimated transcript token threshold above which in-flight compaction
+    /// triggers (> n, default 150000, >= 0).
     #[arg(
         long,
-        env = "INFLIGHT_CONTEXT_COMPACTION_ENABLED",
-        default_value = "off"
+        env = "INLINE_COMPACT_TOKEN_THRESHOLD",
+        default_value_t = crate::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD
     )]
-    pub inflight_context_compaction_enabled: String,
-    /// Serialized transcript content threshold in bytes that triggers a
-    /// compaction check (>= 1; default 262144, not a hard limit).
+    pub inline_compact_token_threshold: u64,
+    /// Minimum number of recent non-system messages kept verbatim when
+    /// in-flight compaction runs (>= 1, default 20).
     #[arg(
         long,
-        env = "INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES",
-        default_value_t = 262_144
+        env = "INLINE_COMPACT_KEEP_MESSAGES",
+        default_value_t = crate::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES
     )]
-    pub inflight_context_compaction_threshold_bytes: u64,
+    pub inline_compact_keep_messages: usize,
+    /// Target summary token budget for inline compaction (>= 1, default 8000).
+    #[arg(
+        long,
+        env = "INLINE_COMPACT_SUMMARY_TARGET_TOKENS",
+        default_value_t = crate::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS
+    )]
+    pub inline_compact_summary_target_tokens: u64,
+    /// Per-check timeout for auxiliary in-flight compaction inference
+    /// (ms, >= 100, default 30000).
+    #[arg(
+        long,
+        env = "INLINE_COMPACT_TIMEOUT_MS",
+        default_value_t = crate::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS
+    )]
+    pub inline_compact_timeout_ms: u64,
+    /// Optional inline compaction inference routes as a non-empty JSON array;
+    /// when unset, reuses reply inference routing with maxOutputTokens 8000.
+    #[arg(long, env = "INLINE_COMPACT_INFERENCE_ROUTING")]
+    pub inline_compact_inference_routing: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -670,8 +704,12 @@ pub struct InferenceConfig {
     pub timeout_ms: u64,
     pub idle_timeout_ms: u64,
     pub recursion_limit: Option<u64>,
-    pub inflight_compaction_enabled: bool,
-    pub inflight_compaction_threshold_bytes: u64,
+    pub inline_compact_enabled: bool,
+    pub inline_compact_token_threshold: u64,
+    pub inline_compact_keep_messages: usize,
+    pub inline_compact_summary_target_tokens: u64,
+    pub inline_compact_timeout_ms: u64,
+    pub inline_compact_inference_routing: Option<InferencePolicy>,
 }
 
 impl InferenceConfig {
@@ -686,8 +724,12 @@ impl InferenceConfig {
             idle_timeout_ms: self.idle_timeout_ms,
             recursion_limit: self.recursion_limit,
             total_ceiling_ms,
-            compaction_enabled: self.inflight_compaction_enabled,
-            compaction_threshold_bytes: self.inflight_compaction_threshold_bytes,
+            compaction_enabled: self.inline_compact_enabled,
+            compaction_token_threshold: self.inline_compact_token_threshold,
+            compaction_keep_messages: self.inline_compact_keep_messages,
+            compaction_summary_target_tokens: self.inline_compact_summary_target_tokens,
+            compaction_timeout_ms: self.inline_compact_timeout_ms,
+            compaction_inference_routing: self.inline_compact_inference_routing.clone(),
             has_openrouter_key: self
                 .openrouter_api_key
                 .as_deref()
@@ -1052,7 +1094,37 @@ fn reject_renamed_environment() -> Result<(), ConfigError> {
         (
             std::env::var_os("CONTEXT_COMPACTION_MAX_BYTES").is_some(),
             "CONTEXT_COMPACTION_MAX_BYTES",
+            "INLINE_COMPACT_TOKEN_THRESHOLD",
+        ),
+        (
+            std::env::var_os("INFLIGHT_CONTEXT_COMPACTION_ENABLED").is_some(),
+            "INFLIGHT_CONTEXT_COMPACTION_ENABLED",
+            "INLINE_COMPACT_ENABLED",
+        ),
+        (
+            std::env::var_os("INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES").is_some(),
             "INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES",
+            "INLINE_COMPACT_TOKEN_THRESHOLD",
+        ),
+        (
+            std::env::var_os("INFLIGHT_CONTEXT_COMPACTION_TOKEN_THRESHOLD").is_some(),
+            "INFLIGHT_CONTEXT_COMPACTION_TOKEN_THRESHOLD",
+            "INLINE_COMPACT_TOKEN_THRESHOLD",
+        ),
+        (
+            std::env::var_os("INFLIGHT_CONTEXT_COMPACTION_KEEP_MESSAGES").is_some(),
+            "INFLIGHT_CONTEXT_COMPACTION_KEEP_MESSAGES",
+            "INLINE_COMPACT_KEEP_MESSAGES",
+        ),
+        (
+            std::env::var_os("INFLIGHT_CONTEXT_COMPACTION_SUMMARY_TARGET_TOKENS").is_some(),
+            "INFLIGHT_CONTEXT_COMPACTION_SUMMARY_TARGET_TOKENS",
+            "INLINE_COMPACT_SUMMARY_TARGET_TOKENS",
+        ),
+        (
+            std::env::var_os("INFLIGHT_CONTEXT_COMPACTION_TIMEOUT_MS").is_some(),
+            "INFLIGHT_CONTEXT_COMPACTION_TIMEOUT_MS",
+            "INLINE_COMPACT_TIMEOUT_MS",
         ),
     ] {
         if set {
@@ -1240,12 +1312,47 @@ fn reject_renamed_flags(args: &RunArgs) -> Result<(), ConfigError> {
         (
             args.retired_context_compaction_max_bytes.is_some(),
             "--context-compaction-max-bytes",
-            "--inflight-context-compaction-threshold-bytes",
+            "--inline-compact-token-threshold",
         ),
         (
             args.retired_context_compaction_enabled.is_some(),
             "--context-compaction-enabled",
+            "--inline-compact-enabled",
+        ),
+        (
+            args.retired_inflight_context_compaction_enabled.is_some(),
             "--inflight-context-compaction-enabled",
+            "--inline-compact-enabled",
+        ),
+        (
+            args.retired_inflight_context_compaction_threshold_bytes
+                .is_some(),
+            "--inflight-context-compaction-threshold-bytes",
+            "--inline-compact-token-threshold",
+        ),
+        (
+            args.retired_inflight_context_compaction_token_threshold
+                .is_some(),
+            "--inflight-context-compaction-token-threshold",
+            "--inline-compact-token-threshold",
+        ),
+        (
+            args.retired_inflight_context_compaction_keep_messages
+                .is_some(),
+            "--inflight-context-compaction-keep-messages",
+            "--inline-compact-keep-messages",
+        ),
+        (
+            args.retired_inflight_context_compaction_summary_target_tokens
+                .is_some(),
+            "--inflight-context-compaction-summary-target-tokens",
+            "--inline-compact-summary-target-tokens",
+        ),
+        (
+            args.retired_inflight_context_compaction_timeout_ms
+                .is_some(),
+            "--inflight-context-compaction-timeout-ms",
+            "--inline-compact-timeout-ms",
         ),
         (
             args.retired_langfuse_prompt_name.is_some(),
@@ -1391,7 +1498,7 @@ impl RunConfig {
         let effort_default_opt = args
             .generation_effort_default
             .or(args.openrouter_effort_default)
-            .unwrap_or(crate::generation::Effort::High);
+            .unwrap_or(crate::generation::Effort::Low);
         let effort_max_opt = args
             .generation_effort_max
             .or(args.openrouter_effort_max)
@@ -1402,7 +1509,7 @@ impl RunConfig {
         ) {
             (Some(v), _) => (v, "GENERATION_MAX_OUTPUT_TOKENS"),
             (None, Some(v)) => (v, "OPENROUTER_MAX_OUTPUT_TOKENS"),
-            (None, None) => (3500, "GENERATION_MAX_OUTPUT_TOKENS"),
+            (None, None) => (4096, "GENERATION_MAX_OUTPUT_TOKENS"),
         };
         let (temperature_opt, temperature_source) =
             match (args.generation_temperature, args.openrouter_temperature) {
@@ -1504,6 +1611,80 @@ impl RunConfig {
                 "missing required configuration: {flag} ({missing})"
             )));
         }
+        let reply_defaults = crate::envelope::InferenceSettingsDefaults {
+            effort_default: effort_default_opt,
+            effort_max: effort_max_opt,
+            max_output_tokens: max_output_tokens_opt,
+            temperature: temperature_opt,
+        };
+        if let Some(issue) = crate::envelope::incompatible_effort_for(&default_route, |route| {
+            crate::envelope::resolve_route_settings(route, None, None, None, reply_defaults).effort
+        }) {
+            return Err(invalid(issue));
+        }
+        let inline_compact_enabled =
+            on_off("INLINE_COMPACT_ENABLED", &args.inline_compact_enabled)?;
+        if args.inline_compact_keep_messages < 1 {
+            return Err(invalid("INLINE_COMPACT_KEEP_MESSAGES must be at least 1"));
+        }
+        if args.inline_compact_summary_target_tokens < 1 {
+            return Err(invalid(
+                "INLINE_COMPACT_SUMMARY_TARGET_TOKENS must be at least 1",
+            ));
+        }
+        if args.inline_compact_summary_target_tokens > u64::MAX / crate::generation::BYTES_PER_TOKEN
+        {
+            return Err(invalid(
+                "INLINE_COMPACT_SUMMARY_TARGET_TOKENS exceeds the summary byte ceiling",
+            ));
+        }
+        if args.inline_compact_timeout_ms < 100 {
+            return Err(invalid("INLINE_COMPACT_TIMEOUT_MS must be at least 100"));
+        }
+        let inline_compact_inference_routing = match present(&args.inline_compact_inference_routing)
+        {
+            Some(raw) => {
+                let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
+                    invalid(
+                        "INLINE_COMPACT_INFERENCE_ROUTING must be a non-empty JSON array of inference routes",
+                    )
+                })?;
+                let policy = crate::envelope::parse_inference_policy(&value).map_err(|_| {
+                    invalid(
+                        "INLINE_COMPACT_INFERENCE_ROUTING must be a non-empty JSON array of inference routes",
+                    )
+                })?;
+                if let Some(missing) = missing_route_credential(
+                    &policy,
+                    openrouter_api_key.as_deref(),
+                    isoquant_api_key.as_deref(),
+                ) {
+                    let flag = if missing.starts_with("ISOQUANT") {
+                        "isoquantApiKey"
+                    } else {
+                        "openrouterApiKey"
+                    };
+                    return Err(ConfigError::Missing(format!(
+                        "missing required configuration: {flag} ({missing})"
+                    )));
+                }
+                if let Some(issue) = crate::envelope::incompatible_effort_for(&policy, |route| {
+                    crate::envelope::resolve_compaction_route_settings(route).effort
+                }) {
+                    return Err(invalid(issue));
+                }
+                if let Some(issue) = crate::envelope::compaction_output_budget_issue(
+                    "INLINE_COMPACT_INFERENCE_ROUTING",
+                    &policy,
+                    args.inline_compact_summary_target_tokens,
+                    "INLINE_COMPACT_SUMMARY_TARGET_TOKENS",
+                ) {
+                    return Err(invalid(issue));
+                }
+                Some(policy)
+            }
+            None => None,
+        };
         Ok(Self {
             intake: IntakeConfig {
                 port: args.port,
@@ -1535,20 +1716,12 @@ impl RunConfig {
                 timeout_ms: generation_total_timeout_default_ms,
                 idle_timeout_ms: args.generation_stream_idle_timeout_ms,
                 recursion_limit: args.generation_graph_step_ceiling,
-                inflight_compaction_enabled: on_off(
-                    "INFLIGHT_CONTEXT_COMPACTION_ENABLED",
-                    &args.inflight_context_compaction_enabled,
-                )?,
-                inflight_compaction_threshold_bytes: match args
-                    .inflight_context_compaction_threshold_bytes
-                {
-                    0 => {
-                        return Err(invalid(
-                            "INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES must be at least 1",
-                        ));
-                    }
-                    threshold => threshold,
-                },
+                inline_compact_enabled,
+                inline_compact_token_threshold: args.inline_compact_token_threshold,
+                inline_compact_keep_messages: args.inline_compact_keep_messages,
+                inline_compact_summary_target_tokens: args.inline_compact_summary_target_tokens,
+                inline_compact_timeout_ms: args.inline_compact_timeout_ms,
+                inline_compact_inference_routing,
             },
             search,
             fetch,

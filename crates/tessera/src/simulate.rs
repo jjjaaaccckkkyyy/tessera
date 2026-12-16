@@ -261,6 +261,10 @@ impl Inlet for LoopbackInlet {
     }
 }
 
+/// Eviction chunk size for Simulator session context so the surviving prefix
+/// stays cache-stable across turns instead of shifting every turn.
+pub const CONTEXT_EVICTION_CHUNK: usize = 40;
+
 /// The session's memory: every delivered turn's human text and assistant
 /// reply, oldest first. The payload [`SessionMemory::exchanges`] builds is
 /// what the responder seam injects, so a second session line reuses the
@@ -271,11 +275,19 @@ pub struct SessionMemory {
 }
 
 impl SessionMemory {
-    /// Records one delivered turn.
+    /// Records one delivered turn, evicting oldest turns in chunks of
+    /// [`CONTEXT_EVICTION_CHUNK`] messages once [`crate::context::CONTEXT_MESSAGE_CAP`]
+    /// is exceeded.
     pub fn record(&mut self, user: String, assistant: String) {
         self.turns.push((user, assistant));
+        let total_messages = self.turns.len() * 2;
+        if total_messages > crate::context::CONTEXT_MESSAGE_CAP {
+            let overflow = total_messages - crate::context::CONTEXT_MESSAGE_CAP;
+            let drop_messages = overflow.div_ceil(CONTEXT_EVICTION_CHUNK) * CONTEXT_EVICTION_CHUNK;
+            let drop_turns = (drop_messages / 2).min(self.turns.len());
+            self.turns.drain(..drop_turns);
+        }
     }
-
     /// Whether any turn delivered yet.
     pub fn is_empty(&self) -> bool {
         self.turns.is_empty()
@@ -602,6 +614,24 @@ pub fn session_id_line(message_id: &str) -> String {
     format!("(sessionId: {message_id})")
 }
 
+/// Parsed `/compact` subcommand mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactCommandMode {
+    Toggle,
+    Set(bool),
+    Default,
+    Invalid(String),
+}
+
+/// Notice for the session's per-push inline compaction value after `/compact`.
+pub fn inline_compact_notice(value: Option<bool>) -> String {
+    match value {
+        Some(true) => "inline compaction: on (envelope inlineCompact: true)".into(),
+        Some(false) => "inline compaction: off (envelope inlineCompact: false)".into(),
+        None => "inline compaction: daemon default (envelope inlineCompact omitted)".into(),
+    }
+}
+
 /// One parsed session line.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionLine {
@@ -613,8 +643,12 @@ pub enum SessionLine {
     Tasks,
     /// `/context`: show the session memory summary.
     Context,
+    /// `/compact [on|off|default]`: toggle or set per-push inline compaction.
+    Compact(CompactCommandMode),
     /// `/error [all|<n>]`: show recorded tool call errors.
     Error(ErrorCommandMode),
+    /// `/file ...`: manage or send staged local file attachments.
+    File(crate::simulate_attachments::FileCommand),
     /// `/help` or `/h`: show the session commands.
     Help,
     /// `/reset`: forget the session memory.
@@ -646,6 +680,19 @@ pub fn parse_session_line(text: &str) -> SessionLine {
     if line == "/context" {
         return SessionLine::Context;
     }
+    if let Some(arg) = line.strip_prefix("/compact")
+        && (arg.is_empty() || arg.starts_with(char::is_whitespace))
+    {
+        let arg = arg.trim();
+        let mode = match arg {
+            "" => CompactCommandMode::Toggle,
+            "on" | "true" => CompactCommandMode::Set(true),
+            "off" | "false" => CompactCommandMode::Set(false),
+            "default" => CompactCommandMode::Default,
+            other => CompactCommandMode::Invalid(other.to_owned()),
+        };
+        return SessionLine::Compact(mode);
+    }
     if line == "/help" || line == "/h" {
         return SessionLine::Help;
     }
@@ -672,17 +719,25 @@ pub fn parse_session_line(text: &str) -> SessionLine {
         }
         return SessionLine::Error(ErrorCommandMode::Invalid);
     }
+    if let Some(arg) = line.strip_prefix("/file")
+        && (arg.is_empty() || arg.starts_with(char::is_whitespace))
+    {
+        let exists = |candidate: &str| std::path::Path::new(candidate).exists();
+        return SessionLine::File(crate::simulate_attachments::parse_file_command(
+            arg,
+            Some(&exists),
+        ));
+    }
     if line.starts_with('/') {
         return SessionLine::Usage(
-            "unknown command — /steer /tasks /context /error /help /reset /quit".into(),
+            "unknown command — /steer /tasks /context /compact /error /file /help /reset /quit"
+                .into(),
         );
     }
     SessionLine::Message(line.to_owned())
 }
 
-const SESSION_HELP: &str = "commands: /steer <text> (external daemon only) | /tasks (external daemon only) | /context | /error [all|<n>] | /reset | /help | /quit";
-
-/// Attaches the per-envelope knobs to a simulate wire value: every `--*-json`
+const SESSION_HELP: &str = "commands: /steer <text> (external daemon only) | /tasks (external daemon only) | /context | /compact [on|off|default] | /error [all|<n>] | /file [path|rm|clear|send|help] | /reset | /help | /quit";
 /// flag must parse as JSON, generation asks ride top-level fields exactly
 /// like the source (`temperature`, `maxOutputTokens`, `effort`, each omitted
 /// when its flag is unset), and `--report-plan off` carries
@@ -741,6 +796,12 @@ pub fn apply_envelope_knobs(wire: &mut Value, args: &SimulateArgs) -> anyhow::Re
         }
         wire["dynamicPrompt"] = Value::String(level.to_owned());
     }
+    if let Some(text) = &args.system_message {
+        if text.trim().is_empty() {
+            anyhow::bail!("--system-message must not be empty or whitespace-only");
+        }
+        wire["systemMessage"] = Value::String(text.clone());
+    }
     if let Some(name) = &args.prompt_name
         && !name.trim().is_empty()
     {
@@ -758,7 +819,19 @@ pub fn apply_envelope_knobs(wire: &mut Value, args: &SimulateArgs) -> anyhow::Re
         }
         other => anyhow::bail!("--report-plan must be `on` or `off`, not {other:?}"),
     }
+    if let Some(inline_compact) = parse_inline_compact_flag(args.inline_compact.as_deref())? {
+        wire["inlineCompact"] = Value::Bool(inline_compact);
+    }
     Ok(())
+}
+
+fn parse_inline_compact_flag(raw: Option<&str>) -> anyhow::Result<Option<bool>> {
+    match raw.map(str::trim) {
+        None => Ok(None),
+        Some("on" | "true") => Ok(Some(true)),
+        Some("off" | "false") => Ok(Some(false)),
+        Some(other) => anyhow::bail!("--inline-compact must be `on` or `off`, not {other:?}"),
+    }
 }
 
 fn envelope_for(
@@ -766,6 +839,7 @@ fn envelope_for(
     counter: &AtomicU64,
     message_text: &str,
     reply_to: Option<(&str, &str)>,
+    attachments: &[crate::envelope::EnvelopeAttachment],
 ) -> anyhow::Result<Value> {
     let mut wire = json!({
         "v": 1,
@@ -784,6 +858,9 @@ fn envelope_for(
         wire["agentName"] = Value::String(name.clone());
     }
     apply_envelope_knobs(&mut wire, args)?;
+    if !attachments.is_empty() {
+        wire["attachments"] = serde_json::to_value(attachments)?;
+    }
     if let Some((url, secret)) = reply_to {
         wire["replyTo"] = json!({"url": url, "secret": secret});
     }
@@ -830,6 +907,13 @@ pub async fn push_envelope(
             anyhow::bail!(
                 "intake door rejected the api key (401 unauthorized): check --intake-key / SIMULATOR_INTAKE_KEY"
             )
+        }
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            let detail = body["detail"]
+                .as_str()
+                .unwrap_or("envelope exceeds intake payload limit");
+            anyhow::bail!("intake door rejected oversize envelope (413): {detail}")
         }
         StatusCode::SERVICE_UNAVAILABLE => {
             anyhow::bail!("intake door could not reach its inlet (503 inlet unreachable)")
@@ -899,8 +983,10 @@ struct Simulate {
     external: Option<ExternalTarget>,
     memory: Arc<std::sync::Mutex<SessionMemory>>,
     tool_errors: ToolErrorLog,
+    launch_inline_compact: Option<bool>,
+    inline_compact: Option<bool>,
+    tray: crate::simulate_attachments::AttachmentTray,
 }
-
 /// What one push came back with: the assistant reply for delivered
 /// outcomes (`None` when the push failed), or a door-absorbed duplicate
 /// that earns no callback and no reply. Duplicates exit 0 and never fail
@@ -912,20 +998,29 @@ enum PushOutcome {
 }
 
 impl Simulate {
-    fn envelope(&self, message_text: &str) -> anyhow::Result<(Value, String)> {
+    fn envelope(
+        &self,
+        message_text: &str,
+        attachments: &[crate::envelope::EnvelopeAttachment],
+    ) -> anyhow::Result<(Value, String)> {
         let reply_to = self.external.as_ref().map(|external| {
             (
                 format!("{}/cb", self.outlet_base),
                 external.reply_secret.clone(),
             )
         });
+        let mut push_args = self.args.clone();
+        push_args.inline_compact = self
+            .inline_compact
+            .map(|enabled| if enabled { "on" } else { "off" }.to_owned());
         let wire = envelope_for(
-            &self.args,
+            &push_args,
             &self.counter,
             message_text,
             reply_to
                 .as_ref()
                 .map(|(url, secret)| (url.as_str(), secret.as_str())),
+            attachments,
         )?;
         let message_id = wire["messageId"].as_str().unwrap_or_default().to_owned();
         Ok((wire, message_id))
@@ -1090,8 +1185,27 @@ impl Simulate {
         Ok(PushOutcome::Replied(reply))
     }
 
-    async fn deliver_one(&mut self, message_text: &str) -> anyhow::Result<(String, PushOutcome)> {
-        let (wire, message_id) = self.envelope(message_text)?;
+    async fn deliver_one(
+        &mut self,
+        message_text: &str,
+        attachments: &[crate::envelope::EnvelopeAttachment],
+    ) -> anyhow::Result<(String, PushOutcome)> {
+        let (wire, message_id) = self.envelope(message_text, attachments)?;
+        match crate::simulate_attachments::check_envelope_fit(&wire) {
+            crate::simulate_attachments::EnvelopeFitResult::Oversize { reason, .. } => {
+                anyhow::bail!("simulator refused oversize envelope before push: {reason}");
+            }
+            crate::simulate_attachments::EnvelopeFitResult::Ok {
+                envelope_bytes,
+                requires_claim_check: true,
+            } => {
+                tracing::warn!(
+                    envelope_bytes,
+                    "simulator envelope exceeds 1 MiB SQS inline bound — intake requires S3_CLAIM_CHECK_BUCKET"
+                );
+            }
+            crate::simulate_attachments::EnvelopeFitResult::Ok { .. } => {}
+        }
         let outcome = match &self.external {
             Some(external) => {
                 let external = ExternalTarget {
@@ -1121,10 +1235,17 @@ impl Simulate {
                 "--steer-after-ms/--steer-text rehearse caller steering against a live daemon; set --intake-url/--intake-key (the session steers with /steer)"
             );
         }
-        if let Some(message) = self.args.message.clone()
-            && !self.args.interactive
-        {
-            let (message_id, outcome) = self.deliver_one(&message).await?;
+        let cli_files = crate::simulate_attachments::parse_cli_attachments(&self.args.files, None)
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+        if !self.args.interactive {
+            if self.args.message.is_none() && cli_files.is_empty() {
+                anyhow::bail!("supply --message, --file, or --interactive");
+            }
+            let composed =
+                crate::simulate_attachments::compose_turn(self.args.message.as_deref(), &cli_files);
+            let (message_id, outcome) = self
+                .deliver_one(&composed.message_text, &composed.attachments)
+                .await?;
             println!("{}", session_id_line(&message_id));
             match outcome {
                 PushOutcome::Duplicate => return Ok(()),
@@ -1132,18 +1253,40 @@ impl Simulate {
                 PushOutcome::Replied(Some(_)) => return Ok(()),
             }
         }
-        if self.args.interactive {
-            if let Some(message) = self.args.message.clone() {
-                match self.deliver_one(&message).await?.1 {
-                    PushOutcome::Duplicate => {}
-                    PushOutcome::Replied(None) => anyhow::bail!("the push failed"),
-                    PushOutcome::Replied(Some(_)) => {}
+        if !cli_files.is_empty() {
+            for file in cli_files {
+                let staged = crate::simulate_attachments::stage_loaded_attachment(&self.tray, file)
+                    .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+                self.tray = staged.tray;
+            }
+        }
+        if let Some(message) = self.args.message.clone() {
+            let files = std::mem::take(&mut self.tray);
+            let composed = crate::simulate_attachments::compose_turn(Some(&message), &files.files);
+            match self
+                .deliver_one(&composed.message_text, &composed.attachments)
+                .await
+            {
+                Ok((_, PushOutcome::Duplicate)) => {}
+                Ok((_, PushOutcome::Replied(None))) => {
+                    self.tray =
+                        crate::simulate_attachments::restore_attachments(&self.tray, &files.files);
+                    anyhow::bail!("the push failed");
+                }
+                Ok((_, PushOutcome::Replied(Some(reply)))) => {
+                    self.memory
+                        .lock()
+                        .expect("the session memory lock holds")
+                        .record(composed.context_text, reply);
+                }
+                Err(error) => {
+                    self.tray =
+                        crate::simulate_attachments::restore_attachments(&self.tray, &files.files);
+                    return Err(error);
                 }
             }
-            self.repl().await
-        } else {
-            anyhow::bail!("supply --message or --interactive")
         }
+        self.repl().await
     }
 
     async fn repl(&mut self) -> anyhow::Result<()> {
@@ -1178,6 +1321,23 @@ impl Simulate {
                             .summary()
                     );
                 }
+                SessionLine::Compact(mode) => match mode {
+                    CompactCommandMode::Toggle => {
+                        self.inline_compact = Some(!self.inline_compact.unwrap_or(false));
+                        println!("{}", inline_compact_notice(self.inline_compact));
+                    }
+                    CompactCommandMode::Set(enabled) => {
+                        self.inline_compact = Some(enabled);
+                        println!("{}", inline_compact_notice(self.inline_compact));
+                    }
+                    CompactCommandMode::Default => {
+                        self.inline_compact = self.launch_inline_compact;
+                        println!("{}", inline_compact_notice(self.inline_compact));
+                    }
+                    CompactCommandMode::Invalid(raw) => {
+                        println!("usage: /compact [on|off|default] — got {raw:?}");
+                    }
+                },
                 SessionLine::Error(mode) => {
                     println!(
                         "{}",
@@ -1218,24 +1378,98 @@ impl Simulate {
                         println!("steering needs the external daemon (--intake-url)");
                     }
                 }
+                SessionLine::File(command) => match command {
+                    crate::simulate_attachments::FileCommand::Send(text) => {
+                        if self.tray.files.is_empty() {
+                            println!("No files staged. Use /file <path> to stage a file first.");
+                            continue;
+                        }
+                        let files = std::mem::take(&mut self.tray);
+                        let composed = crate::simulate_attachments::compose_turn(
+                            text.as_deref(),
+                            &files.files,
+                        );
+                        match self
+                            .deliver_one(&composed.message_text, &composed.attachments)
+                            .await
+                        {
+                            Ok((_, PushOutcome::Duplicate)) => {}
+                            Ok((_, PushOutcome::Replied(reply))) => {
+                                last_message_id = self.last_message_id().await;
+                                match reply {
+                                    Some(reply) => {
+                                        self.memory
+                                            .lock()
+                                            .expect("the session memory lock holds")
+                                            .record(composed.context_text, reply);
+                                    }
+                                    None => {
+                                        self.tray =
+                                            crate::simulate_attachments::restore_attachments(
+                                                &self.tray,
+                                                &files.files,
+                                            );
+                                        delivered_all = false;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                self.tray = crate::simulate_attachments::restore_attachments(
+                                    &self.tray,
+                                    &files.files,
+                                );
+                                eprintln!("simulate: {error}");
+                                delivered_all = false;
+                            }
+                        }
+                    }
+                    other => {
+                        let result = crate::simulate_attachments::execute_file_tray_command(
+                            &self.tray, &other,
+                        );
+                        self.tray = result.tray;
+                        if !result.notice.is_empty() {
+                            println!("{}", result.notice);
+                        }
+                    }
+                },
                 SessionLine::Message(text) => {
                     // The steer target always names the latest push, even a
                     // failed one: the receiver marks every verified outcome.
                     // Duplicates earn no callback and fail nothing: the
                     // session continues, like the source.
-                    match self.deliver_one(&text).await?.1 {
-                        PushOutcome::Duplicate => {}
-                        PushOutcome::Replied(reply) => {
+                    let files = std::mem::take(&mut self.tray);
+                    let composed =
+                        crate::simulate_attachments::compose_turn(Some(&text), &files.files);
+                    match self
+                        .deliver_one(&composed.message_text, &composed.attachments)
+                        .await
+                    {
+                        Ok((_, PushOutcome::Duplicate)) => {}
+                        Ok((_, PushOutcome::Replied(reply))) => {
                             last_message_id = self.last_message_id().await;
                             match reply {
                                 Some(reply) => {
                                     self.memory
                                         .lock()
                                         .expect("the session memory lock holds")
-                                        .record(text, reply);
+                                        .record(composed.context_text, reply);
                                 }
-                                None => delivered_all = false,
+                                None => {
+                                    self.tray = crate::simulate_attachments::restore_attachments(
+                                        &self.tray,
+                                        &files.files,
+                                    );
+                                    delivered_all = false;
+                                }
                             }
+                        }
+                        Err(error) => {
+                            self.tray = crate::simulate_attachments::restore_attachments(
+                                &self.tray,
+                                &files.files,
+                            );
+                            return Err(error);
                         }
                     }
                 }
@@ -1522,21 +1756,27 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
     // executed leg on it, and the inlet merges the settled total into the
     // delivered outcome — the same presence rule as the drain, backend-free.
     let usage = UsageLedger::memory();
+    let launch_inline_compact = parse_inline_compact_flag(args.inline_compact.as_deref())?;
     let responder = GenerationResponder::new(
         generator,
         GenerationConfig {
-            // Unset asks fall back to the daemon defaults (high, 3500, 0.9),
+            // Unset asks fall back to the daemon defaults (low, 4096, 0.9),
             // matching what the wire omits.
-            effort_default: args.effort.unwrap_or(Effort::High),
+            effort_default: args.effort.unwrap_or(Effort::Low),
             effort_max: Effort::Max,
-            max_output_tokens: args.max_output_tokens.unwrap_or(3500),
+            max_output_tokens: args.max_output_tokens.unwrap_or(4096),
             temperature: args.temperature.unwrap_or(0.9),
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
             total_ceiling_ms: args.timeout_ms.saturating_add(30_000),
             recursion_limit: Some(17),
             compaction_enabled: false,
-            compaction_threshold_bytes: 0,
+            compaction_token_threshold: crate::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+            compaction_keep_messages: crate::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+            compaction_summary_target_tokens:
+                crate::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+            compaction_timeout_ms: crate::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+            compaction_inference_routing: None,
             has_openrouter_key: true,
             has_isoquant_key: true,
         },
@@ -1604,15 +1844,21 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
             isoquant_base_url: crate::config::DEFAULT_ISOQUANT_BASE_URL.to_owned(),
             isoquant_pricing: crate::config::default_isoquant_pricing(),
             default_route,
-            effort_default: args.effort.unwrap_or(Effort::High),
+            effort_default: args.effort.unwrap_or(Effort::Low),
             effort_max: Effort::Max,
-            max_output_tokens: args.max_output_tokens.unwrap_or(3500),
+            max_output_tokens: args.max_output_tokens.unwrap_or(4096),
             temperature: args.temperature.unwrap_or(0.9),
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
             recursion_limit: Some(17),
-            inflight_compaction_enabled: false,
-            inflight_compaction_threshold_bytes: 0,
+            inline_compact_enabled: false,
+            inline_compact_token_threshold:
+                crate::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+            inline_compact_keep_messages: crate::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+            inline_compact_summary_target_tokens:
+                crate::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+            inline_compact_timeout_ms: crate::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+            inline_compact_inference_routing: None,
         },
         inlet,
     );
@@ -1634,6 +1880,9 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
         external,
         memory,
         tool_errors: ToolErrorLog::default(),
+        launch_inline_compact,
+        inline_compact: launch_inline_compact,
+        tray: crate::simulate_attachments::AttachmentTray::default(),
     }
     .run()
     .await;
@@ -1751,6 +2000,7 @@ mod tests {
             fetch_json: None,
             fetch_off: false,
             dynamic_prompt: None,
+            system_message: None,
             inference_json: None,
             mcp_json: None,
             actor_json: None,
@@ -1759,6 +2009,8 @@ mod tests {
             ambient_json: None,
             generation_json: None,
             report_plan: "on".into(),
+            inline_compact: None,
+            files: Vec::new(),
             steer_after_ms: Some(100),
             steer_text: Some("focus".into()),
             intake_url: None,
@@ -1843,6 +2095,7 @@ mod tests {
                 fetch_json: None,
                 fetch_off: false,
                 dynamic_prompt: None,
+                system_message: None,
                 inference_json: None,
                 mcp_json: None,
                 actor_json: None,
@@ -1851,6 +2104,8 @@ mod tests {
                 ambient_json: None,
                 generation_json: None,
                 report_plan: "on".into(),
+                inline_compact: None,
+                files: Vec::new(),
                 steer_after_ms: None,
                 steer_text: None,
                 intake_url: None,
@@ -1862,6 +2117,9 @@ mod tests {
             external: None,
             memory: Arc::new(std::sync::Mutex::new(SessionMemory::default())),
             tool_errors: ToolErrorLog::default(),
+            launch_inline_compact: None,
+            inline_compact: None,
+            tray: crate::simulate_attachments::AttachmentTray::default(),
         }
     }
 
@@ -1995,7 +2253,7 @@ mod tests {
     fn pushed_envelopes_carry_no_context() {
         let sim = pending_sim();
         let wire =
-            envelope_for(&sim.args, &sim.counter, "hello", None).expect("the envelope builds");
+            envelope_for(&sim.args, &sim.counter, "hello", None, &[]).expect("the envelope builds");
         assert!(
             wire.get("context").is_none(),
             "memory bypasses the door — no context rides the wire: {wire}"
@@ -2035,7 +2293,14 @@ mod tests {
                     total_ceiling_ms: 31_000,
                     recursion_limit: Some(17),
                     compaction_enabled: false,
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        crate::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        crate::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        crate::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: crate::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_inference_routing: None,
                     has_openrouter_key: true,
                     has_isoquant_key: true,
                 },

@@ -29,20 +29,18 @@ use crate::compaction::{
     BUNDLED_COMPACTION_TEMPLATE, COMPACTION_PROMPT_NAME, LoadedCompaction, compact_loaded,
 };
 use crate::config::{
-    DEFAULT_ISOQUANT_BASE_URL, DEFAULT_LANGFUSE_BASE_URL, DEFAULT_OPENROUTER_MODEL, DEV_REDIS_URI,
-    parse_isoquant_pricing,
+    DEFAULT_ISOQUANT_BASE_URL, DEFAULT_LANGFUSE_BASE_URL, DEV_REDIS_URI, parse_isoquant_pricing,
 };
 use crate::context::{AgentContext, ContextStore, ContextStorePort};
-use crate::envelope::{InferencePolicy, missing_route_credential, openrouter_only};
+use crate::envelope::{InferencePolicy, missing_route_credential};
 use crate::generation::{Effort, GenerationConfig, Generator, IsoquantConfig, OpenRouterConfig};
 use crate::keys::{DEFAULT_KEY_PREFIX, Keys};
 use crate::postprocess::{
-    COMPACTION_MAX_OUTPUT_TOKEN_MULTIPLIER, CompactionGateConfig, CompactionGateDecision,
-    DEFAULT_COMPACTION_KEEP_MESSAGES, DEFAULT_COMPACTION_MESSAGE_THRESHOLD,
-    DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS, DEFAULT_COMPACTION_TOKEN_THRESHOLD,
-    JOB_DEADLINE_MARGIN_SECONDS, POSTPROCESS_CLAIM_CHECK_MAX_BODY_BYTES, PostprocessJob,
-    SummarySink, build_summary_delivery, compaction_gate, compaction_max_output_tokens,
-    delete_gate, job_deadline_at, parse_claim_pointer, parse_postprocess_job,
+    CompactionGateConfig, CompactionGateDecision, DEFAULT_COMPACTION_KEEP_MESSAGES,
+    DEFAULT_COMPACTION_MESSAGE_THRESHOLD, DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS,
+    DEFAULT_COMPACTION_TOKEN_THRESHOLD, JOB_DEADLINE_MARGIN_SECONDS,
+    POSTPROCESS_CLAIM_CHECK_MAX_BODY_BYTES, PostprocessJob, SummarySink, build_summary_delivery,
+    compaction_gate, delete_gate, job_deadline_at, parse_claim_pointer, parse_postprocess_job,
     postprocess_claim_check_key,
 };
 use crate::sqs::SqsFabric;
@@ -109,36 +107,32 @@ pub struct PostprocessArgs {
     /// visibility).
     #[arg(long, env = "SHUTDOWN_GRACE_MS", default_value_t = DEFAULT_SHUTDOWN_GRACE_MS)]
     pub shutdown_grace_ms: u64,
-    /// Postprocess inference model when `--postprocess-inference-routing`
-    /// is unset.
-    #[arg(long, env = "POSTPROCESS_OPENROUTER_MODEL", default_value = DEFAULT_OPENROUTER_MODEL)]
-    pub postprocess_openrouter_model: String,
-    /// Postprocess inference routes as a non-empty JSON array in fallback
-    /// order; overrides `--postprocess-openrouter-model`.
-    #[arg(long, env = "POSTPROCESS_INFERENCE_ROUTING")]
-    pub postprocess_inference_routing: Option<String>,
+    /// Postprocess compaction inference routes as a non-empty JSON array in
+    /// fallback order (required).
+    #[arg(long, env = "POSTPROCESS_COMPACT_INFERENCE_ROUTING")]
+    pub postprocess_compact_inference_routing: Option<String>,
     /// Compaction prompt name recorded on compaction runs; the bundled
     /// template serves (no upstream lookup).
-    #[arg(long, env = "COMPACTION_PROMPT_NAME", default_value = COMPACTION_PROMPT_NAME)]
-    pub compaction_prompt_name: String,
+    #[arg(long, env = "POSTPROCESS_COMPACT_PROMPT_NAME", default_value = COMPACTION_PROMPT_NAME)]
+    pub postprocess_compact_prompt_name: String,
     /// Minimum number of recent messages kept unsummarized verbatim from
     /// the anchor message onward (>= 1).
-    #[arg(long, env = "COMPACTION_KEEP_MESSAGES", default_value_t = DEFAULT_COMPACTION_KEEP_MESSAGES)]
-    pub compaction_keep_messages: usize,
+    #[arg(long, env = "POSTPROCESS_COMPACT_KEEP_MESSAGES", default_value_t = DEFAULT_COMPACTION_KEEP_MESSAGES)]
+    pub postprocess_compact_keep_messages: usize,
     /// Estimated token threshold above which postprocess compaction
     /// triggers (> n, >= 0).
-    #[arg(long, env = "COMPACTION_TOKEN_THRESHOLD", default_value_t = DEFAULT_COMPACTION_TOKEN_THRESHOLD)]
-    pub compaction_token_threshold: usize,
+    #[arg(long, env = "POSTPROCESS_COMPACT_TOKEN_THRESHOLD", default_value_t = DEFAULT_COMPACTION_TOKEN_THRESHOLD)]
+    pub postprocess_compact_token_threshold: usize,
     /// Message count threshold above which postprocess compaction triggers
     /// (> n, >= 0).
-    #[arg(long, env = "COMPACTION_MESSAGE_THRESHOLD", default_value_t = DEFAULT_COMPACTION_MESSAGE_THRESHOLD)]
-    pub compaction_message_threshold: usize,
-    /// Target summary token budget; converted to words in the compaction
-    /// prompt and doubled for the inference output budget (thinking
-    /// headroom, >= 1).
-    #[arg(long, env = "COMPACTION_SUMMARY_TARGET_TOKENS", default_value_t = DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS)]
-    pub compaction_summary_target_tokens: u64,
-    /// Isoquant API key, required when postprocess inference selects
+    #[arg(long, env = "POSTPROCESS_COMPACT_MESSAGE_THRESHOLD", default_value_t = DEFAULT_COMPACTION_MESSAGE_THRESHOLD)]
+    pub postprocess_compact_message_threshold: usize,
+    /// Target summary token budget; sets `{{targetWords}}` (0.75x) and
+    /// `{{targetTokens}}` in the compaction system prompt (>= 1, default 8000);
+    /// output token cap is configured per route in
+    /// `--postprocess-compact-inference-routing` (8000 when omitted).
+    #[arg(long, env = "POSTPROCESS_COMPACT_SUMMARY_TARGET_TOKENS", default_value_t = DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS)]
+    pub postprocess_compact_summary_target_tokens: u64,
     /// Isoquant.
     #[arg(long, env = "ISOQUANT_API_KEY", hide_env_values = true)]
     pub isoquant_api_key: Option<String>,
@@ -196,15 +190,32 @@ pub struct PostprocessArgs {
     pub langfuse_prompt_resolution_budget_ms: u64,
     /// Compaction sink URL the fresh summary POSTs to — digest-proved
     /// egress (the outlet proof scheme reused verbatim); required with
-    /// `--compaction-sink-secret`.
-    #[arg(long, env = "COMPACTION_SINK_URL")]
-    pub compaction_sink_url: Option<String>,
+    /// `--postprocess-compact-sink-secret`.
+    #[arg(long, env = "POSTPROCESS_COMPACT_SINK_URL")]
+    pub postprocess_compact_sink_url: Option<String>,
     /// Shared secret keying the sink POST's digest proof (HMAC-SHA3-512,
-    /// `x-timestamp` + `x-digest`); required with `--compaction-sink-url`.
-    #[arg(long, env = "COMPACTION_SINK_SECRET", hide_env_values = true)]
-    pub compaction_sink_secret: Option<String>,
+    /// `x-timestamp` + `x-digest`); required with `--postprocess-compact-sink-url`.
+    #[arg(long, env = "POSTPROCESS_COMPACT_SINK_SECRET", hide_env_values = true)]
+    pub postprocess_compact_sink_secret: Option<String>,
+    #[arg(long = "postprocess-inference-routing", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_postprocess_inference_routing: Option<String>,
+    #[arg(long = "postprocess-openrouter-model", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_postprocess_openrouter_model: Option<String>,
+    #[arg(long = "compaction-prompt-name", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_compaction_prompt_name: Option<String>,
+    #[arg(long = "compaction-keep-messages", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_compaction_keep_messages: Option<String>,
+    #[arg(long = "compaction-token-threshold", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_compaction_token_threshold: Option<String>,
+    #[arg(long = "compaction-message-threshold", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_compaction_message_threshold: Option<String>,
+    #[arg(long = "compaction-summary-target-tokens", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_compaction_summary_target_tokens: Option<String>,
+    #[arg(long = "compaction-sink-url", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_compaction_sink_url: Option<String>,
+    #[arg(long = "compaction-sink-secret", hide = true, num_args = 0..=1, default_missing_value = "")]
+    pub retired_compaction_sink_secret: Option<String>,
 }
-
 impl std::fmt::Debug for PostprocessArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostprocessArgs")
@@ -221,26 +232,28 @@ impl std::fmt::Debug for PostprocessArgs {
             )
             .field("shutdown_grace_ms", &self.shutdown_grace_ms)
             .field(
-                "postprocess_openrouter_model",
-                &self.postprocess_openrouter_model,
+                "postprocess_compact_inference_routing",
+                &self.postprocess_compact_inference_routing,
             )
             .field(
-                "postprocess_inference_routing",
-                &self.postprocess_inference_routing,
-            )
-            .field("compaction_prompt_name", &self.compaction_prompt_name)
-            .field("compaction_keep_messages", &self.compaction_keep_messages)
-            .field(
-                "compaction_token_threshold",
-                &self.compaction_token_threshold,
+                "postprocess_compact_prompt_name",
+                &self.postprocess_compact_prompt_name,
             )
             .field(
-                "compaction_message_threshold",
-                &self.compaction_message_threshold,
+                "postprocess_compact_keep_messages",
+                &self.postprocess_compact_keep_messages,
             )
             .field(
-                "compaction_summary_target_tokens",
-                &self.compaction_summary_target_tokens,
+                "postprocess_compact_token_threshold",
+                &self.postprocess_compact_token_threshold,
+            )
+            .field(
+                "postprocess_compact_message_threshold",
+                &self.postprocess_compact_message_threshold,
+            )
+            .field(
+                "postprocess_compact_summary_target_tokens",
+                &self.postprocess_compact_summary_target_tokens,
             )
             .field(
                 "isoquant_api_key",
@@ -271,10 +284,16 @@ impl std::fmt::Debug for PostprocessArgs {
                 "langfuse_prompt_resolution_budget_ms",
                 &self.langfuse_prompt_resolution_budget_ms,
             )
-            .field("compaction_sink_url", &self.compaction_sink_url)
             .field(
-                "compaction_sink_secret",
-                &self.compaction_sink_secret.as_ref().map(|_| "<redacted>"),
+                "postprocess_compact_sink_url",
+                &self.postprocess_compact_sink_url,
+            )
+            .field(
+                "postprocess_compact_sink_secret",
+                &self
+                    .postprocess_compact_sink_secret
+                    .as_ref()
+                    .map(|_| "<redacted>"),
             )
             .finish()
     }
@@ -322,6 +341,7 @@ fn is_bucket_name(name: &str) -> bool {
 
 impl PostprocessConfig {
     pub fn from_args(args: &PostprocessArgs) -> Result<Self, String> {
+        reject_retired_postprocess(args)?;
         let queue_url = non_empty(&args.postprocess_queue_url)
             .ok_or_else(|| "missing required configuration: POSTPROCESS_QUEUE_URL".to_owned())?
             .to_owned();
@@ -342,20 +362,16 @@ impl PostprocessConfig {
         if args.shutdown_grace_ms < 1_000 {
             return Err("invalid configuration: SHUTDOWN_GRACE_MS must be at least 1000".into());
         }
-        if args.compaction_keep_messages < 1 {
+        if args.postprocess_compact_keep_messages < 1 {
             return Err(
-                "invalid configuration: COMPACTION_KEEP_MESSAGES must be at least 1".into(),
+                "invalid configuration: POSTPROCESS_COMPACT_KEEP_MESSAGES must be at least 1"
+                    .into(),
             );
         }
-        if args.compaction_summary_target_tokens < 1 {
+        if args.postprocess_compact_summary_target_tokens < 1 {
             return Err(
-                "invalid configuration: COMPACTION_SUMMARY_TARGET_TOKENS must be at least 1".into(),
-            );
-        }
-        if args.compaction_summary_target_tokens > u64::MAX / COMPACTION_MAX_OUTPUT_TOKEN_MULTIPLIER
-        {
-            return Err(
-                "invalid configuration: COMPACTION_SUMMARY_TARGET_TOKENS leaves no headroom for the doubled output budget".into(),
+                "invalid configuration: POSTPROCESS_COMPACT_SUMMARY_TARGET_TOKENS must be at least 1"
+                    .into(),
             );
         }
         if args.langfuse_prompt_resolution_budget_ms < 100 {
@@ -383,27 +399,17 @@ impl PostprocessConfig {
         if url::Url::parse(&args.langfuse_base_url).is_err() {
             return Err("invalid configuration: LANGFUSE_BASE_URL must be a URL".into());
         }
-        let default_route = match non_empty(&args.postprocess_inference_routing) {
-            Some(raw) => {
-                let value: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
-                    format!(
-                        "invalid configuration: POSTPROCESS_INFERENCE_ROUTING must be JSON: {error}"
-                    )
-                })?;
-                crate::envelope::parse_inference_policy(&value).map_err(|detail| {
-                    format!("invalid configuration: POSTPROCESS_INFERENCE_ROUTING ({detail})")
-                })?
-            }
-            None => {
-                if args.postprocess_openrouter_model.trim().is_empty() {
-                    return Err(
-                        "invalid configuration: POSTPROCESS_OPENROUTER_MODEL must not be empty"
-                            .into(),
-                    );
-                }
-                openrouter_only(args.postprocess_openrouter_model.trim())
-            }
-        };
+        let raw_routing = non_empty(&args.postprocess_compact_inference_routing).ok_or_else(|| {
+            "missing required configuration: postprocessCompactInferenceRouting (POSTPROCESS_COMPACT_INFERENCE_ROUTING)".to_owned()
+        })?;
+        let value: serde_json::Value = serde_json::from_str(raw_routing).map_err(|error| {
+            format!(
+                "invalid configuration: POSTPROCESS_COMPACT_INFERENCE_ROUTING must be JSON: {error}"
+            )
+        })?;
+        let default_route = crate::envelope::parse_inference_policy(&value).map_err(|detail| {
+            format!("invalid configuration: POSTPROCESS_COMPACT_INFERENCE_ROUTING ({detail})")
+        })?;
         let openrouter_api_key = non_empty(&args.openrouter_api_key).map(str::to_owned);
         let isoquant_api_key = non_empty(&args.isoquant_api_key).map(str::to_owned);
         if let Some(missing) = missing_route_credential(
@@ -412,6 +418,20 @@ impl PostprocessConfig {
             isoquant_api_key.as_deref(),
         ) {
             return Err(format!("missing required configuration: {missing}"));
+        }
+        if let Some(issue) = crate::envelope::incompatible_effort_for(&default_route, |route| {
+            crate::envelope::resolve_compaction_route_settings(route).effort
+        }) {
+            return Err(format!("invalid configuration: {issue}"));
+        }
+        let summary_target_tokens = args.postprocess_compact_summary_target_tokens;
+        if let Some(issue) = crate::envelope::compaction_output_budget_issue(
+            "POSTPROCESS_COMPACT_INFERENCE_ROUTING",
+            &default_route,
+            summary_target_tokens,
+            "POSTPROCESS_COMPACT_SUMMARY_TARGET_TOKENS",
+        ) {
+            return Err(format!("invalid configuration: {issue}"));
         }
         let claim_bucket = non_empty(&args.s3_claim_check_bucket).map(str::to_owned);
         if let Some(bucket) = &claim_bucket
@@ -433,26 +453,25 @@ impl PostprocessConfig {
         {
             return Err("invalid configuration: OPENROUTER_BASE_URL must be a URL".into());
         }
-        let sink_url = non_empty(&args.compaction_sink_url).unwrap_or_default();
-        let sink_secret = non_empty(&args.compaction_sink_secret).unwrap_or_default();
+        let sink_url = non_empty(&args.postprocess_compact_sink_url).unwrap_or_default();
+        let sink_secret = non_empty(&args.postprocess_compact_sink_secret).unwrap_or_default();
         if sink_url.is_empty() && sink_secret.is_empty() {
-            return Err("missing required configuration: COMPACTION_SINK_URL and COMPACTION_SINK_SECRET (the summary always delivers to the compaction sink)".into());
+            return Err("missing required configuration: POSTPROCESS_COMPACT_SINK_URL and POSTPROCESS_COMPACT_SINK_SECRET (the summary always delivers to the compaction sink)".into());
         }
         if sink_url.is_empty() || sink_secret.is_empty() {
             return Err(
-                "invalid configuration: COMPACTION_SINK_URL and COMPACTION_SINK_SECRET must be set together"
+                "invalid configuration: POSTPROCESS_COMPACT_SINK_URL and POSTPROCESS_COMPACT_SINK_SECRET must be set together"
                     .into(),
             );
         }
         if !crate::envelope::https_or_loopback_http(sink_url) {
             return Err(
-                "invalid configuration: COMPACTION_SINK_URL must be https (loopback http allowed)"
+                "invalid configuration: POSTPROCESS_COMPACT_SINK_URL must be https (loopback http allowed)"
                     .into(),
             );
         }
         let isoquant_pricing = parse_isoquant_pricing(args.isoquant_pricing.as_deref())
             .map_err(|error| error.to_string())?;
-        let summary_target_tokens = args.compaction_summary_target_tokens;
         Ok(Self {
             queue_url,
             region: non_empty(&args.aws_region).map(str::to_owned),
@@ -463,30 +482,35 @@ impl PostprocessConfig {
             workers: usize::try_from(args.postprocess_workers).unwrap_or(usize::MAX),
             visibility_seconds: args.postprocess_visibility_timeout_seconds,
             shutdown_grace: Duration::from_millis(args.shutdown_grace_ms),
-            default_route,
+            default_route: default_route.clone(),
             openrouter_api_key,
             openrouter_base_url: non_empty(&args.openrouter_base_url).map(str::to_owned),
             isoquant_api_key,
             isoquant_base_url: args.isoquant_base_url.clone(),
             isoquant_pricing,
-            prompt_name: args.compaction_prompt_name.clone(),
+            prompt_name: args.postprocess_compact_prompt_name.clone(),
             gate: CompactionGateConfig {
-                keep_messages: args.compaction_keep_messages,
-                token_threshold: args.compaction_token_threshold,
-                message_threshold: args.compaction_message_threshold,
+                keep_messages: args.postprocess_compact_keep_messages,
+                token_threshold: args.postprocess_compact_token_threshold,
+                message_threshold: args.postprocess_compact_message_threshold,
             },
             summary_target_tokens,
             generation: GenerationConfig {
-                effort_default: Effort::High,
+                effort_default: Effort::Low,
                 effort_max: Effort::Max,
-                max_output_tokens: compaction_max_output_tokens(summary_target_tokens),
+                max_output_tokens: 4096,
                 temperature: 0.9,
                 timeout_ms: COMPACTION_TOTAL_TIMEOUT_MS,
                 idle_timeout_ms: COMPACTION_STREAM_IDLE_TIMEOUT_MS,
                 total_ceiling_ms: COMPACTION_TOTAL_CEILING_MS,
                 recursion_limit: None,
                 compaction_enabled: false,
-                compaction_threshold_bytes: 0,
+                compaction_token_threshold:
+                    crate::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                compaction_keep_messages: crate::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                compaction_summary_target_tokens: summary_target_tokens,
+                compaction_timeout_ms: crate::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                compaction_inference_routing: Some(default_route),
                 has_openrouter_key: non_empty(&args.openrouter_api_key).is_some(),
                 has_isoquant_key: non_empty(&args.isoquant_api_key).is_some(),
             },
@@ -495,6 +519,116 @@ impl PostprocessConfig {
             context_idle_ttl_seconds: crate::context::CONTEXT_IDLE_TTL_SECONDS,
         })
     }
+}
+
+fn reject_retired_postprocess(args: &PostprocessArgs) -> Result<(), String> {
+    for (set, old, new) in [
+        (
+            std::env::var_os("POSTPROCESS_INFERENCE_ROUTING").is_some(),
+            "POSTPROCESS_INFERENCE_ROUTING",
+            "POSTPROCESS_COMPACT_INFERENCE_ROUTING",
+        ),
+        (
+            std::env::var_os("POSTPROCESS_OPENROUTER_MODEL").is_some(),
+            "POSTPROCESS_OPENROUTER_MODEL",
+            "POSTPROCESS_COMPACT_INFERENCE_ROUTING",
+        ),
+        (
+            std::env::var_os("COMPACTION_PROMPT_NAME").is_some(),
+            "COMPACTION_PROMPT_NAME",
+            "POSTPROCESS_COMPACT_PROMPT_NAME",
+        ),
+        (
+            std::env::var_os("COMPACTION_KEEP_MESSAGES").is_some(),
+            "COMPACTION_KEEP_MESSAGES",
+            "POSTPROCESS_COMPACT_KEEP_MESSAGES",
+        ),
+        (
+            std::env::var_os("COMPACTION_TOKEN_THRESHOLD").is_some(),
+            "COMPACTION_TOKEN_THRESHOLD",
+            "POSTPROCESS_COMPACT_TOKEN_THRESHOLD",
+        ),
+        (
+            std::env::var_os("COMPACTION_MESSAGE_THRESHOLD").is_some(),
+            "COMPACTION_MESSAGE_THRESHOLD",
+            "POSTPROCESS_COMPACT_MESSAGE_THRESHOLD",
+        ),
+        (
+            std::env::var_os("COMPACTION_SUMMARY_TARGET_TOKENS").is_some(),
+            "COMPACTION_SUMMARY_TARGET_TOKENS",
+            "POSTPROCESS_COMPACT_SUMMARY_TARGET_TOKENS",
+        ),
+        (
+            std::env::var_os("COMPACTION_SINK_URL").is_some(),
+            "COMPACTION_SINK_URL",
+            "POSTPROCESS_COMPACT_SINK_URL",
+        ),
+        (
+            std::env::var_os("COMPACTION_SINK_SECRET").is_some(),
+            "COMPACTION_SINK_SECRET",
+            "POSTPROCESS_COMPACT_SINK_SECRET",
+        ),
+    ] {
+        if set {
+            return Err(format!(
+                "invalid configuration: {old} was renamed; use {new} instead"
+            ));
+        }
+    }
+    for (set, old, new) in [
+        (
+            args.retired_postprocess_inference_routing.is_some(),
+            "--postprocess-inference-routing",
+            "--postprocess-compact-inference-routing",
+        ),
+        (
+            args.retired_postprocess_openrouter_model.is_some(),
+            "--postprocess-openrouter-model",
+            "--postprocess-compact-inference-routing",
+        ),
+        (
+            args.retired_compaction_prompt_name.is_some(),
+            "--compaction-prompt-name",
+            "--postprocess-compact-prompt-name",
+        ),
+        (
+            args.retired_compaction_keep_messages.is_some(),
+            "--compaction-keep-messages",
+            "--postprocess-compact-keep-messages",
+        ),
+        (
+            args.retired_compaction_token_threshold.is_some(),
+            "--compaction-token-threshold",
+            "--postprocess-compact-token-threshold",
+        ),
+        (
+            args.retired_compaction_message_threshold.is_some(),
+            "--compaction-message-threshold",
+            "--postprocess-compact-message-threshold",
+        ),
+        (
+            args.retired_compaction_summary_target_tokens.is_some(),
+            "--compaction-summary-target-tokens",
+            "--postprocess-compact-summary-target-tokens",
+        ),
+        (
+            args.retired_compaction_sink_url.is_some(),
+            "--compaction-sink-url",
+            "--postprocess-compact-sink-url",
+        ),
+        (
+            args.retired_compaction_sink_secret.is_some(),
+            "--compaction-sink-secret",
+            "--postprocess-compact-sink-secret",
+        ),
+    ] {
+        if set {
+            return Err(format!(
+                "invalid configuration: {old} was renamed; use {new} instead"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A hydrated claim-check object backing an admitted job: released (deleted)

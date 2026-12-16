@@ -20,7 +20,7 @@ pub struct SummaryRoute {
     pub service: RouteService,
     pub model: String,
     pub routing: ProviderRouting,
-    pub temperature: f64,
+    pub temperature: Option<f64>,
 }
 
 /// The source instruction: summaries preserve facts, invent nothing, and
@@ -85,11 +85,14 @@ impl ToolResultSummarizer {
             model: self.route.model.clone(),
             messages: vec![Turn::system(SUMMARY_INSTRUCTIONS), Turn::user(input)],
             prompt: String::new(),
+            prompt_parts: Vec::new(),
             temperature: self.route.temperature,
-            max_output_tokens: max_tokens,
+            max_output_tokens: Some(max_tokens),
             effort: None,
             routing: self.route.routing.clone(),
             idle: TIMEOUT,
+            session_id: None,
+            cache_anchors: None,
         };
         let generated = tokio::time::timeout(TIMEOUT, self.generator.generate(&spec, |_| {}))
             .await

@@ -15,12 +15,16 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::fetch_content::{
+    FetchMediaClass, FetchRefusalReason, classify_fetch_content_type, decode_response_bytes,
+};
+pub use super::fetch_content::{extract_html_markdown, extract_html_text};
 use super::fetch_retry::{
     FETCH_RETRY_RESERVE_MS, FetchFailureClass, classify_fetch_failure, fetch_retry_allowance_ms,
     production_retry_delay_ms,
 };
 use super::search::BindWarning;
-use super::search_providers::{BodyReadError, read_capped_text};
+use super::search_providers::BodyReadError;
 use super::shrink::{marked_cut, marked_markdown};
 use super::tools::{CallOutcome, error_observation};
 use crate::envelope::Envelope;
@@ -34,15 +38,8 @@ pub const FETCH_BODY_MAX_BYTES: usize = 65_536;
 /// Methods bound even when the operator configures nothing.
 pub const FLOOR_METHODS: &[&str] = &["GET", "HEAD"];
 
-/// Response media types the model may read; anything else is refused.
-const ALLOWED_RESPONSE_TYPES: &[&str] = &[
-    "text/html",
-    "text/plain",
-    "text/markdown",
-    "text/csv",
-    "application/json",
-    "application/xml",
-];
+/// Maximum UTF-8 byte ceiling for `image/svg+xml` responses when shrinking is on.
+pub const SVG_SHRINK_MAX_BYTES: usize = 65_536;
 
 /// The request headers a call may set; anything else is refused.
 const ALLOWED_REQUEST_HEADERS: &[(&str, &str)] = &[
@@ -51,16 +48,20 @@ const ALLOWED_REQUEST_HEADERS: &[(&str, &str)] = &[
     ("content-type", "Content-Type"),
 ];
 
-/// Response headers surfaced beside the body.
+/// Response headers surfaced beside the body and on content-type refusals.
 const SELECTED_RESPONSE_HEADERS: &[(&str, &str)] = &[
     ("content-length", "Content-Length"),
     ("location", "Location"),
     ("last-modified", "Last-Modified"),
+    ("etag", "ETag"),
+    ("retry-after", "Retry-After"),
+    ("allow", "Allow"),
+    ("content-disposition", "Content-Disposition"),
+    ("link", "Link"),
 ];
 
 const RETRY_GUIDANCE: &str =
-    "Retrying the same URL cannot succeed — use another source or answer from it.";
-
+    "Retrying the same URL cannot succeed — use another source or answer without it.";
 fn retry_guided(message: String) -> String {
     format!("{message} {RETRY_GUIDANCE}")
 }
@@ -258,7 +259,7 @@ pub fn fetch_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "web_fetch",
-            "description": "Fetch one URL over the live web and read what it says — the page behind a link, a JSON API resource, an operations endpoint. One call carries exactly one request: name the method and the absolute http/https URL at the call's top level — for several pages make one call per page (a requests list is the retired batch shape and is refused). Each request names the method, the URL, an optional body string of at most 64 KB, and at most the Accept, Accept-Language and Content-Type headers — every other header is the daemon's own and is refused. Every HTTP status (404 and 500 included) is a readable result naming the final URL after redirects and the body — HTML as extracted text, text/plain, text/markdown, text/csv, application/json and application/xml verbatim, any other content refused; a transport failure (unknown host, refused connection, timeout, blocked target, oversized body) is an error object. On GET or HEAD, a transport failure may first repeat the request once automatically inside the same call, so a failure that reaches you has already used that repeat. A blocked-target error says retrying cannot succeed — use another source or answer from it. Answer from what returned.",
+            "description": "Fetch one URL over the live web for HTTP/API calls or directly fetching raw/text content, such as a JSON API resource, an operations endpoint, or a page behind a link, rather than LLM-backed extraction. One call targets one URL: name the method and the absolute http/https URL at the call's top level — for several pages make one call per page (a requests list is the retired batch shape and is refused). Each request names the method, the URL, an optional body string of at most 64 KB (not allowed on GET or HEAD), and at most the Accept, Accept-Language and Content-Type headers — every other header is the daemon's own and is refused. Every HTTP status (404 and 500 included) is a readable result naming the final URL after redirects, selected response headers, and the body — HTML (text/html, application/xhtml+xml) as extracted text, Markdown and supported text media types (text/* except text/event-stream, JSON, XML, YAML, SVG, JS/TS, TOML, SQL, GraphQL, form-urlencoded, NDJSON/JSONL, and +json/+xml/+yaml) decoded as text (oversized bodies may shrink with [truncated]); binary, missing, and text/event-stream responses are refused early at headers with status, final URL, selected headers, and do-not-retry guidance; a transport failure (unknown host, refused connection, timeout, blocked target, oversized body) is an error object. On GET or HEAD, a transport failure may first repeat once inside the same call.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -266,7 +267,7 @@ pub fn fetch_tool_definition() -> Value {
                     "url": {"type": "string", "description": "The absolute http/https URL to fetch."},
                     "workingLines": {"type": "string", "minLength": 1, "description": "Required short user-facing action text in the Conversation language, at most 15 words and 1024 UTF-8 bytes. Describe the page-reading action, not private reasoning, secrets, or the final answer."},
                     "headers": {"type": "object", "description": "Optional. Only Accept, Accept-Language and Content-Type are allowed — anything else is refused.", "additionalProperties": {"type": "string"}},
-                    "body": {"type": "string", "description": "Optional request body, at most 64 KB."},
+                    "body": {"type": "string", "description": "Optional request body, at most 64 KB (not allowed on GET or HEAD)."},
                 },
                 "required": ["method", "url", "workingLines"],
                 "additionalProperties": false,
@@ -295,6 +296,7 @@ pub struct FetchResponse {
     pub headers: HashMap<String, String>,
     pub body: String,
     pub body_bytes: u64,
+    pub body_rejected_at_header: bool,
 }
 
 /// A blocked target (permanent, retrying cannot succeed) versus a transport
@@ -644,25 +646,115 @@ impl GuardedFetch {
                     None => {}
                 }
             }
-            let mut headers = HashMap::new();
+            let mut headers: HashMap<String, String> = HashMap::new();
             for (name, value) in response.headers() {
                 if let Ok(value) = value.to_str() {
-                    headers.insert(name.as_str().to_lowercase(), value.to_owned());
+                    headers
+                        .entry(name.as_str().to_lowercase())
+                        .and_modify(|existing| {
+                            existing.push_str(", ");
+                            existing.push_str(value);
+                        })
+                        .or_insert_with(|| value.to_owned());
                 }
             }
-            let body = read_capped_text(response, request.max_response_bytes)
+            let media =
+                classify_fetch_content_type(headers.get("content-type").map(String::as_str));
+            let parsed_content_length =
+                parse_content_length(headers.get("content-length").map(String::as_str));
+            let bodyless = request.method.eq_ignore_ascii_case("HEAD")
+                || matches!(status, 204 | 205 | 304)
+                || parsed_content_length == Some(0);
+            if bodyless {
+                drop(response);
+                return Ok(FetchResponse {
+                    status,
+                    final_url,
+                    headers,
+                    body: String::new(),
+                    body_bytes: 0,
+                    body_rejected_at_header: false,
+                });
+            }
+            if media.is_refused() {
+                if matches!(
+                    media,
+                    FetchMediaClass::Refuse {
+                        reason: FetchRefusalReason::EventStream,
+                        ..
+                    }
+                ) || parsed_content_length.is_some_and(|len| len > 0)
+                {
+                    drop(response);
+                    return Ok(FetchResponse {
+                        status,
+                        final_url,
+                        headers,
+                        body: String::new(),
+                        body_bytes: 0,
+                        body_rejected_at_header: true,
+                    });
+                }
+                let first_chunk_bytes =
+                    probe_first_non_empty_chunk(response)
+                        .await
+                        .map_err(|err: BodyReadError| ChainError {
+                            error: FetchError::Transient(err.message),
+                            retry: err.retry,
+                        })?;
+                if first_chunk_bytes == 0 {
+                    return Ok(FetchResponse {
+                        status,
+                        final_url,
+                        headers,
+                        body: String::new(),
+                        body_bytes: 0,
+                        body_rejected_at_header: false,
+                    });
+                }
+                return Ok(FetchResponse {
+                    status,
+                    final_url,
+                    headers,
+                    body: String::new(),
+                    body_bytes: first_chunk_bytes,
+                    body_rejected_at_header: true,
+                });
+            }
+            let content_encoding = headers
+                .get("content-encoding")
+                .map(|v| v.trim().to_ascii_lowercase());
+            let unencoded = content_encoding
+                .as_deref()
+                .is_none_or(|v| v.is_empty() || v == "identity");
+            if unencoded
+                && parsed_content_length.is_some_and(|len| len > request.max_response_bytes)
+            {
+                drop(response);
+                return Err(ChainError::fatal(FetchError::Transient(format!(
+                    "Response body exceeded {} bytes.",
+                    request.max_response_bytes
+                ))));
+            }
+            let raw_bytes = read_capped_bytes(response, request.max_response_bytes)
                 .await
                 .map_err(|err: BodyReadError| ChainError {
                     error: FetchError::Transient(err.message),
                     retry: err.retry,
                 })?;
-            let body_bytes = body.len() as u64;
+            let body_bytes = raw_bytes.len() as u64;
+            let body = if raw_bytes.is_empty() {
+                String::new()
+            } else {
+                decode_response_bytes(&raw_bytes, &media)
+            };
             return Ok(FetchResponse {
                 status,
                 final_url,
                 headers,
                 body,
                 body_bytes,
+                body_rejected_at_header: false,
             });
         }
     }
@@ -770,11 +862,73 @@ impl GuardedFetch {
     }
 }
 
-fn outbound_headers(named: Option<&Map<String, Value>>) -> Result<HashMap<String, String>, String> {
+fn parse_content_length(raw: Option<&str>) -> Option<u64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+async fn probe_first_non_empty_chunk(response: reqwest::Response) -> Result<u64, BodyReadError> {
+    use futures::StreamExt as _;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| BodyReadError {
+            message: format!("body read failed: {err}"),
+            retry: classify_fetch_failure(&err),
+        })?;
+        if !chunk.is_empty() {
+            return Ok(chunk.len() as u64);
+        }
+    }
+    Ok(0)
+}
+
+async fn read_capped_bytes(
+    response: reqwest::Response,
+    cap: u64,
+) -> Result<Vec<u8>, BodyReadError> {
+    use futures::StreamExt as _;
+    let mut bytes: u64 = 0;
+    let mut chunks: Vec<bytes::Bytes> = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| BodyReadError {
+            message: format!("body read failed: {err}"),
+            retry: classify_fetch_failure(&err),
+        })?;
+        bytes += chunk.len() as u64;
+        if bytes > cap {
+            return Err(BodyReadError {
+                message: format!("Response body exceeded {cap} bytes."),
+                retry: None,
+            });
+        }
+        chunks.push(chunk);
+    }
+    let mut joined = Vec::with_capacity(usize::try_from(bytes).unwrap_or(0));
+    for chunk in chunks {
+        joined.extend_from_slice(&chunk);
+    }
+    Ok(joined)
+}
+
+fn has_invalid_header_value_chars(value: &str) -> bool {
+    value.chars().any(|ch| {
+        let cp = ch as u32;
+        cp != 0x09 && !((0x20..=0x7e).contains(&cp) || (0x80..=0xff).contains(&cp))
+    })
+}
+
+fn outbound_headers(named: Option<&Value>) -> Result<HashMap<String, String>, String> {
     let mut headers = HashMap::new();
     headers.insert("User-Agent".into(), FETCH_USER_AGENT.into());
     let Some(named) = named else {
         return Ok(headers);
+    };
+    let Some(named) = named.as_object() else {
+        return Err("invalid request: headers must be an object".to_owned());
     };
     for (key, value) in named {
         let canonical = ALLOWED_REQUEST_HEADERS
@@ -791,6 +945,11 @@ fn outbound_headers(named: Option<&Map<String, Value>>) -> Result<HashMap<String
                 "invalid request: the {canonical} header value must be a string"
             ));
         };
+        if has_invalid_header_value_chars(value) {
+            return Err(format!(
+                "invalid request: the {canonical} header value contains disallowed control or non-ByteString characters"
+            ));
+        }
         headers.insert(canonical.into(), value.to_owned());
     }
     Ok(headers)
@@ -836,10 +995,11 @@ pub async fn execute_fetch_call(
             "invalid request: method must be a non-empty string",
         ));
     }
+    let normalized_method = method.trim().to_ascii_uppercase();
     if !bound
         .methods
         .iter()
-        .any(|verb| verb.eq_ignore_ascii_case(method))
+        .any(|verb| verb.eq_ignore_ascii_case(&normalized_method))
     {
         return CallOutcome::Answered(error_observation(&format!(
             "method not allowed for this push: {method} (bound: {})",
@@ -852,12 +1012,21 @@ pub async fn execute_fetch_call(
             "invalid request: url must be a non-empty URL string",
         ));
     }
-    if url::Url::parse(url).is_err() {
-        return CallOutcome::Answered(error_observation(
-            "invalid request: url must be an absolute URL",
-        ));
+    let parsed_url = match url::Url::parse(url) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return CallOutcome::Answered(error_observation(
+                "invalid request: url must be an absolute URL",
+            ));
+        }
+    };
+    if parsed_url.scheme() != "http" && parsed_url.scheme() != "https" {
+        return CallOutcome::Answered(error_observation(&format!(
+            "invalid request: url protocol must be http: or https: (got {}:)",
+            parsed_url.scheme()
+        )));
     }
-    let headers = match outbound_headers(args.get("headers").and_then(Value::as_object)) {
+    let headers = match outbound_headers(args.get("headers")) {
         Ok(headers) => headers,
         Err(message) => return CallOutcome::Answered(error_observation(&message)),
     };
@@ -870,6 +1039,11 @@ pub async fn execute_fetch_call(
                     body.len()
                 )));
             }
+            if normalized_method == "GET" || normalized_method == "HEAD" {
+                return CallOutcome::Answered(error_observation(&format!(
+                    "invalid request: {normalized_method} requests cannot carry a body"
+                )));
+            }
             Some(body.clone())
         }
         Some(_) => {
@@ -879,7 +1053,7 @@ pub async fn execute_fetch_call(
         }
     };
     let request = FetchRequest {
-        method: method.to_owned(),
+        method: normalized_method,
         url: url.to_owned(),
         headers,
         body,
@@ -913,380 +1087,106 @@ pub async fn execute_fetch_call(
     if cancel.is_cancelled() {
         return CallOutcome::DeadlineExceeded;
     }
-    let raw_type = response.headers.get("content-type").cloned();
-    let content_type = raw_type
-        .as_deref()
-        .and_then(|raw| raw.split(';').next())
-        .map(str::trim)
-        .map(str::to_lowercase)
-        .filter(|media| !media.is_empty());
-    // Zero-byte responses such as 204, 304, and HEAD skip media-type
-    // rejection because no body bytes are parsed.
-    let bodied = !response.body.is_empty();
-    if bodied
-        && content_type
-            .as_deref()
-            .is_none_or(|media| !ALLOWED_RESPONSE_TYPES.contains(&media))
-    {
-        let refusal = match raw_type.as_deref() {
-            None => "refused content type: the response carries none (allowed: text/html, text/plain, text/markdown, text/csv, application/json, application/xml)".to_owned(),
-            Some(raw) => format!(
-                "refused content type: {raw} (allowed: text/html, text/plain, text/markdown, text/csv, application/json, application/xml)"
-            ),
-        };
-        return CallOutcome::Answered(error_observation(&refusal));
+    let media =
+        classify_fetch_content_type(response.headers.get("content-type").map(String::as_str));
+    // Zero-byte responses such as 204, 205, 304, and HEAD skip media-type
+    // rejection unless header-time refusal flagged a body.
+    let bodied = response.body_rejected_at_header || !response.body.is_empty();
+    let response_headers = selected_response_headers(&response.headers);
+    let refuse_response = |error: String| -> CallOutcome {
+        let mut payload = Map::new();
+        payload.insert("error".into(), json!(error));
+        payload.insert("status".into(), json!(response.status));
+        payload.insert("finalUrl".into(), json!(response.final_url));
+        if let Some(content_type) = media.content_type() {
+            payload.insert("contentType".into(), json!(content_type));
+        }
+        if let Some(ref selected) = response_headers {
+            for (key, value) in selected {
+                payload.insert(key.clone(), value.clone());
+            }
+        }
+        CallOutcome::Answered(Value::Object(payload).to_string())
+    };
+    if bodied {
+        match &media {
+            FetchMediaClass::Refuse {
+                reason,
+                content_type,
+            } => {
+                let error = match reason {
+                    FetchRefusalReason::Missing => {
+                        format!("refused content type: the response carries none. {RETRY_GUIDANCE}")
+                    }
+                    FetchRefusalReason::EventStream => format!(
+                        "refused content type: text/event-stream is an unbounded event stream and cannot be read. {RETRY_GUIDANCE}"
+                    ),
+                    FetchRefusalReason::Unsupported => format!(
+                        "refused content type: {} is not a supported text media type. {RETRY_GUIDANCE}",
+                        content_type.as_deref().unwrap_or("(none)")
+                    ),
+                };
+                return refuse_response(error);
+            }
+            _ if response.body.contains('\0') => {
+                return refuse_response(format!(
+                    "refused content type: {} contains binary NUL bytes. {RETRY_GUIDANCE}",
+                    media.content_type().unwrap_or("(none)")
+                ));
+            }
+            _ => {}
+        }
     }
+    let threshold = usize::try_from(bound.shrink_threshold_bytes).unwrap_or(usize::MAX);
+    let text = if !bodied {
+        String::new()
+    } else {
+        match &media {
+            FetchMediaClass::Html { .. } => {
+                let extracted = extract_html_text(&response.body);
+                if extracted.len() > threshold {
+                    marked_markdown(&extract_html_markdown(&response.body), threshold)
+                        .or_else(|| marked_cut(&extracted, threshold))
+                        .unwrap_or_default()
+                } else {
+                    extracted
+                }
+            }
+            FetchMediaClass::Markdown { .. } => {
+                if response.body.len() > threshold {
+                    marked_markdown(&response.body, threshold)
+                        .or_else(|| marked_cut(&response.body, threshold))
+                        .unwrap_or_default()
+                } else {
+                    response.body.clone()
+                }
+            }
+            FetchMediaClass::Text { content_type, .. } => {
+                let effective_threshold = if content_type == "image/svg+xml" {
+                    threshold.min(SVG_SHRINK_MAX_BYTES)
+                } else {
+                    threshold
+                };
+                if response.body.len() > effective_threshold {
+                    marked_cut(&response.body, effective_threshold).unwrap_or_default()
+                } else {
+                    response.body.clone()
+                }
+            }
+            FetchMediaClass::Refuse { .. } => String::new(),
+        }
+    };
     let mut envelope = Map::new();
     envelope.insert("status".into(), json!(response.status));
     envelope.insert("finalUrl".into(), json!(response.final_url));
-    if let Some(media) = content_type {
-        envelope.insert("contentType".into(), json!(media));
+    if let Some(content_type) = media.content_type() {
+        envelope.insert("contentType".into(), json!(content_type));
     }
-    let text = if bodied
-        && response.headers.get("content-type").is_some_and(|raw| {
-            raw.split(';')
-                .next()
-                .map(str::trim)
-                .map(str::to_lowercase)
-                .as_deref()
-                == Some("text/html")
-        }) {
-        let markdown = extract_html_markdown(&response.body);
-        if response.body_bytes > bound.shrink_threshold_bytes {
-            let threshold = usize::try_from(bound.shrink_threshold_bytes).unwrap_or(usize::MAX);
-            marked_markdown(&markdown, threshold)
-                .or_else(|| marked_cut(&extract_html_text(&response.body), threshold))
-                .unwrap_or_default()
-        } else {
-            extract_html_text(&response.body)
-        }
-    } else {
-        response.body.clone()
-    };
     envelope.insert("body".into(), json!(text));
-    if let Some(selected) = selected_response_headers(&response.headers) {
+    if let Some(selected) = response_headers {
         for (key, value) in selected {
             envelope.insert(key, value);
         }
     }
     CallOutcome::Answered(Value::Object(envelope).to_string())
-}
-
-/// Render a page as Markdown: headings keep their level, list items keep
-/// their bullets, breaks and blocks keep their shape. Source parity:
-/// `fetch.ts` `extractHtmlMarkdown`, over this module's tag scanner.
-pub fn extract_html_markdown(html: &str) -> String {
-    let bytes = html.as_bytes();
-    let mut out = String::with_capacity(html.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'<' {
-            out.push(bytes[index] as char);
-            index += 1;
-            continue;
-        }
-        if html[index..].starts_with("<!--") {
-            index += 4;
-            while index < bytes.len() && !html[index..].starts_with("-->") {
-                index += 1;
-            }
-            index = (index + 3).min(bytes.len());
-            out.push(' ');
-            continue;
-        }
-        let closing = html[index + 1..].starts_with('/');
-        let (name, past) = tag_name_at(bytes, index + 1, closing);
-        if !closing && name == "br" {
-            out.push('\n');
-            index = past;
-            continue;
-        }
-        if !closing
-            && name.len() == 2
-            && name.as_bytes()[0] == b'h'
-            && matches!(name.as_bytes()[1], b'1'..=b'6')
-        {
-            let level = name.as_bytes()[1] - b'0';
-            out.push_str("\n\n");
-            for _ in 0..level {
-                out.push('#');
-            }
-            out.push(' ');
-            index = past;
-            continue;
-        }
-        if !closing && name == "li" {
-            out.push_str("\n- ");
-            index = past;
-            continue;
-        }
-        if closing && name == "li" {
-            out.push(' ');
-            index = past;
-            continue;
-        }
-        if (!closing && name == "hr") || (closing && BLOCK_CLOSERS.contains(&name.as_str())) {
-            out.push_str("\n\n");
-            index = past;
-            continue;
-        }
-        if !closing && STRIP_TAGS.contains(&name.as_str()) {
-            // Skip to the matching close tag, case-insensitively.
-            let lower = html[past..].to_ascii_lowercase();
-            let needle = format!("</{name}");
-            match lower.find(&needle) {
-                Some(offset) => {
-                    let rest = &html[past + offset + needle.len()..];
-                    index = past
-                        + offset
-                        + needle.len()
-                        + rest
-                            .find('>')
-                            .map(|position| position + 1)
-                            .unwrap_or(rest.len());
-                }
-                None => index = bytes.len(),
-            }
-            out.push(' ');
-            continue;
-        }
-        index = past;
-        out.push(' ');
-    }
-    collapse_whitespace(&decode_entities(&out))
-}
-/// Strip a page to readable text: scripts, styles, and chrome go, block
-/// elements break lines, entities decode, and whitespace collapses.
-pub fn extract_html_text(html: &str) -> String {
-    let marked = strip_markup(html);
-    let decoded = decode_entities(&marked);
-    collapse_whitespace(&decoded)
-}
-
-const STRIP_TAGS: &[&str] = &[
-    "script", "style", "noscript", "template", "svg", "head", "title", "iframe", "object", "embed",
-];
-
-const BLOCK_CLOSERS: &[&str] = &[
-    "p",
-    "div",
-    "section",
-    "article",
-    "aside",
-    "header",
-    "footer",
-    "nav",
-    "main",
-    "li",
-    "ul",
-    "ol",
-    "dl",
-    "dt",
-    "dd",
-    "table",
-    "thead",
-    "tbody",
-    "tfoot",
-    "tr",
-    "td",
-    "th",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "blockquote",
-    "pre",
-    "figure",
-    "figcaption",
-    "address",
-    "form",
-    "fieldset",
-];
-
-fn tag_name_at(bytes: &[u8], mut index: usize, closing: bool) -> (String, usize) {
-    // `index` sits just past `<` (or `</` when closing). Returns the tag name
-    // and the index just past the closing `>` (or the end on unterminated).
-    if closing {
-        index += 1;
-    }
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    let start = index;
-    while index < bytes.len()
-        && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'-' || bytes[index] == b':')
-    {
-        index += 1;
-    }
-    let name: String = bytes[start..index]
-        .iter()
-        .map(|byte| byte.to_ascii_lowercase() as char)
-        .collect();
-    while index < bytes.len() && bytes[index] != b'>' {
-        index += 1;
-    }
-    (name, index.min(bytes.len() - 1) + 1)
-}
-
-fn strip_markup(html: &str) -> String {
-    let bytes = html.as_bytes();
-    let mut out = String::with_capacity(html.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'<' {
-            out.push(bytes[index] as char);
-            index += 1;
-            continue;
-        }
-        if html[index..].starts_with("<!--") {
-            index += 4;
-            while index < bytes.len() && !html[index..].starts_with("-->") {
-                index += 1;
-            }
-            index = (index + 3).min(bytes.len());
-            out.push(' ');
-            continue;
-        }
-        let closing = html[index + 1..].starts_with('/');
-        let (name, past) = tag_name_at(bytes, index + 1, closing);
-        if !closing && (name == "br" || name == "hr") {
-            out.push('\n');
-            index = past;
-            continue;
-        }
-        if closing && BLOCK_CLOSERS.contains(&name.as_str()) {
-            out.push('\n');
-            index = past;
-            continue;
-        }
-        if !closing && STRIP_TAGS.contains(&name.as_str()) {
-            // Skip to the matching close tag, case-insensitively.
-            let lower = html[past..].to_ascii_lowercase();
-            let needle = format!("</{name}");
-            match lower.find(&needle) {
-                Some(offset) => {
-                    let rest = &html[past + offset + needle.len()..];
-                    index = past
-                        + offset
-                        + needle.len()
-                        + rest
-                            .find('>')
-                            .map(|position| position + 1)
-                            .unwrap_or(rest.len());
-                }
-                None => index = bytes.len(),
-            }
-            out.push(' ');
-            continue;
-        }
-        index = past;
-        out.push(' ');
-    }
-    out
-}
-
-fn decode_entities(text: &str) -> String {
-    const NAMED: &[(&str, &str)] = &[
-        ("amp", "&"),
-        ("lt", "<"),
-        ("gt", ">"),
-        ("quot", "\""),
-        ("apos", "'"),
-        ("nbsp", " "),
-        ("copy", "©"),
-        ("reg", "®"),
-        ("trade", "™"),
-        ("hellip", "…"),
-        ("mdash", "—"),
-        ("ndash", "–"),
-        ("lsquo", "\u{2018}"),
-        ("rsquo", "\u{2019}"),
-        ("ldquo", "\u{201C}"),
-        ("rdquo", "\u{201D}"),
-    ];
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('&') {
-        out.push_str(&rest[..start]);
-        let tail = &rest[start + 1..];
-        match tail.find(';') {
-            Some(end) if end <= 12 => {
-                let body = &tail[..end];
-                let decoded = if let Some(hex) =
-                    body.strip_prefix("#x").or_else(|| body.strip_prefix("#X"))
-                {
-                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-                } else if let Some(decimal) = body.strip_prefix('#') {
-                    decimal.parse::<u32>().ok().and_then(char::from_u32)
-                } else {
-                    NAMED
-                        .iter()
-                        .find(|(name, _)| *name == body)
-                        .map(|(_, replacement)| replacement.chars().next().unwrap_or('?'))
-                };
-                match decoded {
-                    Some(character) if character != '\0' => out.push(character),
-                    _ => {
-                        out.push('&');
-                        out.push_str(body);
-                        out.push(';');
-                    }
-                }
-                rest = &tail[end + 1..];
-            }
-            _ => {
-                out.push('&');
-                rest = tail;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut spaces = 0_usize;
-    let mut newlines = 0_usize;
-    for character in text.chars() {
-        if character == '\n' {
-            if spaces > 0 {
-                spaces = 0;
-            }
-            newlines += 1;
-            if newlines <= 2 {
-                out.push('\n');
-            }
-        } else if character == ' '
-            || character == '\t'
-            || character == '\r'
-            || character == '\u{c}'
-            || character == '\u{b}'
-        {
-            if newlines > 0 {
-                continue;
-            }
-            spaces += 1;
-            if spaces == 1 {
-                out.push(' ');
-            }
-        } else {
-            spaces = 0;
-            newlines = 0;
-            out.push(character);
-        }
-    }
-    // Trim spaces around newlines the way ` ?\n ?` does, then trim the ends.
-    let mut cleaned = String::with_capacity(out.len());
-    let mut lines = out.split('\n').peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        cleaned.push_str(trimmed);
-        if lines.peek().is_some() {
-            cleaned.push('\n');
-        }
-    }
-    cleaned.trim().to_owned()
 }

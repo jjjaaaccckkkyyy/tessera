@@ -18,7 +18,7 @@ fn summarizer(base_url: &str) -> ToolResultSummarizer {
             service: RouteService::OpenRouter,
             model: "mock/text".into(),
             routing: ProviderRouting::default(),
-            temperature: 0.9,
+            temperature: Some(0.9),
         },
     )
 }

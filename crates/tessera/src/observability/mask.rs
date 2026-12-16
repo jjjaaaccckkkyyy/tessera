@@ -12,68 +12,14 @@ use opentelemetry::Value as Attr;
 use serde_json::Value;
 
 use crate::generation::prompts::{
-    AMBIENT_PLACE_PREFIX, AMBIENT_TIME_PREFIX, ambient_time_body_len,
+    AMBIENT_CLOSE_TAG, AMBIENT_OPEN_TAG, AMBIENT_PLACE_PREFIX, AMBIENT_TIME_PREFIX,
+    ambient_time_body_len,
 };
 
 pub const MASKED: &str = "[masked]";
 const MASKED_JSON: &str = "\"[masked]\"";
 
 const FACT_MEMBERS: [&str; 2] = ["timezone", "locale"];
-
-const HINT_OPEN: &str = "\n<runtime-turn-hint>Completed tool turns: ";
-const HINT_MIDDLE: &str = ". Suggested total: ";
-const HINT_CLOSE: &str = ". Registration-only and working-line-only batches do not count. This is advisory, not a limit. Batch independent tool calls together. Tools remain available beyond the suggestion.</runtime-turn-hint>";
-/// `Number.MAX_SAFE_INTEGER`: longer digit runs are forged, never trusted.
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-
-/// Parse one trusted hint count: digits, no leading zero unless the count is
-/// exactly `0`, and within the safe-integer bound.
-fn hint_count(rest: &str) -> Option<(u64, usize)> {
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return None;
-    }
-    if digits > 1 && rest.as_bytes()[0] == b'0' {
-        return None;
-    }
-    let value: u64 = rest[..digits].parse().ok()?;
-    if value > MAX_SAFE_INTEGER {
-        return None;
-    }
-    Some((value, digits))
-}
-
-/// The trusted turn-hint prefix at the start of `after_header`, or empty when
-/// the bytes are not the composer's own hint. A forged or malformed hint is
-/// never trusted: the caller falls through to the fail-closed tail rules.
-fn trusted_hint_prefix(after_header: &str) -> &str {
-    let Some(turns) = after_header.strip_prefix(HINT_OPEN) else {
-        return "";
-    };
-    let Some((_, used)) = hint_count(turns) else {
-        return "";
-    };
-    let Some(total) = turns
-        .get(used..)
-        .and_then(|rest| rest.strip_prefix(HINT_MIDDLE))
-    else {
-        return "";
-    };
-    // The suggested total is one-based: `0` is never composed.
-    if total.as_bytes().first() == Some(&b'0') {
-        return "";
-    }
-    let Some((_, total_used)) = hint_count(total) else {
-        return "";
-    };
-    let tail = &total[total_used..];
-    if !tail.starts_with(HINT_CLOSE) {
-        return "";
-    }
-    let len = HINT_OPEN.len() + used + HINT_MIDDLE.len() + total_used + HINT_CLOSE.len();
-    &after_header[..len]
-}
-
 fn is_word_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
@@ -145,10 +91,7 @@ fn find_fact_opener(after_place: &str) -> Option<usize> {
         .min()
 }
 
-/// Redact one ambient block. Bytes that do not open with the date prefix are
-/// not the block's shape and ride verbatim; a date prefix followed by
-/// anything the composer never emits fails closed to `[masked]`.
-pub fn mask_ambient_block_text(text: &str) -> String {
+fn mask_bare_ambient_block_text(text: &str) -> String {
     if !text.starts_with(AMBIENT_TIME_PREFIX) {
         return text.to_owned();
     }
@@ -156,23 +99,21 @@ pub fn mask_ambient_block_text(text: &str) -> String {
         return MASKED.to_owned();
     };
     let header = &text[..AMBIENT_TIME_PREFIX.len() + body_len];
-    let after_header = &text[header.len()..];
-    let hint = trusted_hint_prefix(after_header);
-    let tail = &after_header[hint.len()..];
+    let tail = &text[header.len()..];
     if tail.is_empty() {
-        return format!("{header}{hint}");
+        return header.to_owned();
     }
     if !tail.starts_with(&format!(" {AMBIENT_PLACE_PREFIX}")) {
         let parenthetical = tail.get(1..).unwrap_or("");
         if !is_fact_parenthetical(parenthetical) {
             return MASKED.to_owned();
         }
-        return format!("{header}{hint} {}", mask_fact_members(parenthetical));
+        return format!("{header} {}", mask_fact_members(parenthetical));
     }
     let after_place = &tail[1 + AMBIENT_PLACE_PREFIX.len()..];
     let Some(opener) = find_fact_opener(after_place) else {
         if after_place.ends_with('.') {
-            return format!("{header}{hint} {AMBIENT_PLACE_PREFIX}{MASKED}.");
+            return format!("{header} {AMBIENT_PLACE_PREFIX}{MASKED}.");
         }
         return MASKED.to_owned();
     };
@@ -181,9 +122,31 @@ pub fn mask_ambient_block_text(text: &str) -> String {
         return MASKED.to_owned();
     }
     format!(
-        "{header}{hint} {AMBIENT_PLACE_PREFIX}{MASKED} {}",
+        "{header} {AMBIENT_PLACE_PREFIX}{MASKED} {}",
         mask_fact_members(rest)
     )
+}
+
+/// Redact one ambient block (either `<system-reminder type="ambient">...</system-reminder>`
+/// or bare `Current time (UTC): ...`). Bytes that do not open with the ambient
+/// tag or date prefix ride verbatim; anything the composer never emits fails
+/// closed to `[masked]`.
+pub fn mask_ambient_block_text(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(AMBIENT_OPEN_TAG) {
+        let Some(inner) = rest.strip_suffix(AMBIENT_CLOSE_TAG) else {
+            return MASKED.to_owned();
+        };
+        if !inner.starts_with(AMBIENT_TIME_PREFIX) {
+            return MASKED.to_owned();
+        }
+        let masked = mask_bare_ambient_block_text(inner);
+        return if masked == MASKED {
+            MASKED.to_owned()
+        } else {
+            format!("{AMBIENT_OPEN_TAG}{masked}{AMBIENT_CLOSE_TAG}")
+        };
+    }
+    mask_bare_ambient_block_text(text)
 }
 
 /// Mask the `ambient` member's values without recursing into `location`: the
@@ -306,15 +269,102 @@ pub fn mask_attribute_value(value: &Attr) -> Option<Attr> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Redact every inline `data:<mime>;base64,<payload>` URL inside `text`,
+/// replacing it with `[redacted data-url: <mime>, ~<approxBytes> bytes]`.
+pub fn redact_data_url_string(text: &str) -> String {
+    if !text.contains(";base64,") {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("data:") {
+        let start = pos + rel;
+        let after_scheme = start + "data:".len();
+        let mut mime_end = after_scheme;
+        while mime_end < bytes.len()
+            && !matches!(
+                bytes[mime_end],
+                b';' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b'}'
+            )
+        {
+            mime_end += 1;
+        }
+        if !text[mime_end..].starts_with(";base64,") {
+            out.push_str(&text[pos..after_scheme]);
+            pos = after_scheme;
+            continue;
+        }
+        let b64_start = mime_end + ";base64,".len();
+        let mut b64_end = b64_start;
+        while b64_end < bytes.len()
+            && (bytes[b64_end].is_ascii_alphanumeric()
+                || matches!(bytes[b64_end], b'+' | b'/' | b'='))
+        {
+            b64_end += 1;
+        }
+        out.push_str(&text[pos..start]);
+        let raw_mime = &text[after_scheme..mime_end];
+        let mime = if raw_mime.is_empty() {
+            "application/octet-stream"
+        } else {
+            raw_mime
+        };
+        let b64 = &text[b64_start..b64_end];
+        let approx_bytes = crate::envelope::decoded_base64_bytes(b64);
+        out.push_str(&format!(
+            "[redacted data-url: {mime}, ~{approx_bytes} bytes]"
+        ));
+        pos = b64_end;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
 
-    #[test]
-    fn hint_counts_reject_unsafe_integers() {
-        assert!(hint_count("0x").is_some());
-        assert!(hint_count("01").is_none());
-        assert!(hint_count("9007199254740992").is_none());
-        assert!(hint_count("9007199254740991x").is_some());
+/// Recursively redact inline base64 data URLs inside a parsed JSON value.
+pub fn redact_json_data_urls(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact_data_url_string(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_data_urls).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), redact_json_data_urls(v));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Redact inline base64 data URLs from one Langfuse span attribute value.
+/// Returns `None` when the attribute contains no `;base64,` data URLs.
+pub fn redact_data_url_attribute(value: &Attr) -> Option<Attr> {
+    let Attr::String(encoded) = value else {
+        return None;
+    };
+    let encoded = encoded.as_str();
+    if !encoded.contains(";base64,") {
+        return None;
+    }
+    match serde_json::from_str::<Value>(encoded) {
+        Ok(decoded) => {
+            let redacted = redact_json_data_urls(&decoded);
+            if redacted == decoded {
+                None
+            } else {
+                serde_json::to_string(&redacted)
+                    .ok()
+                    .map(|s| Attr::String(s.into()))
+            }
+        }
+        Err(_) => {
+            let redacted = redact_data_url_string(encoded);
+            if redacted == encoded {
+                None
+            } else {
+                Some(Attr::String(redacted.into()))
+            }
+        }
     }
 }

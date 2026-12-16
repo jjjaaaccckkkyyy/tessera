@@ -24,6 +24,7 @@ bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
+encoding_rs.workspace = true
 futures.workspace = true
 hex.workspace = true
 hyper.workspace = true

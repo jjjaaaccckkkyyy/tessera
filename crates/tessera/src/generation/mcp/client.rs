@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use super::egress::{EgressPolicy, check_url};
-use super::{SUPPORTED_REVISIONS, latest_revision};
+use super::{McpToolTimeoutSource, SUPPORTED_REVISIONS, latest_revision};
 
 /// A tool as `tools/list` named it: the definition the model sees.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,8 +69,11 @@ pub enum McpError {
     /// it never escapes a successful open.
     StreamableUnavailable(String),
     Unreachable(String),
-    /// A reworded timeout: the bound that fired, never the raw error.
-    Timeout(Duration),
+    /// A reworded timeout: the bound and policy source that fired.
+    Timeout {
+        bound: Duration,
+        source: McpToolTimeoutSource,
+    },
 }
 
 impl McpError {
@@ -90,7 +93,14 @@ impl McpError {
     }
 
     pub fn timeout(bound: Duration) -> Self {
-        Self::Timeout(bound)
+        Self::Timeout {
+            bound,
+            source: McpToolTimeoutSource::Default,
+        }
+    }
+
+    pub fn timeout_with_source(bound: Duration, source: McpToolTimeoutSource) -> Self {
+        Self::Timeout { bound, source }
     }
 
     /// The model-facing wording, scrubbed by the caller.
@@ -105,7 +115,17 @@ impl McpError {
                 format!("mcp protocol error: {message}")
             }
             Self::Unreachable(message) => format!("mcp unreachable: {message}"),
-            Self::Timeout(bound) => format!("mcp request timed out after {} ms", bound.as_millis()),
+            Self::Timeout { bound, source } => match source {
+                McpToolTimeoutSource::Default => format!(
+                    "the call outlived the per-call bound MCP_OPERATION_TIMEOUT_MS ({} ms) — the wedged call was abandoned at the bound",
+                    bound.as_millis()
+                ),
+                McpToolTimeoutSource::Server | McpToolTimeoutSource::Tool => format!(
+                    "the call outlived the per-call bound the MCP {} timeout policy ({} ms) — the wedged call was abandoned at the bound",
+                    source.as_str(),
+                    bound.as_millis()
+                ),
+            },
         }
     }
 
@@ -135,6 +155,7 @@ pub struct McpClient {
     /// The pinned revision, when the registry names one.
     pub pin: Option<String>,
     pub timeout: Duration,
+    pub timeout_source: McpToolTimeoutSource,
     /// The legacy SSE transport once the Streamable POST proves the
     /// server never spoke it. `None` until the fallback engages.
     legacy: tokio::sync::Mutex<Option<LegacySse>>,
@@ -164,8 +185,14 @@ impl McpClient {
             actor_server,
             pin,
             timeout,
+            timeout_source: McpToolTimeoutSource::Default,
             legacy: tokio::sync::Mutex::new(None),
         })
+    }
+
+    pub fn with_timeout_source(mut self, source: McpToolTimeoutSource) -> Self {
+        self.timeout_source = source;
+        self
     }
 
     fn request(
@@ -230,7 +257,7 @@ impl McpClient {
             .map_err(McpError::Egress)?;
         let response = tokio::time::timeout(self.timeout, self.request(body, session).send())
             .await
-            .map_err(|_| McpError::timeout(self.timeout))?
+            .map_err(|_| McpError::timeout_with_source(self.timeout, self.timeout_source))?
             .map_err(|e| {
                 if e.is_builder() || e.is_body() {
                     McpError::protocol(format!("building the mcp request ({e})"))
@@ -284,7 +311,7 @@ impl McpClient {
             .to_owned();
         let text = tokio::time::timeout(self.timeout, response.text())
             .await
-            .map_err(|_| McpError::timeout(self.timeout))?
+            .map_err(|_| McpError::timeout_with_source(self.timeout, self.timeout_source))?
             .map_err(|e| McpError::unreachable(e.to_string()))?;
         let value = if content_type.contains("text/event-stream") || looks_like_sse(&text) {
             sse_payload(&text).ok_or_else(|| {
@@ -386,7 +413,7 @@ impl McpClient {
         builder = self.apply_auth(builder);
         let response = tokio::time::timeout(self.timeout, builder.send())
             .await
-            .map_err(|_| McpError::timeout(self.timeout))?
+            .map_err(|_| McpError::timeout_with_source(self.timeout, self.timeout_source))?
             .map_err(|e| McpError::unreachable(e.to_string()))?;
         if !response.status().is_success() {
             return Err(McpError::protocol(format!(
@@ -395,7 +422,7 @@ impl McpClient {
             )));
         }
         let mut stream = LegacyStream::new(response.bytes_stream());
-        let (event, data) = stream.next_event(self.timeout).await?;
+        let (event, data) = stream.next_event(self.timeout, self.timeout_source).await?;
         if event.as_deref() != Some("endpoint") {
             return Err(McpError::protocol(
                 "the mcp SSE stream opened without an endpoint event",
@@ -485,7 +512,7 @@ impl McpClient {
         builder = self.apply_auth(builder);
         let response = tokio::time::timeout(self.timeout, builder.json(body).send())
             .await
-            .map_err(|_| McpError::timeout(self.timeout))?
+            .map_err(|_| McpError::timeout_with_source(self.timeout, self.timeout_source))?
             .map_err(|e| McpError::unreachable(e.to_string()))?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
             || response.status() == reqwest::StatusCode::FORBIDDEN
@@ -510,7 +537,7 @@ impl McpClient {
             .map(|legacy| &mut legacy.stream)
             .ok_or_else(|| McpError::protocol("the mcp SSE fallback lost its stream"))?;
         loop {
-            let (_, data) = stream.next_event(self.timeout).await?;
+            let (_, data) = stream.next_event(self.timeout, self.timeout_source).await?;
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
                 continue;
             };
@@ -659,6 +686,7 @@ impl LegacyStream {
     async fn next_event(
         &mut self,
         timeout: Duration,
+        source: McpToolTimeoutSource,
     ) -> Result<(Option<String>, String), McpError> {
         use futures::StreamExt as _;
         loop {
@@ -667,7 +695,7 @@ impl LegacyStream {
             }
             let chunk = tokio::time::timeout(timeout, self.stream.next())
                 .await
-                .map_err(|_| McpError::timeout(timeout))?;
+                .map_err(|_| McpError::timeout_with_source(timeout, source))?;
             let Some(chunk) = chunk else {
                 return Err(McpError::unreachable(
                     "the mcp SSE stream ended mid-session",

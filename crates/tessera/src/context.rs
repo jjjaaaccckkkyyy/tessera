@@ -326,11 +326,17 @@ pub async fn append_settled_pair(
     if body.outcome != Outcome::Delivered {
         return Ok(false);
     }
+    let history_text = match envelope.attachments() {
+        Some(attachments) if !attachments.is_empty() => {
+            crate::envelope::format_attachment_history_text(envelope.message_text(), &attachments)
+        }
+        _ => envelope.message_text().to_owned(),
+    };
     store
         .append_delivered(
             envelope.agent_id(),
             envelope.interface_id(),
-            envelope.message_text(),
+            &history_text,
             body.reply_text.as_deref().unwrap_or_default(),
         )
         .await?;

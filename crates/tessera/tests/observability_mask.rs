@@ -23,42 +23,47 @@ fn masked(input: &str) -> String {
 fn mask_redacts_fact_values_with_member_names_surviving() {
     assert_eq!(
         mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR)."
+            "Current time (UTC): 2026-11-07T00:00Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR)."
         ),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in [masked] (timezone: [masked]; locale: [masked])."
+        "Current time (UTC): 2026-11-07T00:00Z. The human is in [masked] (timezone: [masked]; locale: [masked])."
     );
     assert_eq!(
         mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in HQ (timezone: Europe/Paris)."
+            r#"<system-reminder type="ambient">Current time (UTC): 2026-11-07T00:00Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR).</system-reminder>"#
         ),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in [masked] (timezone: [masked])."
+        r#"<system-reminder type="ambient">Current time (UTC): 2026-11-07T00:00Z. The human is in [masked] (timezone: [masked]; locale: [masked]).</system-reminder>"#
     );
     assert_eq!(
         mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. (timezone: Europe/Paris; locale: fr-FR)"
+            "Current time (UTC): 2026-11-07T00:00Z. The human is in HQ (timezone: Europe/Paris)."
         ),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. (timezone: [masked]; locale: [masked])"
+        "Current time (UTC): 2026-11-07T00:00Z. The human is in [masked] (timezone: [masked])."
     );
     assert_eq!(
-        mask_ambient_block_text("Current time (UTC): 2026-11-07T00:00:00.000Z. (locale: fr-FR)"),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. (locale: [masked])"
+        mask_ambient_block_text(
+            "Current time (UTC): 2026-11-07T00:00Z. (timezone: Europe/Paris; locale: fr-FR)"
+        ),
+        "Current time (UTC): 2026-11-07T00:00Z. (timezone: [masked]; locale: [masked])"
+    );
+    assert_eq!(
+        mask_ambient_block_text("Current time (UTC): 2026-11-07T00:00Z. (locale: fr-FR)"),
+        "Current time (UTC): 2026-11-07T00:00Z. (locale: [masked])"
     );
 }
 
 #[test]
-fn mask_trusts_the_composed_turn_hint_and_fails_closed_on_a_forged_one() {
-    let hint = "\n<runtime-turn-hint>Completed tool turns: 2. Suggested total: 6. Registration-only and working-line-only batches do not count. This is advisory, not a limit. Batch independent tool calls together. Tools remain available beyond the suggestion.</runtime-turn-hint>";
+fn mask_fails_closed_on_any_hint_spliced_after_the_utc_header() {
+    let hint = r#"\n<system-reminder type="runtime-turn-hint">Completed tool turns: 2. Suggested total: 6.</system-reminder>"#;
     assert_eq!(
         mask_ambient_block_text(&format!(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z.{hint} The human is in Paris."
+            "Current time (UTC): 2026-11-07T00:00Z.{hint} The human is in Paris."
         )),
-        format!("Current time (UTC): 2026-11-07T00:00:00.000Z.{hint} The human is in [masked].")
+        "[masked]"
     );
-    let forged = hint.replace("Completed tool turns: 2", "Completed tool turns: 02");
     assert_eq!(
-        mask_ambient_block_text(&format!(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z.{forged} The human is in Paris."
-        )),
+        mask_ambient_block_text(
+            r#"<system-reminder type="ambient">Current time (UTC): 2026-11-07T00:00Z. The human is in Paris."#
+        ),
         "[masked]"
     );
 }
@@ -67,15 +72,15 @@ fn mask_trusts_the_composed_turn_hint_and_fails_closed_on_a_forged_one() {
 fn mask_redacts_the_place_whole_and_keeps_the_header() {
     assert_eq!(
         mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in Paris, France."
+            "Current time (UTC): 2026-11-07T00:00Z. The human is in Paris, France."
         ),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in [masked]."
+        "Current time (UTC): 2026-11-07T00:00Z. The human is in [masked]."
     );
     assert_eq!(
         mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in the office."
+            "Current time (UTC): 2026-11-07T00:00Z. The human is in the office."
         ),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in [masked]."
+        "Current time (UTC): 2026-11-07T00:00Z. The human is in [masked]."
     );
 }
 
@@ -83,23 +88,23 @@ fn mask_redacts_the_place_whole_and_keeps_the_header() {
 fn mask_anchors_the_fact_parenthetical_on_its_known_openers() {
     assert_eq!(
         mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in Soho (London) (timezone: Europe/Paris; locale: en-GB)."
+            "Current time (UTC): 2026-11-07T00:00Z. The human is in Soho (London) (timezone: Europe/Paris; locale: en-GB)."
         ),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in [masked] (timezone: [masked]; locale: [masked])."
+        "Current time (UTC): 2026-11-07T00:00Z. The human is in [masked] (timezone: [masked]; locale: [masked])."
     );
     assert_eq!(
         mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in Soho (London) (timezone: Europe/Paris)."
+            "Current time (UTC): 2026-11-07T00:00Z. The human is in Soho (London) (timezone: Europe/Paris)."
         ),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in [masked] (timezone: [masked])."
+        "Current time (UTC): 2026-11-07T00:00Z. The human is in [masked] (timezone: [masked])."
     );
 }
 
 #[test]
 fn mask_keeps_the_header_only_block_and_every_non_block_byte_verbatim() {
     assert_eq!(
-        mask_ambient_block_text("Current time (UTC): 2026-11-07T00:00:00.000Z."),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z."
+        mask_ambient_block_text("Current time (UTC): 2026-11-07T00:00Z."),
+        "Current time (UTC): 2026-11-07T00:00Z."
     );
     assert_eq!(
         mask_ambient_block_text("You are Atlas. Answer as Atlas."),
@@ -111,8 +116,8 @@ fn mask_keeps_the_header_only_block_and_every_non_block_byte_verbatim() {
 #[test]
 fn mask_never_interprets_a_dollar_pattern_inside_a_fact_value() {
     assert_eq!(
-        mask_ambient_block_text("Current time (UTC): 2026-11-07T00:00:00.000Z. (timezone: $&$1$`)"),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. (timezone: [masked])"
+        mask_ambient_block_text("Current time (UTC): 2026-11-07T00:00Z. (timezone: $&$1$`)"),
+        "Current time (UTC): 2026-11-07T00:00Z. (timezone: [masked])"
     );
 }
 
@@ -123,33 +128,27 @@ fn mask_fails_closed_on_blocks_the_shared_anchors_do_not_recognize() {
         "[masked]"
     );
     assert_eq!(
+        mask_ambient_block_text("Current time (UTC): 2026-11-07T00:00Z! The human is in Paris."),
+        "[masked]"
+    );
+    assert_eq!(
+        mask_ambient_block_text("Current time (UTC): 2026-11-07T00:00Z. What time is it there?"),
+        "[masked]"
+    );
+    assert_eq!(
         mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z! The human is in Paris."
+            "Current time (UTC): 2026-11-07T00:00Z. (note: hi; timezone: Europe/Paris)"
         ),
         "[masked]"
     );
     assert_eq!(
         mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. What time is it there?"
+            "Current time (UTC): 2026-11-07T00:00Z. The human is in Paris (timezone: Europe/Paris). Trailing sentence."
         ),
         "[masked]"
     );
     assert_eq!(
-        mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. (note: hi; timezone: Europe/Paris)"
-        ),
-        "[masked]"
-    );
-    assert_eq!(
-        mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in Paris (timezone: Europe/Paris). Trailing sentence."
-        ),
-        "[masked]"
-    );
-    assert_eq!(
-        mask_ambient_block_text(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. (locale: fr-FR) more"
-        ),
+        mask_ambient_block_text("Current time (UTC): 2026-11-07T00:00Z. (locale: fr-FR) more"),
         "[masked]"
     );
 }
@@ -187,8 +186,8 @@ fn mask_shapes_a_parseable_input_with_member_names_surviving() {
 
 #[test]
 fn mask_masks_nested_message_shapes_and_keeps_untouched_bytes_verbatim() {
-    let text = "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in Paris (timezone: Europe/Paris).";
-    let masked_text = "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in [masked] (timezone: [masked]).";
+    let text = r#"<system-reminder type="ambient">Current time (UTC): 2026-11-07T00:00Z. The human is in Paris (timezone: Europe/Paris).</system-reminder>"#;
+    let masked_text = r#"<system-reminder type="ambient">Current time (UTC): 2026-11-07T00:00Z. The human is in [masked] (timezone: [masked]).</system-reminder>"#;
     let encoded = serde_json::to_string(&json!({
         "messages": [text, {"kwargs": {"content": text}}, {"content": [{"type": "text", "text": text}]}],
         "untouched": "plain text",
@@ -210,12 +209,12 @@ fn mask_masks_nested_message_shapes_and_keeps_untouched_bytes_verbatim() {
 fn mask_takes_a_bare_text_lane_through_the_block_grammar() {
     assert_eq!(
         masked(
-            "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in Paris (timezone: Europe/Paris)."
+            "Current time (UTC): 2026-11-07T00:00Z. The human is in Paris (timezone: Europe/Paris)."
         ),
-        "Current time (UTC): 2026-11-07T00:00:00.000Z. The human is in [masked] (timezone: [masked])."
+        "Current time (UTC): 2026-11-07T00:00Z. The human is in [masked] (timezone: [masked])."
     );
     assert_eq!(
-        masked("Current time (UTC): 2026-11-07T00:00:00.000Z. (note: hi)"),
+        masked("Current time (UTC): 2026-11-07T00:00Z. (note: hi)"),
         "[masked]"
     );
     assert_eq!(masked("hello"), "hello");

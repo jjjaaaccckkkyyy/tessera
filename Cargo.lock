@@ -3535,6 +3535,7 @@ dependencies = [
  "chrono",
  "clap",
  "ed25519-dalek",
+ "encoding_rs",
  "futures",
  "hex",
  "hmac",

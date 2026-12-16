@@ -22,11 +22,11 @@ struct Args {
     base_url: Option<String>,
     #[arg(long, default_value = "anthropic/claude-sonnet-4.5")]
     model: String,
-    #[arg(long, default_value = "high")]
+    #[arg(long, default_value = "low")]
     effort: Effort,
     #[arg(long, default_value_t = 0.9)]
     temperature: f64,
-    #[arg(long, default_value_t = 3500)]
+    #[arg(long, default_value_t = 4096)]
     max_output_tokens: u64,
     /// Idle watchdog window in milliseconds.
     #[arg(long, default_value_t = 60_000)]
@@ -51,8 +51,9 @@ fn canned(args: &Args) -> GenSpec {
             Turn::assistant("Lovely! Spring there is mild. Anything you'd like to plan?"),
         ],
         prompt: "Suggest one neighbourhood to stay in, in one sentence.".into(),
-        temperature: args.temperature,
-        max_output_tokens: args.max_output_tokens,
+        prompt_parts: Vec::new(),
+        temperature: Some(args.temperature),
+        max_output_tokens: Some(args.max_output_tokens),
         effort: Some(args.effort),
         routing: ProviderRouting {
             order: args.provider_order.clone(),
@@ -60,6 +61,8 @@ fn canned(args: &Args) -> GenSpec {
             extra: Default::default(),
         },
         idle: Duration::from_millis(args.idle_ms),
+        session_id: None,
+        cache_anchors: None,
     }
 }
 
@@ -75,7 +78,7 @@ async fn main() -> std::process::ExitCode {
         Ok(out) => {
             println!("{}", out.text);
             eprintln!(
-                "model={} effort={} temperature={} input_tokens={:?} output_tokens={:?} \
+                "model={} effort={} temperature={:?} input_tokens={:?} output_tokens={:?} \
                  reasoning_tokens={:?} cost_usd={:?} provider={:?}",
                 spec.model,
                 args.effort,

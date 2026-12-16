@@ -586,13 +586,14 @@ fn call_outcome_to_tool_outcome(
     }
 }
 
-/// Whether answered text is an error observation: exactly `{"error": ...}`.
-/// Success shapes never match: search answers ride arrays, fetch answers
-/// ride multi-key envelopes.
+/// Whether answered text is an error observation: `{"error": ...}` or a
+/// structured fetch refusal payload (`{"error": ..., "status": ..., "finalUrl": ...}`).
+/// Success shapes never match: search answers ride arrays, fetch answers ride
+/// envelopes with `"body"` and no `"error"`.
 fn is_error_observation(text: &str) -> bool {
     serde_json::from_str::<Value>(text).is_ok_and(|value| {
         value.as_object().is_some_and(|object| {
-            object.len() == 1 && object.get("error").is_some_and(Value::is_string)
+            object.get("error").is_some_and(Value::is_string) && !object.contains_key("body")
         })
     })
 }
@@ -704,6 +705,9 @@ impl Responder for GenerationResponder {
                 .as_ref()
                 .map(crate::generation::Effort::as_str),
             temperature = resolved.temperature,
+            inline_compact_enabled = envelope
+                .inline_compact()
+                .unwrap_or(self.config.compaction_enabled),
             "generation attempt started"
         );
 
@@ -731,6 +735,7 @@ impl Responder for GenerationResponder {
         let ferry = envelope
             .traceparent()
             .and_then(crate::envelope::parse_traceparent);
+        let attachment_summaries = envelope.attachment_summaries();
         let attempt = self
             .tracer
             .begin_attempt(&crate::observability::AttemptStart {
@@ -740,6 +745,8 @@ impl Responder for GenerationResponder {
                 message_id: envelope.message_id(),
                 message_text: envelope.message_text(),
                 ambient: envelope.ambient(),
+                system_message: envelope.system_message(),
+                attachments: attachment_summaries.as_deref(),
                 model: &resolved.routes[0].model,
                 routing,
                 inference: Some(serde_json::json!(resolved.models())),
@@ -817,6 +824,25 @@ impl Responder for GenerationResponder {
                 ),
             }
         }
+        let compaction_routes = self
+            .config
+            .compaction_inference_routing
+            .as_ref()
+            .map(|policy| {
+                policy
+                    .iter()
+                    .map(|route| {
+                        let settings = crate::envelope::resolve_compaction_route_settings(route);
+                        crate::generation::ResolvedRoute {
+                            service: route.service,
+                            model: route.identifier(),
+                            effort: settings.effort,
+                            temperature: settings.temperature,
+                            max_output_tokens: settings.max_output_tokens,
+                        }
+                    })
+                    .collect()
+            });
         let limits = crate::generation::LoopLimits {
             hint_turns: match &self.mcp {
                 Some(handle) => resolved
@@ -826,8 +852,14 @@ impl Responder for GenerationResponder {
                 None => resolved.asked.max_turn.unwrap_or(6),
             },
             max_steps: resolved.recursion_steps,
-            compaction_enabled: self.config.compaction_enabled,
-            compaction_threshold_bytes: self.config.compaction_threshold_bytes,
+            compaction_enabled: envelope
+                .inline_compact()
+                .unwrap_or(self.config.compaction_enabled),
+            compaction_token_threshold: self.config.compaction_token_threshold,
+            compaction_keep_messages: self.config.compaction_keep_messages,
+            compaction_summary_target_tokens: self.config.compaction_summary_target_tokens,
+            compaction_timeout_ms: self.config.compaction_timeout_ms,
+            compaction_routes,
         };
         // The assembled stack. With a store attached, the summary and
         // exchanges hydrate from it; without one the session memory replays
@@ -881,7 +913,7 @@ impl Responder for GenerationResponder {
             .await;
         let header = prompts::ambient_time_header(chrono::Utc::now());
         let ambient = prompts::ambient_block(&header, envelope.ambient());
-        let stack = prompts::assemble(
+        let assembled = prompts::assemble_with_anchors(
             &served.core.body,
             Some(served.persona.body.as_str()),
             Some(served.tools_guide.body.as_str()),
@@ -890,6 +922,7 @@ impl Responder for GenerationResponder {
                 .as_ref()
                 .filter(|dynamic| !dynamic.body.trim().is_empty())
                 .map(|dynamic| dynamic.body.as_str()),
+            envelope.system_message(),
             &served.identity.body,
             &summary,
             &exchange_refs,
@@ -897,7 +930,34 @@ impl Responder for GenerationResponder {
             envelope.message_text(),
             !tools.is_empty(),
         );
-        let mut messages: Vec<Turn> = stack
+        let envelope_attachments = envelope.attachments();
+        let rendered_user = crate::generation::render_user_content(
+            envelope.message_text(),
+            envelope_attachments.as_deref(),
+        )
+        .map_err(|error| AttemptError::Permanent {
+            message: error.to_string(),
+            span_context: attempt.span_context(),
+        })?;
+        let mut prompt_parts = Vec::new();
+        prompt_parts.push(crate::generation::UserContentPart::Text {
+            text: assembled.ambient_part,
+        });
+        match rendered_user {
+            crate::generation::RenderedUserContent::Text(text) => {
+                prompt_parts.push(crate::generation::UserContentPart::Text { text });
+            }
+            crate::generation::RenderedUserContent::Parts(parts) => {
+                prompt_parts.extend(parts);
+            }
+        }
+        let mut cache_anchors = assembled.cache_anchors;
+        // Drop the trailing incoming Human message from `messages`: it rides
+        // once in `GenSpec.prompt` / `GenSpec.prompt_parts`, while `stack_json`
+        // records the complete stack including the ambient reminder and
+        // multimodal parts for tracing.
+        let mut messages: Vec<Turn> = assembled
+            .messages
             .into_iter()
             .map(|message| Turn {
                 role: match message.role {
@@ -908,8 +968,14 @@ impl Responder for GenerationResponder {
                 text: message.text,
             })
             .collect::<Vec<_>>();
+        if messages
+            .last()
+            .is_some_and(|turn| turn.role == crate::generation::Role::User)
+        {
+            messages.pop();
+        }
         let mut session = crate::steering::SteeringSession::default();
-        messages.extend(self.drain_steering(envelope, &mut session).await);
+        let start_steering = self.drain_steering(envelope, &mut session).await;
         // The mid-generation boundary: after every executed tool round the
         // loop drains the push's list again, so steering posted mid-flight
         // rides the next model request.
@@ -920,24 +986,47 @@ impl Responder for GenerationResponder {
             session: &mut session,
             task: task.clone(),
         });
-        let stack_json = serde_json::to_string(
-            &messages
-                .iter()
-                .map(|message| {
-                    serde_json::json!({
-                        "role": match message.role {
-                            crate::generation::Role::System => "system",
-                            crate::generation::Role::User => "user",
-                            crate::generation::Role::Assistant => "assistant",
-                        },
-                        "content": message.text,
-                    })
+        let mut trace_messages: Vec<Value> = messages
+            .iter()
+            .map(|message| {
+                serde_json::json!({
+                    "role": match message.role {
+                        crate::generation::Role::System => "system",
+                        crate::generation::Role::User => "user",
+                        crate::generation::Role::Assistant => "assistant",
+                    },
+                    "content": message.text,
                 })
-                .collect::<Vec<_>>(),
-        )
-        .unwrap_or_else(|_| "[]".into());
-
-        // The effective bounds ride every delivered callback and every
+            })
+            .collect();
+        let incoming_content = if prompt_parts.is_empty() {
+            Value::String(envelope.message_text().to_owned())
+        } else {
+            Value::Array(
+                prompt_parts
+                    .iter()
+                    .map(crate::generation::UserContentPart::to_wire_json)
+                    .collect(),
+            )
+        };
+        trace_messages.push(serde_json::json!({
+            "role": "user",
+            "content": incoming_content,
+        }));
+        for steered in &start_steering {
+            trace_messages.push(serde_json::json!({
+                "role": match steered.role {
+                    crate::generation::Role::System => "system",
+                    crate::generation::Role::User => "user",
+                    crate::generation::Role::Assistant => "assistant",
+                },
+                "content": steered.text,
+            }));
+        }
+        let stack_json = serde_json::to_string(&trace_messages).unwrap_or_else(|_| "[]".into());
+        messages.extend(start_steering);
+        cache_anchors.current_turn_idx = Some(messages.len());
+        let session_id = format!("{}:{}", envelope.agent_id(), envelope.interface_id());
         // failed trace; only an asked field set produces them.
         let bounds_json = resolved.bounds.map(|bounds| {
             let mut generation = Map::new();
@@ -987,6 +1076,9 @@ impl Responder for GenerationResponder {
             Some(reporter) if reporter.reporting() => reporter,
             _ => &crate::generation::plan::NoopPlanHook,
         };
+        let (tool_count, tool_definition_bytes) = crate::generation::tool_definitions_size(&tools)
+            .map(|(count, bytes)| (Some(count), Some(bytes)))
+            .unwrap_or((None, None));
         for route in &resolved.routes {
             attempt.mark_model_start();
             let leg_start = std::time::Instant::now();
@@ -997,17 +1089,22 @@ impl Responder for GenerationResponder {
                 model: route.model.clone(),
                 messages: messages.clone(),
                 prompt: envelope.message_text().to_owned(),
-                temperature: resolved.temperature,
-                max_output_tokens: resolved.max_output_tokens,
-                effort: resolved.effort,
+                prompt_parts: prompt_parts.clone(),
+                temperature: route.temperature,
+                max_output_tokens: route.max_output_tokens,
+                effort: route.effort,
                 routing: envelope.provider_routing(),
                 idle: resolved.idle,
+                session_id: Some(session_id.clone()),
+                cache_anchors: Some(cache_anchors),
             };
             tracing::debug!(
                 narrative = "inference-leg",
                 message_id = envelope.message_id(),
                 attempt = attempt_index,
                 requested_model = route.model,
+                tool_count = tool_count,
+                tool_definition_bytes = tool_definition_bytes,
                 "inference leg started"
             );
             let executor = CombinedExecutor {
@@ -1040,7 +1137,7 @@ impl Responder for GenerationResponder {
                                 service: route.service,
                                 model: route.model.clone(),
                                 routing: envelope.provider_routing(),
-                                temperature: resolved.temperature,
+                                temperature: route.temperature,
                             },
                         ),
                     )
@@ -1059,7 +1156,7 @@ impl Responder for GenerationResponder {
                             spec: &spec,
                             tools: &tools,
                             executor: &executor,
-                            limits,
+                            limits: limits.clone(),
                             boundary: boundary.as_mut(),
                             hook: plan_hook,
                         },
@@ -1096,6 +1193,8 @@ impl Responder for GenerationResponder {
                         ttft_ms: leg_ttft_ms,
                         input_tokens: None,
                         output_tokens: None,
+                        tool_count,
+                        tool_definition_bytes,
                     });
                     self.record_step(envelope.message_id(), None).await;
                     attempt.set_steering_applied(session.applied().to_vec(), 0);
@@ -1126,6 +1225,8 @@ impl Responder for GenerationResponder {
                         message_id = envelope.message_id(),
                         attempt = attempt_index,
                         requested_model = route.model,
+                        tool_count = tool_count,
+                        tool_definition_bytes = tool_definition_bytes,
                         outcome = "failed-retryable",
                         reason = %message,
                         "inference leg failed, trying the next route"
@@ -1145,6 +1246,8 @@ impl Responder for GenerationResponder {
                         ttft_ms: leg_ttft_ms,
                         input_tokens: None,
                         output_tokens: None,
+                        tool_count,
+                        tool_definition_bytes,
                     });
                     self.record_step(envelope.message_id(), None).await;
                     last_error = Some(AttemptError::Retryable(message));
@@ -1168,6 +1271,8 @@ impl Responder for GenerationResponder {
                         ttft_ms: leg_ttft_ms,
                         input_tokens: None,
                         output_tokens: None,
+                        tool_count,
+                        tool_definition_bytes,
                     });
                     self.record_step(envelope.message_id(), None).await;
                     attempt.set_steering_applied(session.applied().to_vec(), 0);
@@ -1202,6 +1307,8 @@ impl Responder for GenerationResponder {
                             ttft_ms: leg_ttft_ms,
                             input_tokens: generated.usage.input_tokens,
                             output_tokens: generated.usage.output_tokens,
+                            tool_count,
+                            tool_definition_bytes,
                         });
                         // The steps completed and reported their frames; only
                         // the reply text is missing. The ledger keeps the
@@ -1251,7 +1358,22 @@ impl Responder for GenerationResponder {
                         ttft_ms: leg_ttft_ms,
                         input_tokens: generated.usage.input_tokens,
                         output_tokens: generated.usage.output_tokens,
+                        tool_count,
+                        tool_definition_bytes,
                     });
+                    tracing::debug!(
+                        narrative = "inference-leg",
+                        message_id = envelope.message_id(),
+                        attempt = attempt_index,
+                        requested_service = route.service.as_str(),
+                        requested_model = route.model,
+                        served_service = route.service.as_str(),
+                        served_model = generated.served_model.as_deref(),
+                        tool_count = tool_count,
+                        tool_definition_bytes = tool_definition_bytes,
+                        outcome = "completed",
+                        "inference leg completed"
+                    );
                     self.record_steps(envelope.message_id(), &generated.usage_steps)
                         .await;
                     let mut extra = Map::new();

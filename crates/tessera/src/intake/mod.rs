@@ -266,16 +266,25 @@ impl<I: Inlet> Door<I> {
         ) {
             return schema_error(&format!("inference: {missing}"));
         }
-        if let Some(issue) = crate::envelope::incompatible_effort(
-            &policy,
-            crate::generation::resolve_effort(
-                envelope
-                    .effort()
-                    .and_then(|word| word.parse::<crate::generation::Effort>().ok()),
-                inference.effort_default,
-                inference.effort_max,
-            ),
-        ) {
+        let asked_effort = envelope
+            .effort()
+            .and_then(|word| word.parse::<crate::generation::Effort>().ok());
+        let defaults = crate::envelope::InferenceSettingsDefaults {
+            effort_default: inference.effort_default,
+            effort_max: inference.effort_max,
+            max_output_tokens: inference.max_output_tokens,
+            temperature: inference.temperature,
+        };
+        if let Some(issue) = crate::envelope::incompatible_effort_for(&policy, |route| {
+            crate::envelope::resolve_route_settings(
+                route,
+                asked_effort,
+                envelope.max_output_tokens(),
+                envelope.temperature(),
+                defaults,
+            )
+            .effort
+        }) {
             return schema_error(&format!("inference: {issue}"));
         }
         let envelope_json = envelope.to_json();

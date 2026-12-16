@@ -42,6 +42,31 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
 }
 
+/// Measure the wire tool definitions sent on an inference leg: count and total
+/// UTF-8 byte length of each OpenAI-style function tool definition serialized
+/// as compact JSON. Returns `None` when no tools are offered.
+pub fn tool_definitions_size(tools: &[ToolSpec]) -> Option<(usize, usize)> {
+    if tools.is_empty() {
+        return None;
+    }
+    let bytes = tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                }
+            })
+            .to_string()
+            .len()
+        })
+        .sum();
+    Some((tools.len(), bytes))
+}
+
 /// One model-requested call: the provider's call id plus the parsed name
 /// and arguments.
 #[derive(Clone, Debug, PartialEq)]

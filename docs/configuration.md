@@ -51,11 +51,11 @@ Options:
       --isoquant-pricing <ISOQUANT_PRICING>
           Isoquant per-model USD rates per million tokens as a strict JSON object `{ "<model>": { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion? } }`; explicit entries override the built-in defaults per model [env: ISOQUANT_PRICING=]
       --generation-effort-default <GENERATION_EFFORT_DEFAULT>
-          Reasoning effort when the envelope omits `effort` (default high) [env: GENERATION_EFFORT_DEFAULT=]
+          Reasoning effort when the envelope omits `effort` (default low) [env: GENERATION_EFFORT_DEFAULT=]
       --generation-effort-max <GENERATION_EFFORT_MAX>
           Ceiling on an explicit `effort` ask; stronger asks clamp to it (default max) [env: GENERATION_EFFORT_MAX=]
       --generation-max-output-tokens <GENERATION_MAX_OUTPUT_TOKENS>
-          Output-token default and ceiling per model call (default 3500) [env: GENERATION_MAX_OUTPUT_TOKENS=]
+          Output-token default and ceiling per model call (default 4096) [env: GENERATION_MAX_OUTPUT_TOKENS=]
       --generation-temperature <GENERATION_TEMPERATURE>
           Sampling temperature when the envelope omits it (default 0.9) [env: GENERATION_TEMPERATURE=]
       --openrouter-effort-default <OPENROUTER_EFFORT_DEFAULT>
@@ -109,7 +109,7 @@ Options:
       --fetch-max-response-bytes <FETCH_MAX_RESPONSE_BYTES>
           Per-request response byte-cap hard cap (bytes, >=1024) [env: FETCH_MAX_RESPONSE_BYTES=] [default: 5242880]
       --fetch-shrink-threshold-bytes <FETCH_SHRINK_THRESHOLD_BYTES>
-          HTML bodies above this size render as bounded Markdown after a successful read (bytes, >=11; default 262144) [env: FETCH_SHRINK_THRESHOLD_BYTES=] [default: 262144]
+          Extracted HTML, Markdown, and text responses above this UTF-8 size shrink with `[truncated]` (SVG capped at 64 KiB) when shrinking is on (bytes, >=11; default 262144) [env: FETCH_SHRINK_THRESHOLD_BYTES=] [default: 262144]
       --fetch-host-blocklist <FETCH_HOST_BLOCKLIST>
           Comma-separated hostnames the engine denies before the chain runs [env: FETCH_HOST_BLOCKLIST=]
       --fetch-host-allowlist <FETCH_HOST_ALLOWLIST>
@@ -175,7 +175,7 @@ Options:
       --langfuse-prompt-resolution-budget-ms <LANGFUSE_PROMPT_RESOLUTION_BUDGET_MS>
           Hard budget for one Langfuse prompt fetch: boot and cold resolutions race it, and expiry serves the bundled template — never a boot refusal, never a stalled reply [env: LANGFUSE_PROMPT_RESOLUTION_BUDGET_MS=] [default: 5000]
       --mcp-server-registry-json <MCP_SERVER_REGISTRY_JSON>
-          The MCP server registry: a strict JSON array of entries `{id, url, protocolVersion?, headers? | tokenEnv? | auth?, actor?, tools?}`. Malformed shapes fail boot; stdio shapes name the out-of-scope ruling. Unset means the empty registry [env: MCP_SERVER_REGISTRY_JSON=]
+          The MCP server registry: a strict JSON array of entries `{id, url, protocolVersion?, headers? | tokenEnv? | auth?, actor?, tools?, toolShrink?, shrinkDefault?, toolTimeoutsMs?, timeoutDefaultMs?}`. Malformed shapes fail boot; stdio shapes name the out-of-scope ruling. Unset means the empty registry [env: MCP_SERVER_REGISTRY_JSON=]
       --mcp-inline-servers-enabled <MCP_INLINE_SERVERS_ENABLED>
           The envelope-servers kill-switch: `off` closes the per-push inline MCP extension surface without unregistering anything (default `on`) [env: MCP_INLINE_SERVERS_ENABLED=] [default: on]
       --tool-result-shrink-enabled <TOOL_RESULT_SHRINK_ENABLED>
@@ -189,7 +189,7 @@ Options:
       --mcp-tool-definition-max-bytes <MCP_TOOL_DEFINITION_MAX_BYTES>
           Per-tool-definition byte cap (>= 1024); over-cap definitions filter at registration with a WARN, never reaching the model [env: MCP_TOOL_DEFINITION_MAX_BYTES=] [default: 16384]
       --mcp-tools-max-per-server <MCP_TOOLS_MAX_PER_SERVER>
-          Per-server tool-count cap (>= 1); first-N in tools/list order bind, the WARN names the trim [env: MCP_TOOLS_MAX_PER_SERVER=] [default: 32]
+          Per-server tool-count cap (>= 1); first-N in tools/list order bind, with a registry entry's allowlisted tools kept first, the WARN names the trim [env: MCP_TOOLS_MAX_PER_SERVER=] [default: 32]
       --mcp-tools-max-bound <MCP_TOOLS_MAX_BOUND>
           Per-push bound-tool-count cap across every bound server (>= 1) [env: MCP_TOOLS_MAX_BOUND=] [default: 64]
       --mcp-trusted-hosts <MCP_TRUSTED_HOSTS>
@@ -200,10 +200,18 @@ Options:
           `on` trusts an actor-enabled server's exact host without the SSRF address check; ignored in allowlist-only mode (default `on`) [env: MCP_SKIP_SSRF_CHECK_FOR_ACTOR=] [default: on]
       --tool-turn-suggestion-default <TOOL_TURN_SUGGESTION_DEFAULT>
           Default cap on tool-loop turns per generation attempt (>= 1) [env: TOOL_TURN_SUGGESTION_DEFAULT=] [default: 6]
-      --inflight-context-compaction-enabled <INFLIGHT_CONTEXT_COMPACTION_ENABLED>
-          Allow in-flight context compaction beside tool execution (`on` by default `off`): an over-threshold transcript summarizes older rounds through the same route's model before the next request [env: INFLIGHT_CONTEXT_COMPACTION_ENABLED=] [default: off]
-      --inflight-context-compaction-threshold-bytes <INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES>
-          Serialized transcript content threshold in bytes that triggers a compaction check (>= 1; default 262144, not a hard limit) [env: INFLIGHT_CONTEXT_COMPACTION_THRESHOLD_BYTES=] [default: 262144]
+      --inline-compact-enabled <INLINE_COMPACT_ENABLED>
+          Default for in-flight history compaction beside tool execution when Envelope `inlineCompact` is omitted (`on` or `off`, default `off`) [env: INLINE_COMPACT_ENABLED=] [default: off]
+      --inline-compact-token-threshold <INLINE_COMPACT_TOKEN_THRESHOLD>
+          Estimated transcript token threshold above which in-flight compaction triggers (> n, default 150000, >= 0) [env: INLINE_COMPACT_TOKEN_THRESHOLD=] [default: 150000]
+      --inline-compact-keep-messages <INLINE_COMPACT_KEEP_MESSAGES>
+          Minimum number of recent non-system messages kept verbatim when in-flight compaction runs (>= 1, default 20) [env: INLINE_COMPACT_KEEP_MESSAGES=] [default: 20]
+      --inline-compact-summary-target-tokens <INLINE_COMPACT_SUMMARY_TARGET_TOKENS>
+          Target summary token budget for inline compaction (>= 1, default 8000) [env: INLINE_COMPACT_SUMMARY_TARGET_TOKENS=] [default: 8000]
+      --inline-compact-timeout-ms <INLINE_COMPACT_TIMEOUT_MS>
+          Per-check timeout for auxiliary in-flight compaction inference (ms, >= 100, default 30000) [env: INLINE_COMPACT_TIMEOUT_MS=] [default: 30000]
+      --inline-compact-inference-routing <INLINE_COMPACT_INFERENCE_ROUTING>
+          Optional inline compaction inference routes as a non-empty JSON array; when unset, reuses reply inference routing with maxOutputTokens 8000 [env: INLINE_COMPACT_INFERENCE_ROUTING=]
   -h, --help
           Print help
 ```
@@ -250,6 +258,8 @@ Options:
           Force the envelope's fetch ring off (`fetch: {"off": true}`); conflicts with --fetch-json
       --dynamic-prompt <DYNAMIC_PROMPT>
           The envelope's dynamic prompt level; unset omits the field
+      --system-message <SYSTEM_MESSAGE>
+          Caller-authored inline system message served verbatim (must not be blank)
       --inference-json <INFERENCE_JSON>
           The envelope's inference policy as JSON (e.g. `'[{"service":"openrouter","model":"mock/direct"}]'`); unset keeps --model, and a non-default --model alongside it is refused
       --mcp-json <MCP_JSON>
@@ -266,6 +276,10 @@ Options:
           The envelope's `generation` field as JSON (e.g. `'{"idleMs":10000}'`)
       --report-plan <REPORT_PLAN>
           Optional working lines for every push (default on; off carries `reportPlan: false`) [env: REPORT_PLAN=] [default: on]
+      --inline-compact <INLINE_COMPACT>
+          Override inline compaction on each push (`on` or `off`; omitted uses the daemon default)
+      --file <FILES>
+          Attach one or more local files to the simulated push (repeatable)
       --steer-after-ms <STEER_AFTER_MS>
           On one-shot runs, POST one steering entry this long after the push is accepted — the caller-steering rehearsal (requires --message and --steer-text; the session steers with /steer)
       --steer-text <STEER_TEXT>
@@ -308,22 +322,20 @@ Options:
           Per-receive invisibility window (s, must exceed the derived deadline's fixed 30 s margin — the per-job deadline derives from it). Job invisibility tracks job duration without touching queue-side config [env: POSTPROCESS_VISIBILITY_TIMEOUT_SECONDS=] [default: 300]
       --shutdown-grace-ms <SHUTDOWN_GRACE_MS>
           SIGTERM/SIGINT drain grace before forced exit (ms, >= 1000) — the stop halts new receives, drains in-flight jobs under this bound, then exits (an unfinished job is cut UNDELETED and redelivers via visibility) [env: SHUTDOWN_GRACE_MS=] [default: 30000]
-      --postprocess-openrouter-model <POSTPROCESS_OPENROUTER_MODEL>
-          Postprocess inference model when `--postprocess-inference-routing` is unset [env: POSTPROCESS_OPENROUTER_MODEL=] [default: deepseek/deepseek-v4.1-flash-1017]
-      --postprocess-inference-routing <POSTPROCESS_INFERENCE_ROUTING>
-          Postprocess inference routes as a non-empty JSON array in fallback order; overrides `--postprocess-openrouter-model` [env: POSTPROCESS_INFERENCE_ROUTING=]
-      --compaction-prompt-name <COMPACTION_PROMPT_NAME>
-          Compaction prompt name recorded on compaction runs; the bundled template serves (no upstream lookup) [env: COMPACTION_PROMPT_NAME=] [default: tessera-compaction]
-      --compaction-keep-messages <COMPACTION_KEEP_MESSAGES>
-          Minimum number of recent messages kept unsummarized verbatim from the anchor message onward (>= 1) [env: COMPACTION_KEEP_MESSAGES=] [default: 20]
-      --compaction-token-threshold <COMPACTION_TOKEN_THRESHOLD>
-          Estimated token threshold above which postprocess compaction triggers (> n, >= 0) [env: COMPACTION_TOKEN_THRESHOLD=] [default: 150000]
-      --compaction-message-threshold <COMPACTION_MESSAGE_THRESHOLD>
-          Message count threshold above which postprocess compaction triggers (> n, >= 0) [env: COMPACTION_MESSAGE_THRESHOLD=] [default: 200]
-      --compaction-summary-target-tokens <COMPACTION_SUMMARY_TARGET_TOKENS>
-          Target summary token budget; converted to words in the compaction prompt and doubled for the inference output budget (thinking headroom, >= 1) [env: COMPACTION_SUMMARY_TARGET_TOKENS=] [default: 4000]
+      --postprocess-compact-inference-routing <POSTPROCESS_COMPACT_INFERENCE_ROUTING>
+          Postprocess compaction inference routes as a non-empty JSON array in fallback order (required) [env: POSTPROCESS_COMPACT_INFERENCE_ROUTING=]
+      --postprocess-compact-prompt-name <POSTPROCESS_COMPACT_PROMPT_NAME>
+          Compaction prompt name recorded on compaction runs; the bundled template serves (no upstream lookup) [env: POSTPROCESS_COMPACT_PROMPT_NAME=] [default: tessera-compaction]
+      --postprocess-compact-keep-messages <POSTPROCESS_COMPACT_KEEP_MESSAGES>
+          Minimum number of recent messages kept unsummarized verbatim from the anchor message onward (>= 1) [env: POSTPROCESS_COMPACT_KEEP_MESSAGES=] [default: 20]
+      --postprocess-compact-token-threshold <POSTPROCESS_COMPACT_TOKEN_THRESHOLD>
+          Estimated token threshold above which postprocess compaction triggers (> n, >= 0) [env: POSTPROCESS_COMPACT_TOKEN_THRESHOLD=] [default: 150000]
+      --postprocess-compact-message-threshold <POSTPROCESS_COMPACT_MESSAGE_THRESHOLD>
+          Message count threshold above which postprocess compaction triggers (> n, >= 0) [env: POSTPROCESS_COMPACT_MESSAGE_THRESHOLD=] [default: 200]
+      --postprocess-compact-summary-target-tokens <POSTPROCESS_COMPACT_SUMMARY_TARGET_TOKENS>
+          Target summary token budget; sets `{{targetWords}}` (0.75x) and `{{targetTokens}}` in the compaction system prompt (>= 1, default 8000); output token cap is configured per route in `--postprocess-compact-inference-routing` (8000 when omitted) [env: POSTPROCESS_COMPACT_SUMMARY_TARGET_TOKENS=] [default: 8000]
       --isoquant-api-key <ISOQUANT_API_KEY>
-          Isoquant API key, required when postprocess inference selects Isoquant [env: ISOQUANT_API_KEY]
+          Isoquant [env: ISOQUANT_API_KEY]
       --isoquant-base-url <ISOQUANT_BASE_URL>
           Isoquant Chat Completions base URL [env: ISOQUANT_BASE_URL=] [default: https://api.isoquant.ai/v1]
       --isoquant-pricing <ISOQUANT_PRICING>
@@ -350,10 +362,10 @@ Options:
           Reserved ambient-facts mask posture (accepted for source parity; must be `on` or `off`) [env: LANGFUSE_MASK_AMBIENT=] [default: on]
       --langfuse-prompt-resolution-budget-ms <LANGFUSE_PROMPT_RESOLUTION_BUDGET_MS>
           Reserved prompt-resolution budget in ms (accepted for source parity; >= 100) [env: LANGFUSE_PROMPT_RESOLUTION_BUDGET_MS=] [default: 5000]
-      --compaction-sink-url <COMPACTION_SINK_URL>
-          Compaction sink URL the fresh summary POSTs to — digest-proved egress (the outlet proof scheme reused verbatim); required with `--compaction-sink-secret` [env: COMPACTION_SINK_URL=]
-      --compaction-sink-secret <COMPACTION_SINK_SECRET>
-          Shared secret keying the sink POST's digest proof (HMAC-SHA3-512, `x-timestamp` + `x-digest`); required with `--compaction-sink-url` [env: COMPACTION_SINK_SECRET]
+      --postprocess-compact-sink-url <POSTPROCESS_COMPACT_SINK_URL>
+          Compaction sink URL the fresh summary POSTs to — digest-proved egress (the outlet proof scheme reused verbatim); required with `--postprocess-compact-sink-secret` [env: POSTPROCESS_COMPACT_SINK_URL=]
+      --postprocess-compact-sink-secret <POSTPROCESS_COMPACT_SINK_SECRET>
+          Shared secret keying the sink POST's digest proof (HMAC-SHA3-512, `x-timestamp` + `x-digest`); required with `--postprocess-compact-sink-url` [env: POSTPROCESS_COMPACT_SINK_SECRET]
   -h, --help
           Print help
 ```

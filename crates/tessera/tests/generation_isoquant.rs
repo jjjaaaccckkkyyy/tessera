@@ -29,11 +29,14 @@ fn spec(model: &str) -> GenSpec {
         model: model.into(),
         messages: vec![Turn::system("You are Tessera.")],
         prompt: "how are you?".into(),
-        temperature: 0.9,
-        max_output_tokens: 3500,
+        prompt_parts: Vec::new(),
+        temperature: Some(0.9),
+        max_output_tokens: Some(3500),
         effort: Some(Effort::High),
         routing: ProviderRouting::default(),
         idle: Duration::from_secs(5),
+        session_id: None,
+        cache_anchors: None,
     }
 }
 
@@ -239,7 +242,14 @@ async fn isoquant_leg_replays_reasoning_as_reasoning_content() {
                     hint_turns: 4,
                     max_steps: 17,
                     compaction_enabled: false,
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
                 boundary: None::<&mut NoBoundary>,
                 hook: &tessera::generation::plan::NoopPlanHook,
@@ -286,7 +296,14 @@ async fn isoquant_leg_replays_reasoning_as_reasoning_content() {
                     hint_turns: 4,
                     max_steps: 17,
                     compaction_enabled: false,
-                    compaction_threshold_bytes: 0,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
                 boundary: None::<&mut NoBoundary>,
                 hook: &tessera::generation::plan::NoopPlanHook,
@@ -329,7 +346,12 @@ fn config() -> GenerationConfig {
         total_ceiling_ms: 115_000,
         recursion_limit: Some(17),
         compaction_enabled: false,
-        compaction_threshold_bytes: 0,
+        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+        compaction_summary_target_tokens:
+            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+        compaction_inference_routing: None,
         has_openrouter_key: true,
         has_isoquant_key: true,
     }
@@ -356,10 +378,16 @@ fn resolve_orders_routes_across_services() {
             ResolvedRoute {
                 service: RouteService::Isoquant,
                 model: "glm-5.3-flash".into(),
+                effort: Some(Effort::High),
+                temperature: Some(0.9),
+                max_output_tokens: Some(3500),
             },
             ResolvedRoute {
                 service: RouteService::OpenRouter,
                 model: "a:nitro".into(),
+                effort: Some(Effort::High),
+                temperature: Some(0.9),
+                max_output_tokens: Some(3500),
             },
         ]
     );
