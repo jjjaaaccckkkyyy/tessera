@@ -156,11 +156,49 @@ export function parseJunitXml(xml: string): ParsedReport {
     const errorCount = parseNonNegativeInt(attrs.errors);
     const skippedCount = parseNonNegativeInt(attrs.skipped);
     const disabledCount = parseNonNegativeInt(attrs.disabled);
-    const durationSec = parseDuration(attrs.time);
 
     const failed = failureCount + errorCount;
     const skipped = skippedCount + disabledCount;
     const passed = Math.max(0, tests - failed - skipped);
+
+    let caseDurationSum = 0;
+
+    if (body.length > 0) {
+      const caseRe =
+        /<testcase\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
+      let caseMatch: RegExpExecArray | null;
+
+      while ((caseMatch = caseRe.exec(body)) !== null) {
+        const caseAttrs = parseAttributes(caseMatch[1] ?? '');
+        caseDurationSum += parseDuration(caseAttrs.time);
+
+        const caseBody = caseMatch[2];
+        if (!caseBody) {
+          continue;
+        }
+
+        const failRe =
+          /<(failure|error)\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)(?:\/>|>([\s\S]*?)<\/\1>)/g;
+        let failMatch: RegExpExecArray | null;
+
+        while ((failMatch = failRe.exec(caseBody)) !== null) {
+          const failAttrs = parseAttributes(failMatch[2] ?? '');
+          const rawInner = failMatch[3] ?? '';
+
+          failures.push({
+            suite: name,
+            tier,
+            name: caseAttrs.name ?? 'unknown',
+            durationSec: parseDuration(caseAttrs.time),
+            message: failAttrs.message ?? '',
+            details: decodeXmlText(rawInner).trim(),
+          });
+        }
+      }
+    }
+
+    const durationSec =
+      attrs.time !== undefined ? parseDuration(attrs.time) : caseDurationSum;
 
     suites.push({
       name,
@@ -171,40 +209,6 @@ export function parseJunitXml(xml: string): ParsedReport {
       skipped,
       durationSec,
     });
-
-    if (body.length === 0) {
-      continue;
-    }
-
-    const caseRe =
-      /<testcase\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
-    let caseMatch: RegExpExecArray | null;
-
-    while ((caseMatch = caseRe.exec(body)) !== null) {
-      const caseBody = caseMatch[2];
-      if (!caseBody) {
-        continue;
-      }
-
-      const failRe =
-        /<(failure|error)\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)(?:\/>|>([\s\S]*?)<\/\1>)/g;
-      let failMatch: RegExpExecArray | null;
-
-      while ((failMatch = failRe.exec(caseBody)) !== null) {
-        const caseAttrs = parseAttributes(caseMatch[1] ?? '');
-        const failAttrs = parseAttributes(failMatch[2] ?? '');
-        const rawInner = failMatch[3] ?? '';
-
-        failures.push({
-          suite: name,
-          tier,
-          name: caseAttrs.name ?? 'unknown',
-          durationSec: parseDuration(caseAttrs.time),
-          message: failAttrs.message ?? '',
-          details: decodeXmlText(rawInner).trim(),
-        });
-      }
-    }
   }
 
   let totalTests = 0;

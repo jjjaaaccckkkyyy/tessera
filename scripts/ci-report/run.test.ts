@@ -39,16 +39,17 @@ test('parseJunitXml parses multi-suite nextest XML with failures, errors, skippe
     </testcase>
   </testsuite>
   <testsuite name="tessera::it_sqs_drain" tests="1" failures="0" errors="0" skipped="0" disabled="1" time="0.000"/>
-  <testsuite name="tessera::it_postprocess_consumer" tests="1" failures="0" errors="0" skipped="0" disabled="0" time="0.750">
-    <testcase name="publishes_job" classname="tessera::it_postprocess_consumer" time="0.750"/>
+  <testsuite name="tessera::it_postprocess_consumer" tests="2" failures="0" errors="0" skipped="0" disabled="0">
+    <testcase name="publishes_job" classname="tessera::it_postprocess_consumer" time="0.500"/>
+    <testcase name="rehydrates_claim" classname="tessera::it_postprocess_consumer" time="0.250"/>
   </testsuite>
 </testsuites>`;
 
   const parsed = parseJunitXml(xml);
 
   assert.equal(parsed.suites.length, 4);
-  assert.equal(parsed.totalTests, 7);
-  assert.equal(parsed.totalPassed, 3);
+  assert.equal(parsed.totalTests, 8);
+  assert.equal(parsed.totalPassed, 4);
   assert.equal(parsed.totalFailed, 2);
   assert.equal(parsed.totalSkipped, 2);
   assert.ok(Math.abs(parsed.totalDurationSec - 4.25) < 1e-6);
@@ -60,6 +61,7 @@ test('parseJunitXml parses multi-suite nextest XML with failures, errors, skippe
       passed: s.passed,
       failed: s.failed,
       skipped: s.skipped,
+      durationSec: Number(s.durationSec.toFixed(2)),
     })),
     [
       {
@@ -68,6 +70,7 @@ test('parseJunitXml parses multi-suite nextest XML with failures, errors, skippe
         passed: 1,
         failed: 1,
         skipped: 1,
+        durationSec: 1.5,
       },
       {
         name: 'tessera::it_redis_steering',
@@ -75,6 +78,7 @@ test('parseJunitXml parses multi-suite nextest XML with failures, errors, skippe
         passed: 1,
         failed: 1,
         skipped: 0,
+        durationSec: 2,
       },
       {
         name: 'tessera::it_sqs_drain',
@@ -82,13 +86,15 @@ test('parseJunitXml parses multi-suite nextest XML with failures, errors, skippe
         passed: 0,
         failed: 0,
         skipped: 1,
+        durationSec: 0,
       },
       {
         name: 'tessera::it_postprocess_consumer',
         tier: 'SQS + S3 (it-sqs)',
-        passed: 1,
+        passed: 2,
         failed: 0,
         skipped: 0,
+        durationSec: 0.75,
       },
     ],
   );

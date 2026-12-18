@@ -115,6 +115,7 @@ jobs:
           reporter: java-junit
           list-suites: all
           list-tests: failed
+          use-actions-summary: 'false'
           fail-on-error: false
       - name: Upload JUnit artifact
         if: ${{ !cancelled() && hashFiles('target/nextest/ci/junit.xml') != '' }}
