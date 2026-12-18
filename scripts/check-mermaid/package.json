@@ -1,0 +1,8 @@
+{
+  "name": "tessera-check-mermaid",
+  "private": true,
+  "type": "module",
+  "description": "Mermaid blocks in docs parse cleanly",
+  "scripts": { "check": "node run.ts" },
+  "dependencies": { "jsdom": "26.1.0", "mermaid": "11.9.0" }
+}

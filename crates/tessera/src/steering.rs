@@ -1,61 +1,42 @@
-//! Caller steering: per-message lists the door appends to, the generation
-//! loop drains at its processing boundaries, and the settle `MULTI` deletes.
+//! Caller steering: per-push member arrays the door appends to inside the
+//! generation record, the generation loop drains at its processing
+//! boundaries, and the settle `MULTI` clears.
 //!
-//! An intake `202` means accepted, not applied: the list waits for the next
-//! boundary. Members are JSON `{"steeringId","text"}` so byte-identical
-//! reposts deduplicate against the list itself; a redelivery clears the previous
-//! delivery's leftovers at claim (see `drain`), and the settled-mark turns
-//! late posts into `409`.
+//! An intake `202` means accepted, not applied: the members wait for the
+//! next boundary. Members are JSON `{"steeringId","text"}` so byte-identical
+//! reposts deduplicate against the array itself; a redelivery clears the
+//! previous delivery's leftovers at claim (see `drain`), and a `settled`
+//! record status inside the settled window turns late posts into `409`.
 
 use redis::aio::ConnectionManager;
 use serde_json::{Value, json};
 
 use crate::envelope::schema::{Keys as Strictness, Presence, Schema, StrCheck};
 use crate::keys::Keys;
-
+use crate::record::{
+    GENERATION_RECORD_STEERING_COUNT_FIELD, GENERATION_RECORD_STEERING_JSON_FIELD,
+};
 /// How many pending steers one push holds; exact retries still succeed at
 /// capacity (the dedupe check runs before the cap check).
 pub const STEERING_CAP: usize = 64;
-/// How long one accepted steer lives on its push's list; every accepted
-/// append refreshes the window.
-pub const DEFAULT_STEERING_TTL_SECONDS: u64 = 900;
 /// The UTF-8 byte bound on one steering text.
 pub const DEFAULT_STEERING_MAX_TEXT_BYTES: usize = 8192;
-
-/// The append Lua: settled beats already-seen beats the cap, and the expiry
-/// rides the same script as the `RPUSH` — there is never a bare `EXPIRE`.
-/// The push's steering rides a list in append order, like the source record.
-const APPEND_SCRIPT: &str = r"if redis.call('GET', KEYS[1]) ~= false then return 'settled' end
-local members = redis.call('LRANGE', KEYS[2], 0, -1)
-for _, member in ipairs(members) do
-  if member == ARGV[1] then
-    redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
-    return 'duplicate'
-  end
-end
-if #members >= tonumber(ARGV[3]) then return 'overflow' end
-redis.call('RPUSH', KEYS[2], ARGV[1])
-redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
-return 'accepted'";
-
-/// The drain Lua: `LRANGE` + `DEL` in one step so concurrent appends are
-/// never lost between the read and the delete. Members come back in append
-/// order, so the first steered entry stays first.
-const DRAIN_SCRIPT: &str = r"local members = redis.call('LRANGE', KEYS[1], 0, -1)
-redis.call('DEL', KEYS[1])
-return members";
+/// How long a `settled` record refuses steering, in seconds.
+pub const DEFAULT_STEERING_SETTLED_WINDOW_SECONDS: u64 = 300;
 
 /// Operator knobs for the steering door.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SteeringKnobs {
-    pub ttl_seconds: u64,
+    pub settled_window_seconds: u64,
+    pub record_ttl_seconds: u64,
     pub max_text_bytes: usize,
 }
 
 impl Default for SteeringKnobs {
     fn default() -> Self {
         Self {
-            ttl_seconds: DEFAULT_STEERING_TTL_SECONDS,
+            settled_window_seconds: DEFAULT_STEERING_SETTLED_WINDOW_SECONDS,
+            record_ttl_seconds: crate::config::DEFAULT_SEEN_TTL_SECONDS,
             max_text_bytes: DEFAULT_STEERING_MAX_TEXT_BYTES,
         }
     }
@@ -136,8 +117,23 @@ pub enum AppendOutcome {
     Overflow,
 }
 
-/// Appends one entry to the push's list. A Redis failure — including a
-/// wrong-typed key — is an `Err` so the door fails closed with 503.
+/// Serializes appends per process: the read-then-MULTI below is exact
+/// only while one append reads and writes at a time, which the pinned
+/// 80-way cap test asserts. Concurrent daemons still race like the
+/// original's single connection does; steering posts are human-rate, so one
+/// process-wide lock costs nothing.
+static APPEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Appends one entry to the push's record: read status first (the
+/// settled gate, enforced in code from the record's own timestamp), dedupe
+/// byte-identical reposts by scanning the array client-side — the dedupe
+/// runs before the cap check so retries never consume capacity — then write
+/// count and array in one MULTI with the record TTL refresh. A retried
+/// identical post refreshes the TTL in the same MULTI even though nothing
+/// is stored, so the dedupe never lets the record expire out from under a
+/// live push. A Redis failure — including a corrupt array the door cannot
+/// dedupe against, or a wrong-typed record — is an `Err` so the door fails
+/// closed with 503.
 pub async fn append(
     con: &mut ConnectionManager,
     keys: &Keys,
@@ -145,23 +141,72 @@ pub async fn append(
     entry: &SteeringEntry,
     knobs: &SteeringKnobs,
 ) -> Result<AppendOutcome, redis::RedisError> {
-    let reply: String = redis::Script::new(APPEND_SCRIPT)
-        .key(keys.settled(message_id))
-        .key(keys.steering(message_id))
-        .arg(member_bytes(entry))
-        .arg(knobs.ttl_seconds)
-        .arg(STEERING_CAP)
-        .invoke_async(con)
-        .await?;
-    match reply.as_str() {
-        "accepted" => Ok(AppendOutcome::Accepted),
-        "duplicate" => Ok(AppendOutcome::Duplicate),
-        "settled" => Ok(AppendOutcome::Settled),
-        "overflow" => Ok(AppendOutcome::Overflow),
-        _ => Err(redis::RedisError::from(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid steering append reply",
-        ))),
+    let _guard = APPEND_LOCK.lock().await;
+    let key = keys.generation_record(message_id);
+    let (status, settled_at, raw): (Option<String>, Option<String>, Option<String>) =
+        redis::cmd("HMGET")
+            .arg(&key)
+            .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
+            .arg(crate::record::GENERATION_RECORD_SETTLED_AT_FIELD)
+            .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
+            .query_async(con)
+            .await?;
+    if crate::record::settled_within_window(
+        status.as_deref(),
+        settled_at.as_deref(),
+        knobs.settled_window_seconds,
+        crate::record::now_ms(),
+    ) {
+        return Ok(AppendOutcome::Settled);
+    }
+    let members = parse_steering_array(raw.as_deref())?;
+    let wire = member_bytes(entry);
+    if members.iter().any(|member| member == &wire) {
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .cmd("EXPIRE")
+            .arg(&key)
+            .arg(knobs.record_ttl_seconds);
+        pipe.query_async::<()>(con).await?;
+        return Ok(AppendOutcome::Duplicate);
+    }
+    if members.len() >= STEERING_CAP {
+        return Ok(AppendOutcome::Overflow);
+    }
+    let mut next = members;
+    next.push(wire);
+    let mut pipe = redis::pipe();
+    pipe.atomic()
+        .cmd("HSET")
+        .arg(&key)
+        .arg(GENERATION_RECORD_STEERING_COUNT_FIELD)
+        .arg(next.len())
+        .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
+        .arg(serde_json::to_string(&next).expect("member wires serialize"))
+        .cmd("EXPIRE")
+        .arg(&key)
+        .arg(knobs.record_ttl_seconds);
+    pipe.query_async::<()>(con).await?;
+    Ok(AppendOutcome::Accepted)
+}
+
+/// Parses the record's steering array back into member wires. A corrupt
+/// array fails closed: the door cannot dedupe against bytes it cannot read,
+/// so the append answers 503 instead of risking a double entry or a lost
+/// cap. Missing or empty reads as no members.
+fn parse_steering_array(raw: Option<&str>) -> Result<Vec<String>, redis::RedisError> {
+    match raw {
+        None | Some("") => Ok(Vec::new()),
+        Some(raw) => match serde_json::from_str::<Vec<serde_json::Value>>(raw) {
+            Ok(members) if members.iter().all(|member| member.is_string()) => Ok(members
+                .into_iter()
+                .filter_map(|member| member.as_str().map(str::to_owned))
+                .collect()),
+            _ => Err(redis::RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid steering array payload",
+            ))),
+        },
     }
 }
 
@@ -177,18 +222,34 @@ impl SteeringRead {
     }
 }
 
-/// Drains the push's list through the drain Lua. Malformed members are
-/// skipped with one `WARN` each (never carrying the text); a Redis failure
-/// is an `Err` so the boundary fails open with its own single `WARN`.
+/// Drains the push's record: reads the steering array and clears both
+/// steering fields in one MULTI, so a concurrent append lands wholly before
+/// the read (and is drained with it) or wholly after the clear (and waits
+/// for the next boundary) — never in between. Malformed members are skipped
+/// with one `WARN` each (never carrying the text); a Redis failure, or a
+/// corrupt array, is an `Err` so the boundary fails open with its own
+/// single `WARN`.
 pub async fn drain(
     con: &mut ConnectionManager,
     keys: &Keys,
     message_id: &str,
 ) -> Result<SteeringRead, redis::RedisError> {
-    let members: Vec<String> = redis::Script::new(DRAIN_SCRIPT)
-        .key(keys.steering(message_id))
-        .invoke_async(con)
-        .await?;
+    let key = keys.generation_record(message_id);
+    let mut pipe = redis::pipe();
+    pipe.atomic()
+        .cmd("HMGET")
+        .arg(&key)
+        .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
+        .cmd("HDEL")
+        .arg(&key)
+        .arg(GENERATION_RECORD_STEERING_COUNT_FIELD)
+        .arg(GENERATION_RECORD_STEERING_JSON_FIELD);
+    let (json, _cleared): (Vec<Option<String>>, i64) = pipe.query_async(con).await?;
+    let raw = json.into_iter().next().flatten();
+    let members = match raw.as_deref() {
+        None | Some("") => Vec::new(),
+        Some(raw) => parse_steering_array(Some(raw))?,
+    };
     Ok(parse_members(members, message_id))
 }
 

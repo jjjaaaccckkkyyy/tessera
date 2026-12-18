@@ -262,6 +262,56 @@ impl ContextStore {
         Ok(u64::try_from(kept).ok())
     }
 }
+/// The store seam the postprocess consumer compacts through: load the
+/// conversation, then rewrite it with the fresh summary. [`ContextStore`]
+/// is the production implementation; hermetic consumer tests bring their
+/// own memory backend. Boxed futures keep the trait object-safe.
+pub trait ContextStorePort: Send + Sync {
+    fn load(
+        &self,
+        agent_id: &str,
+        interface_id: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<AgentContext, ContextError>> + Send + '_>>;
+    fn compact_rewrite(
+        &self,
+        agent_id: &str,
+        interface_id: &str,
+        drop_first: u64,
+        summary: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<u64>, ContextError>> + Send + '_>>;
+}
+
+impl ContextStorePort for ContextStore {
+    fn load(
+        &self,
+        agent_id: &str,
+        interface_id: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<AgentContext, ContextError>> + Send + '_>>
+    {
+        let this = self.clone();
+        let agent_id = agent_id.to_owned();
+        let interface_id = interface_id.to_owned();
+        Box::pin(async move { ContextStore::load(&this, &agent_id, &interface_id).await })
+    }
+
+    fn compact_rewrite(
+        &self,
+        agent_id: &str,
+        interface_id: &str,
+        drop_first: u64,
+        summary: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<u64>, ContextError>> + Send + '_>>
+    {
+        let this = self.clone();
+        let agent_id = agent_id.to_owned();
+        let interface_id = interface_id.to_owned();
+        let summary = summary.to_owned();
+        Box::pin(async move {
+            ContextStore::compact_rewrite(&this, &agent_id, &interface_id, drop_first, &summary)
+                .await
+        })
+    }
+}
 
 /// Settles one outcome into the store: appends the human text plus the AI
 /// reply when the outcome is delivered, and touches nothing otherwise.
@@ -276,11 +326,17 @@ pub async fn append_settled_pair(
     if body.outcome != Outcome::Delivered {
         return Ok(false);
     }
+    let history_text = match envelope.attachments() {
+        Some(attachments) if !attachments.is_empty() => {
+            crate::envelope::format_attachment_history_text(envelope.message_text(), &attachments)
+        }
+        _ => envelope.message_text().to_owned(),
+    };
     store
         .append_delivered(
             envelope.agent_id(),
             envelope.interface_id(),
-            envelope.message_text(),
+            &history_text,
             body.reply_text.as_deref().unwrap_or_default(),
         )
         .await?;
@@ -381,9 +437,8 @@ mod tests {
             "something broke",
         ] {
             let body = CallbackBody::failed(&envelope, error);
-            assert_eq!(
-                append_settled_pair(&store, &envelope, &body).await.unwrap(),
-                false,
+            assert!(
+                !append_settled_pair(&store, &envelope, &body).await.unwrap(),
                 "{error} must not append"
             );
         }

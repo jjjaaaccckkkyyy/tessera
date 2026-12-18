@@ -32,6 +32,7 @@ fn ctx(url: &str) -> CatalogKeyContext<'_> {
         skip_ssrf_check_for_actor: true,
         tools_max_per_server: 32,
         tool_definition_max_bytes: 16_384,
+        allowlist: None,
     }
 }
 

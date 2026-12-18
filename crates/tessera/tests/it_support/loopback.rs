@@ -67,7 +67,7 @@ pub fn fast_knobs() -> DrainKnobs {
         hold_deadline: Duration::from_secs(60),
         receive_wait_seconds: 1,
         stale_envelope_ms: 120_000,
-        settled_ttl_seconds: 300,
+        record_ttl_seconds: 3600,
         context_idle_ttl_seconds: 2_592_000,
         error_backoff: Duration::from_millis(200),
         shutdown_grace: Duration::from_secs(10),
@@ -133,6 +133,7 @@ impl Responder for Scripted {
     async fn respond(
         &self,
         _envelope: &Envelope,
+        _delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -146,7 +147,7 @@ impl Responder for Scripted {
             Step::Retryable => Err(AttemptError::Retryable(format!(
                 "scripted retryable failure {n}"
             ))),
-            Step::Permanent(message) => Err(AttemptError::Permanent(message.into())),
+            Step::Permanent(message) => Err(AttemptError::permanent(message)),
             Step::Hang => {
                 cancel.cancelled().await;
                 Err(cancelled())
@@ -229,6 +230,7 @@ impl Infra {
             store: self.store(),
             usage: Some(tessera::usage::UsageLedger::memory()),
             compactor: None,
+            postprocess: None,
         }
     }
 

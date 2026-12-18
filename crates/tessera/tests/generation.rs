@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use support::mock_openai;
 use tessera::generation::{
-    Delta, Effort, GenError, GenSpec, Generator, OpenRouterConfig, ProviderRouting, Turn,
+    Delta, Effort, GenError, GenSpec, Generator, OpenRouterConfig, ProviderRouting, RouteService,
+    Turn,
 };
 
 fn generator(base_url: &str) -> Generator {
@@ -14,6 +15,7 @@ fn generator(base_url: &str) -> Generator {
 
 fn spec(model: &str) -> GenSpec {
     GenSpec {
+        service: RouteService::OpenRouter,
         model: model.into(),
         messages: vec![
             Turn::system("You are Tessera."),
@@ -21,11 +23,14 @@ fn spec(model: &str) -> GenSpec {
             Turn::assistant("hello"),
         ],
         prompt: "how are you?".into(),
-        temperature: 0.9,
-        max_output_tokens: 3500,
+        prompt_parts: Vec::new(),
+        temperature: Some(0.9),
+        max_output_tokens: Some(3500),
         effort: Some(Effort::High),
         routing: ProviderRouting::default(),
         idle: Duration::from_secs(5),
+        session_id: None,
+        cache_anchors: None,
     }
 }
 
@@ -96,8 +101,8 @@ async fn per_run_overrides_reach_the_request_body() {
         ..spec("anthropic/claude-sonnet-4.5")
     };
     let second = GenSpec {
-        temperature: 0.2,
-        max_output_tokens: 1200,
+        temperature: Some(0.2),
+        max_output_tokens: Some(1200),
         effort: Some(Effort::Low),
         ..spec("openai/gpt-5.5")
     };
@@ -161,7 +166,7 @@ async fn no_effort_sends_no_reasoning_field() {
 async fn an_explicit_zero_temperature_is_preserved() {
     let server = mock_openai::start().await;
     let s = GenSpec {
-        temperature: 0.0,
+        temperature: Some(0.0),
         ..spec("mock/text")
     };
     generator(&server.base_url)
@@ -170,6 +175,25 @@ async fn an_explicit_zero_temperature_is_preserved() {
         .unwrap();
     let (_, body) = server.recorded.last().await;
     assert_eq!(body["temperature"], 0.0);
+}
+
+#[tokio::test]
+async fn null_route_overrides_omit_temperature_and_max_tokens_on_the_wire() {
+    let server = mock_openai::start().await;
+    let s = GenSpec {
+        temperature: None,
+        max_output_tokens: None,
+        effort: None,
+        ..spec("mock/text")
+    };
+    generator(&server.base_url)
+        .generate(&s, |_| {})
+        .await
+        .unwrap();
+    let (_, body) = server.recorded.last().await;
+    assert!(body.get("temperature").is_none(), "{body}");
+    assert!(body.get("max_tokens").is_none(), "{body}");
+    assert!(body.get("reasoning").is_none(), "{body}");
 }
 
 #[tokio::test]
@@ -197,13 +221,15 @@ async fn assert_idle_abort(model: &str) {
     };
     let started = Instant::now();
     let generator = generator(&server.base_url);
-    let err = tokio::time::timeout(Duration::from_secs(5), generator.generate(&s, |_| {}))
-        .await
-        .unwrap_or_else(|_| panic!("{model}: the watchdog never fired"))
-        .expect_err("a silent stream must abort");
+    let Ok(inner) =
+        tokio::time::timeout(Duration::from_secs(5), generator.generate(&s, |_| {})).await
+    else {
+        panic!("{model}: the watchdog never fired")
+    };
+    let err = inner.expect_err("a silent stream must abort");
     let elapsed = started.elapsed();
     assert!(
-        matches!(err, GenError::Idle(d) if d == idle),
+        matches!(err.as_ref(), GenError::Idle(d) if *d == idle),
         "{model}: {err:?}"
     );
     assert!(err.is_retryable());
@@ -263,13 +289,13 @@ async fn http_errors_are_classified_by_retryability() {
         .generate(&spec("mock/http-500"), |_| {})
         .await
         .unwrap_err();
-    assert!(matches!(err, GenError::Provider { .. }), "{err:?}");
+    assert!(matches!(err.as_ref(), GenError::Provider { .. }), "{err:?}");
     assert!(err.is_retryable(), "{err:?}");
 
     let err = generator
         .generate(&spec("mock/http-400"), |_| {})
         .await
         .unwrap_err();
-    assert!(matches!(err, GenError::Provider { .. }), "{err:?}");
+    assert!(matches!(err.as_ref(), GenError::Provider { .. }), "{err:?}");
     assert!(!err.is_retryable(), "{err:?}");
 }

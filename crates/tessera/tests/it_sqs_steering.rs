@@ -61,7 +61,8 @@ async fn door_with_steering(infra: &Infra) -> ServedDoor {
             redis: infra.redis.clone(),
             keys: infra.keys.clone(),
             knobs: SteeringKnobs {
-                ttl_seconds: 900,
+                settled_window_seconds: 900,
+                record_ttl_seconds: 900,
                 max_text_bytes: 8192,
             },
         },
@@ -117,6 +118,7 @@ impl Responder for TwoBoundary {
     async fn respond(
         &self,
         envelope: &Envelope,
+        _delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
         let boundary = || async {
@@ -198,22 +200,28 @@ async fn mid_generation_steer_lands_on_the_next_boundary_and_rides_applied() {
         vec![Vec::<String>::new(), vec!["steer the turn".to_owned()]],
         "boundary 1 read empty; the mid-generation steer landed on boundary 2"
     );
-    assert!(
-        !infra.exists(&infra.keys.steering(&message_id)).await,
-        "the settle DEL cleared the set"
-    );
+    {
+        let record = infra.record(&message_id).await;
+        assert!(
+            !record.contains_key("steeringCount") && !record.contains_key("steeringJson"),
+            "the settle HDEL cleared the pending steering"
+        );
+    }
     assert_eq!(
-        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
-        Some("1"),
-        "every outcome settle writes the settled-mark"
+        infra.record_status(&message_id).await.as_deref(),
+        Some("settled"),
+        "every outcome settle writes the settled status"
     );
     let (status, body) = steer(&door.base, &message_id, "s-late", "too late").await;
     assert_eq!(status, 409);
     assert_eq!(body, json!({"error": "settled"}));
-    assert!(
-        !infra.exists(&infra.keys.steering(&message_id)).await,
-        "the refused post appended nothing"
-    );
+    {
+        let record = infra.record(&message_id).await;
+        assert!(
+            !record.contains_key("steeringCount") && !record.contains_key("steeringJson"),
+            "the refused post appended nothing"
+        );
+    }
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     door.stop().await;
     assert!(drain.shutdown().await);
@@ -226,7 +234,7 @@ async fn post_settle_steering_409s_then_accepts_after_the_mark_expires() {
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
     let door = door_with_steering(&infra).await;
     let knobs = DrainKnobs {
-        settled_ttl_seconds: 2,
+        record_ttl_seconds: 2,
         ..fast_knobs()
     };
     let drain = infra.start_drain(&receiver.url(), StubResponder::default(), knobs);
@@ -237,14 +245,10 @@ async fn post_settle_steering_409s_then_accepts_after_the_mark_expires() {
     receiver.wait_for(1, SETTLE_WITHIN).await;
     // The outlet post precedes the marks MULTI, so the mark may land just
     // after the callback: wait for it while the 2 s TTL still holds.
-    wait_until(Duration::from_secs(10), "the settled-mark", || async {
-        infra.exists(&infra.keys.settled(&message_id)).await
+    wait_until(Duration::from_secs(10), "the settled status", || async {
+        infra.record_status(&message_id).await.as_deref() == Some("settled")
     })
     .await;
-    assert_eq!(
-        infra.get(&infra.keys.settled(&message_id)).await.as_deref(),
-        Some("1")
-    );
     let (status, body) = steer(&door.base, &message_id, "s-late", "too late").await;
     assert_eq!(status, 409);
     assert_eq!(body, json!({"error": "settled"}));
@@ -253,19 +257,15 @@ async fn post_settle_steering_409s_then_accepts_after_the_mark_expires() {
     wait_until(
         Duration::from_secs(10),
         "the settled-mark to expire",
-        || async { !infra.exists(&infra.keys.settled(&message_id)).await },
+        || async { infra.record_status(&message_id).await.is_none() },
     )
     .await;
     let (status, body) = steer(&door.base, &message_id, "s-after", "back again").await;
     assert_eq!(status, 202, "mark expiry returns late posts to 202-silent");
     assert_eq!(body, json!({"accepted": true}));
-    let members: Vec<String> = redis::cmd("LRANGE")
-        .arg(&infra.keys.steering(&message_id))
-        .arg(0)
-        .arg(-1)
-        .query_async(&mut infra.redis.clone())
-        .await
-        .unwrap();
+    let members: Vec<Value> =
+        serde_json::from_str(infra.record(&message_id).await["steeringJson"].as_str())
+            .expect("pending steering rides the record as JSON");
     assert_eq!(members.len(), 1);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     door.stop().await;

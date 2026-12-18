@@ -90,22 +90,49 @@ pub async fn request_json(slug: &str, request: reqwest::RequestBuilder) -> Resul
     serde_json::from_str(&raw).map_err(|_| format!("{slug} returned invalid JSON"))
 }
 
+/// A capped body read that failed partway: the message plus, when the
+/// failure is a positively identified interrupted transfer, its retry
+/// class for the fetch ring's automatic single retry. `Display` keeps the
+/// existing `{err}` call sites compiling.
+pub struct BodyReadError {
+    pub message: String,
+    pub retry: Option<super::fetch_retry::FetchFailureClass>,
+}
+
+impl std::fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Stream a response body to text, refusing past `cap` bytes.
-pub async fn read_capped_text(response: reqwest::Response, cap: u64) -> Result<String, String> {
+pub async fn read_capped_text(
+    response: reqwest::Response,
+    cap: u64,
+) -> Result<String, BodyReadError> {
     use futures::StreamExt as _;
     if let Some(length) = response.content_length()
         && length > cap
     {
-        return Err(format!("body is {length} bytes"));
+        return Err(BodyReadError {
+            message: format!("body is {length} bytes"),
+            retry: None,
+        });
     }
     let mut bytes: u64 = 0;
     let mut chunks: Vec<bytes::Bytes> = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| format!("body read failed: {err}"))?;
+        let chunk = chunk.map_err(|err| BodyReadError {
+            message: format!("body read failed: {err}"),
+            retry: super::fetch_retry::classify_fetch_failure(&err),
+        })?;
         bytes += chunk.len() as u64;
         if bytes > cap {
-            return Err(format!("body exceeds {cap} bytes"));
+            return Err(BodyReadError {
+                message: format!("body exceeds {cap} bytes"),
+                retry: None,
+            });
         }
         chunks.push(chunk);
     }

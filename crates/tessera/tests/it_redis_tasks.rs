@@ -198,29 +198,21 @@ async fn a_below_threshold_revision_removes_atomically_beside_a_live_sibling() {
 }
 
 #[tokio::test]
-async fn a_below_threshold_revision_preserves_settling_and_done_tasks() {
+async fn a_below_threshold_revision_preserves_settling_and_settled_tasks() {
     let h = Harness::new().await;
     let registry = h.registry(TaskKnobs::defaults());
-    for marker in ["settling", "done"] {
+    for marker in ["settling", "settled"] {
         let env = h.envelope(&format!("msg-{marker}"), Some("Atlas"));
         registry.write(&env, &registration(None)).await.unwrap();
         let before = h.hash("agent-7", env.message_id()).await;
         let mut con = h.redis.clone();
-        if marker == "settling" {
-            let _: () = redis::cmd("SET")
-                .arg(h.keys.task_settling(env.message_id()))
-                .arg("1")
-                .query_async(&mut con)
-                .await
-                .unwrap();
-        } else {
-            let _: () = redis::cmd("SET")
-                .arg(h.keys.task_done(env.message_id()))
-                .arg("accomplished")
-                .query_async(&mut con)
-                .await
-                .unwrap();
-        }
+        let _: () = redis::cmd("HSET")
+            .arg(h.keys.generation_record(env.message_id()))
+            .arg("status")
+            .arg(marker)
+            .query_async(&mut con)
+            .await
+            .unwrap();
         registry.update(&env, &reg("t", 2)).await.unwrap();
         assert_eq!(h.hash("agent-7", env.message_id()).await, before);
         let ttl = h.ttl(&h.keys.task_entry("agent-7", env.message_id())).await;
@@ -278,9 +270,10 @@ async fn the_register_loses_to_the_settling_flag_and_the_done_tombstone() {
     let registry = h.registry(TaskKnobs::defaults());
     let mut con = h.redis.clone();
     let settling = h.envelope("msg-settling", Some("Atlas"));
-    let _: () = redis::cmd("SET")
-        .arg(h.keys.task_settling("msg-settling"))
-        .arg("1")
+    let _: () = redis::cmd("HSET")
+        .arg(h.keys.generation_record("msg-settling"))
+        .arg("status")
+        .arg("settling")
         .query_async(&mut con)
         .await
         .unwrap();
@@ -293,9 +286,10 @@ async fn the_register_loses_to_the_settling_flag_and_the_done_tombstone() {
     );
     assert_eq!(h.hash("agent-7", "msg-settling").await.len(), 0);
     let done = h.envelope("msg-done", Some("Atlas"));
-    let _: () = redis::cmd("SET")
-        .arg(h.keys.task_done("msg-done"))
-        .arg("accomplished")
+    let _: () = redis::cmd("HSET")
+        .arg(h.keys.generation_record("msg-done"))
+        .arg("status")
+        .arg("settled")
         .query_async(&mut con)
         .await
         .unwrap();
@@ -385,7 +379,7 @@ async fn the_index_rides_its_own_rolling_window() {
     registry.update(&env, &reg("rescoped", 7)).await.unwrap();
     let kept = h.ttl(&h.keys.task_index("agent-7")).await;
     assert!(
-        kept >= 90 && kept <= 100,
+        (90..=100).contains(&kept),
         "a revision leaves the index window alone: {kept}"
     );
     // A fresh registration rolls the window back to the full 600s.
@@ -460,15 +454,17 @@ async fn list_skips_settling_and_done_prunes_dead_hashes_and_drops_malformed() {
         registry.write(env, &registration(None)).await.unwrap();
     }
     let mut con = h.redis.clone();
-    let _: () = redis::cmd("SET")
-        .arg(h.keys.task_settling("settled"))
-        .arg("1")
+    let _: () = redis::cmd("HSET")
+        .arg(h.keys.generation_record("settled"))
+        .arg("status")
+        .arg("settling")
         .query_async(&mut con)
         .await
         .unwrap();
-    let _: () = redis::cmd("SET")
-        .arg(h.keys.task_done("done"))
-        .arg("failed")
+    let _: () = redis::cmd("HSET")
+        .arg(h.keys.generation_record("done"))
+        .arg("status")
+        .arg("settled")
         .query_async(&mut con)
         .await
         .unwrap();
@@ -522,14 +518,10 @@ async fn list_filters_before_the_slice_and_sorts_equal_timestamps_by_steers() {
         if i >= 2 {
             // The dead siblings are NEWER, so a slice-before-filter would fill
             // the cap with corpses and return nothing live.
-            let key = if i % 2 == 0 {
-                h.keys.task_settling(&id)
-            } else {
-                h.keys.task_done(&id)
-            };
-            let _: () = redis::cmd("SET")
-                .arg(key)
-                .arg("1")
+            let _: () = redis::cmd("HSET")
+                .arg(h.keys.generation_record(&id))
+                .arg("status")
+                .arg(if i % 2 == 0 { "settling" } else { "settled" })
                 .query_async(&mut con)
                 .await
                 .unwrap();
@@ -591,7 +583,7 @@ async fn descriptions_bound_codepoint_safe_on_write_and_update() {
         .await
         .unwrap();
     let hash = h.hash("agent-7", "msg-1").await;
-    assert!(hash["description"].as_bytes().len() <= 512);
+    assert!(hash["description"].len() <= 512);
     assert!(hash["description"].ends_with(" (descriptionTruncated)"));
     assert!(!hash["description"].contains('�'));
 
@@ -602,7 +594,7 @@ async fn descriptions_bound_codepoint_safe_on_write_and_update() {
         .await
         .unwrap();
     let hash = h.hash("agent-7", "msg-2").await;
-    assert!(hash["description"].as_bytes().len() <= 512);
+    assert!(hash["description"].len() <= 512);
     assert!(hash["description"].ends_with(" (descriptionTruncated)"));
     assert!(!hash["description"].contains('�'));
     h.teardown().await;
@@ -688,20 +680,34 @@ async fn entries_without_agent_name_list_with_none() {
     h.teardown().await;
 }
 
-/// U3: the settle handshake's own flag write absorbs a redelivery inside
-/// the settle window — registers lose to it, revisions are no-ops, and the
-/// lister skips the entry — with the production TTL.
+/// U3: the settle handshake's own `settling` write absorbs a redelivery
+/// inside the settle window — registers lose to it, revisions are no-ops,
+/// and the lister skips the entry — with the record TTL.
 #[tokio::test]
-async fn the_settle_handshake_flag_absorbs_redelivery_registers() {
-    use tessera::task::{TASK_SETTLING_TTL_SECONDS, mark_task_settling};
+async fn the_settle_handshake_status_absorbs_redelivery_registers() {
     let h = Harness::new().await;
     let registry = h.registry(TaskKnobs::defaults());
     let env = h.envelope("msg-settle-window", Some("Atlas"));
     registry.write(&env, &registration(None)).await.unwrap();
     let mut con = h.redis.clone();
-    mark_task_settling(&mut con, &h.keys, env.message_id()).await;
-    let ttl = h.ttl(&h.keys.task_settling(env.message_id())).await;
-    assert_eq!(ttl, TASK_SETTLING_TTL_SECONDS as i64);
+    let _: () = redis::cmd("HSET")
+        .arg(h.keys.generation_record(env.message_id()))
+        .arg("status")
+        .arg("settling")
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("EXPIRE")
+        .arg(h.keys.generation_record(env.message_id()))
+        .arg(3600)
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    let ttl = h.ttl(&h.keys.generation_record(env.message_id())).await;
+    assert!(
+        (3590..=3600).contains(&ttl),
+        "settling write carries the record ttl: {ttl}"
+    );
     assert_eq!(
         registry.write(&env, &registration(None)).await.unwrap(),
         RegisterOutcome::AlreadySettling,

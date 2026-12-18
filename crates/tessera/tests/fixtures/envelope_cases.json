@@ -841,19 +841,19 @@
       "detail": "inference: Invalid input"
     },
     {
-      "name": "inference rejects isoquant routes",
-      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"isoquant\",\"model\":\"glm-5.3-flash\"}]}",
-      "detail": "inference.0.service: isoquant routes are not supported; use openrouter"
+      "name": "inference rejects isoquant models with openrouter variants",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"isoquant\",\"model\":\"glm-5.3-flash:nitro\"}]}",
+      "detail": "inference.0: Isoquant does not accept OpenRouter variants"
     },
     {
-      "name": "inference fallback rejects isoquant",
-      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"openrouter\",\"model\":\"a\"},{\"service\":\"isoquant\",\"model\":\"x\"}]}",
-      "detail": "inference.1.service: isoquant routes are not supported; use openrouter"
+      "name": "inference fallback rejects isoquant models with openrouter variants",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":[{\"service\":\"openrouter\",\"model\":\"a\"},{\"service\":\"isoquant\",\"model\":\"x:nitro\"}]}",
+      "detail": "inference.1: Isoquant does not accept OpenRouter variants"
     },
     {
-      "name": "inference legacy object rejects isoquant primary",
-      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":{\"primary\":{\"service\":\"isoquant\",\"model\":\"x\"},\"fallback\":{\"service\":\"openrouter\",\"model\":\"y\"}}}",
-      "detail": "inference.primary.service: isoquant routes are not supported; use openrouter"
+      "name": "inference legacy object rejects isoquant primary with openrouter variants",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"inference\":{\"primary\":{\"service\":\"isoquant\",\"model\":\"x:nitro\"},\"fallback\":{\"service\":\"openrouter\",\"model\":\"y\"}}}",
+      "detail": "inference.primary: Isoquant does not accept OpenRouter variants"
     },
     {
       "name": "inference route service is required",

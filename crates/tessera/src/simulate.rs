@@ -60,6 +60,10 @@ const SIMULATE_KEY_NAME: &str = "simulate";
 const SIMULATE_KEY: &str = "simulate-ephemeral-intake-key";
 /// The shared secret the loopback outlet proves against.
 const SIMULATE_CALLBACK_SECRET: &str = "simulate-loopback-secret";
+/// The shared secret the loopback compaction sink proves against: the same
+/// digest scheme as the outlet, keyed separately so outlet and sink proofs
+/// never cross.
+pub const SIMULATE_SINK_SECRET: &str = "simulate-loopback-sink-secret";
 /// The caller-steering id the one-shot rehearsal posts under.
 pub const ONE_SHOT_STEER_ID: &str = "steer-1";
 /// Default loopback outlet port in external-daemon mode.
@@ -210,11 +214,11 @@ impl LoopbackInlet {
         let cancel = tokio_util::sync::CancellationToken::new();
         // The session's exchanges ride the responder's memory seam, oldest
         // first, bypassing the envelope door (ADR-0001).
-        let body = match self.responder.respond(envelope, cancel).await {
+        let body = match self.responder.respond(envelope, None, cancel).await {
             Ok(reply) => self.delivered_body(envelope, reply).await,
-            Err(AttemptError::Retryable(error) | AttemptError::Permanent(error)) => {
-                CallbackBody::failed(envelope, error)
-            }
+            Err(
+                AttemptError::Retryable(error) | AttemptError::Permanent { message: error, .. },
+            ) => CallbackBody::failed(envelope, error),
         };
         match self.outlet.post(&body, envelope.reply_to().as_ref()).await {
             Ok(()) => InletOutcome::Accepted {
@@ -257,6 +261,10 @@ impl Inlet for LoopbackInlet {
     }
 }
 
+/// Eviction chunk size for Simulator session context so the surviving prefix
+/// stays cache-stable across turns instead of shifting every turn.
+pub const CONTEXT_EVICTION_CHUNK: usize = 40;
+
 /// The session's memory: every delivered turn's human text and assistant
 /// reply, oldest first. The payload [`SessionMemory::exchanges`] builds is
 /// what the responder seam injects, so a second session line reuses the
@@ -267,11 +275,19 @@ pub struct SessionMemory {
 }
 
 impl SessionMemory {
-    /// Records one delivered turn.
+    /// Records one delivered turn, evicting oldest turns in chunks of
+    /// [`CONTEXT_EVICTION_CHUNK`] messages once [`crate::context::CONTEXT_MESSAGE_CAP`]
+    /// is exceeded.
     pub fn record(&mut self, user: String, assistant: String) {
         self.turns.push((user, assistant));
+        let total_messages = self.turns.len() * 2;
+        if total_messages > crate::context::CONTEXT_MESSAGE_CAP {
+            let overflow = total_messages - crate::context::CONTEXT_MESSAGE_CAP;
+            let drop_messages = overflow.div_ceil(CONTEXT_EVICTION_CHUNK) * CONTEXT_EVICTION_CHUNK;
+            let drop_turns = (drop_messages / 2).min(self.turns.len());
+            self.turns.drain(..drop_turns);
+        }
     }
-
     /// Whether any turn delivered yet.
     pub fn is_empty(&self) -> bool {
         self.turns.is_empty()
@@ -309,6 +325,313 @@ impl SessionMemory {
     }
 }
 
+/// Cap on remembered tool call errors: the ledger drops the oldest first
+/// while sequence numbers keep rising, like the source session.
+pub const TOOL_ERROR_HISTORY_CAP: usize = 200;
+
+/// The `/error` selector: the latest failing turn, everything remembered,
+/// one entry by number, or an unparseable argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCommandMode {
+    /// Show the latest failing turn's errors.
+    Latest,
+    /// Show every remembered error.
+    All,
+    /// Show one error by its sequence number.
+    Index(usize),
+    /// The argument was neither `all` nor a number: prints the usage hint.
+    Invalid,
+}
+
+/// Parses an `/error` index: a positive number with no leading zero, like the
+/// source. Anything else is invalid (never a default index).
+fn parse_error_index(arg: &str) -> Option<usize> {
+    let mut bytes = arg.bytes();
+    if !matches!(bytes.next(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    if !bytes.all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    arg.parse().ok()
+}
+
+/// One failed tool call observed in a settled outcome, numbered session-wide.
+/// Tessera has no `/mcp` source, so every entry comes from a turn's outcome
+/// body (`tools` reports with `ok: false`); the turn's message id is both the
+/// group and the label. `turn` stays `None`: the loop's reports carry no turn
+/// number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallErrorEntry {
+    pub seq: usize,
+    pub group_id: String,
+    pub label: String,
+    pub tool: String,
+    pub via: Option<String>,
+    pub turn: Option<u64>,
+    pub latency_ms: u64,
+    pub error: String,
+    pub fetch: Option<String>,
+    pub generation_id: Option<String>,
+}
+
+/// The session's failed-tool-call ledger: every settled outcome's failed tool
+/// reports, oldest first, numbered from 1 until `/reset` clears it. The
+/// one-shot run records into its own ledger and drops it on exit.
+#[derive(Debug, Default)]
+pub struct ToolErrorLog {
+    entries: Vec<ToolCallErrorEntry>,
+    next_seq: usize,
+}
+
+impl ToolErrorLog {
+    /// Records one settled outcome's failed tool reports under its message
+    /// id. Outcomes without failures record nothing and consume no numbers.
+    pub fn record_outcome(&mut self, body: &Value, label: &str) {
+        let next = extract_turn_tool_errors(body, label, self.next_seq + 1);
+        if next.is_empty() {
+            return;
+        }
+        self.next_seq += next.len();
+        self.entries.extend(next);
+        if self.entries.len() > TOOL_ERROR_HISTORY_CAP {
+            self.entries
+                .drain(..self.entries.len() - TOOL_ERROR_HISTORY_CAP);
+        }
+    }
+
+    /// Every remembered entry, oldest first.
+    pub fn entries(&self) -> &[ToolCallErrorEntry] {
+        &self.entries
+    }
+
+    /// Forgets every entry and restarts numbering: `/reset` starts a fresh
+    /// session, so old numbers must not leak into it.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.next_seq = 0;
+    }
+}
+
+/// Extracts one outcome's failed tool reports as ledger entries numbered from
+/// `start_seq`, oldest report first. Pure over the callback body.
+pub fn extract_turn_tool_errors(
+    body: &Value,
+    label: &str,
+    start_seq: usize,
+) -> Vec<ToolCallErrorEntry> {
+    let generation_id = body
+        .get("generationId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let group_id = body
+        .get("messageId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let Some(tools) = body.get("tools").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    tools
+        .iter()
+        .filter(|report| report.get("ok") != Some(&Value::Bool(true)))
+        .enumerate()
+        .map(|(index, report)| ToolCallErrorEntry {
+            seq: start_seq + index,
+            group_id: group_id.clone(),
+            label: label.to_owned(),
+            tool: report
+                .get("tool")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_owned(),
+            via: via_of(report),
+            turn: report.get("turn").and_then(Value::as_u64),
+            latency_ms: report.get("latencyMs").and_then(Value::as_u64).unwrap_or(0),
+            error: report
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("failed")
+                .to_owned(),
+            fetch: report.get("fetch").and_then(fetch_dialect_of),
+            generation_id: generation_id.clone(),
+        })
+        .collect()
+}
+
+/// The serving dialect of one failed report: the provider, the tier, or both,
+/// like the source's `viaOf`. Nothing when the report names neither.
+fn via_of(report: &Value) -> Option<String> {
+    let provider = report.get("provider").and_then(Value::as_str);
+    let tiers = report.get("tier").and_then(Value::as_array).map(|tiers| {
+        tiers
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    match (provider, tiers) {
+        (Some(provider), Some(tiers)) => Some(format!("{provider} (tier [{tiers}])")),
+        (Some(provider), None) => Some(provider.to_owned()),
+        (None, Some(tiers)) => Some(format!("tier [{tiers}]")),
+        (None, None) => None,
+    }
+}
+
+/// The fetch dialect of one failed report (`fetch 1/2 ok, 512B, 200×1`), like
+/// the source's `fetchDialectOf` without its leading `, ` separator. Nothing
+/// when the report carries no usable fetch summary.
+fn fetch_dialect_of(fetch: &Value) -> Option<String> {
+    let requests = fetch.get("requests")?.as_u64()?;
+    let ok = fetch.get("ok")?.as_u64()?;
+    let bytes = fetch.get("bytes")?.as_u64()?;
+    let mut dialect = format!("fetch {ok}/{requests} ok, {bytes}B");
+    if let Some(statuses) = fetch.get("statuses").and_then(Value::as_object) {
+        let mut pairs: Vec<(&String, &Value)> = statuses.iter().collect();
+        pairs.sort_by(|first, second| first.0.cmp(second.0));
+        let rendered = pairs
+            .iter()
+            .map(|(status, count)| format!("{status}×{count}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !rendered.is_empty() {
+            dialect.push_str(&format!(", {rendered}"));
+        }
+    }
+    Some(dialect)
+}
+
+/// The `/error` usage hint.
+const ERROR_USAGE: &str = "usage: /error [all | <number>] — show tool call errors from the latest failing turn or /mcp call, all recorded errors, or one error by number";
+
+/// The `label[, generation id]` head of a latest/by-number block.
+fn error_head(label: &str, generation_id: Option<&str>) -> String {
+    match generation_id {
+        Some(id) => format!("{label}, generation {id}"),
+        None => label.to_owned(),
+    }
+}
+
+/// Formats the ledger for `/error`, mirroring the source shapes: the latest
+/// failing turn under its label (plus the earlier-errors trailer when older
+/// turns are remembered), everything under per-entry labels, or one entry by
+/// number with its recorded range on a miss.
+pub fn format_tool_call_errors(entries: &[ToolCallErrorEntry], mode: &ErrorCommandMode) -> String {
+    if *mode == ErrorCommandMode::Invalid {
+        return ERROR_USAGE.to_owned();
+    }
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+        return "No tool call errors in this session.".to_owned();
+    };
+    let all = *mode == ErrorCommandMode::All;
+    let (selected, header): (Vec<&ToolCallErrorEntry>, String) = match mode {
+        ErrorCommandMode::Latest => {
+            let selected: Vec<&ToolCallErrorEntry> = entries
+                .iter()
+                .filter(|entry| entry.group_id == last.group_id)
+                .collect();
+            let head = selected.first().copied().unwrap_or(last);
+            let count = selected.len();
+            let header = format!(
+                "Tool call errors ({} · {count} {}):",
+                error_head(&head.label, head.generation_id.as_deref()),
+                if count == 1 { "error" } else { "errors" }
+            );
+            (selected, header)
+        }
+        ErrorCommandMode::All => {
+            let header = format!(
+                "Tool call errors ({} {} in this session):",
+                entries.len(),
+                if entries.len() == 1 {
+                    "error"
+                } else {
+                    "errors"
+                }
+            );
+            (entries.iter().collect(), header)
+        }
+        ErrorCommandMode::Index(index) => {
+            let Some(found) = entries.iter().find(|entry| entry.seq == *index) else {
+                return format!(
+                    "No tool call error #{index} (recorded: #{}..#{}).",
+                    first.seq, last.seq
+                );
+            };
+            let header = format!(
+                "Tool call error #{} ({}):",
+                found.seq,
+                error_head(&found.label, found.generation_id.as_deref())
+            );
+            (vec![found], header)
+        }
+        ErrorCommandMode::Invalid => return ERROR_USAGE.to_owned(),
+    };
+    let mut blocks = Vec::with_capacity(selected.len());
+    for entry in &selected {
+        let mut meta = Vec::new();
+        if all {
+            meta.push(entry.label.clone());
+        }
+        if let Some(turn) = entry.turn {
+            meta.push(format!("turn {turn}"));
+        }
+        meta.push(format!("{}ms", entry.latency_ms));
+        let mut lines = vec![format!(
+            "#{} {} ({})",
+            entry.seq,
+            entry.tool,
+            meta.join(", ")
+        )];
+        if let Some(via) = &entry.via {
+            lines.push(format!("via: {via}"));
+        }
+        if let Some(fetch) = &entry.fetch {
+            lines.push(format!("fetch: {fetch}"));
+        }
+        if all && let Some(generation) = &entry.generation_id {
+            lines.push(format!("generation: {generation}"));
+        }
+        lines.push(format!("error:\n{}", entry.error));
+        blocks.push(lines.join("\n"));
+    }
+    let mut parts = vec![format!("{header}\n{}", blocks.join("\n\n"))];
+    if *mode == ErrorCommandMode::Latest && entries.len() > selected.len() {
+        let earlier = entries.len() - selected.len();
+        parts.push(format!(
+            "({earlier} earlier tool {} in this session — run /error all to view all)",
+            if earlier == 1 { "error" } else { "errors" }
+        ));
+    }
+    parts.join("\n\n")
+}
+
+/// The one-shot session id line: every disposition names the push it settled,
+/// like the source's `(sessionId: <conversationId>)`. Tessera pushes carry no
+/// conversation id — the message id is the push's identity — so it names the
+/// message id instead.
+pub fn session_id_line(message_id: &str) -> String {
+    format!("(sessionId: {message_id})")
+}
+
+/// Parsed `/compact` subcommand mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactCommandMode {
+    Toggle,
+    Set(bool),
+    Default,
+    Invalid(String),
+}
+
+/// Notice for the session's per-push inline compaction value after `/compact`.
+pub fn inline_compact_notice(value: Option<bool>) -> String {
+    match value {
+        Some(true) => "inline compaction: on (envelope inlineCompact: true)".into(),
+        Some(false) => "inline compaction: off (envelope inlineCompact: false)".into(),
+        None => "inline compaction: daemon default (envelope inlineCompact omitted)".into(),
+    }
+}
+
 /// One parsed session line.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionLine {
@@ -320,6 +643,12 @@ pub enum SessionLine {
     Tasks,
     /// `/context`: show the session memory summary.
     Context,
+    /// `/compact [on|off|default]`: toggle or set per-push inline compaction.
+    Compact(CompactCommandMode),
+    /// `/error [all|<n>]`: show recorded tool call errors.
+    Error(ErrorCommandMode),
+    /// `/file ...`: manage or send staged local file attachments.
+    File(crate::simulate_attachments::FileCommand),
     /// `/help` or `/h`: show the session commands.
     Help,
     /// `/reset`: forget the session memory.
@@ -351,6 +680,19 @@ pub fn parse_session_line(text: &str) -> SessionLine {
     if line == "/context" {
         return SessionLine::Context;
     }
+    if let Some(arg) = line.strip_prefix("/compact")
+        && (arg.is_empty() || arg.starts_with(char::is_whitespace))
+    {
+        let arg = arg.trim();
+        let mode = match arg {
+            "" => CompactCommandMode::Toggle,
+            "on" | "true" => CompactCommandMode::Set(true),
+            "off" | "false" => CompactCommandMode::Set(false),
+            "default" => CompactCommandMode::Default,
+            other => CompactCommandMode::Invalid(other.to_owned()),
+        };
+        return SessionLine::Compact(mode);
+    }
     if line == "/help" || line == "/h" {
         return SessionLine::Help;
     }
@@ -360,17 +702,42 @@ pub fn parse_session_line(text: &str) -> SessionLine {
     if line == "/quit" || line == "/exit" || line == "/q" {
         return SessionLine::Exit;
     }
+    if let Some(arg) = line
+        .strip_prefix("/errors")
+        .or_else(|| line.strip_prefix("/error"))
+        && (arg.is_empty() || arg.starts_with(char::is_whitespace))
+    {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            return SessionLine::Error(ErrorCommandMode::Latest);
+        }
+        if arg == "all" {
+            return SessionLine::Error(ErrorCommandMode::All);
+        }
+        if let Some(index) = parse_error_index(arg) {
+            return SessionLine::Error(ErrorCommandMode::Index(index));
+        }
+        return SessionLine::Error(ErrorCommandMode::Invalid);
+    }
+    if let Some(arg) = line.strip_prefix("/file")
+        && (arg.is_empty() || arg.starts_with(char::is_whitespace))
+    {
+        let exists = |candidate: &str| std::path::Path::new(candidate).exists();
+        return SessionLine::File(crate::simulate_attachments::parse_file_command(
+            arg,
+            Some(&exists),
+        ));
+    }
     if line.starts_with('/') {
         return SessionLine::Usage(
-            "unknown command — /steer /tasks /context /help /reset /quit".into(),
+            "unknown command — /steer /tasks /context /compact /error /file /help /reset /quit"
+                .into(),
         );
     }
     SessionLine::Message(line.to_owned())
 }
 
-const SESSION_HELP: &str = "commands: /steer <text> (external daemon only) | /tasks (external daemon only) | /context | /reset | /help | /quit";
-
-/// Attaches the per-envelope knobs to a simulate wire value: every `--*-json`
+const SESSION_HELP: &str = "commands: /steer <text> (external daemon only) | /tasks (external daemon only) | /context | /compact [on|off|default] | /error [all|<n>] | /file [path|rm|clear|send|help] | /reset | /help | /quit";
 /// flag must parse as JSON, generation asks ride top-level fields exactly
 /// like the source (`temperature`, `maxOutputTokens`, `effort`, each omitted
 /// when its flag is unset), and `--report-plan off` carries
@@ -429,6 +796,12 @@ pub fn apply_envelope_knobs(wire: &mut Value, args: &SimulateArgs) -> anyhow::Re
         }
         wire["dynamicPrompt"] = Value::String(level.to_owned());
     }
+    if let Some(text) = &args.system_message {
+        if text.trim().is_empty() {
+            anyhow::bail!("--system-message must not be empty or whitespace-only");
+        }
+        wire["systemMessage"] = Value::String(text.clone());
+    }
     if let Some(name) = &args.prompt_name
         && !name.trim().is_empty()
     {
@@ -446,7 +819,19 @@ pub fn apply_envelope_knobs(wire: &mut Value, args: &SimulateArgs) -> anyhow::Re
         }
         other => anyhow::bail!("--report-plan must be `on` or `off`, not {other:?}"),
     }
+    if let Some(inline_compact) = parse_inline_compact_flag(args.inline_compact.as_deref())? {
+        wire["inlineCompact"] = Value::Bool(inline_compact);
+    }
     Ok(())
+}
+
+fn parse_inline_compact_flag(raw: Option<&str>) -> anyhow::Result<Option<bool>> {
+    match raw.map(str::trim) {
+        None => Ok(None),
+        Some("on" | "true") => Ok(Some(true)),
+        Some("off" | "false") => Ok(Some(false)),
+        Some(other) => anyhow::bail!("--inline-compact must be `on` or `off`, not {other:?}"),
+    }
 }
 
 fn envelope_for(
@@ -454,6 +839,7 @@ fn envelope_for(
     counter: &AtomicU64,
     message_text: &str,
     reply_to: Option<(&str, &str)>,
+    attachments: &[crate::envelope::EnvelopeAttachment],
 ) -> anyhow::Result<Value> {
     let mut wire = json!({
         "v": 1,
@@ -472,6 +858,9 @@ fn envelope_for(
         wire["agentName"] = Value::String(name.clone());
     }
     apply_envelope_knobs(&mut wire, args)?;
+    if !attachments.is_empty() {
+        wire["attachments"] = serde_json::to_value(attachments)?;
+    }
     if let Some((url, secret)) = reply_to {
         wire["replyTo"] = json!({"url": url, "secret": secret});
     }
@@ -518,6 +907,13 @@ pub async fn push_envelope(
             anyhow::bail!(
                 "intake door rejected the api key (401 unauthorized): check --intake-key / SIMULATOR_INTAKE_KEY"
             )
+        }
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            let detail = body["detail"]
+                .as_str()
+                .unwrap_or("envelope exceeds intake payload limit");
+            anyhow::bail!("intake door rejected oversize envelope (413): {detail}")
         }
         StatusCode::SERVICE_UNAVAILABLE => {
             anyhow::bail!("intake door could not reach its inlet (503 inlet unreachable)")
@@ -586,8 +982,11 @@ struct Simulate {
     counter: AtomicU64,
     external: Option<ExternalTarget>,
     memory: Arc<std::sync::Mutex<SessionMemory>>,
+    tool_errors: ToolErrorLog,
+    launch_inline_compact: Option<bool>,
+    inline_compact: Option<bool>,
+    tray: crate::simulate_attachments::AttachmentTray,
 }
-
 /// What one push came back with: the assistant reply for delivered
 /// outcomes (`None` when the push failed), or a door-absorbed duplicate
 /// that earns no callback and no reply. Duplicates exit 0 and never fail
@@ -599,20 +998,29 @@ enum PushOutcome {
 }
 
 impl Simulate {
-    fn envelope(&self, message_text: &str) -> anyhow::Result<(Value, String)> {
+    fn envelope(
+        &self,
+        message_text: &str,
+        attachments: &[crate::envelope::EnvelopeAttachment],
+    ) -> anyhow::Result<(Value, String)> {
         let reply_to = self.external.as_ref().map(|external| {
             (
                 format!("{}/cb", self.outlet_base),
                 external.reply_secret.clone(),
             )
         });
+        let mut push_args = self.args.clone();
+        push_args.inline_compact = self
+            .inline_compact
+            .map(|enabled| if enabled { "on" } else { "off" }.to_owned());
         let wire = envelope_for(
-            &self.args,
+            &push_args,
             &self.counter,
             message_text,
             reply_to
                 .as_ref()
                 .map(|(url, secret)| (url.as_str(), secret.as_str())),
+            attachments,
         )?;
         let message_id = wire["messageId"].as_str().unwrap_or_default().to_owned();
         Ok((wire, message_id))
@@ -672,15 +1080,15 @@ impl Simulate {
     /// before the outcome extras, like the source. A door-absorbed
     /// duplicate prints a notice and earns no callback.
     async fn deliver_local(
-        &self,
-        message_text: &str,
+        &mut self,
+        wire: &Value,
+        message_id: &str,
     ) -> anyhow::Result<PushOutcome> {
-        let (wire, message_id) = self.envelope(message_text)?;
         let response = self
             .http
             .post(format!("{}/v1/envelopes", self.door_url))
             .header("x-api-key", &self.key)
-            .json(&wire)
+            .json(wire)
             .timeout(Duration::from_secs(30))
             .send()
             .await?;
@@ -691,7 +1099,9 @@ impl Simulate {
         }
         let body: Value = response.json().await.unwrap_or(Value::Null);
         if body["duplicate"] == Value::Bool(true) {
-            println!("(the door absorbed this push as a duplicate — nothing was re-pushed, this turn gets no reply)");
+            println!(
+                "(the door absorbed this push as a duplicate — nothing was re-pushed, this turn gets no reply)"
+            );
             return Ok(PushOutcome::Duplicate);
         }
         let wait =
@@ -699,9 +1109,12 @@ impl Simulate {
         // Only verified outcomes are stored, so whatever arrives here
         // already passed the Digest proof.
         let callback = self
-            .wait_for_callback(&message_id, wait, self.args.pending_warn_ms)
+            .wait_for_callback(message_id, wait, self.args.pending_warn_ms)
             .await?;
-        let reply = outcome_reply(&callback, &message_id)?;
+        // Every settled outcome feeds the session's `/error` ledger, even a
+        // delivered one: failed tool reports ride delivered outcomes too.
+        self.tool_errors.record_outcome(&callback, message_id);
+        let reply = outcome_reply(&callback, message_id)?;
         if let Some(text) = &reply {
             println!("{text}");
         }
@@ -715,20 +1128,15 @@ impl Simulate {
     /// mid-generation when the flags ask for it, and returning the assistant
     /// reply on delivery.
     async fn deliver_external(
-        &self,
+        &mut self,
         external: &ExternalTarget,
-        message_text: &str,
+        wire: &Value,
+        message_id: &str,
     ) -> anyhow::Result<PushOutcome> {
-        let (wire, message_id) = self.envelope(message_text)?;
-        if !push_envelope(
-            &self.http,
-            &external.intake_url,
-            &external.intake_key,
-            &wire,
-        )
-        .await?
-        {
-            println!("(the door absorbed this push as a duplicate — nothing was re-pushed, this turn gets no reply)");
+        if !push_envelope(&self.http, &external.intake_url, &external.intake_key, wire).await? {
+            println!(
+                "(the door absorbed this push as a duplicate — nothing was re-pushed, this turn gets no reply)"
+            );
             return Ok(PushOutcome::Duplicate);
         }
         // The caller-steering rehearsal: the steer lands mid-generation, a
@@ -740,7 +1148,7 @@ impl Simulate {
             let http = self.http.clone();
             let (intake_url, intake_key) =
                 (external.intake_url.clone(), external.intake_key.clone());
-            let message_id = message_id.clone();
+            let message_id = message_id.to_owned();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(after_ms)).await;
                 if let Err(error) = post_steering(
@@ -762,9 +1170,12 @@ impl Simulate {
         // Only verified outcomes are stored, so whatever arrives here
         // already passed the Digest proof.
         let callback = self
-            .wait_for_callback(&message_id, wait, self.args.pending_warn_ms)
+            .wait_for_callback(message_id, wait, self.args.pending_warn_ms)
             .await?;
-        let reply = outcome_reply(&callback, &message_id)?;
+        // Every settled outcome feeds the session's `/error` ledger, even a
+        // delivered one: failed tool reports ride delivered outcomes too.
+        self.tool_errors.record_outcome(&callback, message_id);
+        let reply = outcome_reply(&callback, message_id)?;
         if let Some(text) = &reply {
             println!("{text}");
         }
@@ -774,18 +1185,46 @@ impl Simulate {
         Ok(PushOutcome::Replied(reply))
     }
 
-    async fn deliver_one(&mut self, message_text: &str) -> anyhow::Result<PushOutcome> {
-        match &self.external {
+    async fn deliver_one(
+        &mut self,
+        message_text: &str,
+        attachments: &[crate::envelope::EnvelopeAttachment],
+    ) -> anyhow::Result<(String, PushOutcome)> {
+        let (wire, message_id) = self.envelope(message_text, attachments)?;
+        match crate::simulate_attachments::check_envelope_fit(&wire) {
+            crate::simulate_attachments::EnvelopeFitResult::Oversize { reason, .. } => {
+                anyhow::bail!("simulator refused oversize envelope before push: {reason}");
+            }
+            crate::simulate_attachments::EnvelopeFitResult::Ok {
+                envelope_bytes,
+                requires_claim_check: true,
+            } => {
+                tracing::warn!(
+                    envelope_bytes,
+                    "simulator envelope exceeds 1 MiB SQS inline bound — intake requires S3_CLAIM_CHECK_BUCKET"
+                );
+            }
+            crate::simulate_attachments::EnvelopeFitResult::Ok { .. } => {}
+        }
+        let outcome = match &self.external {
             Some(external) => {
                 let external = ExternalTarget {
                     intake_url: external.intake_url.clone(),
                     intake_key: external.intake_key.clone(),
                     reply_secret: external.reply_secret.clone(),
                 };
-                self.deliver_external(&external, message_text).await
+                self.deliver_external(&external, &wire, &message_id).await
             }
-            None => self.deliver_local(message_text).await,
-        }
+            None => self.deliver_local(&wire, &message_id).await,
+        };
+        // The one-shot run prints the session id line after a settled push,
+        // so a delivery error prints it here before propagating: every
+        // disposition names its push, like the source.
+        outcome
+            .map(|outcome| (message_id.clone(), outcome))
+            .inspect_err(|_| {
+                println!("{}", session_id_line(&message_id));
+            })
     }
 
     async fn run(mut self) -> anyhow::Result<()> {
@@ -796,27 +1235,58 @@ impl Simulate {
                 "--steer-after-ms/--steer-text rehearse caller steering against a live daemon; set --intake-url/--intake-key (the session steers with /steer)"
             );
         }
-        if let Some(message) = self.args.message.clone()
-            && !self.args.interactive
-        {
-            match self.deliver_one(&message).await? {
+        let cli_files = crate::simulate_attachments::parse_cli_attachments(&self.args.files, None)
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+        if !self.args.interactive {
+            if self.args.message.is_none() && cli_files.is_empty() {
+                anyhow::bail!("supply --message, --file, or --interactive");
+            }
+            let composed =
+                crate::simulate_attachments::compose_turn(self.args.message.as_deref(), &cli_files);
+            let (message_id, outcome) = self
+                .deliver_one(&composed.message_text, &composed.attachments)
+                .await?;
+            println!("{}", session_id_line(&message_id));
+            match outcome {
                 PushOutcome::Duplicate => return Ok(()),
                 PushOutcome::Replied(None) => anyhow::bail!("the push failed"),
                 PushOutcome::Replied(Some(_)) => return Ok(()),
             }
         }
-        if self.args.interactive {
-            if let Some(message) = self.args.message.clone() {
-                match self.deliver_one(&message).await? {
-                    PushOutcome::Duplicate => {}
-                    PushOutcome::Replied(None) => anyhow::bail!("the push failed"),
-                    PushOutcome::Replied(Some(_)) => {}
+        if !cli_files.is_empty() {
+            for file in cli_files {
+                let staged = crate::simulate_attachments::stage_loaded_attachment(&self.tray, file)
+                    .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+                self.tray = staged.tray;
+            }
+        }
+        if let Some(message) = self.args.message.clone() {
+            let files = std::mem::take(&mut self.tray);
+            let composed = crate::simulate_attachments::compose_turn(Some(&message), &files.files);
+            match self
+                .deliver_one(&composed.message_text, &composed.attachments)
+                .await
+            {
+                Ok((_, PushOutcome::Duplicate)) => {}
+                Ok((_, PushOutcome::Replied(None))) => {
+                    self.tray =
+                        crate::simulate_attachments::restore_attachments(&self.tray, &files.files);
+                    anyhow::bail!("the push failed");
+                }
+                Ok((_, PushOutcome::Replied(Some(reply)))) => {
+                    self.memory
+                        .lock()
+                        .expect("the session memory lock holds")
+                        .record(composed.context_text, reply);
+                }
+                Err(error) => {
+                    self.tray =
+                        crate::simulate_attachments::restore_attachments(&self.tray, &files.files);
+                    return Err(error);
                 }
             }
-            self.repl().await
-        } else {
-            anyhow::bail!("supply --message or --interactive")
         }
+        self.repl().await
     }
 
     async fn repl(&mut self) -> anyhow::Result<()> {
@@ -838,6 +1308,7 @@ impl Simulate {
                         .lock()
                         .expect("the session memory lock holds")
                         .clear();
+                    self.tool_errors.clear();
                     last_message_id = None;
                     println!("session reset — memory forgotten");
                 }
@@ -848,6 +1319,29 @@ impl Simulate {
                             .lock()
                             .expect("the session memory lock holds")
                             .summary()
+                    );
+                }
+                SessionLine::Compact(mode) => match mode {
+                    CompactCommandMode::Toggle => {
+                        self.inline_compact = Some(!self.inline_compact.unwrap_or(false));
+                        println!("{}", inline_compact_notice(self.inline_compact));
+                    }
+                    CompactCommandMode::Set(enabled) => {
+                        self.inline_compact = Some(enabled);
+                        println!("{}", inline_compact_notice(self.inline_compact));
+                    }
+                    CompactCommandMode::Default => {
+                        self.inline_compact = self.launch_inline_compact;
+                        println!("{}", inline_compact_notice(self.inline_compact));
+                    }
+                    CompactCommandMode::Invalid(raw) => {
+                        println!("usage: /compact [on|off|default] — got {raw:?}");
+                    }
+                },
+                SessionLine::Error(mode) => {
+                    println!(
+                        "{}",
+                        format_tool_call_errors(self.tool_errors.entries(), &mode)
                     );
                 }
                 SessionLine::Usage(hint) => println!("{hint}"),
@@ -884,24 +1378,98 @@ impl Simulate {
                         println!("steering needs the external daemon (--intake-url)");
                     }
                 }
+                SessionLine::File(command) => match command {
+                    crate::simulate_attachments::FileCommand::Send(text) => {
+                        if self.tray.files.is_empty() {
+                            println!("No files staged. Use /file <path> to stage a file first.");
+                            continue;
+                        }
+                        let files = std::mem::take(&mut self.tray);
+                        let composed = crate::simulate_attachments::compose_turn(
+                            text.as_deref(),
+                            &files.files,
+                        );
+                        match self
+                            .deliver_one(&composed.message_text, &composed.attachments)
+                            .await
+                        {
+                            Ok((_, PushOutcome::Duplicate)) => {}
+                            Ok((_, PushOutcome::Replied(reply))) => {
+                                last_message_id = self.last_message_id().await;
+                                match reply {
+                                    Some(reply) => {
+                                        self.memory
+                                            .lock()
+                                            .expect("the session memory lock holds")
+                                            .record(composed.context_text, reply);
+                                    }
+                                    None => {
+                                        self.tray =
+                                            crate::simulate_attachments::restore_attachments(
+                                                &self.tray,
+                                                &files.files,
+                                            );
+                                        delivered_all = false;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                self.tray = crate::simulate_attachments::restore_attachments(
+                                    &self.tray,
+                                    &files.files,
+                                );
+                                eprintln!("simulate: {error}");
+                                delivered_all = false;
+                            }
+                        }
+                    }
+                    other => {
+                        let result = crate::simulate_attachments::execute_file_tray_command(
+                            &self.tray, &other,
+                        );
+                        self.tray = result.tray;
+                        if !result.notice.is_empty() {
+                            println!("{}", result.notice);
+                        }
+                    }
+                },
                 SessionLine::Message(text) => {
                     // The steer target always names the latest push, even a
                     // failed one: the receiver marks every verified outcome.
                     // Duplicates earn no callback and fail nothing: the
                     // session continues, like the source.
-                    match self.deliver_one(&text).await? {
-                        PushOutcome::Duplicate => {}
-                        PushOutcome::Replied(reply) => {
+                    let files = std::mem::take(&mut self.tray);
+                    let composed =
+                        crate::simulate_attachments::compose_turn(Some(&text), &files.files);
+                    match self
+                        .deliver_one(&composed.message_text, &composed.attachments)
+                        .await
+                    {
+                        Ok((_, PushOutcome::Duplicate)) => {}
+                        Ok((_, PushOutcome::Replied(reply))) => {
                             last_message_id = self.last_message_id().await;
                             match reply {
                                 Some(reply) => {
                                     self.memory
                                         .lock()
                                         .expect("the session memory lock holds")
-                                        .record(text, reply);
+                                        .record(composed.context_text, reply);
                                 }
-                                None => delivered_all = false,
+                                None => {
+                                    self.tray = crate::simulate_attachments::restore_attachments(
+                                        &self.tray,
+                                        &files.files,
+                                    );
+                                    delivered_all = false;
+                                }
                             }
+                        }
+                        Err(error) => {
+                            self.tray = crate::simulate_attachments::restore_attachments(
+                                &self.tray,
+                                &files.files,
+                            );
+                            return Err(error);
                         }
                     }
                 }
@@ -1188,20 +1756,29 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
     // executed leg on it, and the inlet merges the settled total into the
     // delivered outcome — the same presence rule as the drain, backend-free.
     let usage = UsageLedger::memory();
+    let launch_inline_compact = parse_inline_compact_flag(args.inline_compact.as_deref())?;
     let responder = GenerationResponder::new(
         generator,
         GenerationConfig {
-            // Unset asks fall back to the daemon defaults (high, 3500, 0.9),
+            // Unset asks fall back to the daemon defaults (low, 4096, 0.9),
             // matching what the wire omits.
-            effort_default: args.effort.unwrap_or(Effort::High),
+            effort_default: args.effort.unwrap_or(Effort::Low),
             effort_max: Effort::Max,
-            max_output_tokens: args.max_output_tokens.unwrap_or(3500),
+            max_output_tokens: args.max_output_tokens.unwrap_or(4096),
             temperature: args.temperature.unwrap_or(0.9),
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
             total_ceiling_ms: args.timeout_ms.saturating_add(30_000),
-            recursion_limit: 17,
+            recursion_limit: Some(17),
+            compaction_enabled: false,
+            compaction_token_threshold: crate::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+            compaction_keep_messages: crate::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+            compaction_summary_target_tokens:
+                crate::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+            compaction_timeout_ms: crate::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+            compaction_inference_routing: None,
             has_openrouter_key: true,
+            has_isoquant_key: true,
         },
     )
     .with_usage(usage.clone());
@@ -1220,6 +1797,7 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
     let outlet_listener = TcpListener::bind(format!("127.0.0.1:{outlet_port}")).await?;
     let outlet_base = format!("http://{}", outlet_listener.local_addr()?);
     let outlet_app = axum::Router::new()
+        .merge(crate::postprocess::LoopbackSink::new(SIMULATE_SINK_SECRET).router())
         .fallback(record)
         .with_state(Arc::clone(&receiver));
     let outlet_task = tokio::spawn(async move { axum::serve(outlet_listener, outlet_app).await });
@@ -1262,14 +1840,25 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
         InferenceConfig {
             openrouter_api_key: Some(api_key),
             openrouter_base_url: args.base_url.clone(),
+            isoquant_api_key: None,
+            isoquant_base_url: crate::config::DEFAULT_ISOQUANT_BASE_URL.to_owned(),
+            isoquant_pricing: crate::config::default_isoquant_pricing(),
             default_route,
-            effort_default: args.effort.unwrap_or(Effort::High),
+            effort_default: args.effort.unwrap_or(Effort::Low),
             effort_max: Effort::Max,
-            max_output_tokens: args.max_output_tokens.unwrap_or(3500),
+            max_output_tokens: args.max_output_tokens.unwrap_or(4096),
             temperature: args.temperature.unwrap_or(0.9),
             timeout_ms: args.timeout_ms,
             idle_timeout_ms: args.idle_ms,
-            recursion_limit: 17,
+            recursion_limit: Some(17),
+            inline_compact_enabled: false,
+            inline_compact_token_threshold:
+                crate::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+            inline_compact_keep_messages: crate::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+            inline_compact_summary_target_tokens:
+                crate::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+            inline_compact_timeout_ms: crate::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+            inline_compact_inference_routing: None,
         },
         inlet,
     );
@@ -1290,6 +1879,10 @@ pub async fn run(args: SimulateArgs) -> anyhow::Result<()> {
         counter: AtomicU64::new(0),
         external,
         memory,
+        tool_errors: ToolErrorLog::default(),
+        launch_inline_compact,
+        inline_compact: launch_inline_compact,
+        tray: crate::simulate_attachments::AttachmentTray::default(),
     }
     .run()
     .await;
@@ -1407,6 +2000,7 @@ mod tests {
             fetch_json: None,
             fetch_off: false,
             dynamic_prompt: None,
+            system_message: None,
             inference_json: None,
             mcp_json: None,
             actor_json: None,
@@ -1415,6 +2009,8 @@ mod tests {
             ambient_json: None,
             generation_json: None,
             report_plan: "on".into(),
+            inline_compact: None,
+            files: Vec::new(),
             steer_after_ms: Some(100),
             steer_text: Some("focus".into()),
             intake_url: None,
@@ -1499,6 +2095,7 @@ mod tests {
                 fetch_json: None,
                 fetch_off: false,
                 dynamic_prompt: None,
+                system_message: None,
                 inference_json: None,
                 mcp_json: None,
                 actor_json: None,
@@ -1507,6 +2104,8 @@ mod tests {
                 ambient_json: None,
                 generation_json: None,
                 report_plan: "on".into(),
+                inline_compact: None,
+                files: Vec::new(),
                 steer_after_ms: None,
                 steer_text: None,
                 intake_url: None,
@@ -1517,6 +2116,10 @@ mod tests {
             counter: AtomicU64::new(0),
             external: None,
             memory: Arc::new(std::sync::Mutex::new(SessionMemory::default())),
+            tool_errors: ToolErrorLog::default(),
+            launch_inline_compact: None,
+            inline_compact: None,
+            tray: crate::simulate_attachments::AttachmentTray::default(),
         }
     }
 
@@ -1650,7 +2253,7 @@ mod tests {
     fn pushed_envelopes_carry_no_context() {
         let sim = pending_sim();
         let wire =
-            envelope_for(&sim.args, &sim.counter, "hello", None).expect("the envelope builds");
+            envelope_for(&sim.args, &sim.counter, "hello", None, &[]).expect("the envelope builds");
         assert!(
             wire.get("context").is_none(),
             "memory bypasses the door — no context rides the wire: {wire}"
@@ -1688,8 +2291,18 @@ mod tests {
                     timeout_ms: 1000,
                     idle_timeout_ms: 500,
                     total_ceiling_ms: 31_000,
-                    recursion_limit: 17,
+                    recursion_limit: Some(17),
+                    compaction_enabled: false,
+                    compaction_token_threshold:
+                        crate::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        crate::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        crate::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: crate::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_inference_routing: None,
                     has_openrouter_key: true,
+                    has_isoquant_key: true,
                 },
             ),
             outlet: Outlet::new(OutletConfig {
@@ -1898,5 +2511,251 @@ mod tests {
         assert!(validate_inference_flags(&args).is_err());
         args.inference_json = Some(r#"[{"service":"other","model":"x"}]"#.into());
         assert!(validate_inference_flags(&args).is_err());
+    }
+    #[test]
+    fn error_command_parses_latest_all_number_and_invalid() {
+        assert_eq!(
+            parse_session_line("/error"),
+            SessionLine::Error(ErrorCommandMode::Latest)
+        );
+        assert_eq!(
+            parse_session_line("/errors"),
+            SessionLine::Error(ErrorCommandMode::Latest)
+        );
+        assert_eq!(
+            parse_session_line("  /error  "),
+            SessionLine::Error(ErrorCommandMode::Latest)
+        );
+        assert_eq!(
+            parse_session_line("/error all"),
+            SessionLine::Error(ErrorCommandMode::All)
+        );
+        assert_eq!(
+            parse_session_line("/errors all"),
+            SessionLine::Error(ErrorCommandMode::All)
+        );
+        assert_eq!(
+            parse_session_line("/error 3"),
+            SessionLine::Error(ErrorCommandMode::Index(3))
+        );
+        assert_eq!(
+            parse_session_line("/error 0"),
+            SessionLine::Error(ErrorCommandMode::Invalid)
+        );
+        assert_eq!(
+            parse_session_line("/error 01"),
+            SessionLine::Error(ErrorCommandMode::Invalid)
+        );
+        assert_eq!(
+            parse_session_line("/error bogus"),
+            SessionLine::Error(ErrorCommandMode::Invalid)
+        );
+        assert!(matches!(
+            parse_session_line("/errorful"),
+            SessionLine::Usage(_)
+        ));
+    }
+
+    fn error_body(
+        message_id: &str,
+        generation_id: Option<&str>,
+        tools: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "v": 1, "agentId": "a", "interfaceId": "web", "messageId": message_id,
+            "outcome": "delivered", "replyText": "hi", "tools": tools,
+        });
+        if let Some(id) = generation_id {
+            body["generationId"] = serde_json::json!(id);
+        }
+        body
+    }
+
+    fn two_error_entries() -> Vec<ToolCallErrorEntry> {
+        let first = error_body(
+            "m-1",
+            Some("gen-9"),
+            serde_json::json!([
+                {"tool": "web_search", "provider": "exa", "tier": ["octen"],
+                 "fetch": {"requests": 2, "ok": 1, "error": 1, "bytes": 512,
+                           "statuses": {"200": 1, "500": 1}},
+                 "latencyMs": 120, "resultCount": 0, "ok": false, "error": "boom"},
+                {"tool": "web_fetch", "latencyMs": 9, "resultCount": 1, "ok": true},
+            ]),
+        );
+        let second = error_body(
+            "m-9",
+            None,
+            serde_json::json!([
+                {"tool": "register_task", "latencyMs": 5, "resultCount": 0,
+                 "ok": false},
+            ]),
+        );
+        let mut entries = extract_turn_tool_errors(&first, "m-1", 1);
+        entries.extend(extract_turn_tool_errors(&second, "m-9", 2));
+        entries
+    }
+
+    #[test]
+    fn error_extraction_skips_ok_reports_and_numbers_from_start() {
+        let entries = extract_turn_tool_errors(
+            &error_body(
+                "m-1",
+                Some("gen-9"),
+                serde_json::json!([
+                    {"tool": "web_fetch", "latencyMs": 9, "resultCount": 1, "ok": true},
+                ]),
+            ),
+            "m-1",
+            1,
+        );
+        assert!(entries.is_empty());
+        let entries = two_error_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].seq, 1);
+        assert_eq!(entries[1].seq, 2);
+        assert_eq!(entries[0].via.as_deref(), Some("exa (tier [octen])"));
+        assert_eq!(
+            entries[0].fetch.as_deref(),
+            Some("fetch 1/2 ok, 512B, 200×1 500×1")
+        );
+        assert_eq!(entries[1].via, None);
+        assert_eq!(entries[1].error, "failed");
+    }
+
+    #[test]
+    fn error_format_covers_latest_all_number_empty_and_range_miss() {
+        let entries = two_error_entries();
+        assert_eq!(
+            format_tool_call_errors(&entries, &ErrorCommandMode::Latest),
+            "Tool call errors (m-9 · 1 error):\n\
+             #2 register_task (5ms)\n\
+             error:\n\
+             failed\n\
+             \n\
+             (1 earlier tool error in this session — run /error all to view all)"
+        );
+        assert_eq!(
+            format_tool_call_errors(&entries, &ErrorCommandMode::All),
+            "Tool call errors (2 errors in this session):\n\
+             #1 web_search (m-1, 120ms)\n\
+             via: exa (tier [octen])\n\
+             fetch: fetch 1/2 ok, 512B, 200×1 500×1\n\
+             generation: gen-9\n\
+             error:\n\
+             boom\n\
+             \n\
+             #2 register_task (m-9, 5ms)\n\
+             error:\n\
+             failed"
+        );
+        assert_eq!(
+            format_tool_call_errors(&entries, &ErrorCommandMode::Index(1)),
+            "Tool call error #1 (m-1, generation gen-9):\n\
+             #1 web_search (120ms)\n\
+             via: exa (tier [octen])\n\
+             fetch: fetch 1/2 ok, 512B, 200×1 500×1\n\
+             error:\n\
+             boom"
+        );
+        assert_eq!(
+            format_tool_call_errors(&entries, &ErrorCommandMode::Index(7)),
+            "No tool call error #7 (recorded: #1..#2)."
+        );
+        assert_eq!(
+            format_tool_call_errors(&[], &ErrorCommandMode::Latest),
+            "No tool call errors in this session."
+        );
+        assert_eq!(
+            format_tool_call_errors(&entries, &ErrorCommandMode::Invalid),
+            "usage: /error [all | <number>] — show tool call errors from the latest failing turn or /mcp call, all recorded errors, or one error by number"
+        );
+    }
+
+    #[test]
+    fn error_format_renders_turn_and_singular_counts() {
+        let entries = vec![ToolCallErrorEntry {
+            seq: 4,
+            group_id: "m-4".into(),
+            label: "m-4".into(),
+            tool: "web_fetch".into(),
+            via: None,
+            turn: Some(2),
+            latency_ms: 30,
+            error: "timeout".into(),
+            fetch: None,
+            generation_id: None,
+        }];
+        assert_eq!(
+            format_tool_call_errors(&entries, &ErrorCommandMode::Latest),
+            "Tool call errors (m-4 · 1 error):\n\
+             #4 web_fetch (turn 2, 30ms)\n\
+             error:\n\
+             timeout"
+        );
+        assert_eq!(
+            format_tool_call_errors(&entries, &ErrorCommandMode::All),
+            "Tool call errors (1 error in this session):\n\
+             #4 web_fetch (m-4, turn 2, 30ms)\n\
+             error:\n\
+             timeout"
+        );
+    }
+
+    #[test]
+    fn session_id_line_names_the_push() {
+        assert_eq!(session_id_line("m-1"), "(sessionId: m-1)");
+    }
+
+    #[test]
+    fn tool_error_log_caps_groups_and_clears() {
+        let mut log = ToolErrorLog::default();
+        assert!(log.entries().is_empty());
+        // An ok-only outcome records nothing and consumes no numbers.
+        log.record_outcome(
+            &error_body(
+                "m-0",
+                None,
+                serde_json::json!([
+                    {"tool": "web_fetch", "latencyMs": 1, "resultCount": 1, "ok": true},
+                ]),
+            ),
+            "m-0",
+        );
+        assert!(log.entries().is_empty());
+        for n in 1..=TOOL_ERROR_HISTORY_CAP + 5 {
+            let id = format!("m-{n}");
+            log.record_outcome(
+                &error_body(
+                    &id,
+                    None,
+                    serde_json::json!([
+                        {"tool": "t", "latencyMs": 1, "resultCount": 0,
+                         "ok": false, "error": "x"},
+                    ]),
+                ),
+                &id,
+            );
+        }
+        assert_eq!(log.entries().len(), TOOL_ERROR_HISTORY_CAP);
+        assert_eq!(log.entries().first().map(|entry| entry.seq), Some(6));
+        assert_eq!(
+            log.entries().last().map(|entry| entry.seq),
+            Some(TOOL_ERROR_HISTORY_CAP + 5)
+        );
+        log.clear();
+        assert!(log.entries().is_empty());
+        log.record_outcome(
+            &error_body(
+                "m-new",
+                None,
+                serde_json::json!([
+                    {"tool": "t", "latencyMs": 1, "resultCount": 0,
+                     "ok": false, "error": "x"},
+                ]),
+            ),
+            "m-new",
+        );
+        assert_eq!(log.entries().first().map(|entry| entry.seq), Some(1));
     }
 }

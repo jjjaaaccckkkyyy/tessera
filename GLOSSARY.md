@@ -85,12 +85,16 @@ Caller text submitted while a push is generating, stored per message id and deli
 _Avoid_: Interrupt, live edit, mid-turn message
 
 **Steering entry**:
-One JSON set member with caller-chosen `steeringId` and `text`. Byte-identical reposts deduplicate; a redelivery clears the previous delivery's steering at claim.
+One JSON array member with caller-chosen `steeringId` and `text`, stored in the generation record. Byte-identical reposts deduplicate; a redelivery clears the previous delivery's steering at claim.
 _Avoid_: Steering packet, redirect command
 
-**Settled-mark**:
-The short-lived `tessera:push:settled:<messageId>` key. While present, steering receives `409` because the push has settled.
+**Settled status**:
+The generation record's `status` (`settling`, then `settled` with `verdict` and `settledAtMs`). Inside the settled window measured from `settledAtMs`, steering receives `409` because the push has settled; past it the door appends again.
 _Avoid_: Done marker, tombstone
+
+**Generation record**:
+One Redis hash per push (`tessera:gen:<messageId>`) holding its cross-attempt state: usage counters, pending steering, and settle status. One TTL (the seen TTL, refreshed on every write) replaces the old per-key expiries.
+_Avoid_: Push hash, envelope record
 
 **Claim-check**:
 The path for an envelope larger than the inline bound. Intake uploads the bytes to the configured S3 bucket and queues a pointer; the drain rehydrates the bytes before generation. Without a configured bucket, intake rejects the push.
@@ -129,7 +133,7 @@ The per-push prompt lookup: envelope selection, then environment default, then b
 _Avoid_: Template render
 
 **Ambient block**:
-The system message between replayed exchanges and the incoming message. Its UTC date stays fixed for an attempt. It carries facts, never instructions.
+The `<system-reminder>` block prepended onto the incoming human message with a minute-precision UTC timestamp (`YYYY-MM-DD HH:MM UTC`) fixed at attempt start, optional ambient fields, and optional runtime turn hint. Keeping it off the system messages preserves prompt-cache prefixes. It carries facts, never instructions.
 _Avoid_: Date header, context preamble
 
 **Idle watchdog**:

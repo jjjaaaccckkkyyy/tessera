@@ -1,0 +1,7 @@
+{
+  "name": "tessera-check-paths",
+  "private": true,
+  "type": "module",
+  "description": "File references in docs and code name files that exist on disk",
+  "scripts": { "check": "node run.ts" }
+}

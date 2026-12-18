@@ -1,0 +1,7 @@
+{
+  "name": "tessera-check-flags-doc",
+  "private": true,
+  "type": "module",
+  "description": "Every tessera --flag named in current-facing docs is a served CLI flag",
+  "scripts": { "check": "node run.ts" }
+}

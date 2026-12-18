@@ -35,8 +35,16 @@ fn config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+        compaction_summary_target_tokens:
+            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+        compaction_inference_routing: None,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -165,6 +173,7 @@ async fn the_second_push_replays_the_first_pair_from_the_store_alone() {
     let reply = responder
         .respond(
             &h.envelope("msg-2", "second question", "mock/text"),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -175,10 +184,11 @@ async fn the_second_push_replays_the_first_pair_from_the_store_alone() {
     let got = texts(&body);
     let first = got.iter().position(|t| t == "first question").unwrap();
     assert_eq!(got[first + 1], "first answer", "pairs replay in order");
-    assert_eq!(
-        got.last().unwrap(),
-        "second questionsecond question",
-        "the incoming text stays last (rig batches the duplicate prompt)"
+    let incoming = got.last().unwrap();
+    assert!(
+        incoming.starts_with(r#"<system-reminder type="ambient">"#)
+            && incoming.ends_with("second question"),
+        "the incoming text stays last behind the ambient reminder: {incoming}"
     );
     assert!(
         first > 0 && got[..first].iter().any(|t| t.starts_with("## Who you are")),
@@ -203,6 +213,7 @@ async fn a_stored_summary_rides_as_a_system_message() {
     responder
         .respond(
             &h.envelope("msg-1", "hello", "mock/text"),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -213,7 +224,11 @@ async fn a_stored_summary_rides_as_a_system_message() {
         .iter()
         .position(|t| t.contains("bridges so far"))
         .expect("the stored summary rides as a system message");
-    assert_eq!(got.last().unwrap(), "hellohello");
+    assert!(
+        got.last().unwrap().ends_with("hello"),
+        "incoming message carries hello: {:?}",
+        got.last()
+    );
     assert!(summary_at < got.len() - 1);
     h.teardown().await;
 }
@@ -227,7 +242,7 @@ async fn two_responds_chain_continuity_without_caller_state() {
 
     let first = h.envelope("msg-1", "hello", "mock/text");
     responder
-        .respond(&first, CancellationToken::new())
+        .respond(&first, None, CancellationToken::new())
         .await
         .expect("first turn generates");
     // The settle path appends the delivered pair; the next push loads it.
@@ -239,6 +254,7 @@ async fn two_responds_chain_continuity_without_caller_state() {
     responder
         .respond(
             &h.envelope("msg-2", "and then?", "mock/text"),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -248,7 +264,11 @@ async fn two_responds_chain_continuity_without_caller_state() {
     let second = texts(&bodies[1]);
     let hello_at = second.iter().position(|t| t == "hello").unwrap();
     assert_eq!(second[hello_at + 1], "Hello world");
-    assert_eq!(second.last().unwrap(), "and then?and then?");
+    assert!(
+        second.last().unwrap().ends_with("and then?"),
+        "incoming message carries and then?: {:?}",
+        second.last()
+    );
 
     let loaded = store.load(&h.agent, &h.interface).await.unwrap();
     assert_eq!(loaded.messages.len(), 2, "the responder never writes");
@@ -282,10 +302,13 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
         message_id: "msg-cap",
         message_text: "one more",
         ambient: None,
+        system_message: None,
+        attachments: None,
         model: "mock/compact",
         routing: None,
         inference: Some(json!(["mock/compact"])),
         attempt: 1,
+        parent: None,
     });
     let parent = attempt
         .span_context()
@@ -488,6 +511,7 @@ fn delivered(text: &str) -> AttemptSettlement {
         prompt: None,
         identity: None,
         persona: None,
+        tools_guide: None,
         dynamic: None,
         bounds: None,
         legs: vec![],

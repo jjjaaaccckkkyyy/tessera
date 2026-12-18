@@ -6,7 +6,11 @@
 
 use serde_json::{Value, json};
 use tessera::claim_check::claim_check_key;
-use tessera::envelope::{InferenceRoute, parse_inference_policy, validate_envelope};
+use tessera::envelope::{
+    InferenceRoute, RouteService, incompatible_effort, missing_route_credential, openrouter_only,
+    parse_inference_policy, parse_routing_identifier, validate_envelope,
+};
+use tessera::generation::Effort;
 
 fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/envelope_cases.json")).expect("fixture parses")
@@ -116,11 +120,223 @@ fn integral_floats_normalize_like_javascript_numbers() {
 #[test]
 fn inference_policy_option_rejects_non_policies() {
     assert!(parse_inference_policy(&json!([])).is_err());
-    assert!(parse_inference_policy(&json!([{"service": "isoquant", "model": "x"}])).is_err());
+    // Isoquant rides ordered and legacy policies beside OpenRouter legs.
+    assert_eq!(
+        parse_inference_policy(&json!([{"service": "isoquant", "model": "x"}])).unwrap(),
+        vec![InferenceRoute::isoquant("x")]
+    );
+    assert_eq!(
+        parse_inference_policy(&json!([
+            {"service": "isoquant", "model": "glm-5.3-flash"},
+            {"service": "openrouter", "model": "a", "variant": "nitro"},
+        ]))
+        .unwrap(),
+        vec![
+            InferenceRoute::isoquant("glm-5.3-flash"),
+            InferenceRoute {
+                service: RouteService::OpenRouter,
+                model: "a".into(),
+                variant: Some("nitro".into()),
+                temperature: tessera::envelope::RouteOverride::Inherit,
+                effort: tessera::envelope::RouteOverride::Inherit,
+                max_output_tokens: tessera::envelope::RouteOverride::Inherit,
+            },
+        ]
+    );
+    // The legacy object keeps an OpenRouter fallback behind an Isoquant
+    // primary; a bare variant suffix never reaches an Isoquant model.
+    assert_eq!(
+        parse_inference_policy(&json!({
+            "primary": {"service": "isoquant", "model": "x"},
+            "fallback": {"service": "openrouter", "model": "y"},
+        }))
+        .unwrap(),
+        vec![
+            InferenceRoute::isoquant("x"),
+            InferenceRoute::openrouter("y")
+        ]
+    );
+    assert!(parse_inference_policy(&json!([{"service": "isoquant", "model": "x:nitro"}])).is_err());
     assert_eq!(
         parse_inference_policy(&json!([{"service": "openrouter", "model": "x"}])).unwrap(),
         vec![InferenceRoute::openrouter("x")]
     );
+}
+
+#[test]
+fn routing_identifiers_split_openrouter_variants_and_credence_per_service() {
+    assert_eq!(
+        parse_routing_identifier("a/b:nitro"),
+        ("a/b".to_owned(), Some("nitro".to_owned()))
+    );
+    assert_eq!(parse_routing_identifier("a/b"), ("a/b".to_owned(), None));
+    assert_eq!(
+        parse_routing_identifier("a/b:floor"),
+        ("a/b".to_owned(), Some("floor".to_owned()))
+    );
+    assert_eq!(
+        openrouter_only("a/b:nitro"),
+        vec![InferenceRoute {
+            service: RouteService::OpenRouter,
+            model: "a/b".into(),
+            variant: Some("nitro".into()),
+            temperature: tessera::envelope::RouteOverride::Inherit,
+            effort: tessera::envelope::RouteOverride::Inherit,
+            max_output_tokens: tessera::envelope::RouteOverride::Inherit,
+        }]
+    );
+    let policy = vec![
+        InferenceRoute::openrouter("a"),
+        InferenceRoute::isoquant("glm-5.3-flash"),
+    ];
+    assert_eq!(
+        missing_route_credential(&policy, Some("or"), None),
+        Some("ISOQUANT_API_KEY is required by the inference policy".to_owned())
+    );
+    assert_eq!(
+        missing_route_credential(&policy, Some("or"), Some("iq")),
+        None
+    );
+    assert_eq!(
+        incompatible_effort(&policy, Effort::Minimal),
+        Some("effort: effective effort 'minimal' is not supported by the selected Isoquant model (use low, high, max)".to_owned())
+    );
+    assert_eq!(incompatible_effort(&policy, Effort::Low), None);
+    assert_eq!(
+        incompatible_effort(&[InferenceRoute::openrouter("a")], Effort::Minimal),
+        None
+    );
+}
+
+#[test]
+fn per_route_overrides_null_omissions_and_inline_compact_validate() {
+    use tessera::envelope::{
+        InferenceSettingsDefaults, RouteOverride, compaction_output_budget_issue,
+        resolve_compaction_route_settings, resolve_route_settings,
+    };
+    let policy = parse_inference_policy(&json!([
+        {
+            "service": "openrouter",
+            "model": "anthropic/claude-sonnet-4.5",
+            "temperature": null,
+            "effort": "high",
+            "maxOutputTokens": 12000
+        },
+        {
+            "service": "isoquant",
+            "model": "glm-5.3-flash",
+            "temperature": 0.2,
+            "effort": null,
+            "maxOutputTokens": null
+        }
+    ]))
+    .expect("per-route overrides parse");
+    assert_eq!(policy[0].temperature, RouteOverride::Omit);
+    assert_eq!(policy[0].effort, RouteOverride::Set("high".into()));
+    assert_eq!(policy[0].max_output_tokens, RouteOverride::Set(12000));
+    assert_eq!(policy[1].temperature, RouteOverride::Set(0.2));
+    assert_eq!(policy[1].effort, RouteOverride::Omit);
+    assert_eq!(policy[1].max_output_tokens, RouteOverride::Omit);
+
+    let defaults = InferenceSettingsDefaults {
+        effort_default: Effort::Low,
+        effort_max: Effort::Medium,
+        max_output_tokens: 4096,
+        temperature: 0.9,
+    };
+    let s0 = resolve_route_settings(&policy[0], None, None, None, defaults);
+    assert_eq!(s0.temperature, None);
+    assert_eq!(
+        s0.effort,
+        Some(Effort::Medium),
+        "route effort clamps to effort_max"
+    );
+    assert_eq!(
+        s0.max_output_tokens,
+        Some(4096),
+        "route maxOutputTokens clamps to daemon ceiling"
+    );
+    let s1_ask = resolve_route_settings(
+        &policy[1],
+        Some(Effort::High),
+        Some(2000),
+        Some(0.5),
+        defaults,
+    );
+    assert_eq!(
+        s1_ask.temperature,
+        Some(0.5),
+        "envelope ask wins over route override"
+    );
+    assert_eq!(
+        s1_ask.effort,
+        Some(Effort::Medium),
+        "envelope ask wins over route null and clamps"
+    );
+    assert_eq!(
+        s1_ask.max_output_tokens,
+        Some(2000),
+        "envelope ask wins over route null"
+    );
+    let s1_route = resolve_route_settings(&policy[1], None, None, None, defaults);
+    assert_eq!(s1_route.temperature, Some(0.2));
+    assert_eq!(s1_route.effort, None, "route null omits effort");
+    assert_eq!(
+        s1_route.max_output_tokens, None,
+        "route null omits maxOutputTokens"
+    );
+
+    let c_default = resolve_compaction_route_settings(&InferenceRoute::openrouter("a/b"));
+    assert_eq!(c_default.max_output_tokens, Some(8_000));
+    assert_eq!(c_default.effort, Some(Effort::Low));
+    assert_eq!(c_default.temperature, Some(0.9));
+    assert!(
+        compaction_output_budget_issue("INLINE", &policy, 10_000, "TARGET").is_none(),
+        "null maxOutputTokens is unconstrained and 12000 >= 10000"
+    );
+    let tight = parse_inference_policy(&json!([
+        {"service": "openrouter", "model": "a/b", "maxOutputTokens": 4000}
+    ]))
+    .unwrap();
+    assert!(compaction_output_budget_issue("INLINE", &tight, 8000, "TARGET").is_some());
+
+    let mut body = json!({
+        "v": 1,
+        "agentId": "a",
+        "interfaceId": "web",
+        "messageText": "hi",
+        "messageId": "m-1",
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": "2026-11-20T00:00:00.000Z",
+        "inlineCompact": true,
+    });
+    let env = validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).unwrap();
+    assert_eq!(env.inline_compact(), Some(true));
+    body["inlineCompact"] = json!("on");
+    assert!(validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).is_err());
+}
+
+#[test]
+fn system_message_validates_non_blank_and_preserves_verbatim_whitespace() {
+    let mut body = json!({
+        "v": 1,
+        "agentId": "a",
+        "interfaceId": "web",
+        "messageText": "hi",
+        "messageId": "m-sysmsg",
+        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "queuedAt": "2026-11-20T00:00:00.000Z",
+        "systemMessage": "  Keep leading/trailing whitespace.  ",
+    });
+    let env = validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).unwrap();
+    assert_eq!(
+        env.system_message(),
+        Some("  Keep leading/trailing whitespace.  ")
+    );
+    body["systemMessage"] = json!("   \n\t  ");
+    assert!(validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).is_err());
+    body["systemMessage"] = json!("");
+    assert!(validate_envelope(&body, &[InferenceRoute::openrouter("a/b")]).is_err());
 }
 
 #[test]
@@ -246,4 +462,39 @@ fn report_plan_is_absent_by_default_and_passes_through() {
     );
     assert!(bad("ok".into(), vec![], 1).is_err());
     assert!(bad("ok".into(), vec![PlanSource::ReportPlan], 0).is_err());
+}
+
+#[test]
+fn a_producer_traceparent_survives_validation_and_parses() {
+    use tessera::envelope::parse_traceparent;
+    let route = vec![InferenceRoute::openrouter("a/b")];
+    let mut wire = base();
+    wire["traceparent"] = json!("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    let envelope = validate_envelope(&wire, &route).unwrap();
+    assert_eq!(
+        envelope.traceparent(),
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    );
+    let parent = parse_traceparent(envelope.traceparent().unwrap()).expect("parses");
+    assert!(parent.is_valid());
+    assert!(parent.is_remote());
+    assert!(parent.trace_flags().is_sampled());
+    assert_eq!(format!("{}", parent.trace_id()).len(), 32);
+}
+
+#[test]
+fn a_malformed_traceparent_is_a_400() {
+    let route = vec![InferenceRoute::openrouter("a/b")];
+    for bad in [
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+        "not-a-traceparent",
+    ] {
+        let mut wire = base();
+        wire["traceparent"] = json!(bad);
+        assert!(validate_envelope(&wire, &route).is_err(), "{bad} must 400");
+    }
 }

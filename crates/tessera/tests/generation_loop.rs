@@ -15,8 +15,8 @@ use std::{
 use serde_json::json;
 use support::mock_openai;
 use tessera::generation::{
-    BetweenTurns, Effort, GenSpec, Generator, OpenRouterConfig, ProviderRouting, ToolCall,
-    ToolExecutor, ToolOutcome, ToolSpec,
+    BetweenTurns, Effort, GenSpec, Generator, OpenRouterConfig, ProviderRouting, RouteService,
+    ToolCall, ToolExecutor, ToolOutcome, ToolSpec,
 };
 fn generator(base_url: String) -> Generator {
     Generator::openrouter(OpenRouterConfig::new("sk-or-test").with_base_url(base_url))
@@ -24,14 +24,18 @@ fn generator(base_url: String) -> Generator {
 
 fn spec(model: &str) -> GenSpec {
     GenSpec {
+        service: RouteService::OpenRouter,
         model: model.into(),
         messages: vec![],
         prompt: "go".into(),
-        temperature: 0.9,
-        max_output_tokens: 3500,
+        prompt_parts: Vec::new(),
+        temperature: Some(0.9),
+        max_output_tokens: Some(3500),
         effort: Some(Effort::High),
         routing: ProviderRouting::default(),
         idle: Duration::from_secs(35),
+        session_id: None,
+        cache_anchors: None,
     }
 }
 
@@ -76,19 +80,40 @@ async fn a_length_finish_runs_no_tool_calls_and_answers_truncated_text() {
     let count = Arc::new(AtomicUsize::new(0));
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/length-with-calls"),
-            &lookup_tool(),
-            &Counting {
-                count: count.clone(),
-                answer: "ran".into(),
-                sleep: Duration::ZERO,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/length-with-calls"),
+
+                tools: &lookup_tool(),
+
+                executor: &Counting {
+                    count: count.clone(),
+
+                    answer: "ran".into(),
+
+                    sleep: Duration::ZERO,
+                },
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
-            },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -116,19 +141,40 @@ async fn oversized_tool_output_clamps_into_a_budget_error() {
     }
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/calls-twice-then-answer"),
-            &vec![ToolSpec {
-                name: "lookup".into(),
-                description: "look things up".into(),
-                parameters: json!({"type": "object"}),
-            }],
-            &Huge,
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/calls-twice-then-answer"),
+
+                tools: &[ToolSpec {
+                    name: "lookup".into(),
+
+                    description: "look things up".into(),
+
+                    parameters: json!({"type": "object"}),
+                }],
+
+                executor: &Huge,
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -190,19 +236,40 @@ async fn a_batch_dispatches_concurrently_in_order() {
     }
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/two-calls-then-answer"),
-            &lookup_tool(),
-            &EchoId {
-                count: count.clone(),
-                in_flight: in_flight.clone(),
-                peak: peak.clone(),
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/two-calls-then-answer"),
+
+                tools: &lookup_tool(),
+
+                executor: &EchoId {
+                    count: count.clone(),
+
+                    in_flight: in_flight.clone(),
+
+                    peak: peak.clone(),
+                },
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
-            },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -229,35 +296,61 @@ async fn the_second_request_carries_the_turn_hint() {
     let server = mock_openai::start().await;
     let outcome = generator(server.base_url.clone())
         .generate_with_tools(
-            &GenSpec {
-                messages: vec![tessera::generation::Turn::system(
-                    "Today is Friday, 2026-11-20.",
-                )],
-                ..spec("mock/register-then-answer")
-            },
-            &vec![
-                ToolSpec {
-                    name: "register_task".into(),
-                    description: "register".into(),
-                    parameters: json!({"type": "object"}),
+            tessera::generation::GenerateWithToolsParams {
+                spec: &GenSpec {
+                    messages: vec![tessera::generation::Turn::system(
+                        "Current time (UTC): 2026-11-20T00:00:00.000Z.",
+                    )],
+
+                    ..spec("mock/register-then-answer")
                 },
-                ToolSpec {
-                    name: "web_search".into(),
-                    description: "search".into(),
-                    parameters: json!({"type": "object"}),
+
+                tools: &[
+                    ToolSpec {
+                        name: "register_task".into(),
+
+                        description: "register".into(),
+
+                        parameters: json!({"type": "object"}),
+                    },
+                    ToolSpec {
+                        name: "web_search".into(),
+
+                        description: "search".into(),
+
+                        parameters: json!({"type": "object"}),
+                    },
+                ],
+
+                executor: &Counting {
+                    count: Arc::new(AtomicUsize::new(0)),
+
+                    answer: "ran".into(),
+
+                    sleep: Duration::ZERO,
                 },
-            ],
-            &Counting {
-                count: Arc::new(AtomicUsize::new(0)),
-                answer: "ran".into(),
-                sleep: Duration::ZERO,
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
-            },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -283,8 +376,9 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
     use std::sync::Mutex;
     use tessera::generation::plan::{PlanHook, ToolRound};
 
+    type RecordedRounds = Vec<(u64, Vec<(String, bool)>)>;
     struct Recording {
-        rounds: Mutex<Vec<(u64, Vec<(String, bool)>)>>,
+        rounds: Mutex<RecordedRounds>,
     }
     impl PlanHook for Recording {
         fn on_tool_round(&self, round: &ToolRound<'_>) {
@@ -305,19 +399,40 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
     };
     let outcome = generator(server.base_url.clone())
         .generate_with_tools(
-            &spec("mock/calls-twice-then-answer"),
-            &lookup_tool(),
-            &Counting {
-                count: Arc::new(AtomicUsize::new(0)),
-                answer: "ran".into(),
-                sleep: Duration::ZERO,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/calls-twice-then-answer"),
+
+                tools: &lookup_tool(),
+
+                executor: &Counting {
+                    count: Arc::new(AtomicUsize::new(0)),
+
+                    answer: "ran".into(),
+
+                    sleep: Duration::ZERO,
+                },
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &recording,
             },
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
-            },
-            None::<&mut NoBoundary>,
-            &recording,
             |_| {},
         )
         .await
@@ -337,19 +452,40 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
     };
     generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/text"),
-            &lookup_tool(),
-            &Counting {
-                count: Arc::new(AtomicUsize::new(0)),
-                answer: "ran".into(),
-                sleep: Duration::ZERO,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/text"),
+
+                tools: &lookup_tool(),
+
+                executor: &Counting {
+                    count: Arc::new(AtomicUsize::new(0)),
+
+                    answer: "ran".into(),
+
+                    sleep: Duration::ZERO,
+                },
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &quiet,
             },
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
-            },
-            None::<&mut NoBoundary>,
-            &quiet,
             |_| {},
         )
         .await
@@ -360,83 +496,74 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
     );
 }
 
-/// The per-turn hint lands after the ambient date sentence with the
+/// The per-turn hint lands after the ambient time header with the
 /// place/facts suffix kept behind it, and only when tools are offered:
 /// tool-free requests carry the ambient block untouched.
 #[tokio::test]
-async fn the_hint_rides_after_the_date_sentence_only_when_tools_are_offered() {
-    fn ambient_text(body: &serde_json::Value) -> String {
-        fn text_of(content: &serde_json::Value) -> String {
-            match content {
-                serde_json::Value::String(text) => text.clone(),
-                serde_json::Value::Array(parts) => parts
-                    .iter()
-                    .filter_map(|part| part["text"].as_str())
-                    .collect(),
-                _ => String::new(),
-            }
-        }
-        body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|message| message["role"] == "system")
-            .map(|message| text_of(&message["content"]))
-            .find(|text| text.contains("Today is"))
-            .expect("the ambient block rides the request")
-    }
-
+async fn the_hint_rides_on_the_human_message_only_when_tools_are_offered() {
     let server = mock_openai::start().await;
-    let ambient = "Today is Friday, 2026-11-27. The human is in Paris (timezone: Europe/Paris).";
     let mut offered = spec("mock/text");
-    offered.messages = vec![
-        tessera::generation::Turn::system("core"),
-        tessera::generation::Turn::system(ambient),
-    ];
+    offered.messages = vec![tessera::generation::Turn::system("core")];
     generator(server.base_url.clone())
         .generate_with_tools(
-            &offered,
-            &lookup_tool(),
-            &Counting {
-                count: Arc::new(AtomicUsize::new(0)),
-                answer: "ran".into(),
-                sleep: Duration::ZERO,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &offered,
+                tools: &lookup_tool(),
+                executor: &Counting {
+                    count: Arc::new(AtomicUsize::new(0)),
+                    answer: "ran".into(),
+                    sleep: Duration::ZERO,
+                },
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+                    max_steps: 17,
+                    compaction_enabled: false,
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+                boundary: None::<&mut NoBoundary>,
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
-            },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
         .expect("the tool-bound turn delivers");
     let (_, with_tools) = server.recorded.last().await;
-    let text = ambient_text(&with_tools);
-    assert!(
-        text.starts_with("Today is Friday, 2026-11-27.\n<runtime-turn-hint>"),
-        "the hint lands after the date sentence: {text}"
+    let messages = with_tools["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(
+        messages[0]["content"],
+        json!([{"type": "text", "text": "core"}])
     );
-    assert!(
-        text.ends_with("</runtime-turn-hint> The human is in Paris (timezone: Europe/Paris)."),
-        "the place/facts suffix stays behind the hint: {text}"
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let parts = last["content"]
+        .as_array()
+        .expect("user content becomes parts with hint");
+    assert_eq!(
+        parts.last().unwrap(),
+        &json!({
+            "type": "text",
+            "text": r#"<system-reminder type="runtime-turn-hint">Completed tool turns: 0. Suggested total: 6.</system-reminder>"#
+        })
     );
 
     let mut bare = spec("mock/text");
-    bare.messages = vec![
-        tessera::generation::Turn::system("core"),
-        tessera::generation::Turn::system(ambient),
-    ];
+    bare.messages = vec![tessera::generation::Turn::system("core")];
     generator(server.base_url)
         .generate(&bare, |_| {})
         .await
         .expect("the tool-free turn delivers");
     let (_, tool_free) = server.recorded.last().await;
-    assert_eq!(
-        ambient_text(&tool_free),
-        ambient,
-        "tool-free requests carry the ambient block untouched"
+    assert!(
+        !tool_free.to_string().contains("runtime-turn-hint"),
+        "tool-free requests carry no turn hint"
     );
 }
 
@@ -447,19 +574,40 @@ async fn the_step_bound_fails_past_it_while_the_hint_alone_never_stops() {
     let server = mock_openai::start().await;
     let err = generator(server.base_url.clone())
         .generate_with_tools(
-            &spec("mock/calls-twice-then-answer"),
-            &lookup_tool(),
-            &Counting {
-                count: Arc::new(AtomicUsize::new(0)),
-                answer: "ran".into(),
-                sleep: Duration::ZERO,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/calls-twice-then-answer"),
+
+                tools: &lookup_tool(),
+
+                executor: &Counting {
+                    count: Arc::new(AtomicUsize::new(0)),
+
+                    answer: "ran".into(),
+
+                    sleep: Duration::ZERO,
+                },
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 1,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 1,
-            },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -480,23 +628,46 @@ async fn a_registration_only_batch_consumes_no_turn() {
     let server = mock_openai::start().await;
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/register-then-answer"),
-            &vec![ToolSpec {
-                name: "register_task".into(),
-                description: "register".into(),
-                parameters: json!({"type": "object"}),
-            }],
-            &Counting {
-                count: Arc::new(AtomicUsize::new(0)),
-                answer: "ran".into(),
-                sleep: Duration::ZERO,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/register-then-answer"),
+
+                tools: &[ToolSpec {
+                    name: "register_task".into(),
+
+                    description: "register".into(),
+
+                    parameters: json!({"type": "object"}),
+                }],
+
+                executor: &Counting {
+                    count: Arc::new(AtomicUsize::new(0)),
+
+                    answer: "ran".into(),
+
+                    sleep: Duration::ZERO,
+                },
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
-            },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -521,15 +692,34 @@ async fn a_mid_batch_deadline_resumes_instead_of_reporting() {
     let server = mock_openai::start().await;
     let err = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/calls-twice-then-answer"),
-            &lookup_tool(),
-            &Wedged,
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/calls-twice-then-answer"),
+
+                tools: &lookup_tool(),
+
+                executor: &Wedged,
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -602,15 +792,34 @@ async fn the_first_batch_gate_holds_and_releases_atomically() {
     ];
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/gate-probe"),
-            &tools,
-            &stub,
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/gate-probe"),
+
+                tools: &tools,
+
+                executor: &stub,
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -647,19 +856,40 @@ async fn unregistered_batches_take_the_batch_error_and_run_nothing() {
     let server = mock_openai::start().await;
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/search-then-answer"),
-            &vec![ToolSpec {
-                name: "web_search".into(),
-                description: "search".into(),
-                parameters: json!({"type": "object"}),
-            }],
-            &Closed,
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/search-then-answer"),
+
+                tools: &[ToolSpec {
+                    name: "web_search".into(),
+
+                    description: "search".into(),
+
+                    parameters: json!({"type": "object"}),
+                }],
+
+                executor: &Closed,
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -690,19 +920,40 @@ async fn lone_registration_with_text_answers_without_executing() {
     let server = mock_openai::start().await;
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/register-only-then-answer"),
-            &vec![ToolSpec {
-                name: "register_task".into(),
-                description: "register".into(),
-                parameters: json!({"type": "object"}),
-            }],
-            &Closed,
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/register-only-then-answer"),
+
+                tools: &[ToolSpec {
+                    name: "register_task".into(),
+
+                    description: "register".into(),
+
+                    parameters: json!({"type": "object"}),
+                }],
+
+                executor: &Closed,
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -735,19 +986,40 @@ async fn empty_lone_registration_recovers_without_tools() {
     let server = mock_openai::start().await;
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/register-only-empty-then-answer"),
-            &vec![ToolSpec {
-                name: "register_task".into(),
-                description: "register".into(),
-                parameters: json!({"type": "object"}),
-            }],
-            &Closed,
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/register-only-empty-then-answer"),
+
+                tools: &[ToolSpec {
+                    name: "register_task".into(),
+
+                    description: "register".into(),
+
+                    parameters: json!({"type": "object"}),
+                }],
+
+                executor: &Closed,
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
+                },
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
@@ -779,39 +1051,67 @@ async fn recovery_tool_calls_fail_permanent() {
     let server = mock_openai::start().await;
     let error = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/answer-only-violation"),
-            &vec![
-                ToolSpec {
-                    name: "register_task".into(),
-                    description: "register".into(),
-                    parameters: json!({"type": "object"}),
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/answer-only-violation"),
+
+                tools: &[
+                    ToolSpec {
+                        name: "register_task".into(),
+
+                        description: "register".into(),
+
+                        parameters: json!({"type": "object"}),
+                    },
+                    ToolSpec {
+                        name: "web_search".into(),
+
+                        description: "search".into(),
+
+                        parameters: json!({"type": "object"}),
+                    },
+                ],
+
+                executor: &Closed,
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
-                ToolSpec {
-                    name: "web_search".into(),
-                    description: "search".into(),
-                    parameters: json!({"type": "object"}),
-                },
-            ],
-            &Closed,
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await
         .expect_err("recovery tool calls fail the attempt");
     assert!(
         matches!(
-            error,
-            tessera::generation::GenError::Provider { retryable: false, .. }
+            error.as_ref(),
+            tessera::generation::GenError::Provider {
+                retryable: false,
+                ..
+            }
         ),
         "the violation is permanent: {error:?}"
     );
     assert!(
-        error.to_string().contains("answer-only recovery must not call tools"),
+        error
+            .to_string()
+            .contains("answer-only recovery must not call tools"),
         "the violation carries the source message: {error:?}"
     );
 }
@@ -843,22 +1143,43 @@ async fn explicit_report_lines_accept_for_backed_mcp_only_rounds() {
     let server = mock_openai::start().await;
     let outcome = generator(server.base_url)
         .generate_with_tools(
-            &spec("mock/mcp-report-then-answer"),
-            &vec![
-                ToolSpec {
-                    name: "mcp_widget".into(),
-                    description: "work".into(),
-                    parameters: json!({"type": "object"}),
+            tessera::generation::GenerateWithToolsParams {
+                spec: &spec("mock/mcp-report-then-answer"),
+
+                tools: &[
+                    ToolSpec {
+                        name: "mcp_widget".into(),
+
+                        description: "work".into(),
+
+                        parameters: json!({"type": "object"}),
+                    },
+                    tessera::generation::plan::report_plan_tool_spec(),
+                ],
+
+                executor: &Backed,
+
+                limits: tessera::generation::LoopLimits {
+                    hint_turns: 6,
+
+                    max_steps: 17,
+
+                    compaction_enabled: false,
+
+                    compaction_token_threshold:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+                    compaction_keep_messages:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+                    compaction_summary_target_tokens:
+                        tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+                    compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+                    compaction_routes: None,
                 },
-                tessera::generation::plan::report_plan_tool_spec(),
-            ],
-            &Backed,
-            tessera::generation::LoopLimits {
-                hint_turns: 6,
-                max_steps: 17,
+
+                boundary: None::<&mut NoBoundary>,
+
+                hook: &tessera::generation::plan::NoopPlanHook,
             },
-            None::<&mut NoBoundary>,
-            &tessera::generation::plan::NoopPlanHook,
             |_| {},
         )
         .await

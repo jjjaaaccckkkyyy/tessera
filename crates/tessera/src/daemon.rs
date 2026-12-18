@@ -4,7 +4,6 @@
 use std::io::IsTerminal;
 
 use anyhow::Context;
-use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use crate::claim_check::ClaimCheckStore;
@@ -26,7 +25,7 @@ pub fn init_tracing() {
         .try_init();
 }
 
-/// The AWS config shared by SQS and S3; `SQS_ENDPOINT_URL` points both at
+/// The AWS config shared by SQS and S3; `RUN_SQS_S3_ENDPOINT_URL` points both at
 /// one endpoint (LocalStack in development).
 pub async fn aws_config(sqs: &SqsConfig) -> aws_config::SdkConfig {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
@@ -46,11 +45,24 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
 
     let sdk = aws_config(&config.sqs).await;
     let fabric = SqsFabric::new(&sdk, &config.sqs.queue_url);
-    let store = config
-        .sqs
-        .claim_bucket
-        .as_deref()
-        .map(|bucket| ClaimCheckStore::new(&sdk, bucket, config.sqs.endpoint_url.is_some()));
+    // Derive the bucket's home region once at boot: the queue's region is
+    // not necessarily the bucket's, and a wrong-region client only learns
+    // it from S3 redirect errors.
+    let store = match config.sqs.claim_bucket.as_deref() {
+        Some(bucket) => {
+            Some(ClaimCheckStore::resolve(&sdk, bucket, config.sqs.endpoint_url.is_some()).await)
+        }
+        None => None,
+    };
+    // The settle-time postprocess feed: when the queue URL is set, every
+    // settle mints one job onto it for the `tessera postprocess` consumer.
+    // Oversize jobs ride the same claim-check bucket as envelopes.
+    let postprocess = config.postprocess.queue_url.as_ref().map(|queue_url| {
+        crate::postprocess::PostprocessPublisher::new(
+            SqsFabric::new(&sdk, queue_url),
+            store.clone(),
+        )
+    });
     let keys = Keys::with_prefix(&config.redis.key_prefix);
     let steering = crate::steering::SteeringDeps {
         redis: redis.clone(),
@@ -67,7 +79,20 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     if let Some(base_url) = &config.inference.openrouter_base_url {
         openrouter = openrouter.with_base_url(base_url.clone());
     }
-    let generator = crate::generation::Generator::openrouter(openrouter);
+    let mut generator = crate::generation::Generator::openrouter(openrouter);
+    // Isoquant legs ride the same driver at the Isoquant base URL; without
+    // a key every Isoquant leg fails closed, like an OpenRouter leg without
+    // its key. Boot already refused a default policy naming a keyless
+    // service, so this only arms per-push Isoquant routes.
+    if let Some(api_key) = config.inference.isoquant_api_key.clone() {
+        generator = generator.with_isoquant(
+            crate::generation::IsoquantConfig::new(
+                api_key,
+                config.inference.isoquant_base_url.clone(),
+            )
+            .with_pricing(config.inference.isoquant_pricing.clone()),
+        );
+    }
     let prompts = crate::generation::PromptSource::from_langfuse(&config.langfuse);
     let tracer = crate::observability::Tracer::new(&config.langfuse);
     // Boot-warm the served prompts behind their own budgets; a degraded
@@ -131,21 +156,35 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
             store: store.clone(),
             usage: Some(usage),
             compactor: Some(compactor),
+            postprocess,
         },
         DrainKnobs::from_config(&config),
     );
+    // Cancelling the door's uploads on shutdown: an in-flight
+    // claim-check PUT stops with the daemon instead of riding its cap.
+    let intake_cancel = tokio_util::sync::CancellationToken::new();
     let inlet = SqsInlet::new(
         redis.clone(),
+        redis::Client::open(config.redis.uri.as_str())
+            .expect("redis client builds from a connected URI"),
         keys.clone(),
         fabric,
         store,
         InletKnobs::from(&config.intake),
-    );
+    )
+    .with_cancel(intake_cancel.clone());
     let door = Door::new(config.intake.clone(), config.inference.clone(), inlet)
         .with_tasks(std::sync::Arc::new(tasks), config.worker.task_list_max)
         .with_steering(steering);
 
-    let listener = match TcpListener::bind(("0.0.0.0", config.intake.port)).await {
+    // Keepalive on the bound socket: dead peers stop holding intake
+    // slots forever. Timeouts cap the request (408) and the shutdown
+    // drain; this covers the socket itself.
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.set_keepalive(true)?;
+    socket.bind(format!("0.0.0.0:{}", config.intake.port).parse()?)?;
+    let listener = match socket.listen(1024) {
         Ok(listener) => listener,
         Err(error) => {
             drain.shutdown().await;
@@ -160,7 +199,11 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         claim_check = config.sqs.claim_bucket.is_some(),
         "intake listening"
     );
-    let served = serve(listener, door, shutdown_signal()).await;
+    let served = serve(listener, door, async move {
+        shutdown_signal().await;
+        intake_cancel.cancel();
+    })
+    .await;
     tracing::info!("intake stopped");
     drain.shutdown().await;
     // Flush attempt traces after the daemon stops: outcomes already

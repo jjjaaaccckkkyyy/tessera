@@ -1072,19 +1072,69 @@ fn clamp_domain_ask(
 /// through in order, merge tiers fan out and fuse, and a wedged member times
 /// out into the next entry. Provider outages and empty lists are failures
 /// the ladder walks past; the attempt deadline ends the call retryable.
+/// What one `web_search` call served: the model observation plus the
+/// report telemetry riding the delivered outcome (result count and the
+/// search dialect: serving provider slug, ladder tier, escalated serving
+/// mode) — the source per-member `toolReport` dialect.
+pub struct SearchExecution {
+    pub outcome: CallOutcome,
+    pub result_count: usize,
+    pub provider: Option<String>,
+    pub tier: Option<Vec<String>>,
+    pub served_mode: Option<String>,
+}
+
+impl SearchExecution {
+    fn answered(
+        content: String,
+        result_count: usize,
+        provider: Option<String>,
+        tier: Option<Vec<String>>,
+        served_mode: Option<String>,
+    ) -> Self {
+        Self {
+            outcome: CallOutcome::Answered(content),
+            result_count,
+            provider,
+            tier,
+            served_mode,
+        }
+    }
+
+    fn failed(message: String) -> Self {
+        Self {
+            outcome: CallOutcome::Answered(error_observation(&message)),
+            result_count: 0,
+            provider: None,
+            tier: None,
+            served_mode: None,
+        }
+    }
+
+    fn deadline() -> Self {
+        Self {
+            outcome: CallOutcome::DeadlineExceeded,
+            result_count: 0,
+            provider: None,
+            tier: None,
+            served_mode: None,
+        }
+    }
+}
+
 pub async fn execute_search(
     query: &str,
     bound: &BoundSearch,
     providers: &ProviderRegistry,
     config: &SearchConfig,
     cancel: &CancellationToken,
-) -> (CallOutcome, Vec<BindWarning>) {
+) -> (SearchExecution, Vec<BindWarning>) {
     let mut warnings = Vec::new();
     if query.trim().is_empty() {
         return (
-            CallOutcome::Answered(error_observation(
-                "invalid tool arguments: a non-empty query string is required",
-            )),
+            SearchExecution::failed(
+                "invalid tool arguments: a non-empty query string is required".into(),
+            ),
             warnings,
         );
     }
@@ -1094,12 +1144,16 @@ pub async fn execute_search(
             .and_then(|content| content.effective_budget(config.content_token_ceiling))
     });
     let failures: &mut Vec<String> = &mut Vec::new();
+    // The last attempted member rides the failure report, like the source
+    // failed-member dialect (provider for a single rung, tier for a merge).
+    let mut last_attempted: Option<(Option<String>, Option<Vec<String>>)> = None;
     for entry in &bound.ladder {
         if cancel.is_cancelled() {
-            return (CallOutcome::DeadlineExceeded, warnings);
+            return (SearchExecution::deadline(), warnings);
         }
         match entry {
             LadderEntry::Single(slug) => {
+                last_attempted = Some((Some(slug.clone()), Some(vec![slug.clone()])));
                 let Some(provider) = providers.get(slug.as_str()) else {
                     failures.push(format!("unknown search provider: {slug}"));
                     continue;
@@ -1118,7 +1172,7 @@ pub async fn execute_search(
                     .await
                 {
                     MemberOutcome::Results(found, served_mode) => {
-                        if let Some(mode) = served_mode {
+                        if let Some(mode) = served_mode.as_deref() {
                             warnings.push(BindWarning::new(
                                 "search-served-mode",
                                 format!(
@@ -1133,13 +1187,23 @@ pub async fn execute_search(
                             .collect();
                         let content =
                             serde_json::to_string(&values).unwrap_or_else(|_| "[]".into());
-                        return (CallOutcome::Answered(content), warnings);
+                        return (
+                            SearchExecution::answered(
+                                content,
+                                values.len(),
+                                Some(slug.clone()),
+                                Some(vec![slug.clone()]),
+                                served_mode,
+                            ),
+                            warnings,
+                        );
                     }
                     MemberOutcome::Failure(failure) => failures.push(failure),
-                    MemberOutcome::Deadline => return (CallOutcome::DeadlineExceeded, warnings),
+                    MemberOutcome::Deadline => return (SearchExecution::deadline(), warnings),
                 }
             }
             LadderEntry::Tier(tier) => {
+                last_attempted = Some((None, Some(tier.clone())));
                 let asked = bound.ask.as_ref();
                 let attempts = tier.iter().map(|slug| {
                     let member = asked.map(|ask| ask.member_ask(slug));
@@ -1175,7 +1239,7 @@ pub async fn execute_search(
                             member_failures.push(failure);
                         }
                         TierOutcome::Deadline => {
-                            return (CallOutcome::DeadlineExceeded, warnings);
+                            return (SearchExecution::deadline(), warnings);
                         }
                     }
                 }
@@ -1197,17 +1261,25 @@ pub async fn execute_search(
                 let values: Vec<Value> = fused.iter().map(FusedSearchResult::to_value).collect();
                 let budgeted = apply_content_budget_values(values, content_budget);
                 let content = serde_json::to_string(&budgeted).unwrap_or_else(|_| "[]".into());
-                return (CallOutcome::Answered(content), warnings);
+                return (
+                    SearchExecution::answered(
+                        content,
+                        budgeted.len(),
+                        None,
+                        Some(tier.clone()),
+                        None,
+                    ),
+                    warnings,
+                );
             }
         }
     }
-    (
-        CallOutcome::Answered(error_observation(&format!(
-            "web_search failed: {}",
-            failures.join("; then ")
-        ))),
-        warnings,
-    )
+    let (provider, tier) = last_attempted.unwrap_or((None, None));
+    let mut failed =
+        SearchExecution::failed(format!("web_search failed: {}", failures.join("; then ")));
+    failed.provider = provider;
+    failed.tier = tier;
+    (failed, warnings)
 }
 
 fn apply_content_budget_values(values: Vec<Value>, budget_tokens: Option<u64>) -> Vec<Value> {

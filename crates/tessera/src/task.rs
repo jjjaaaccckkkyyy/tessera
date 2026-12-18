@@ -5,8 +5,8 @@
 //! Storage mirrors the source daemon with Tessera's renames: the index is a
 //! set of message ids per agent, each entry a hash. `mindName` becomes the
 //! optional `agentName`; the push-scoping `conversationId` (gone with
-//! ADR-0007) becomes `interfaceId`. The settling flag and done tombstone keep
-//! their source semantics: a register loses to either, the lister skips
+//! ADR-0007) becomes `interfaceId`. The settling and settled record statuses
+//! keep the source semantics: a register loses to either, the lister skips
 //! either, and the settle marks retire the entry.
 
 use std::collections::HashMap;
@@ -34,9 +34,6 @@ pub const TASK_LIST_MAX_DEFAULT: usize = 10;
 /// floor clamp up at boot.
 pub const TASK_SETTLE_MARGIN_SECONDS: u64 = 45;
 
-/// How long the settling flag survives: a redelivery inside the settle
-/// window loses to it, and the settle MULTI deletes it.
-pub const TASK_SETTLING_TTL_SECONDS: u64 = 15;
 /// The membership window for the per-agent task index: refreshed only by a
 /// fresh registration, never by a revision. It rides its own 600 s rolling
 /// window rather than the entry TTL, so the index survives entry expiry
@@ -45,28 +42,6 @@ pub const TASK_INDEX_TTL_SECONDS: u64 = 600;
 
 pub fn task_entry_ttl_floor(generation_total_ceiling_ms: u64) -> u64 {
     generation_total_ceiling_ms.div_ceil(1000) + TASK_SETTLE_MARGIN_SECONDS
-}
-
-/// Writes the settling flag before the outlet ladder: a redelivery that
-/// lands inside the settle window loses its register to the guards (and
-/// skips the list) instead of reviving the entry. Fail-open like every
-/// other settle step: a write failure only WARNs and the settle proceeds.
-/// The settle MULTI deletes the flag alongside the entry.
-pub async fn mark_task_settling(redis: &mut ConnectionManager, keys: &Keys, message_id: &str) {
-    let result: redis::RedisResult<()> = redis::cmd("SET")
-        .arg(keys.task_settling(message_id))
-        .arg("1")
-        .arg("EX")
-        .arg(TASK_SETTLING_TTL_SECONDS)
-        .query_async(redis)
-        .await;
-    if let Err(error) = result {
-        tracing::warn!(
-            %error,
-            message_id,
-            "settling flag write failed — a redelivery inside the settle window may register"
-        );
-    }
 }
 
 /// Who supplied the turns estimate.
@@ -296,16 +271,23 @@ impl TaskRegistry {
         Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
     }
 
-    async fn flag(&self, key: String) -> Result<bool, TaskError> {
+    /// The push's record status: `settling` or `settled` refuses the write
+    /// first, like the source registry, so a task finishing between
+    /// generation end and settlement never registers.
+    async fn record_status(&self, message_id: &str) -> Result<Option<String>, TaskError> {
         let mut con = self.redis.clone();
-        let value: Option<String> = redis::cmd("GET").arg(key).query_async(&mut con).await?;
-        Ok(value.is_some())
+        let status: Vec<Option<String>> = redis::cmd("HMGET")
+            .arg(self.keys.generation_record(message_id))
+            .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
+            .query_async(&mut con)
+            .await?;
+        Ok(status.into_iter().next().flatten())
     }
 
     /// Registers the push when its estimate exceeds the admission threshold;
     /// below-threshold revisions remove the entry atomically without
-    /// disturbing a live sibling. Loses to the settling flag and the done
-    /// tombstone without writing anything.
+    /// disturbing a live sibling. Loses to a settling or settled record
+    /// without writing anything.
     pub async fn write(
         &self,
         env: &Envelope,
@@ -314,11 +296,14 @@ impl TaskRegistry {
         let mut con = self.redis.clone();
         let index = self.keys.task_index(env.agent_id());
         let hash = self.keys.task_entry(env.agent_id(), env.message_id());
-        if self.flag(self.keys.task_settling(env.message_id())).await? {
-            return Ok(RegisterOutcome::AlreadySettling);
-        }
-        if self.flag(self.keys.task_done(env.message_id())).await? {
-            return Ok(RegisterOutcome::AlreadyDone);
+        match self.record_status(env.message_id()).await?.as_deref() {
+            Some(crate::record::GENERATION_RECORD_SETTLING_STATUS) => {
+                return Ok(RegisterOutcome::AlreadySettling);
+            }
+            Some(crate::record::GENERATION_RECORD_SETTLED_STATUS) => {
+                return Ok(RegisterOutcome::AlreadyDone);
+            }
+            _ => {}
         }
         if registration.estimated_turns <= self.knobs.register_min_turns {
             let mut pipe = redis::pipe();
@@ -382,8 +367,9 @@ impl TaskRegistry {
 
     /// Revises the estimate mid-push: bumps `steers`, sets `latestSteer`,
     /// and never refreshes the TTL. A never-registered push falls back to a
-    /// full write; a below-threshold revision removes the entry. Loses to the
-    /// settling flag and the done tombstone.
+    /// full write; a below-threshold revision removes the entry. A settling
+    /// or settled push absorbs the update silently — no write, no key
+    /// revival.
     pub async fn update(
         &self,
         env: &Envelope,
@@ -393,18 +379,23 @@ impl TaskRegistry {
             self.write(env, registration).await?;
             return Ok(());
         }
-        if self.flag(self.keys.task_settling(env.message_id())).await? {
-            return Ok(());
-        }
-        if self.flag(self.keys.task_done(env.message_id())).await? {
-            return Ok(());
-        }
         let mut con = self.redis.clone();
         let hash = self.keys.task_entry(env.agent_id(), env.message_id());
-        let exists: bool = redis::cmd("EXISTS")
-            .arg(&hash)
-            .query_async(&mut con)
-            .await?;
+        // One pipelined guard round trip: the record status plus the entry
+        // existence land together.
+        let mut guard = redis::pipe();
+        guard
+            .cmd("HMGET")
+            .arg(self.keys.generation_record(env.message_id()))
+            .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
+            .cmd("EXISTS")
+            .arg(&hash);
+        let (status, exists): (Vec<Option<String>>, bool) = guard.query_async(&mut con).await?;
+        match status.into_iter().next().flatten().as_deref() {
+            Some(crate::record::GENERATION_RECORD_SETTLING_STATUS)
+            | Some(crate::record::GENERATION_RECORD_SETTLED_STATUS) => return Ok(()),
+            _ => {}
+        }
         if !exists {
             let outcome = self.write(env, registration).await?;
             if outcome != RegisterOutcome::Fresh {
@@ -476,10 +467,15 @@ impl TaskRegistry {
                     .await?;
                 continue;
             }
-            if self.flag(self.keys.task_settling(id)).await? {
-                continue;
-            }
-            if self.flag(self.keys.task_done(id)).await? {
+            // A push settling or settled never lists: the settling status
+            // lands before the settle MULTI, so a task finishing between
+            // generation end and settlement is excluded.
+            let status = self.record_status(id).await?;
+            if matches!(
+                status.as_deref(),
+                Some(crate::record::GENERATION_RECORD_SETTLING_STATUS)
+                    | Some(crate::record::GENERATION_RECORD_SETTLED_STATUS)
+            ) {
                 continue;
             }
             match parse_task_entry(&fields) {
@@ -611,10 +607,8 @@ impl TaskToolExecutor {
     }
 
     fn retain(&self, registration: &TaskRegistration) {
-        *self.estimate.lock().expect("the task estimate lock holds") = Some((
-            registration.estimated_turns,
-            registration.estimate_source,
-        ));
+        *self.estimate.lock().expect("the task estimate lock holds") =
+            Some((registration.estimated_turns, registration.estimate_source));
     }
 
     /// Whether one registration was accepted for this attempt: the responder
@@ -628,7 +622,7 @@ impl TaskToolExecutor {
     /// The accepted estimate and its source, when one registration landed:
     /// the loop's batch gate and the steering description revision read it.
     pub fn accepted_estimate(&self) -> Option<(u64, EstimateSource)> {
-        self.estimate.lock().expect("the task estimate lock holds").clone()
+        *self.estimate.lock().expect("the task estimate lock holds")
     }
 
     /// Revises the registered description from mid-turn steering, like the
@@ -638,7 +632,10 @@ impl TaskToolExecutor {
             return;
         };
         let registration = TaskRegistration {
-            description: bounded_description(&description, self.registry.knobs().description_max_bytes),
+            description: bounded_description(
+                &description,
+                self.registry.knobs().description_max_bytes,
+            ),
             estimated_turns,
             estimate_source,
         };
@@ -748,11 +745,7 @@ mod tests {
     #[test]
     fn overlong_descriptions_truncate_codepoint_safe_with_marker() {
         let out = bounded_description(&"🌉".repeat(1000), 512);
-        assert!(
-            out.as_bytes().len() <= 512,
-            "bytes: {}",
-            out.as_bytes().len()
-        );
+        assert!(out.len() <= 512, "bytes: {}", out.len());
         assert!(out.ends_with(" (descriptionTruncated)"));
         assert!(!out.contains('�'));
         assert!(out.starts_with(&"🌉".repeat(122)));

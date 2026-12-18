@@ -89,7 +89,7 @@ pub async fn check_url(
         return Err(refuse(
             "domain-allowlist",
             format!(
-                "mcp egress gate refused {url}: allowlist mode permits only MCP_DOMAIN_ALLOWLIST hosts on mcp connections"
+                "mcp egress gate refused {url}: allowlist mode permits only MCP_TRUSTED_HOSTS hosts on mcp connections"
             ),
         ));
     }

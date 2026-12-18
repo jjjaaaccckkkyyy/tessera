@@ -1,0 +1,7 @@
+{
+  "name": "tessera-sync-fallback-prompts",
+  "private": true,
+  "type": "module",
+  "description": "Sync bundled prompt fallbacks from Langfuse Prompt Management (see run.ts)",
+  "scripts": { "sync": "node run.ts" }
+}

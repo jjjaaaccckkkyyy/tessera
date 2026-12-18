@@ -31,8 +31,16 @@ fn config() -> GenerationConfig {
         timeout_ms: 60_000,
         idle_timeout_ms: 35_000,
         total_ceiling_ms: 115_000,
-        recursion_limit: 17,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+        compaction_summary_target_tokens:
+            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+        compaction_inference_routing: None,
         has_openrouter_key: true,
+        has_isoquant_key: true,
     }
 }
 
@@ -107,7 +115,7 @@ async fn a_retryable_failure_mid_loop_resumes_history_on_the_next_route() {
         config(),
     )
     .with_search(search_config(brave_base_url))
-    .respond(&envelope(wire), CancellationToken::new())
+    .respond(&envelope(wire), None, CancellationToken::new())
     .await
     .expect("the fallback leg delivers");
     assert_eq!(reply.reply_text, "Recovered with history.");
@@ -133,7 +141,9 @@ async fn a_retryable_failure_mid_loop_resumes_history_on_the_next_route() {
     assert_eq!(report.get("tool"), Some(&json!("web_search")));
     assert_eq!(report.get("ok"), Some(&json!(true)));
     assert!(
-        report.get("latencyMs").is_some_and(|latency| latency.is_u64()),
+        report
+            .get("latencyMs")
+            .is_some_and(|latency| latency.is_u64()),
         "the carried report names the executed call with its latency: {reply:?}"
     );
 }

@@ -201,12 +201,13 @@ async fn releasing_a_claim_never_deletes_a_newer_owners_lease() {
         .query_async(&mut con)
         .await
         .unwrap();
-    release_claim(&mut con, &key, "claim:older").await.unwrap();
+    let client = redis::Client::open(redis_url()).unwrap();
+    release_claim(&client, &key, "claim:older").await.unwrap();
     assert_eq!(
         infra.seen("release-1").await.as_deref(),
         Some("claim:newer")
     );
-    release_claim(&mut con, &key, "claim:newer").await.unwrap();
+    release_claim(&client, &key, "claim:newer").await.unwrap();
     assert_eq!(infra.seen("release-1").await, None);
     infra.teardown().await;
 }
@@ -341,6 +342,7 @@ async fn an_unreachable_queue_is_503_without_retry_after_or_a_claim() {
     let missing = format!("{}-missing", infra.queue_url);
     let inlet = SqsInlet::new(
         infra.redis.clone(),
+        redis::Client::open(redis_url()).unwrap(),
         infra.keys.clone(),
         tessera::sqs::SqsFabric::new(&infra.sdk, &missing),
         None,

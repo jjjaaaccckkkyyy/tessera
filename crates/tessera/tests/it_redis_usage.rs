@@ -91,7 +91,7 @@ impl Harness {
 }
 
 fn usage_key_suffix(message_id: &str) -> String {
-    format!("usage:{message_id}")
+    format!("gen:{message_id}")
 }
 
 #[tokio::test]
@@ -110,7 +110,7 @@ async fn the_multi_writes_counters_and_refreshes_the_seen_ttl() {
     assert_eq!(first.get("totalTokens").map(String::as_str), Some("15"));
     assert_eq!(first.get("costNanoUsd").map(String::as_str), Some("100000"));
     assert_eq!(first.get("costedSteps").map(String::as_str), Some("1"));
-    assert!(first.get("missingSteps").is_none());
+    assert!(!first.contains_key("missingSteps"));
 
     let second = harness.hash("m2").await;
     assert_eq!(second.get("steps").map(String::as_str), Some("1"));
@@ -135,7 +135,7 @@ async fn the_multi_writes_counters_and_refreshes_the_seen_ttl() {
 async fn a_corrupt_hash_never_emits_a_sum() {
     let harness = Harness::new("corrupt").await;
     let _: () = redis::cmd("HSET")
-        .arg(format!("{}usage:bad", harness.prefix))
+        .arg(format!("{}gen:bad", harness.prefix))
         .arg("steps")
         .arg("nope")
         .query_async(&mut harness.redis.clone())
@@ -149,7 +149,7 @@ async fn a_corrupt_hash_never_emits_a_sum() {
 async fn a_wrong_typed_key_fails_open_with_no_sum() {
     let harness = Harness::new("wrongtype").await;
     let _: () = redis::cmd("SET")
-        .arg(format!("{}usage:flat", harness.prefix))
+        .arg(format!("{}gen:flat", harness.prefix))
         .arg("not-a-hash")
         .query_async(&mut harness.redis.clone())
         .await
@@ -164,7 +164,7 @@ async fn a_wrong_typed_key_fails_open_with_no_sum() {
     // The taint survives a later success: even with a clean hash the total
     // stays absent for this message.
     let _: () = redis::cmd("DEL")
-        .arg(format!("{}usage:flat", harness.prefix))
+        .arg(format!("{}gen:flat", harness.prefix))
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
