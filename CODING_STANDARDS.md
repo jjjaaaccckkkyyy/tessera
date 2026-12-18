@@ -15,7 +15,9 @@ Run every applicable gate before committing or opening a pull request. Never byp
 | Redis tests | `cargo test --features it-redis` | Real Redis via `TEST_REDIS_URL` (dbs `25..=31` only; dbs `0..=24` fail closed) |
 | SQS and S3 tests | `cargo test --features it-sqs` | Real Redis plus LocalStack via `TEST_SQS_ENDPOINT_URL` |
 | Rig isolation | `cargo test --test rig_isolation` | Verifies ADR-0003 (`rig` crates stay inside `crates/tessera/src/generation/`) |
-| Doc guards | `npx --yes tsx scripts/check-*/run.ts` | Runs all 7 scripts wired in `.githooks/pre-commit` and `.github/workflows/guards.yml` |
+| Doc guards | `npx --yes tsx scripts/check-*/run.ts` | Runs all 7 scripts wired in `.githooks/pre-commit` and `.github/workflows/ci.yml` |
+
+`.github/workflows/ci.yml` runs all gates and all test tiers (`CI Gate`) with a JUnit and Markdown test report before merge to `main`.
 
 The 7 doc guards enforce live documentation integrity:
 
