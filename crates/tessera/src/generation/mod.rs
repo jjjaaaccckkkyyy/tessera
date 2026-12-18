@@ -119,7 +119,7 @@ pub struct GenSpec {
     pub model: String,
     /// The full ordered stack: system levels, replayed exchanges, ambient.
     pub messages: Vec<Turn>,
-    /// The incoming human message; always sent last.
+    /// The incoming human message, before steering and tool rounds.
     pub prompt: String,
     /// Optional multimodal content parts for the incoming human message.
     /// When non-empty, these replace `prompt` on the wire verbatim.
@@ -131,8 +131,7 @@ pub struct GenSpec {
     /// `None` leaves reasoning to the model's default (route `effort: null`).
     pub effort: Option<Effort>,
     pub routing: ProviderRouting,
-    /// Idle watchdog window: the stream aborts when no content or reasoning
-    /// arrives for this long.
+    /// Maximum gap between text, reasoning or tool argument fragments.
     pub idle: Duration,
     /// Optional OpenRouter sticky-routing session identifier.
     pub session_id: Option<String>,
@@ -243,7 +242,7 @@ pub struct GenOutcome {
 /// the graph history intact.
 #[derive(Debug, Default)]
 pub struct LoopResume {
-    pub(crate) history: Vec<rig_core::completion::Message>,
+    history: Option<inflight::Transcript>,
     pub(crate) reasoning: String,
     pub(crate) tool_turns: u64,
     pub(crate) tool_calls: Vec<ToolCallReport>,
@@ -258,7 +257,7 @@ pub struct LoopResume {
 
 #[derive(Debug, thiserror::Error)]
 pub enum GenError {
-    /// The idle watchdog fired: no content or reasoning for this long.
+    /// The idle watchdog fired: no text, reasoning or tool arguments for this long.
     #[error("model stream idle for {0:?}")]
     Idle(Duration),
     #[error("provider failure (retryable: {retryable}): {message}")]
@@ -307,7 +306,7 @@ pub struct LoopLimits {
     pub hint_turns: u64,
     /// Hard bound on executed tool rounds; exceeding it fails the attempt.
     pub max_steps: u64,
-    /// In-flight compaction beside tool execution (default off).
+    /// In-flight compaction between tool rounds (default off).
     pub compaction_enabled: bool,
     /// Estimated transcript token threshold above which in-flight compaction triggers.
     pub compaction_token_threshold: u64,

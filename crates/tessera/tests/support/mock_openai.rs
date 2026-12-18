@@ -4,8 +4,7 @@
 //! - `mock/silent`: one reasoning delta, then holds the connection open.
 //! - `mock/keepalive`: one text delta, then SSE keepalive comments forever.
 //! - `mock/empty-frames`: one text delta, then empty-delta data frames forever.
-//! - `mock/tool-call-frames`: one text delta, then a new tool-call part every
-//!   50 ms forever (stream items, but never content or reasoning).
+//! - `mock/tool-call-frames`: one tool call with arguments streamed in fragments.
 //! - `mock/trickle`: text deltas spaced 150 ms apart with keepalive comments
 //!   between them, then a normal finish.
 //! - `mock/http-500`, `mock/http-400`: an error status instead of a stream.
@@ -465,6 +464,21 @@ async fn chat(
                 yield Ok(usage());
                 yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
             }),
+        )
+            .into_response();
+    }
+    if model == "mock/length" {
+        let frames = vec![
+            text("Incomplete summary"),
+            chunk(json!({}), Some("length")),
+            usage(),
+            Bytes::from_static(b"data: [DONE]\n\n"),
+        ];
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(futures::stream::iter(
+                frames.into_iter().map(Ok::<_, Infallible>),
+            )),
         )
             .into_response();
     }
@@ -1093,12 +1107,17 @@ async fn chat(
                 }
             }
             "mock/tool-call-frames" => {
-                yield Ok(text("Hel"));
-                for i in 0.. {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    yield Ok(chunk(json!({"tool_calls":[{"index":i,"id":format!("call_{i}"),"type":"function","function":{"name":"lookup","arguments":""}}]}), None));
-                    yield Ok(chunk(json!({"tool_calls":[{"index":i,"function":{"arguments":"{}"}}]}), None));
+                yield Ok(chunk(json!({"tool_calls": [{
+                    "index": 0, "id": "call_1", "type": "function",
+                    "function": {"name": "lookup", "arguments": ""}
+                }]}), None));
+                for fragment in [r#"{"query":""#, "a", "b", "c", "d", "e", r#""}"#] {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let call = json!({"index": 0, "function": {"arguments": fragment}});
+                    yield Ok(chunk(json!({"tool_calls": [call]}), None));
                 }
+                yield Ok(chunk(json!({}), Some("tool_calls")));
+                yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
             }
             "mock/trickle" => {
                 for t in ["a", "b", "c", "d", "e", "f", "g", "h"] {

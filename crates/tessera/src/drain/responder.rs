@@ -951,7 +951,7 @@ impl Responder for GenerationResponder {
                 prompt_parts.extend(parts);
             }
         }
-        let mut cache_anchors = assembled.cache_anchors;
+        let cache_anchors = assembled.cache_anchors;
         // Drop the trailing incoming Human message from `messages`: it rides
         // once in `GenSpec.prompt` / `GenSpec.prompt_parts`, while `stack_json`
         // records the complete stack including the ambient reminder and
@@ -1024,8 +1024,6 @@ impl Responder for GenerationResponder {
             }));
         }
         let stack_json = serde_json::to_string(&trace_messages).unwrap_or_else(|_| "[]".into());
-        messages.extend(start_steering);
-        cache_anchors.current_turn_idx = Some(messages.len());
         let session_id = format!("{}:{}", envelope.agent_id(), envelope.interface_id());
         // failed trace; only an asked field set produces them.
         let bounds_json = resolved.bounds.map(|bounds| {
@@ -1160,7 +1158,11 @@ impl Responder for GenerationResponder {
                             boundary: boundary.as_mut(),
                             hook: plan_hook,
                         },
-                        resume.take(),
+                        resume.take().or_else(|| {
+                            (!start_steering.is_empty()).then(|| {
+                                crate::generation::LoopResume::with_steering(&spec, &start_steering)
+                            })
+                        }),
                         |_| {
                             if leg_first_chunk.is_none() {
                                 leg_first_chunk = Some(std::time::Instant::now());

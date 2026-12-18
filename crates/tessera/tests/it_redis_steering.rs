@@ -1027,8 +1027,8 @@ async fn start_boundary_injects_pending_steering_and_reports_applied() {
         .steer(&message_id, &steer_body("s-mid", "answer now"))
         .await;
     assert_eq!(status, 202);
-    let envelope =
-        validate_envelope(&envelope_wire(&message_id), &inference().default_route).unwrap();
+    let wire = envelope_wire_for(&message_id, "anthropic/claude-sonnet-4.5");
+    let envelope = validate_envelope(&wire, &inference().default_route).unwrap();
     let responder = GenerationResponder::new(
         Generator::openrouter(OpenRouterConfig::new("sk-or-test").with_base_url(server.base_url)),
         generation_config(),
@@ -1048,12 +1048,18 @@ async fn start_boundary_injects_pending_steering_and_reports_applied() {
         .expect("generation succeeds");
     let (_, body) = server.recorded.last().await;
     let messages = body["messages"].as_array().unwrap();
+    let incoming = messages.iter().position(|m| m["role"] == "user").unwrap();
+    let user_text: String = messages[incoming..]
+        .iter()
+        .map(|m| content_text(&m["content"]))
+        .collect();
+    let (_, after_prompt) = user_text.split_once("hello there").unwrap();
+    assert!(after_prompt.contains("[caller steering] answer now"));
+    assert!(messages[incoming - 1].to_string().contains("cache_control"));
     assert!(
-        messages
+        !messages[incoming..]
             .iter()
-            .any(|message| content_text(&message["content"])
-                .contains("[caller steering] answer now")),
-        "the start boundary injects pending steering: {messages:?}"
+            .any(|m| m.to_string().contains("cache_control"))
     );
     assert_eq!(
         reply.extra.get("steering"),

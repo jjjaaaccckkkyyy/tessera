@@ -83,8 +83,8 @@ impl ToolResultSummarizer {
         let spec = GenSpec {
             service: self.route.service,
             model: self.route.model.clone(),
-            messages: vec![Turn::system(SUMMARY_INSTRUCTIONS), Turn::user(input)],
-            prompt: String::new(),
+            messages: vec![Turn::system(SUMMARY_INSTRUCTIONS)],
+            prompt: input,
             prompt_parts: Vec::new(),
             temperature: self.route.temperature,
             max_output_tokens: Some(max_tokens),
