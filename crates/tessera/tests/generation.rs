@@ -256,8 +256,17 @@ async fn non_content_frames_do_not_reset_the_watchdog() {
 }
 
 #[tokio::test]
-async fn non_content_stream_events_do_not_reset_the_watchdog() {
-    assert_idle_abort("mock/tool-call-frames").await;
+async fn streamed_tool_arguments_reset_the_watchdog() {
+    let server = mock_openai::start().await;
+    let s = GenSpec {
+        idle: Duration::from_millis(400),
+        ..spec("mock/tool-call-frames")
+    };
+    let out = generator(&server.base_url)
+        .generate(&s, |_| panic!("unexpected text or reasoning delta"))
+        .await
+        .expect("streaming tool arguments must keep generation alive");
+    assert!(out.text.is_empty() && out.reasoning.is_empty());
 }
 
 #[tokio::test]

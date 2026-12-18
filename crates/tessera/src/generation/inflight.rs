@@ -1,14 +1,5 @@
-//! In-flight context compaction: an over-threshold transcript summarizes
-//! older tool rounds mid-turn so the next request carries the summary
-//! instead of the replayed rounds.
-//!
-//! Source parity: `generation/context-compaction.ts` — the 5 s bound, the
-//! 4 KiB summary cap, the untrusted-history instruction, and the rule that
-//! a gated check does no inference work while only checks that reach
-//! inference trace. The graph mechanics differ: Tessera history is a plain
-//! `Vec<Message>`, so the update drains the eligible prefix and inserts one
-//! assistant summary at its head instead of anchor-plus-removals. The 1.6K
-//! output-token ceiling rides the summary request's `max_tokens`.
+//! In-flight compaction counts the full transcript but replaces only older
+//! exchanges and completed tool batches, never system messages or steering.
 
 use std::time::Duration;
 
@@ -118,6 +109,64 @@ fn find_keep_start_index(history: &[Message], keep_messages: usize) -> usize {
     keep_start
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct Transcript {
+    pub messages: Vec<Message>,
+    pub current: usize,
+    pub summary: Option<usize>,
+}
+
+impl Transcript {
+    pub fn size(&self, parts: &[super::UserContentPart]) -> (u64, u64) {
+        let (mut bytes, _) = estimate_transcript_tokens(&self.messages);
+        if !parts.is_empty() {
+            // The incoming rig message is a placeholder until wire encoding.
+            bytes -= transcript_bytes(&self.messages[self.current]) as u64;
+            bytes += super::estimate_parts_bytes(parts) as u64;
+        }
+        (bytes, bytes.div_ceil(BYTES_PER_TOKEN))
+    }
+
+    pub fn eligible(&self, keep: usize) -> Vec<usize> {
+        let tail = find_keep_start_index(&self.messages, keep);
+        let active = self
+            .messages
+            .iter()
+            .rposition(has_tool_calls)
+            .unwrap_or(self.current);
+        let mut indices = Vec::new();
+        for (i, message) in self.messages[..tail.min(active)].iter().enumerate() {
+            if Some(i) == self.summary || matches!(message, Message::System { .. }) {
+                continue;
+            }
+            // The loop appends each assistant call and all its results atomically.
+            if i < self.current || has_tool_calls(message) || is_tool_result_message(message) {
+                indices.push(i);
+            }
+        }
+        if !indices.is_empty()
+            && let Some(summary) = self.summary.filter(|&i| i < tail)
+        {
+            indices.insert(0, summary);
+        }
+        indices
+    }
+
+    pub fn replace(&mut self, indices: &[usize], text: &str) {
+        let anchor = indices[0];
+        self.messages[anchor] = Message::assistant(format!("{COMPACTION_MARKER}{}", text.trim()));
+        self.summary = Some(anchor);
+        self.current -= indices[1..].iter().filter(|&&i| i < self.current).count();
+        let mut removed = indices[1..].iter().copied().peekable();
+        let mut index = 0;
+        self.messages.retain(|_| {
+            let keep = removed.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
+    }
+}
+
 /// Eligible prefix length to compact under token-threshold and keep-messages
 /// controls. Never compacts the active (last) assistant round or fewer than
 /// two assistant rounds, and never splits a tool-call/result batch.
@@ -180,8 +229,11 @@ pub fn valid_summary(text: &str) -> bool {
 
 /// The summarizer's records: the eligible messages as role/content JSON.
 pub fn compaction_records(prefix: &[Message]) -> String {
-    let records: Vec<serde_json::Value> = prefix
-        .iter()
+    records_for(prefix.iter())
+}
+
+pub(super) fn records_for<'a>(messages: impl Iterator<Item = &'a Message>) -> String {
+    let records: Vec<serde_json::Value> = messages
         .map(|message| {
             let mut value = serde_json::to_value(message).unwrap_or(serde_json::Value::Null);
             if let Some(content) = value.get("content").cloned() {

@@ -12,7 +12,7 @@ use std::time::Duration;
 use rig_core::catalog::{ModelFacts, ModelSpec};
 use rig_core::completion::message::Reasoning;
 use rig_core::completion::{
-    AssistantContent, AssistantMessage, CompletionRequest, Message, ToolDefinition,
+    AssistantContent, AssistantMessage, CompletionRequest, FinishReason, Message, ToolDefinition,
 };
 use rig_core::driver::Model;
 use rig_core::error::EncodeError;
@@ -27,6 +27,7 @@ use rig_core::wire::{Body, Descriptor, Encoded, Mode, Wire};
 use serde_json::{Value, json};
 
 use super::RouteService;
+use super::inflight::Transcript;
 use super::plan::PlanHook;
 use super::tools::{ToolCall, ToolExecutor, ToolOutcome, ToolSpec};
 use super::{
@@ -44,6 +45,43 @@ const TOOL_CONTEXT_MAX_BYTES: u64 = 1_048_576;
 /// Internal sentinel replaced by `TesseraWire` with exact multimodal content
 /// parts (`UserContentPart::to_wire_json`) right before HTTP transmission.
 const PROMPT_PARTS_SENTINEL: &str = "\u{0000}__TESSERA_PROMPT_PARTS__";
+
+impl From<super::Turn> for Message {
+    fn from(turn: super::Turn) -> Self {
+        match turn.role {
+            Role::System => Message::system(turn.text),
+            Role::User => Message::user(turn.text),
+            Role::Assistant => Message::assistant(turn.text),
+        }
+    }
+}
+
+impl Transcript {
+    fn new(spec: &GenSpec, steering: &[super::Turn]) -> Self {
+        let mut messages: Vec<_> = spec.messages.iter().cloned().map(Message::from).collect();
+        let current = messages.len();
+        messages.push(if spec.prompt_parts.is_empty() {
+            Message::user(spec.prompt.clone())
+        } else {
+            Message::user(PROMPT_PARTS_SENTINEL)
+        });
+        messages.extend(steering.iter().cloned().map(Message::from));
+        Self {
+            messages,
+            current,
+            summary: None,
+        }
+    }
+}
+
+impl super::LoopResume {
+    pub(crate) fn with_steering(spec: &GenSpec, turns: &[super::Turn]) -> Self {
+        Self {
+            history: Some(Transcript::new(spec, turns)),
+            ..Self::default()
+        }
+    }
+}
 
 /// Wrapper around rig's OpenAI Chat Completions wire that splices exact
 /// multimodal content parts, injects transient `<system-reminder>` turn hints,
@@ -377,14 +415,24 @@ impl Client {
     pub(super) async fn generate(
         &self,
         spec: &GenSpec,
-        mut on_delta: impl FnMut(Delta<'_>),
+        on_delta: impl FnMut(Delta<'_>),
     ) -> Result<GenOutcome, Box<GenError>> {
+        self.complete(spec, on_delta)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    async fn complete(
+        &self,
+        spec: &GenSpec,
+        mut on_delta: impl FnMut(Delta<'_>),
+    ) -> Result<(GenOutcome, bool), Box<GenError>> {
         if let Some(unservable) = self.unservable(spec) {
             return Err(Box::new(unservable));
         }
         let mut stream = self
             .model(spec)
-            .stream(request(spec, &[], &[]))
+            .stream(request(spec, &[], &Transcript::new(spec, &[])))
             .map_err(GenError::from)
             .map_err(Box::new)?;
         let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta).await?;
@@ -396,30 +444,33 @@ impl Client {
         let usage = self.turn_usage(spec, &response);
         let served_model = Self::served_model(&response);
         let request_id = response.provider_request_id.clone();
-        Ok(GenOutcome {
-            text,
-            reasoning,
-            usage: usage.clone(),
-            usage_steps: vec![usage],
-            upstream_provider: (spec.service == RouteService::OpenRouter)
-                .then(|| response.extras_lossy::<OpenRouterExt>().provider)
-                .flatten(),
-            tool_turns: 0,
-            tool_calls: Vec::new(),
-            generation_id: response.origin.response_id,
-            served_model,
-            request_id,
-        })
+        let complete_text = response.finish_reason() == Some(FinishReason::Stop)
+            && !response
+                .choice
+                .iter()
+                .any(|part| matches!(part, AssistantContent::ToolCall(_)));
+        Ok((
+            GenOutcome {
+                text,
+                reasoning,
+                usage: usage.clone(),
+                usage_steps: vec![usage],
+                upstream_provider: (spec.service == RouteService::OpenRouter)
+                    .then(|| response.extras_lossy::<OpenRouterExt>().provider)
+                    .flatten(),
+                tool_turns: 0,
+                tool_calls: Vec::new(),
+                generation_id: response.origin.response_id,
+                served_model,
+                request_id,
+            },
+            complete_text,
+        ))
     }
 
-    /// The in-flight compaction check after an executed round: an
-    /// over-threshold transcript summarizes older rounds through the same
-    /// route's model, and the history carries the summary instead of the
-    /// replayed rounds. Gated checks return before any inference; only
-    /// checks that reach inference trace.
     async fn maybe_compact(
         &self,
-        history: &mut Vec<Message>,
+        history: &mut Transcript,
         usage_steps: &mut Vec<super::Usage>,
         spec: &GenSpec,
         limits: &super::LoopLimits,
@@ -427,24 +478,23 @@ impl Client {
         if !limits.compaction_enabled {
             return;
         }
-        let Some(prefix) = super::inflight::compaction_prefix_with_keep(
-            history,
-            limits.compaction_token_threshold,
-            limits.compaction_keep_messages,
-        ) else {
+        let (transcript_bytes, estimated_tokens) = history.size(&spec.prompt_parts);
+        if estimated_tokens <= limits.compaction_token_threshold {
             return;
-        };
+        }
+        let eligible = history.eligible(limits.compaction_keep_messages);
+        if eligible.is_empty() {
+            return;
+        }
         let started = std::time::Instant::now();
-        let (transcript_bytes, estimated_tokens) =
-            super::inflight::estimate_transcript_tokens(history);
         let span = tracing::info_span!(
             "inflight-context-compaction",
             transcriptBytes = transcript_bytes,
             estimatedTokens = estimated_tokens,
-            eligibleMessages = prefix,
+            eligibleMessages = eligible.len(),
         );
         let _guard = span.enter();
-        let records = super::inflight::compaction_records(&history[..prefix]);
+        let records = super::inflight::records_for(eligible.iter().map(|&i| &history.messages[i]));
         let timeout = Duration::from_millis(limits.compaction_timeout_ms);
         let target_tokens = limits.compaction_summary_target_tokens;
         let instructions = super::inflight::compaction_instructions(target_tokens);
@@ -481,13 +531,13 @@ impl Client {
                 cache_anchors: None,
             },
         };
-        let summary = tokio::time::timeout(timeout, self.generate(&summary_spec, |_| {})).await;
+        let summary = tokio::time::timeout(timeout, self.complete(&summary_spec, |_| {})).await;
         let text = summary
             .ok()
             .and_then(|outcome| outcome.ok())
-            .map(|outcome| {
-                usage_steps.push(outcome.usage.clone());
-                outcome.text
+            .and_then(|(outcome, complete_text)| {
+                usage_steps.push(outcome.usage);
+                complete_text.then_some(outcome.text)
             })
             .unwrap_or_default();
         if !super::inflight::valid_summary_for_budget(&text, target_tokens) {
@@ -501,15 +551,7 @@ impl Client {
             );
             return;
         }
-        history.drain(..prefix);
-        history.insert(
-            0,
-            Message::assistant(format!(
-                "{}{}",
-                super::inflight::COMPACTION_MARKER,
-                text.trim()
-            )),
-        );
+        history.replace(&eligible, &text);
         tracing::info!(
             outcome = "completed",
             latencyMs = started.elapsed().as_millis() as u64,
@@ -572,7 +614,9 @@ impl Client {
             return Err(Box::new(unservable));
         }
         let resumed = resume.unwrap_or_default();
-        let mut history: Vec<Message> = resumed.history;
+        let mut history = resumed
+            .history
+            .unwrap_or_else(|| Transcript::new(spec, &[]));
         let mut reasoning_all = resumed.reasoning;
         let mut tool_turns = resumed.tool_turns;
         let mut tool_calls: Vec<super::ToolCallReport> = resumed.tool_calls;
@@ -583,25 +627,40 @@ impl Client {
         loop {
             // Answer-only recovery re-prompts with no tools bound: the model
             // must answer directly, like the source steer without tools.
-            let offered: &[ToolSpec] = if answer_only { &[] } else { tools };
+            let register_name = crate::task::REGISTER_TASK_TOOL_NAME;
+            let report_name = super::plan::REPORT_PLAN_TOOL_NAME;
+            let accepted_before = executor.task_accepted();
+            let hidden = if accepted_before {
+                register_name
+            } else {
+                report_name
+            };
+            let offered: Vec<_> = tools
+                .iter()
+                .filter(|tool| !answer_only && tool.name != hidden)
+                .collect();
             let turn_hint = (!offered.is_empty())
                 .then(|| super::prompts::runtime_turn_hint(tool_turns, limits.hint_turns));
-            let request = request(spec, offered, &history);
-            let mut stream = self
-                .model_with_hint(spec, turn_hint)
-                .stream(request)
-                .map_err(|error| {
-                    Box::new(resume_err(ResumeErrParams {
-                        error: error.into(),
-                        history: &history,
-                        reasoning: &reasoning_all,
-                        tool_turns,
-                        tool_calls: &tool_calls,
-                        tool_budget_used,
-                        steps,
-                        usage_steps: &usage_steps,
-                    }))
-                })?;
+            let request = request(spec, &offered, &history);
+            let mut model = self.model_with_hint(spec, turn_hint);
+            if history.summary.is_some()
+                && let Some(anchors) = model.wire.cache_anchors.as_mut()
+                && anchors.current_turn_idx.is_some()
+            {
+                anchors.current_turn_idx = Some(history.current);
+            }
+            let mut stream = model.stream(request).map_err(|error| {
+                Box::new(resume_err(ResumeErrParams {
+                    error: error.into(),
+                    history: &history,
+                    reasoning: &reasoning_all,
+                    tool_turns,
+                    tool_calls: &tool_calls,
+                    tool_budget_used,
+                    steps,
+                    usage_steps: &usage_steps,
+                }))
+            })?;
             let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta)
                 .await
                 .map_err(|error| {
@@ -726,9 +785,6 @@ impl Client {
             // executed. Only the surviving calls run, concurrently and in
             // declaration order.
             let available = executor.registration_available();
-            let accepted_before = executor.task_accepted();
-            let register_name = crate::task::REGISTER_TASK_TOOL_NAME;
-            let report_name = crate::generation::plan::REPORT_PLAN_TOOL_NAME;
             let mut by_index: Vec<Option<ToolOutcome>> = (0..calls.len()).map(|_| None).collect();
             let register_positions: Vec<usize> = calls
                 .iter()
@@ -797,9 +853,11 @@ impl Client {
                     });
                     results.push((call.id.clone(), call.function.name.clone(), outcome.text));
                 }
-                history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
+                history
+                    .messages
+                    .push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
                 for (id, name, text) in results {
-                    history.push(Message::tool_result(id, name, text));
+                    history.messages.push(Message::tool_result(id, name, text));
                 }
                 if text.is_empty() {
                     answer_only = true;
@@ -807,13 +865,13 @@ impl Client {
                     // re-prompt: freshly drained turns join the history
                     // so steering posted mid-flight rides the answer.
                     if let Some(boundary) = boundary.as_mut() {
-                        for turn in boundary.between_turns().await {
-                            history.push(match turn.role {
-                                Role::System => Message::system(turn.text),
-                                Role::User => Message::user(turn.text),
-                                Role::Assistant => Message::assistant(turn.text),
-                            });
-                        }
+                        history.messages.extend(
+                            boundary
+                                .between_turns()
+                                .await
+                                .into_iter()
+                                .map(Message::from),
+                        );
                     }
                     continue;
                 }
@@ -873,42 +931,6 @@ impl Client {
                         }
                     }
                 }
-                let pending: Vec<(usize, &(RigToolCall, Option<String>))> = calls
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| by_index[*index].is_none())
-                    .collect();
-                let rest: Vec<(usize, ToolOutcome)> =
-                    join_all(pending.iter().map(|(index, (call, invalid))| async move {
-                        (*index, Self::execute_one(executor, call, invalid).await)
-                    }))
-                    .await;
-                for (index, outcome) in rest {
-                    by_index[index] = Some(outcome);
-                }
-            }
-            let mut outcomes: Vec<ToolOutcome> = by_index
-                .into_iter()
-                .map(|outcome| outcome.expect("every call dispatched exactly once"))
-                .collect();
-            if outcomes.iter().any(|outcome| outcome.deadline_exceeded) {
-                // Source: an expired attempt deadline mid-batch fails the
-                // attempt retryable; the failed round's calls never replay,
-                // so the next leg resumes from the pre-round history.
-                return Err(Box::new(GenError::Resume {
-                    message: "generation timeout: the attempt budget expired during a tool turn"
-                        .into(),
-                    tool_turns,
-                    resume: super::LoopResume {
-                        history: history.clone(),
-                        reasoning: reasoning_all.clone(),
-                        tool_turns,
-                        tool_calls: tool_calls.clone(),
-                        tool_budget_used,
-                        steps,
-                        usage_steps: usage_steps.clone(),
-                    },
-                }));
             }
             let registered = executor.task_accepted();
             let registered_now = registered && !accepted_before;
@@ -941,19 +963,57 @@ impl Client {
                     arguments: arguments.as_ref(),
                 })
                 .collect();
+            let round = super::plan::ToolRound {
+                iteration: steps + 1,
+                calls: &round_calls,
+                blocked,
+                registered,
+                registered_now,
+                mcp_only,
+            };
+            hook.on_tool_round(&round);
+            let pending: Vec<(usize, &(RigToolCall, Option<String>))> = calls
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| by_index[*index].is_none())
+                .collect();
+            let rest: Vec<(usize, ToolOutcome)> =
+                join_all(pending.iter().map(|(index, (call, invalid))| async move {
+                    (*index, Self::execute_one(executor, call, invalid).await)
+                }))
+                .await;
+            for (index, outcome) in rest {
+                by_index[index] = Some(outcome);
+            }
+            let mut outcomes: Vec<ToolOutcome> = by_index
+                .into_iter()
+                .map(|outcome| outcome.expect("every call dispatched exactly once"))
+                .collect();
+            if outcomes.iter().any(|outcome| outcome.deadline_exceeded) {
+                // Source: an expired attempt deadline mid-batch fails the
+                // attempt retryable; the failed round's calls never replay,
+                // so the next leg resumes from the pre-round history.
+                return Err(Box::new(GenError::Resume {
+                    message: "generation timeout: the attempt budget expired during a tool turn"
+                        .into(),
+                    tool_turns,
+                    resume: super::LoopResume {
+                        history: Some(history),
+                        reasoning: reasoning_all.clone(),
+                        tool_turns,
+                        tool_calls: tool_calls.clone(),
+                        tool_budget_used,
+                        steps,
+                        usage_steps: usage_steps.clone(),
+                    },
+                }));
+            }
             // An explicit `report_plan` text supplies the round's line only
             // when no other line won it: the first valid call reports
             // accepted, later ones already-reported, the rest keep the
             // executor's skipped observation, like the source turn.
             let explicit_won = matches!(
-                super::plan::round_line(&super::plan::ToolRound {
-                    iteration: 0,
-                    calls: &round_calls,
-                    blocked,
-                    registered,
-                    registered_now,
-                    mcp_only,
-                }),
+                super::plan::round_line(&round),
                 Some((_, ref sources))
                     if sources == &[super::plan::PlanSource::ReportPlan]
             );
@@ -1035,44 +1095,24 @@ impl Client {
                     "tool output exceeds the per-attempt tool context budget; clamped to an error observation"
                 );
             }
-            history.push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
+            history
+                .messages
+                .push(Message::Assistant(AssistantMessage::new(assistant_blocks)));
             for (id, name, text) in results {
-                history.push(Message::tool_result(id, name, text));
+                history.messages.push(Message::tool_result(id, name, text));
             }
-            // The per-round plan hook: the round's results are appended,
-            // the next model call is pending. Fires at most once per
-            // executed round with the 1-based iteration just run; tool-free
-            // turns never reach here. The hook itself applies the source
-            // submission gates from the round flags. Synchronous and
-            // best-effort — the hook spawns its POST and returns, so the
-            // next model call is never stalled. (Sibling anchor: keep this
-            // shape — hook call after results append, before the next
-            // model call.)
-            hook.on_tool_round(&super::plan::ToolRound {
-                iteration: steps,
-                calls: &round_calls,
-                blocked,
-                registered,
-                registered_now,
-                mcp_only,
-            });
             // The mid-generation boundary: freshly drained turns join the
             // history so the next request carries them. An empty drain is a
             // silent no-op; without a boundary the loop runs unchanged.
             if let Some(boundary) = boundary.as_mut() {
-                for turn in boundary.between_turns().await {
-                    history.push(match turn.role {
-                        Role::System => Message::system(turn.text),
-                        Role::User => Message::user(turn.text),
-                        Role::Assistant => Message::assistant(turn.text),
-                    });
-                }
+                history.messages.extend(
+                    boundary
+                        .between_turns()
+                        .await
+                        .into_iter()
+                        .map(Message::from),
+                );
             }
-            // The in-flight compaction check: an over-threshold transcript
-            // summarizes older rounds beside tool execution, so the next
-            // request carries the summary instead of the replayed rounds. A
-            // gated check returns before any inference; only checks that
-            // reach inference trace.
             self.maybe_compact(&mut history, &mut usage_steps, spec, &limits)
                 .await;
         }
@@ -1083,7 +1123,7 @@ impl Client {
 /// so the fallback leg resumes with the graph history intact.
 struct ResumeErrParams<'a> {
     error: GenError,
-    history: &'a [Message],
+    history: &'a Transcript,
     reasoning: &'a str,
     tool_turns: u64,
     tool_calls: &'a [super::ToolCallReport],
@@ -1112,7 +1152,7 @@ fn resume_err(params: ResumeErrParams<'_>) -> GenError {
         message: error.to_string(),
         tool_turns,
         resume: super::LoopResume {
-            history: history.to_vec(),
+            history: Some(history.clone()),
             reasoning: reasoning.to_owned(),
             tool_turns,
             tool_calls: tool_calls.to_vec(),
@@ -1122,27 +1162,16 @@ fn resume_err(params: ResumeErrParams<'_>) -> GenError {
         },
     }
 }
-fn request(spec: &GenSpec, tools: &[ToolSpec], history: &[Message]) -> CompletionRequest {
+fn request(spec: &GenSpec, tools: &[&ToolSpec], history: &Transcript) -> CompletionRequest {
     // Isoquant continues a chain from the prior turn's reasoning: ask rig to
     // keep foreign reasoning blocks as reasoning (rebuilt under the bound
     // `reasoning_content` field) instead of downgrading them to text.
     // OpenRouter legs keep the default, history stays text-only there.
     let foreign_reasoning = spec.service == RouteService::Isoquant;
-    // The assembled stack keeps its source order as distinct messages:
-    // system levels, replayed exchanges, then ambient, ahead of the prompt.
-    let messages = spec.messages.iter().map(|turn| match turn.role {
-        Role::System => Message::system(turn.text.clone()),
-        Role::User => Message::user(turn.text.clone()),
-        Role::Assistant => Message::assistant(turn.text.clone()),
-    });
-    let prompt_msg = if !spec.prompt_parts.is_empty() {
-        Message::user(PROMPT_PARTS_SENTINEL)
-    } else {
-        Message::user(spec.prompt.clone())
-    };
-    let mut req = CompletionRequest::new(prompt_msg).messages(messages);
+    let (before, current) = history.messages.split_at(history.current);
+    let mut req = CompletionRequest::new(current[0].clone()).messages(before.iter().cloned());
     req.chat_history
-        .extend(history.iter().cloned().map(std::sync::Arc::new));
+        .extend(current[1..].iter().cloned().map(std::sync::Arc::new));
     if let Some(temperature) = spec.temperature {
         req = req.temperature(temperature);
     }

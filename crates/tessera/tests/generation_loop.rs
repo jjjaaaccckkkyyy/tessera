@@ -379,9 +379,15 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
     type RecordedRounds = Vec<(u64, Vec<(String, bool)>)>;
     struct Recording {
         rounds: Mutex<RecordedRounds>,
+        executed: Arc<AtomicUsize>,
     }
     impl PlanHook for Recording {
         fn on_tool_round(&self, round: &ToolRound<'_>) {
+            assert_eq!(
+                self.executed.load(Ordering::SeqCst) as u64,
+                round.iteration - 1,
+                "submit progress before dispatching this round"
+            );
             self.rounds.lock().unwrap().push((
                 round.iteration,
                 round
@@ -396,6 +402,7 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
     let server = mock_openai::start().await;
     let recording = Recording {
         rounds: Mutex::new(Vec::new()),
+        executed: Arc::new(AtomicUsize::new(0)),
     };
     let outcome = generator(server.base_url.clone())
         .generate_with_tools(
@@ -405,7 +412,7 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
                 tools: &lookup_tool(),
 
                 executor: &Counting {
-                    count: Arc::new(AtomicUsize::new(0)),
+                    count: recording.executed.clone(),
 
                     answer: "ran".into(),
 
@@ -449,6 +456,7 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
 
     let quiet = Recording {
         rounds: Mutex::new(Vec::new()),
+        executed: Arc::new(AtomicUsize::new(0)),
     };
     generator(server.base_url)
         .generate_with_tools(
@@ -779,6 +787,7 @@ async fn the_first_batch_gate_holds_and_releases_atomically() {
         ran: Mutex::new(Vec::new()),
     };
     let tools = vec![
+        tessera::generation::plan::report_plan_tool_spec(),
         ToolSpec {
             name: "register_task".into(),
             description: "register".into(),
@@ -825,6 +834,21 @@ async fn the_first_batch_gate_holds_and_releases_atomically() {
         .await
         .expect("the loop delivers");
     assert_eq!(outcome.text, "Gated and done.");
+    for (index, body) in server.recorded.bodies().await.iter().enumerate() {
+        let offered: Vec<_> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            offered.contains(&"register_task"),
+            index == 0,
+            "{offered:?}"
+        );
+        assert_eq!(offered.contains(&"report_plan"), index > 0, "{offered:?}");
+        assert!(offered.contains(&"web_search"));
+    }
     // Round one ran registration plus work together; round two's repeat
     // registration errored alone; round three's accepted work ran.
     assert_eq!(

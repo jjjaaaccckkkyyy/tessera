@@ -1,14 +1,8 @@
 //! Working-line plan reporting: the best-effort per-turn status POSTed to
 //! the outcome route while a push generates.
 //!
-//! LOOP ANCHOR (implemented by the tool-loop owner; this module only defines
-//! the contract): after each executed tool round — the results appended to
-//! the history, before the next model call — the loop calls
-//! `hook.on_tool_round(&ToolRound { iteration, calls })` with the 1-based
-//! iteration of the round that just ran: at most once per round, never on
-//! tool-free turns. The call is synchronous and best-effort: the hook spawns
-//! the POST and returns, so it never stalls the next model call — the loop
-//! shape stays untouched apart from this call.
+//! The loop calls the hook after registration and before dispatching work.
+//! The reporter spawns the POST so the tools do not wait for delivery.
 //!
 //! WIRING (implemented by the tool-loop owner): per attempt, build one
 //! [`PlanReporter`] with the outlet handle, the operator knob, the
@@ -64,8 +58,7 @@ pub struct RoundCall<'a> {
     pub arguments: Option<&'a serde_json::Value>,
 }
 
-/// The tool round that just executed: results appended, next model call
-/// pending. `iteration` is 1-based: the first tool round is 1. The gate
+/// The pending tool round. `iteration` is 1-based. The gate
 /// inputs mirror the source turn: `blocked` rounds (no accepted estimate
 /// backing them) and unregistered pushes submit nothing; `registered_now`
 /// lets the fresh description win the round; `mcp_only` lets an explicit
