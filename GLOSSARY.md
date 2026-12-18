@@ -137,7 +137,7 @@ The `<system-reminder>` block prepended onto the incoming human message with a m
 _Avoid_: Date header, context preamble
 
 **Idle watchdog**:
-The rule aborting a model stream after no content or reasoning chunk arrives within the effective idle window. Envelope fields can only shorten the operator default and maximum, and the window stays within the total duration.
+The rule that stops a model stream if no text, reasoning, or tool arguments arrive within the idle window. Envelope fields can only shorten the operator default and maximum, and the window stays within the total duration.
 _Avoid_: Keepalive, stream timeout
 
 **Usage**:

@@ -33,6 +33,9 @@ async fn a_summary_answers_within_its_caps() {
     assert_eq!(summary, "Hello world");
     let (_, body) = server.recorded.last().await;
     let messages = body["messages"].as_array().expect("chat messages ride");
+    let prompt = messages.last().expect("summary prompt");
+    assert_eq!(prompt["role"], "user");
+    assert_eq!(prompt["content"], "a very long tool result");
     assert_eq!(
         messages.len(),
         2,
@@ -49,12 +52,6 @@ async fn a_summary_answers_within_its_caps() {
         })
         .expect("system instruction rides as text");
     assert_eq!(system_text, tessera::generation::SUMMARY_INSTRUCTIONS);
-    assert!(
-        messages[1]["content"]
-            .as_str()
-            .is_some_and(|input| input.contains("a very long tool result")),
-        "the source rides the human message: {body}"
-    );
     assert_eq!(
         body["max_tokens"], 384,
         "the output cap rides max_tokens: {body}"

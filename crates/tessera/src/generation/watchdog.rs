@@ -1,6 +1,6 @@
 //! The idle watchdog over a model stream.
 //!
-//! The window restarts only when a content or reasoning fragment arrives.
+//! Text, reasoning, and tool argument fragments restart the idle window.
 //! SSE keepalive comments never surface as stream items, and other items
 //! (start/end markers, unknown frames) do not count as progress, so a stream
 //! that only pings is treated as silent.
@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use super::{Delta, GenError};
 
 /// Drain `stream` into `(text, reasoning)`, failing with [`GenError::Idle`]
-/// once `idle` passes without a content or reasoning fragment. On expiry the
+/// once `idle` passes without progress. On expiry the
 /// caller drops the stream, which drops the HTTP body and cancels the request.
 pub(super) async fn drain<S>(
     stream: &mut S,
@@ -44,6 +44,9 @@ where
                 deadline = Instant::now() + idle;
                 on_delta(Delta::Reasoning(&t));
                 reasoning.push_str(&t);
+            }
+            Some(Ok(Item::Event(StreamEvent::Arguments { json, .. }))) if !json.is_empty() => {
+                deadline = Instant::now() + idle;
             }
             Some(Ok(_)) => {}
         }
