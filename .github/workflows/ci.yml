@@ -123,18 +123,18 @@ jobs:
           name: test-results
           path: target/nextest/ci/junit.xml
           retention-days: 30
+      - name: Dump test service logs on failure
+        if: failure()
+        run: |
+          echo "::group::Redis logs"
+          docker logs tessera-redis || true
+          echo "::endgroup::"
+          echo "::group::LocalStack logs"
+          docker logs tessera-localstack || true
+          echo "::endgroup::"
       - name: Cleanup test containers
         if: always()
-        run: |
-          if [ "${{ failure() }}" = "true" ]; then
-            echo "::group::Redis logs"
-            docker logs tessera-redis || true
-            echo "::endgroup::"
-            echo "::group::LocalStack logs"
-            docker logs tessera-localstack || true
-            echo "::endgroup::"
-          fi
-          docker rm -f tessera-redis tessera-localstack || true
+        run: docker rm -f tessera-redis tessera-localstack || true
 
   ci-gate:
     name: CI Gate
