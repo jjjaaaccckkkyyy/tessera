@@ -1,0 +1,19 @@
+[package]
+name = "tessera-llm"
+description = "LLM HTTP transport, OpenRouter and Isoquant Rig provider clients, and sans-IO AgentRun runtime (sole rig-core/rig-agent crate per ADR-0003)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures.workspace = true
+reqwest.workspace = true
+rig-agent.workspace = true
+rig-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tessera-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

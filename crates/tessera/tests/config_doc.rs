@@ -41,4 +41,18 @@ fn config_doc_flags_named() {
         missing.is_empty(),
         "flags served but not named in docs/configuration.md: {missing:?}"
     );
+    let retired_flags = [
+        "--keys-json",
+        "--callback-url",
+        "--callback-secret",
+        "--intake-key",
+    ];
+    let still_documented: Vec<_> = retired_flags
+        .iter()
+        .filter(|flag| DOC.contains(*flag))
+        .collect();
+    assert!(
+        still_documented.is_empty(),
+        "retired flags still named in docs/configuration.md: {still_documented:?}"
+    );
 }

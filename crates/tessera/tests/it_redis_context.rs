@@ -1,21 +1,46 @@
-//! The context store against real Redis: round-trips, failed/stale outcomes
-//! leaving the store untouched, idle-TTL expiry, and store-UNAVAILABLE versus
-//! store-empty. `cargo test --features it-redis` (needs TEST_REDIS_URL).
+//! The context store against real DynamoDB: round-trips, failed/stale
+//! outcomes leaving the store untouched, idle-TTL refresh and read-path expiry,
+//! and store-UNAVAILABLE versus store-empty.
+//! `cargo test --features it-sqs` (needs TEST_DYNAMODB_ENDPOINT_URL or TEST_SQS_ENDPOINT_URL).
 
-#![cfg(feature = "it-redis")]
+#![cfg(feature = "it-sqs")]
 
 mod it_support;
 
 use std::time::Duration;
 
-use it_support::{redis_url, run_suffix};
-use tessera::context::{AgentContext, ContextError, ContextStore, append_settled_pair};
+use aws_config::BehaviorVersion;
+use aws_sdk_dynamodb::Client as DynamoClient;
+use aws_sdk_dynamodb::config::{Credentials, Region, retry::RetryConfig, timeout::TimeoutConfig};
+use aws_sdk_dynamodb::types::AttributeValue;
+use it_support::run_suffix;
+use tessera::context::{
+    AgentContext, CompactRewriteOutcome, ContextError, ContextStore, append_settled_pair,
+    ensure_context_table,
+};
 use tessera::envelope::{Envelope, validate_envelope};
 use tessera::keys::Keys;
 use tessera::outlet::CallbackBody;
 
+fn dynamodb_endpoint() -> String {
+    std::env::var("TEST_DYNAMODB_ENDPOINT_URL")
+        .or_else(|_| std::env::var("TEST_SQS_ENDPOINT_URL"))
+        .expect("TEST_DYNAMODB_ENDPOINT_URL or TEST_SQS_ENDPOINT_URL is required")
+}
+
+async fn dynamodb_client(endpoint: &str) -> DynamoClient {
+    let sdk = aws_config::defaults(BehaviorVersion::latest())
+        .endpoint_url(endpoint)
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new("test", "test", None, None, "it"))
+        .load()
+        .await;
+    DynamoClient::new(&sdk)
+}
+
 struct Harness {
-    redis: redis::aio::ConnectionManager,
+    ddb: DynamoClient,
+    table: String,
     keys: Keys,
     agent: String,
     interface: String,
@@ -23,13 +48,17 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        let redis = tessera::redis_client::connect(&redis_url())
+        let ddb = dynamodb_client(&dynamodb_endpoint()).await;
+        let suffix = run_suffix();
+        let table = format!("tessera-it-ctx-{suffix}");
+        ensure_context_table(&ddb, &table)
             .await
-            .expect("connect to test redis");
-        let keys = Keys::with_prefix(&format!("tessera-test-{}:", run_suffix()));
-        let agent = format!("agent-{}", &run_suffix()[..8]);
+            .expect("ensure context table");
+        let keys = Keys::with_prefix(&format!("tessera-test-{suffix}:"));
+        let agent = format!("agent-{}", &suffix[..8]);
         Self {
-            redis,
+            ddb,
+            table,
             keys,
             agent,
             interface: "web".into(),
@@ -37,55 +66,33 @@ impl Harness {
     }
 
     fn store(&self, idle_ttl_seconds: u64) -> ContextStore {
-        ContextStore::new(self.redis.clone(), self.keys.clone(), idle_ttl_seconds)
+        ContextStore::dynamodb(
+            self.ddb.clone(),
+            &self.table,
+            self.keys.clone(),
+            idle_ttl_seconds,
+        )
     }
 
-    async fn get(&self, key: &str) -> Option<String> {
-        redis::cmd("GET")
-            .arg(key)
-            .query_async(&mut self.redis.clone())
+    async fn get_meta(&self) -> Option<std::collections::HashMap<String, AttributeValue>> {
+        self.ddb
+            .get_item()
+            .table_name(&self.table)
+            .key("pk", AttributeValue::S(self.key()))
+            .key("sk", AttributeValue::S("META".into()))
+            .consistent_read(true)
+            .send()
             .await
             .unwrap()
+            .item
     }
 
-    async fn ttl(&self, key: &str) -> i64 {
-        redis::cmd("TTL")
-            .arg(key)
-            .query_async(&mut self.redis.clone())
-            .await
-            .unwrap()
-    }
-
-    async fn key(&self) -> String {
+    fn key(&self) -> String {
         self.keys.context(&self.agent, &self.interface)
     }
 
     async fn teardown(self) {
-        let mut con = self.redis.clone();
-        let prefix = format!("{}*", self.keys.prefix());
-        let mut cursor: u64 = 0;
-        loop {
-            let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(&prefix)
-                .arg("COUNT")
-                .arg(500)
-                .query_async(&mut con)
-                .await
-                .unwrap();
-            if !found.is_empty() {
-                let _: i64 = redis::cmd("UNLINK")
-                    .arg(&found)
-                    .query_async(&mut con)
-                    .await
-                    .unwrap();
-            }
-            if next == 0 {
-                break;
-            }
-            cursor = next;
-        }
+        let _ = self.ddb.delete_table().table_name(&self.table).send().await;
     }
 
     fn envelope(&self, message_id: &str, text: &str) -> Envelope {
@@ -113,7 +120,10 @@ async fn delivered_pairs_are_readable_on_the_next_push() {
     );
     let envelope = h.envelope("msg-1", "hello there");
     let body = CallbackBody::delivered(&envelope, "hi back".into(), Default::default());
-    assert!(append_settled_pair(&store, &envelope, &body).await.unwrap());
+    assert_eq!(
+        append_settled_pair(&store, &envelope, &body).await.unwrap(),
+        Some(2)
+    );
 
     let loaded = store.load(&h.agent, &h.interface).await.unwrap();
     assert_eq!(loaded.summary, "");
@@ -123,10 +133,11 @@ async fn delivered_pairs_are_readable_on_the_next_push() {
 
     let second = h.envelope("msg-2", "and then?");
     let second_body = CallbackBody::delivered(&second, "and then this".into(), Default::default());
-    assert!(
+    assert_eq!(
         append_settled_pair(&store, &second, &second_body)
             .await
-            .unwrap()
+            .unwrap(),
+        Some(4)
     );
     let loaded = store.load(&h.agent, &h.interface).await.unwrap();
     assert_eq!(loaded.messages.len(), 4);
@@ -174,29 +185,43 @@ async fn failed_stale_and_capped_attempts_leave_the_store_untouched() {
         "deterministic boom",
     ] {
         let body = CallbackBody::failed(&envelope, error);
-        assert!(!append_settled_pair(&store, &envelope, &body).await.unwrap());
+        assert_eq!(
+            append_settled_pair(&store, &envelope, &body).await.unwrap(),
+            None
+        );
     }
     assert_eq!(
         store.load(&h.agent, &h.interface).await.unwrap(),
         AgentContext::empty()
     );
-    assert_eq!(h.get(&h.key().await).await, None);
+    assert!(h.get_meta().await.is_none());
     h.teardown().await;
 }
 
 #[tokio::test]
 async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
     let h = Harness::new().await;
-    let store = h.store(2);
+    let store = h.store(3);
     let envelope = h.envelope("msg-1", "short-lived hi");
     let body = CallbackBody::delivered(&envelope, "short-lived reply".into(), Default::default());
     append_settled_pair(&store, &envelope, &body).await.unwrap();
-    let key = h.key().await;
-    let ttl = h.ttl(&key).await;
-    assert!(ttl > 0 && ttl <= 2, "idle ttl refreshes to the knob: {ttl}");
+    let meta1 = h.get_meta().await.expect("meta exists");
+    let exp1 = meta1["expires_at"].as_n().unwrap().parse::<u64>().unwrap();
 
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(h.get(&key).await, None, "idle keys expire");
+    // Refresh before 3s TTL elapses; wait past Turn 1's initial window and ensure live turns stay.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let env2 = h.envelope("msg-2", "refreshed hi");
+    let body2 = CallbackBody::delivered(&env2, "refreshed reply".into(), Default::default());
+    append_settled_pair(&store, &env2, &body2).await.unwrap();
+    let meta2 = h.get_meta().await.expect("meta exists");
+    let exp2 = meta2["expires_at"].as_n().unwrap().parse::<u64>().unwrap();
+    assert!(exp2 > exp1, "idle ttl refreshes: {exp1} -> {exp2}");
+
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let still_live = store.load(&h.agent, &h.interface).await.unwrap();
+    assert_eq!(still_live.messages.len(), 4);
+
+    tokio::time::sleep(Duration::from_millis(2200)).await;
     assert_eq!(
         store.load(&h.agent, &h.interface).await.unwrap(),
         AgentContext::empty()
@@ -208,13 +233,25 @@ async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
 async fn appends_preserve_a_compaction_written_summary() {
     let h = Harness::new().await;
     let store = h.store(60);
-    let key = h.key().await;
-    let _: () = redis::cmd("SET")
-        .arg(&key)
-        .arg(r#"{"summary":"talked about bridges","messages":[]}"#)
-        .query_async(&mut h.redis.clone())
+    store
+        .append_delivered(&h.agent, &h.interface, "old bridge talk", "old reply")
         .await
         .unwrap();
+    let snap = store.load(&h.agent, &h.interface).await.unwrap();
+    assert_eq!(
+        store
+            .compact_rewrite(
+                &h.agent,
+                &h.interface,
+                2,
+                "talked about bridges",
+                snap.revision
+            )
+            .await
+            .unwrap(),
+        CompactRewriteOutcome::Rewritten(0)
+    );
+
     let envelope = h.envelope("msg-9", "more bridge talk");
     let count = store
         .append_delivered(&h.agent, &h.interface, envelope.message_text(), "indeed")
@@ -231,11 +268,13 @@ async fn appends_preserve_a_compaction_written_summary() {
 async fn corrupt_values_read_as_empty_and_self_heal_on_append() {
     let h = Harness::new().await;
     let store = h.store(60);
-    let key = h.key().await;
-    let _: () = redis::cmd("SET")
-        .arg(&key)
-        .arg("not json at all")
-        .query_async(&mut h.redis.clone())
+    h.ddb
+        .put_item()
+        .table_name(&h.table)
+        .item("pk", AttributeValue::S(h.key()))
+        .item("sk", AttributeValue::S("META".into()))
+        .item("body", AttributeValue::S("not json at all".into()))
+        .send()
         .await
         .unwrap();
     assert_eq!(
@@ -279,17 +318,24 @@ async fn writes_never_trim() {
 }
 
 #[tokio::test]
-async fn a_redis_failure_is_unavailable_never_a_new_conversation() {
-    let client = redis::Client::open("redis://127.0.0.1:1/").expect("a client builds");
-    let manager = client
-        .get_connection_manager_lazy(
-            redis::aio::ConnectionManagerConfig::new()
-                .set_number_of_retries(0)
-                .set_connection_timeout(Some(Duration::from_millis(200))),
+async fn a_dynamodb_failure_is_unavailable_never_a_new_conversation() {
+    let sdk = aws_config::defaults(BehaviorVersion::latest())
+        .endpoint_url("http://127.0.0.1:1")
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new("test", "test", None, None, "unreachable"))
+        .retry_config(RetryConfig::disabled())
+        .timeout_config(
+            TimeoutConfig::builder()
+                .connect_timeout(Duration::from_millis(200))
+                .operation_timeout(Duration::from_millis(400))
+                .build(),
         )
-        .expect("lazy builds without connecting");
-    let store = ContextStore::new(
-        manager,
+        .load()
+        .await;
+    let client = DynamoClient::new(&sdk);
+    let store = ContextStore::dynamodb(
+        client,
+        "unreachable-table",
         Keys::with_prefix(&format!("tessera-test-{}:", run_suffix())),
         60,
     );

@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{Infra, KEY, inference};
+use super::{Infra, inference, token};
 
 pub const OUTLET_SECRET: &str = "it-outlet-secret-0123456789";
 
@@ -201,7 +201,7 @@ impl ServedDoor {
     pub async fn post(&self, envelope: &Value) -> (u16, Value) {
         let response = reqwest::Client::new()
             .post(format!("{}/v1/envelopes", self.base))
-            .header("x-api-key", KEY)
+            .bearer_auth(token())
             .json(envelope)
             .send()
             .await
@@ -221,6 +221,7 @@ impl ServedDoor {
 impl Infra {
     pub fn drain_parts<R>(&self, outlet_url: &str, responder: R) -> DrainParts<R> {
         DrainParts {
+            context: tessera::context::ContextStore::memory(self.keys.clone(), 2_592_000),
             redis: self.redis.clone(),
             keys: self.keys.clone(),
             fabric: self.fabric(),
@@ -230,7 +231,6 @@ impl Infra {
             store: self.store(),
             usage: Some(tessera::usage::UsageLedger::memory()),
             compactor: None,
-            postprocess: None,
         }
     }
 

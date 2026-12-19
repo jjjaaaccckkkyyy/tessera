@@ -1,26 +1,16 @@
 //! Tessera: the agent daemon. `main.rs` is a thin shell over this library so
 //! integration tests drive the same code paths the binary runs.
 
-pub mod claim_check;
+pub use tessera_core::{digest_proof, envelope, keys, outlet};
+pub use tessera_http::intake;
+pub use tessera_observability as observability;
+pub use tessera_queue::{claim_check, sqs};
+pub use tessera_store::{context, record, redis_client, steering, task, usage};
+pub use tessera_worker::{compaction, drain};
+
 pub mod cli;
-pub mod compaction;
 pub mod config;
-pub mod context;
 pub mod daemon;
-pub mod digest_proof;
-pub mod drain;
-pub mod envelope;
 pub mod generation;
-pub mod intake;
-pub mod keys;
-pub mod observability;
-pub mod outlet;
-pub mod postprocess;
-pub mod record;
-pub mod redis_client;
 pub mod simulate;
-pub mod simulate_attachments;
-pub mod sqs;
-pub mod steering;
-pub mod task;
-pub mod usage;
+pub use tessera_sim::attachments as simulate_attachments;

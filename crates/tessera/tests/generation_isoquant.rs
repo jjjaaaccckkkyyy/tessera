@@ -238,6 +238,7 @@ async fn isoquant_leg_replays_reasoning_as_reasoning_content() {
                     parameters: json!({"type": "object"}),
                 }],
                 executor: &Lookup,
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 4,
                     max_steps: 17,
@@ -292,6 +293,7 @@ async fn isoquant_leg_replays_reasoning_as_reasoning_content() {
                     parameters: json!({"type": "object"}),
                 }],
                 executor: &Lookup,
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 4,
                     max_steps: 17,

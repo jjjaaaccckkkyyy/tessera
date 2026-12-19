@@ -208,6 +208,7 @@ export const EnvelopeV1 = z.preprocess((value, ctx) => {
   retries: z.number().int().min(0).default(0),
   queuedAt: z.iso.datetime(),
   replyTo: ReplyToV1.optional(),
+  outletId: z.string().min(1).max(256).refine(v => v.trim().length > 0, 'outletId must not be empty or whitespace-only').optional(),
   reportPlan: z.boolean().optional(),
   model: ModelRoutingV1.optional(),
   inference: InferencePolicyV1.optional(),

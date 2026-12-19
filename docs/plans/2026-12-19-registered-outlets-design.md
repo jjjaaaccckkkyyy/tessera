@@ -1,0 +1,7 @@
+# OAuth Intake and replayable Outlet
+
+The daemon authenticates first-party users with email codes or passkeys. An OAuth authorization server issues short-lived signed tokens using authorization code with S256 PKCE or device authorization. A browser can instead present a server-managed session. Intake validates the credential before reading an envelope. It checks scopes separately from ownership.
+
+An owner is a subject and client pair. The server allocates agent IDs and records their owner in DynamoDB. An owner registers an Outlet for one agent with `POST /v1/outlets`, then submits the returned `outletId` on each envelope. A message ID is bound before enqueue so a second caller cannot claim its steering, deduplication or generation record. Redis holds the live stream, tasks, usage and steering. DynamoDB holds identity records and Agent context, not the Envelope.
+
+Clients read `GET /v1/outlets/{outletId}/events` using the same owner and a read scope. Reconnect with `Last-Event-ID` to resume after the last processed event. A terminal reply must reach Redis before settlement. A browser connection is not a receipt. Retain events for 24 hours, including while the client is offline. Keep plan notifications best-effort. A failed terminal write leaves the message for redelivery. Test cross-owner and cross-client access, disconnects, idempotence, expiry, concurrent context updates and graceful shutdown.

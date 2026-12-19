@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LOCALSTACK_PORT="${TESSERA_LOCALSTACK_PORT:-14566}"
+LOCALSTACK_ENDPOINT="${LOCALSTACK_ENDPOINT:-http://127.0.0.1:${LOCALSTACK_PORT}}"
+AWS_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
+QUEUE_NAME="${QUEUE_NAME:-tessera-envelopes}"
+CLAIM_BUCKET_NAME="${CLAIM_BUCKET_NAME:-tessera-claim-check}"
+AUTH_TABLE_NAME="${AUTH_TABLE_NAME:-tessera-auth}"
+CONTEXT_TABLE_NAME="${CONTEXT_TABLE_NAME:-tessera-context}"
+
+export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-test}"
+export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-test}"
+export AWS_DEFAULT_REGION="${AWS_REGION}"
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_CONFIG_FILE=/dev/null
+export AWS_SHARED_CREDENTIALS_FILE=/dev/null
+
+aws_cmd() {
+  if command -v aws >/dev/null 2>&1; then
+    aws --no-cli-pager --region "${AWS_REGION}" --endpoint-url "${LOCALSTACK_ENDPOINT}" "$@"
+  else
+    docker compose exec -T localstack awslocal --region "${AWS_REGION}" "$@"
+  fi
+}
+
+echo "[setup-localstack] ensuring SQS queue ${QUEUE_NAME}..."
+queue_url="$(aws_cmd sqs create-queue \
+  --queue-name "${QUEUE_NAME}" \
+  --attributes VisibilityTimeout=60,ReceiveMessageWaitTimeSeconds=5 \
+  --query QueueUrl --output text)"
+echo "[setup-localstack] sqs ready: ${queue_url}"
+
+echo "[setup-localstack] ensuring S3 bucket ${CLAIM_BUCKET_NAME}..."
+if ! aws_cmd s3api head-bucket --bucket "${CLAIM_BUCKET_NAME}" >/dev/null 2>&1; then
+  aws_cmd s3api create-bucket --bucket "${CLAIM_BUCKET_NAME}" >/dev/null
+fi
+echo "[setup-localstack] s3 ready: ${CLAIM_BUCKET_NAME}"
+
+ensure_table() {
+  local table_name="$1"
+  local has_sk="$2"
+  local ttl_attr="$3"
+
+  echo "[setup-localstack] ensuring DynamoDB table ${table_name}..."
+  if ! aws_cmd dynamodb describe-table --table-name "${table_name}" >/dev/null 2>&1; then
+    if [ "${has_sk}" = "true" ]; then
+      aws_cmd dynamodb create-table \
+        --table-name "${table_name}" \
+        --billing-mode PAY_PER_REQUEST \
+        --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+        --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE >/dev/null
+    else
+      aws_cmd dynamodb create-table \
+        --table-name "${table_name}" \
+        --billing-mode PAY_PER_REQUEST \
+        --attribute-definitions AttributeName=pk,AttributeType=S \
+        --key-schema AttributeName=pk,KeyType=HASH >/dev/null
+    fi
+  fi
+
+  aws_cmd dynamodb wait table-exists --table-name "${table_name}"
+
+  local ttl_status
+  ttl_status="$(aws_cmd dynamodb describe-time-to-live \
+    --table-name "${table_name}" \
+    --query TimeToLiveDescription.TimeToLiveStatus --output text 2>/dev/null || true)"
+  if [ "${ttl_status}" != "ENABLED" ]; then
+    aws_cmd dynamodb update-time-to-live \
+      --table-name "${table_name}" \
+      --time-to-live-specification "Enabled=true,AttributeName=${ttl_attr}" >/dev/null
+  fi
+  echo "[setup-localstack] dynamodb ready: ${table_name} (ttl=${ttl_attr})"
+}
+
+ensure_table "${AUTH_TABLE_NAME}" "false" "expires_at"
+ensure_table "${CONTEXT_TABLE_NAME}" "true" "expires_at"

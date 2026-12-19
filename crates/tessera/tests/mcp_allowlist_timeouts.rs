@@ -23,14 +23,10 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
     let mut argv = vec![
         "tessera",
         "run",
-        "--keys-json",
-        r#"[{"name":"local","key":"change-me-intake-key"}]"#,
+        "--auth-config-file",
+        "test-auth.json",
         "--envelope-queue-url",
         "http://localhost:4566/000000000000/tessera-envelopes",
-        "--callback-url",
-        "http://127.0.0.1:9/cb",
-        "--callback-secret",
-        "callback-secret-0123456789",
         "--openrouter-api-key",
         "test-openrouter-key",
     ];

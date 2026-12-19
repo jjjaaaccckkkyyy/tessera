@@ -1,0 +1,171 @@
+# `tessera-auth`
+
+This crate authenticates users and first-party clients. It issues OAuth tokens and browser sessions and verifies them for Intake. The [HTTP server](../tessera-http/src/intake/access.rs) checks the required scope and [resource ownership](../tessera-http/src/intake/ownership.rs) before allowing access to an Agent, message or Outlet.
+
+## Where to start
+
+- For email codes and passkeys, follow the [identity API](IDENTITY.md) into the [identity routes](./src/identity/routes.rs).
+- For grants and token rotation, start with the [OAuth handlers](./src/oauth.rs) and [grant store](./src/store.rs). [Signing keys](./src/keys.rs) and [browser sessions](./src/session.rs) have separate verification paths.
+- For outbound credentials used to call remote tools, see [tessera-mcp](../tessera-mcp/README.md).
+
+Run `cargo test -p tessera-auth --features test-support` for local identity and OAuth tests. Add `it-dynamodb` to the feature list to exercise a [DynamoDB test endpoint](../../README.md#test-tiers).
+
+## Public Rust interface
+
+- `AuthConfig`: Deserializable operator JSON configuration with redacted `Debug` (`mail_token`, `signing_keys[].private_key_pem`, and `cookie_secret` never print).
+- `Auth::new(config: AuthConfig, client: aws_sdk_dynamodb::Client) -> anyhow::Result<Self>`: Synchronous boot against a preprovisioned DynamoDB table.
+- `Auth::memory(config: AuthConfig) -> anyhow::Result<Self>`: Hermetic in-memory backend for unit and integration tests.
+- `Auth::router(&self) -> axum::Router`: State-resolved Axum router combining OAuth 2.1, discovery, JWKS, BFF session, and `identity::router` routes.
+- `Auth::authenticate(&self, headers: &axum::http::HeaderMap) -> Option<Principal>`: Authenticates `Authorization: Bearer <jwt>` statelessly (zero DynamoDB calls) or BFF session cookies with Origin/Referer and double-submit `X-CSRF-Token` validation.
+- `Auth::rotate_signing_key(&self, kid, private_key_pem)` and `Auth::retire_verifying_key(&self, kid)`: Live Ed25519 signing key rotation and verification key retirement.
+- `Principal`: `{ sub: String, client_id: String, exp: u64, scopes: Vec<String> }` with `Principal::has_scope(&self, scope: &str) -> bool`.
+- `ensure_auth_table(client, table_name)`: Test/setup helper provisioning the single-key DynamoDB table.
+- Feature `test-support`: Exports `test_auth() -> Auth`, `test_auth_config() -> AuthConfig`, and `test_token(sub: &str, client_id: &str, scope: &str) -> String`.
+
+## DynamoDB table schema
+
+`Auth::new` expects `config.table` to be preprovisioned with:
+
+- Primary key: `pk` (`S`, String) hash key only (no sort key).
+- TTL attribute: `expires_at` (`N`, Unix epoch seconds). All read paths also enforce `expires_at > now` in code.
+
+Key namespaces in `config.table`:
+
+- `identity#*`: Email verification, user records, passkeys, challenges and throttling. See [the identity API](IDENTITY.md).
+- `agent#<agentId>` and `message#<sha256>`: Intake's persistent owner bindings. The client ID `bff-session` is reserved for server-managed browser sessions.
+- `auth_code#<sha256>`: Single-use PKCE S256 authorization code record (tracks `used` and `family_id` for replay detection).
+- `device_code#<sha256>`: Device authorization state machine (`pending`, `approved`, `denied`, `consumed`).
+- `user_code#<normalized>`: Single-use normalized user code lookup pointing to `device_code_hash`.
+- `refresh_family#<family_id>`: Refresh token family tracking `active_token_hash`, `generation`, and `revoked`.
+- `refresh#<sha256>`: Refresh token lookup pointing to `family_id` and `generation`.
+- `session#<sha256>`: Server-side BFF session storing `sub`, `csrf_hash`, and `expires_at`.
+
+## Operator JSON configuration (`AuthConfig`)
+
+Both camelCase and snake_case field names are accepted on deserialization.
+
+```json
+{
+  "origin": "https://auth.tessera.example",
+  "rpId": "auth.tessera.example",
+  "mailUrl": "https://mail.tessera.example/send",
+  "mailToken": "redacted-mail-api-token",
+  "table": "tessera-auth",
+  "issuer": "https://auth.tessera.example",
+  "audience": "https://auth.tessera.example",
+  "cookieSecret": "at-least-32-bytes-secret-for-csrf-binding",
+  "sessionCookieName": "tessera_session",
+  "csrfCookieName": "tessera_csrf",
+  "accessTokenTtlSecs": 900,
+  "refreshTokenTtlSecs": 2592000,
+  "authCodeTtlSecs": 120,
+  "deviceCodeTtlSecs": 600,
+  "devicePollIntervalSecs": 5,
+  "sessionTtlSecs": 604800,
+  "signingKeys": [
+    {
+      "kid": "key-2026-01",
+      "privateKeyPem": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
+      "active": true
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "tessera-web",
+      "name": "Tessera Web",
+      "redirectUris": ["https://auth.tessera.example/callback"],
+      "allowedGrants": ["authorization_code", "refresh_token"],
+      "allowedScopes": [
+        "envelopes:write",
+        "tasks:read",
+        "steering:write",
+        "outlets:write",
+        "outlets:read",
+        "agents:write"
+      ]
+    },
+    {
+      "clientId": "tessera-cli",
+      "name": "Tessera CLI",
+      "redirectUris": ["http://127.0.0.1/callback"],
+      "allowedGrants": [
+        "authorization_code",
+        "urn:ietf:params:oauth:grant-type:device_code",
+        "refresh_token"
+      ],
+      "allowedScopes": [
+        "envelopes:write",
+        "tasks:read",
+        "steering:write",
+        "actor",
+        "outlets:write",
+        "outlets:read",
+        "agents:write"
+      ]
+    }
+  ]
+}
+```
+
+Configuration invariants enforced at boot:
+
+- `origin` must be an HTTPS origin with no path, query or fragment. WebAuthn permits plain HTTP only for `localhost`.
+- `issuer` defaults to normalized `origin`; `audience` defaults to `issuer`.
+- `signingKeys` must contain at least one Ed25519 PKCS#8 key; at most one key may set `active: true`.
+- `cookieSecret` is optional; when non-empty, it must be at least 32 bytes.
+- `redirectUris` forbid fragments and non-loopback `http://` schemes; RFC 8252 loopback dynamic ports are permitted only when the registered URI uses `127.0.0.1` or `[::1]` without an explicit port.
+
+## Scopes
+
+Public scopes:
+
+- `envelopes:write`
+- `tasks:read`
+- `steering:write`
+- `actor` (privileged; never granted by default and never granted to BFF cookie sessions)
+- `outlets:write`
+- `outlets:read`
+- `agents:write`
+
+Omitting `scope` in authorization requests grants the client's `allowedScopes` excluding `actor`. Obtaining `actor` requires explicit `actor` in both `client.allowedScopes` and the requested `scope` parameter.
+
+## HTTP endpoints
+
+### Discovery and keys
+
+- `GET /.well-known/oauth-authorization-server`: OAuth 2.1 authorization server metadata (`code_challenge_methods_supported: ["S256"]`, `grant_types_supported: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"]`; password and client credentials grants are omitted and rejected).
+- `GET /.well-known/oauth-protected-resource`: Protected resource metadata pointing to `issuer`.
+- `GET /.well-known/jwks.json`: Ed25519 (`OKP` / `Ed25519` / `EdDSA`) public key set for active and non-retired verification keys.
+
+### Authorization code + PKCE S256
+
+1. Browser initiates `GET /oauth/authorize` (or CSRF-protected `POST /oauth/authorize`) with `response_type=code`, `client_id`, registered `redirect_uri`, `code_challenge`, and `code_challenge_method=S256`.
+2. Unauthenticated `GET` returns `401` JSON (`login_required`) or `302` to `<origin>/login?next=...` when `Accept` includes `text/html`.
+3. Authenticated first-party requests issue a single-use authorization code (`auth_code#<sha256>`) and redirect `302` to `redirect_uri?code=...&state=...` with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
+4. Client exchanges `POST /oauth/token` (`application/x-www-form-urlencoded`) with `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, and `code_verifier`. Replaying a used code returns `invalid_grant` and revokes the associated refresh token family.
+
+### Device authorization grant (RFC 8628)
+
+1. Device calls `POST /oauth/device_authorization` with `client_id` and optional `scope`, receiving `device_code`, `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`, and `interval`.
+2. Device polls `POST /oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code`, `device_code`, and `client_id`. Unapproved polls return `authorization_pending`, or `slow_down` when polling faster than `interval`.
+3. Authenticated user visits `GET /oauth/device` and submits `POST /oauth/device/verify` (or `POST /oauth/device`) with `user_code` and optional `approve` (`true`/`false`), authenticated by BFF session cookie + `Origin` + `X-CSRF-Token`.
+4. Once approved, the next poll atomically consumes the device code and returns an Ed25519 `access_token` and `refresh_token`. Denied requests return `access_denied`.
+
+### Refresh rotation and revocation
+
+- `POST /oauth/token` with `grant_type=refresh_token` validates `client_id` and optional narrowed `scope`, rotates the refresh token in place (`generation + 1`), and issues a new Ed25519 JWT `access_token` and `refresh_token`.
+- Presenting any previously rotated-out refresh token revokes the entire `refresh_family#<family_id>` so even the latest token stops working (`invalid_grant`).
+- `POST /oauth/revoke` (`token`, `client_id`) revokes the token's family.
+- `grant_type=password` and `grant_type=client_credentials` are rejected with `400 unsupported_grant_type`.
+
+### BFF cookie sessions
+
+- Verified users receive two `Set-Cookie` headers from the `SessionIssuer`: an `HttpOnly; SameSite=Lax; Path=/` session cookie (`Secure` on `https://` origins) and a readable `SameSite=Lax; Path=/` CSRF cookie bound to the server-side session's `csrf_hash`.
+- `Auth::authenticate` verifies `Origin` (or `Referer` origin when `Origin` is absent, rejecting `Sec-Fetch-Site: cross-site` or `same-site`), constant-time equality between the CSRF cookie and `X-CSRF-Token`, and constant-time equality against the server-side session binding.
+- `GET /oauth/session` returns current session state (`401` when unauthenticated).
+- `POST /oauth/logout` requires valid BFF Origin + CSRF headers, deletes the server-side session, and expires both cookies.
+
+### Stateless JWT verification
+
+- `Auth::authenticate` verifies `Authorization: Bearer <jwt>` completely in memory without hitting DynamoDB.
+- Enforces `alg == "EdDSA"`, `typ` (`at+jwt` or `JWT` if present), pinned `kid` lookup in the JWKS keyring, strict Ed25519 signature verification (`verify_strict`), pinned `iss`, pinned `aud`, `now < exp`, and `nbf <= now` if present.

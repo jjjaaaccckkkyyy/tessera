@@ -7,13 +7,19 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
-use tessera::config::{InferenceConfig, IntakeConfig, IntakeKey};
+use tessera::config::{InferenceConfig, IntakeConfig};
 use tessera::envelope::InferenceRoute;
-use tessera::intake::{Door, Inlet, InletOutcome, Push};
+use tessera::intake::{Access, Door, Inlet, InletOutcome, Push};
 use tessera::task::{EstimateSource, TaskError, TaskListItem, TaskLister};
 use tower::ServiceExt;
 
-const KEY: &str = "producer-key-0001";
+fn token() -> String {
+    tessera_auth::test_token(
+        "sub-producer",
+        "producer",
+        "envelopes:write tasks:read steering:write",
+    )
+}
 
 #[derive(Clone)]
 struct FakeInlet;
@@ -72,11 +78,6 @@ impl TaskLister for ScriptedLister {
 fn intake_config() -> IntakeConfig {
     IntakeConfig {
         port: 0,
-        keys: vec![IntakeKey {
-            name: "producer".into(),
-            key: KEY.into(),
-            actor: false,
-        }],
         body_warn_bytes: 1_048_576,
         seen_ttl_seconds: 3600,
         max_backlog: 16,
@@ -132,8 +133,13 @@ struct Harness {
 impl Harness {
     fn with(answer: ScriptedLister, max: usize) -> Self {
         let lister = answer.clone();
-        let door =
-            Door::new(intake_config(), inference(), FakeInlet).with_tasks(Arc::new(answer), max);
+        let door = Door::new(
+            intake_config(),
+            inference(),
+            FakeInlet,
+            Access::harness(tessera_auth::test_auth()),
+        )
+        .with_tasks(Arc::new(answer), max);
         Self { door, lister }
     }
 
@@ -141,10 +147,10 @@ impl Harness {
         self.door.router()
     }
 
-    async fn get(&self, path: &str, key: Option<&str>) -> (StatusCode, Value) {
+    async fn get(&self, path: &str, token: Option<&str>) -> (StatusCode, Value) {
         let mut request = Request::get(path);
-        if let Some(key) = key {
-            request = request.header("x-api-key", key);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
         }
         let response = self
             .router()
@@ -167,7 +173,7 @@ async fn tasks_list_projects_entries_with_no_storage_leakage() {
         item("msg-b", "2026-11-18T11:00:00.000Z"),
     ];
     let h = Harness::with(ScriptedLister::items(listed.clone()), 10);
-    let (status, body) = h.get("/v1/tasks/agent-7", Some(KEY)).await;
+    let (status, body) = h.get("/v1/tasks/agent-7", Some(&token())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"tasks": listed}));
     assert_eq!(h.lister.calls(), ["agent-7"]);
@@ -176,6 +182,7 @@ async fn tasks_list_projects_entries_with_no_storage_leakage() {
 #[tokio::test]
 async fn malformed_tasks_routes_404_without_touching_the_lister() {
     let h = Harness::with(ScriptedLister::items(vec![]), 10);
+    let auth = token();
     for path in [
         "/v1/tasks/%ZZ",
         "/v1/tasks/%",
@@ -184,7 +191,7 @@ async fn malformed_tasks_routes_404_without_touching_the_lister() {
         "/v1/tasks",
         "/v1/tasks/",
     ] {
-        let (status, body) = h.get(path, Some(KEY)).await;
+        let (status, body) = h.get(path, Some(&auth)).await;
         assert_eq!((path, status), (path, StatusCode::NOT_FOUND), "{path}");
         assert_eq!(body, json!({"error": "not found"}), "{path}");
     }
@@ -194,18 +201,31 @@ async fn malformed_tasks_routes_404_without_touching_the_lister() {
 #[tokio::test]
 async fn tasks_rejects_missing_or_wrong_keys_before_the_lister_runs() {
     let h = Harness::with(ScriptedLister::items(vec![]), 10);
-    for key in [None, Some("wrong-key")] {
-        let (status, body) = h.get("/v1/tasks/agent-7", key).await;
+    let valid = token();
+    let mut tampered = valid.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    for cred in [None, Some(""), Some("wrong-key"), Some(tampered.as_str())] {
+        let (status, body) = h.get("/v1/tasks/agent-7", cred).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body, json!({"error": "unauthorized"}));
     }
+    let dup = Request::get("/v1/tasks/agent-7")
+        .header("authorization", format!("Bearer {valid}"))
+        .header("authorization", format!("Bearer {valid}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        h.router().oneshot(dup).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert!(h.lister.calls().is_empty());
 }
 
 #[tokio::test]
 async fn tasks_maps_a_lister_failure_to_503() {
     let h = Harness::with(ScriptedLister::failing(), 10);
-    let (status, body) = h.get("/v1/tasks/agent-7", Some(KEY)).await;
+    let (status, body) = h.get("/v1/tasks/agent-7", Some(&token())).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body, json!({"error": "inlet unreachable"}));
 }
@@ -213,7 +233,7 @@ async fn tasks_maps_a_lister_failure_to_503() {
 #[tokio::test]
 async fn tasks_answers_an_unknown_agent_with_an_empty_list() {
     let h = Harness::with(ScriptedLister::items(vec![]), 10);
-    let (status, body) = h.get("/v1/tasks/nobody", Some(KEY)).await;
+    let (status, body) = h.get("/v1/tasks/nobody", Some(&token())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"tasks": []}));
 }
@@ -242,7 +262,7 @@ async fn tasks_caps_results_at_the_wired_limit_newest_first() {
         .rev()
         .collect();
     let h = Harness::with(ScriptedLister::items(listed), 10);
-    let (status, body) = h.get("/v1/tasks/agent-7", Some(KEY)).await;
+    let (status, body) = h.get("/v1/tasks/agent-7", Some(&token())).await;
     assert_eq!(status, StatusCode::OK);
     let tasks = body["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 10);
@@ -251,12 +271,17 @@ async fn tasks_caps_results_at_the_wired_limit_newest_first() {
 
 #[tokio::test]
 async fn tasks_answers_empty_when_no_seam_is_wired() {
-    let door = Door::new(intake_config(), inference(), FakeInlet);
+    let door = Door::new(
+        intake_config(),
+        inference(),
+        FakeInlet,
+        Access::harness(tessera_auth::test_auth()),
+    );
     let response = door
         .router()
         .oneshot(
             Request::get("/v1/tasks/agent-7")
-                .header("x-api-key", KEY)
+                .header("authorization", format!("Bearer {}", token()))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -275,10 +300,11 @@ async fn tasks_answers_empty_when_no_seam_is_wired() {
 #[tokio::test]
 async fn tasks_lists_opaque_agent_ids_and_decoded_segments() {
     let h = Harness::with(ScriptedLister::items(vec![]), 10);
+    let auth = token();
     // Tessera agent ids are opaque, not UUIDs: no 404 for non-UUID shapes.
-    let (status, _) = h.get("/v1/tasks/web-agent-7", Some(KEY)).await;
+    let (status, _) = h.get("/v1/tasks/web-agent-7", Some(&auth)).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = h.get("/v1/tasks/agent%2F7", Some(KEY)).await;
+    let (status, _) = h.get("/v1/tasks/agent%2F7", Some(&auth)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(h.lister.calls(), ["web-agent-7", "agent/7"]);
 }
@@ -287,7 +313,7 @@ async fn tasks_lists_opaque_agent_ids_and_decoded_segments() {
 async fn tasks_answers_503_while_draining() {
     let h = Harness::with(ScriptedLister::items(vec![]), 10);
     h.door.start_draining();
-    let (status, body) = h.get("/v1/tasks/agent-7", Some(KEY)).await;
+    let (status, body) = h.get("/v1/tasks/agent-7", Some(&token())).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body, json!({"error": "draining"}));
     assert!(h.lister.calls().is_empty());

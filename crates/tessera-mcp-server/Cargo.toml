@@ -1,0 +1,41 @@
+[package]
+name = "tessera-mcp-server"
+description = "Tessera OAuth-protected inbound MCP Streamable HTTP server and agent SSE gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tessera-mcp-server"
+path = "src/main.rs"
+
+[dependencies]
+tessera-auth.workspace = true
+tessera-core.workspace = true
+tessera-http.workspace = true
+tessera-observability.workspace = true
+tessera-queue.workspace = true
+tessera-store.workspace = true
+tessera-transport.workspace = true
+anyhow.workspace = true
+async-stream.workspace = true
+aws-config.workspace = true
+aws-sdk-dynamodb.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures.workspace = true
+redis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tessera-auth = { path = "../tessera-auth", features = ["test-support"] }
+tower.workspace = true

@@ -1,6 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["crates/tessera"]
+members = [
+    "crates/tessera-auth",
+    "crates/tessera-transport",
+    "crates/tessera-core",
+    "crates/tessera-queue",
+    "crates/tessera-store",
+    "crates/tessera-tools",
+    "crates/tessera-mcp",
+    "crates/tessera-observability",
+    "crates/tessera-llm",
+    "crates/tessera-generation",
+    "crates/tessera-sim",
+    "crates/tessera-http",
+    "crates/tessera-worker",
+    "crates/tessera-mcp-server",
+    "crates/tessera",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,25 +25,43 @@ rust-version = "1.98"
 publish = false
 
 [workspace.dependencies]
+tessera-auth = { path = "crates/tessera-auth" }
+tessera-transport = { path = "crates/tessera-transport" }
+tessera-core = { path = "crates/tessera-core" }
+tessera-queue = { path = "crates/tessera-queue" }
+tessera-store = { path = "crates/tessera-store" }
+tessera-tools = { path = "crates/tessera-tools" }
+tessera-mcp = { path = "crates/tessera-mcp" }
+tessera-observability = { path = "crates/tessera-observability" }
+tessera-llm = { path = "crates/tessera-llm" }
+tessera-generation = { path = "crates/tessera-generation" }
+tessera-sim = { path = "crates/tessera-sim" }
+tessera-http = { path = "crates/tessera-http" }
+tessera-worker = { path = "crates/tessera-worker" }
+tessera-mcp-server = { path = "crates/tessera-mcp-server" }
 # rig is pre-1.0 and churns between minors: pin exactly, and move every rig
-# crate (rig-core, rig-agent, rig-rmcp) together. Only `tessera::generation`
-# may import it; `tests/rig_isolation.rs` enforces that.
+# crate (rig-core, rig-agent, rig-rmcp) together. Only `tessera-llm`
+# may depend on or import it; `crates/tessera/tests/rig_isolation.rs` enforces that.
 rig-core = { version = "=0.46.0", features = ["reqwest"] }
+rig-agent = { version = "=0.46.0", default-features = false }
 
 anyhow = "1.0.104"
 async-stream = "0.3"
 aws-config = { version = "1.13.3", features = ["behavior-version-latest"] }
+aws-sdk-dynamodb = "1.144.0"
 aws-sdk-s3 = "1.161.0"
 aws-sdk-sqs = "1.122.0"
 axum = "0.8.9"
 base64 = "0.22.1"
 bytes = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+ciborium = "0.2.2"
 clap = { version = "4.6", features = ["derive", "env"] }
 # MCP private-key-jwt: Ed25519 (EdDSA) and RSA (RS256) client assertions.
 ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem"] }
 encoding_rs = "0.8.44"
 futures = "0.3.34"
+getrandom = "0.3"
 hex = "0.4.3"
 # sha3 0.12 has no block-level core, so HMAC-SHA3-512 is `hmac::SimpleHmac`.
 hmac = "0.13.0"
@@ -35,6 +69,7 @@ hyper = "1"
 opentelemetry = "0.33.0"
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-client", "reqwest-rustls", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["trace"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
 pkcs8 = "0.10"
 redis = { version = "1.8.2", features = ["tokio-comp", "connection-manager"] }
 rsa = { version = "0.9", features = ["sha2"] }
@@ -50,6 +85,7 @@ tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7.20"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tracing-opentelemetry = "0.34.0"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "registry"] }
 url = "2.5.8"
 uuid = { version = "1.29", features = ["v4"] }

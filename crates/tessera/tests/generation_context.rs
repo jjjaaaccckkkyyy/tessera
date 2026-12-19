@@ -11,7 +11,6 @@ use opentelemetry_sdk::{
     error::OTelSdkResult,
     trace::{SpanData, SpanExporter},
 };
-use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tessera::compaction::{
@@ -22,7 +21,6 @@ use tessera::context::{AgentContext, ContextMessage, ContextRole, ContextStore};
 use tessera::drain::{AttemptError, GenerationResponder, Responder};
 use tessera::envelope::{InferenceRoute, validate_envelope};
 use tessera::generation::{Effort, GenerationConfig};
-use tessera::keys::Keys;
 use tessera::observability::{AttemptSettlement, AttemptStart, SettledOutcome, Tracer};
 use tessera::outlet::CallbackBody;
 use tokio_util::sync::CancellationToken;
@@ -75,6 +73,7 @@ fn context() -> AgentContext {
                 text: "bridges span things".into(),
             },
         ],
+        revision: 0,
     }
 }
 
@@ -201,15 +200,7 @@ fn empty_replies_are_not_usable_summaries() {
 }
 
 fn unreachable_store() -> ContextStore {
-    let client = redis::Client::open("redis://127.0.0.1:1/").expect("a client always builds");
-    let manager = client
-        .get_connection_manager_lazy(
-            redis::aio::ConnectionManagerConfig::new()
-                .set_number_of_retries(0)
-                .set_connection_timeout(Some(Duration::from_millis(200))),
-        )
-        .expect("lazy builds without connecting");
-    ContextStore::new(manager, Keys::with_prefix("tessera-test:"), 60)
+    ContextStore::unreachable("context store unreachable in test")
 }
 
 #[tokio::test]

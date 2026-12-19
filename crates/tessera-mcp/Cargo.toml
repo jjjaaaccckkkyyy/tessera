@@ -1,0 +1,29 @@
+[package]
+name = "tessera-mcp"
+description = "MCP JSON-RPC client, OAuth2 private-key-jwt auth, egress policy, Redis tool catalog, and server registry for Tessera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+futures.workspace = true
+hex.workspace = true
+pkcs8.workspace = true
+redis.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tessera-core.workspace = true
+tessera-tools.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true

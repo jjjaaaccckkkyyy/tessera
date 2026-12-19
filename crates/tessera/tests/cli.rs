@@ -12,11 +12,11 @@ fn tessera(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn help_lists_run_postprocess_and_simulate() {
+fn help_lists_run_and_simulate() {
     let out = tessera(&["--help"]);
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
-    for command in ["run", "postprocess", "simulate"] {
+    for command in ["run", "simulate"] {
         assert!(help.contains(command), "help lacks `{command}`:\n{help}");
     }
 }
@@ -26,12 +26,6 @@ fn each_subcommand_parses() {
     assert!(matches!(
         Cli::try_parse_from(["tessera", "run"]).unwrap().command,
         Sub::Run(_)
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["tessera", "postprocess"])
-            .unwrap()
-            .command,
-        Sub::Postprocess(_)
     ));
     assert!(matches!(
         Cli::try_parse_from(["tessera", "simulate"])
@@ -51,39 +45,6 @@ fn a_bare_invocation_is_rejected() {
 #[test]
 fn an_unknown_subcommand_is_rejected() {
     assert!(Cli::try_parse_from(["tessera", "serve"]).is_err());
-}
-
-#[test]
-fn postprocess_help_lists_the_consumer_flags() {
-    let out = tessera(&["postprocess", "--help"]);
-    assert!(out.status.success());
-    let help = String::from_utf8_lossy(&out.stdout);
-    for flag in [
-        "--postprocess-queue-url",
-        "--postprocess-workers",
-        "--postprocess-compact-inference-routing",
-        "--postprocess-compact-sink-url",
-        "--postprocess-compact-keep-messages",
-        "--postprocess-compact-token-threshold",
-        "--postprocess-compact-message-threshold",
-        "--postprocess-compact-summary-target-tokens",
-    ] {
-        assert!(
-            help.contains(flag),
-            "postprocess --help lacks `{flag}`:\n{help}"
-        );
-    }
-}
-
-#[test]
-fn postprocess_without_a_queue_url_refuses_loudly() {
-    let out = tessera(&["postprocess"]);
-    assert!(!out.status.success(), "`postprocess` exited zero");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("POSTPROCESS_QUEUE_URL"),
-        "`postprocess` stderr: {stderr}"
-    );
 }
 
 fn simulate_env(server: &support::mock_openai::MockServer) -> Vec<(String, String)> {

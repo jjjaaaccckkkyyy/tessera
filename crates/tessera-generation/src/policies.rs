@@ -1,0 +1,571 @@
+//! Composable Tessera agent turn policies running on top of
+//! `tessera_llm::TurnPolicy` (`AgentRun`).
+//!
+//! Splits Tessera's domain rules cleanly out of the LLM transport/runtime:
+//! - [`TaskGatePolicy`]: dynamic `register_task` / `report_plan` visibility,
+//!   batch-atomic first-round registration gate, and `answer_only` recovery.
+//! - [`PlanPolicy`]: [`PlanHook::on_tool_round`] emission and explicit
+//!   `report_plan` reconciliation.
+//! - [`SteeringPolicy`]: drains [`BetweenTurns`] into [`RunSession`].
+//! - [`InlineCompactPolicy`]: measures [`RunSession`] size, runs bounded
+//!   auxiliary summarization, validates the summary, and splices it in.
+//! - [`TesseraTurnPolicy`]: composes all four plus 1 MiB tool-budget clamping
+//!   and `max_steps` recursion enforcement.
+
+use std::time::Duration;
+
+use futures::future::join_all;
+use serde_json::Value;
+use tessera_core::tools::{
+    REGISTER_TASK_TOOL_NAME, TaskGate, ToolCall, ToolExecutor, ToolOutcome, ToolSpec,
+    parse_register_task_arguments,
+};
+use tessera_llm::{
+    BeforeModelCtx, BeforeModelDecision, GenSpec, LlmClient, PendingCall, RunSession, ToolBatchCtx,
+    ToolBatchDecision, ToolCallReport, Turn, TurnPolicy, Usage,
+};
+use tracing::Instrument as _;
+
+use crate::attachments::sanitize_content_for_compaction;
+use crate::inflight::{compaction_instructions, valid_summary_for_budget};
+use crate::plan::{PlanHook, PlanSource, REPORT_PLAN_TOOL_NAME, RoundCall, ToolRound, round_line};
+use crate::prompts::runtime_turn_hint;
+use crate::{BetweenTurns, LoopLimits};
+
+/// Per-attempt tool-context budget: accumulated tool output past this clamps
+/// into a budget-naming error observation.
+pub(crate) const TOOL_CONTEXT_MAX_BYTES: u64 = 1_048_576;
+
+struct TaskGatePolicy<'a> {
+    gate: Option<&'a dyn TaskGate>,
+    accepted_before_turn: bool,
+}
+
+impl<'a> TaskGatePolicy<'a> {
+    fn new(gate: Option<&'a dyn TaskGate>) -> Self {
+        Self {
+            gate,
+            accepted_before_turn: false,
+        }
+    }
+
+    fn registration_available(&self) -> bool {
+        self.gate.is_some_and(TaskGate::registration_available)
+    }
+
+    fn task_accepted(&self) -> bool {
+        self.gate.is_some_and(TaskGate::task_accepted)
+    }
+
+    fn filter_offered<'t>(
+        &mut self,
+        tools: &'t [ToolSpec],
+        answer_only: bool,
+    ) -> Vec<&'t ToolSpec> {
+        let accepted = self.task_accepted();
+        self.accepted_before_turn = accepted;
+        let hidden = if accepted {
+            REGISTER_TASK_TOOL_NAME
+        } else {
+            REPORT_PLAN_TOOL_NAME
+        };
+        tools
+            .iter()
+            .filter(|tool| !answer_only && tool.name != hidden)
+            .collect()
+    }
+}
+
+struct PlanPolicy<'a> {
+    hook: &'a dyn PlanHook,
+}
+
+impl<'a> PlanPolicy<'a> {
+    fn new(hook: &'a dyn PlanHook) -> Self {
+        Self { hook }
+    }
+
+    fn notify_and_reconcile(
+        &self,
+        round: &ToolRound<'_>,
+        calls: &[PendingCall],
+        outcomes: &mut [ToolOutcome],
+    ) {
+        let explicit_won = matches!(
+            round_line(round),
+            Some((_, ref sources)) if sources == &[PlanSource::ReportPlan]
+        );
+        if !explicit_won {
+            return;
+        }
+        let mut first = true;
+        for (index, call) in calls.iter().enumerate() {
+            if call.name != REPORT_PLAN_TOOL_NAME || call.invalid_arguments.is_some() {
+                continue;
+            }
+            outcomes[index] = if first {
+                first = false;
+                ToolOutcome::ok(r#"{"status":"accepted"}"#)
+            } else {
+                ToolOutcome::ok(
+                    r#"{"status":"skipped","reason":"already reported this iteration"}"#,
+                )
+            };
+        }
+    }
+}
+
+struct SteeringPolicy<'a, B> {
+    boundary: Option<&'a mut B>,
+}
+
+impl<'a, B: BetweenTurns> SteeringPolicy<'a, B> {
+    fn new(boundary: Option<&'a mut B>) -> Self {
+        Self { boundary }
+    }
+
+    async fn drain(&mut self, session: &mut RunSession) -> bool {
+        let Some(boundary) = self.boundary.as_deref_mut() else {
+            return false;
+        };
+        let turns = boundary.between_turns().await;
+        session.append_user_turns(turns)
+    }
+}
+
+struct InlineCompactPolicy {
+    limits: LoopLimits,
+}
+
+impl InlineCompactPolicy {
+    fn new(limits: LoopLimits) -> Self {
+        Self { limits }
+    }
+
+    async fn maybe_compact(
+        &self,
+        session: &mut RunSession,
+        usage_steps: &mut Vec<Usage>,
+        spec: &GenSpec,
+        client: &LlmClient,
+    ) -> bool {
+        if !self.limits.compaction_enabled {
+            return false;
+        }
+        let (transcript_bytes, estimated_tokens) =
+            session.size_bytes_and_tokens(&spec.prompt_parts);
+        if estimated_tokens <= self.limits.compaction_token_threshold {
+            return false;
+        }
+        let eligible = session.eligible_compaction_indices(self.limits.compaction_keep_messages);
+        if eligible.is_empty() {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        let span = tracing::info_span!(
+            "inflight-context-compaction",
+            transcriptBytes = transcript_bytes,
+            estimatedTokens = estimated_tokens,
+            eligibleMessages = eligible.len(),
+        );
+        let _guard = span.enter();
+        let records = session.compaction_records_json(&eligible, sanitize_content_for_compaction);
+        let timeout = Duration::from_millis(self.limits.compaction_timeout_ms);
+        let target_tokens = self.limits.compaction_summary_target_tokens;
+        let instructions = compaction_instructions(target_tokens);
+        let compaction_route = self
+            .limits
+            .compaction_routes
+            .as_ref()
+            .and_then(|routes| routes.first());
+        let summary_spec = match compaction_route {
+            Some(route) => GenSpec {
+                service: route.service,
+                model: route.model.clone(),
+                messages: vec![Turn::system(instructions)],
+                prompt: records,
+                prompt_parts: Vec::new(),
+                temperature: route.temperature,
+                max_output_tokens: route.max_output_tokens,
+                effort: route.effort,
+                routing: spec.routing.clone(),
+                idle: timeout,
+                session_id: None,
+                cache_anchors: None,
+            },
+            None => GenSpec {
+                service: spec.service,
+                model: spec.model.clone(),
+                messages: vec![Turn::system(instructions)],
+                prompt: records,
+                prompt_parts: Vec::new(),
+                temperature: spec.temperature,
+                max_output_tokens: Some(
+                    tessera_core::envelope::COMPACTION_INFERENCE_DEFAULT_MAX_OUTPUT_TOKENS,
+                ),
+                effort: spec.effort,
+                routing: spec.routing.clone(),
+                idle: timeout,
+                session_id: None,
+                cache_anchors: None,
+            },
+        };
+        let summary = tokio::time::timeout(timeout, client.complete(&summary_spec, |_| {})).await;
+        let text = summary
+            .ok()
+            .and_then(|outcome| outcome.ok())
+            .and_then(|(outcome, complete_text)| {
+                usage_steps.push(outcome.usage);
+                complete_text.then_some(outcome.text)
+            })
+            .unwrap_or_default();
+        if !valid_summary_for_budget(&text, target_tokens) {
+            tracing::warn!(
+                outcome = if started.elapsed() >= timeout {
+                    "timeout"
+                } else {
+                    "invalid_summary"
+                },
+                "context compaction produced no usable summary; continuing with uncompacted history"
+            );
+            return false;
+        }
+        session.replace_compacted(&eligible, &text);
+        true
+    }
+}
+
+/// Composed Tessera agent policy plugged into `tessera_llm::LlmClient::run_agent`.
+pub(crate) struct TesseraTurnPolicy<'a, E, B> {
+    tools: &'a [ToolSpec],
+    executor: &'a E,
+    task_gate: TaskGatePolicy<'a>,
+    plan: PlanPolicy<'a>,
+    steering: SteeringPolicy<'a, B>,
+    compaction: InlineCompactPolicy,
+}
+
+impl<'a, E: ToolExecutor, B: BetweenTurns> TesseraTurnPolicy<'a, E, B> {
+    pub(crate) fn new(
+        tools: &'a [ToolSpec],
+        executor: &'a E,
+        task_gate: Option<&'a dyn TaskGate>,
+        hook: &'a dyn PlanHook,
+        boundary: Option<&'a mut B>,
+        limits: LoopLimits,
+    ) -> Self {
+        Self {
+            tools,
+            executor,
+            task_gate: TaskGatePolicy::new(task_gate),
+            plan: PlanPolicy::new(hook),
+            steering: SteeringPolicy::new(boundary),
+            compaction: InlineCompactPolicy::new(limits),
+        }
+    }
+}
+
+impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B> {
+    fn before_model<'a>(&'a mut self, ctx: &BeforeModelCtx<'_>) -> BeforeModelDecision<'a> {
+        let offered = self.task_gate.filter_offered(self.tools, ctx.answer_only);
+        let turn_hint = (!offered.is_empty())
+            .then(|| runtime_turn_hint(ctx.tool_turns, self.compaction.limits.hint_turns));
+        BeforeModelDecision {
+            offered_tools: offered,
+            turn_hint,
+        }
+    }
+
+    async fn execute_tools<'a>(
+        &'a mut self,
+        calls: &'a [PendingCall],
+        ctx: &'a mut ToolBatchCtx<'a>,
+    ) -> ToolBatchDecision {
+        let accepted_before = self.task_gate.accepted_before_turn;
+        let available = self.task_gate.registration_available();
+        let register_name = REGISTER_TASK_TOOL_NAME;
+        let report_name = REPORT_PLAN_TOOL_NAME;
+
+        let substantive = calls
+            .iter()
+            .any(|call| call.name != register_name && call.name != report_name);
+
+        let register_positions: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.name == register_name)
+            .map(|(index, _)| index)
+            .collect();
+        let register_index = (register_positions.len() == 1).then(|| register_positions[0]);
+        let single_valid = register_index.is_some_and(|index| {
+            let call = &calls[index];
+            call.invalid_arguments.is_none()
+                && parse_register_task_arguments(&Value::Object(call.arguments.clone())).is_ok()
+        });
+
+        let gate_substantive = calls.iter().any(|call| {
+            call.name != register_name
+                && call.name != report_name
+                && call.invalid_arguments.is_none()
+                && self.tools.iter().any(|tool| tool.name == call.name)
+        });
+
+        if !accepted_before && single_valid && !gate_substantive {
+            let mut answers = Vec::with_capacity(calls.len());
+            let mut reports = Vec::with_capacity(calls.len());
+            for call in calls {
+                let outcome = if call.name == register_name || call.name == report_name {
+                    ToolOutcome::ok(r#"{"status":"skipped","reason":"no substantive tool work"}"#)
+                } else if call.invalid_arguments.is_some() {
+                    ToolOutcome::error("invalid tool arguments")
+                } else {
+                    ToolOutcome::error(format!("unknown tool: {}", call.name))
+                };
+                reports.push(report_for_call(call, &outcome, ctx.steps));
+                answers.push(outcome.text);
+            }
+            return ToolBatchDecision::ShortCircuit {
+                answers,
+                reports,
+                finish_now: !ctx.model_text.is_empty(),
+            };
+        }
+
+        let mut by_index: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
+        let rejected =
+            available && !accepted_before && (register_positions.len() != 1 || !single_valid);
+        if rejected {
+            let reason = if register_positions.len() != 1 {
+                "initial tool work requires exactly one register_task call in the same batch"
+            } else {
+                "register_task expected only description, a nonempty string, and estimatedTurns, a positive integer"
+            };
+            let outcome = ToolOutcome::error(format!(
+                "{reason}; no calls executed. Correct the registration and resubmit it with the intended work."
+            ));
+            by_index = vec![Some(outcome); calls.len()];
+        } else {
+            if accepted_before {
+                for (index, call) in calls.iter().enumerate() {
+                    if call.name == register_name {
+                        by_index[index] = Some(ToolOutcome::error(
+                            "task already registered; do not call register_task again. The original full-task estimate is unchanged.",
+                        ));
+                    }
+                }
+            } else if let Some(index) = register_index
+                && single_valid
+                && !gate_substantive
+            {
+                by_index[index] = Some(ToolOutcome::ok(
+                    r#"{"status":"skipped","reason":"no substantive tool work"}"#,
+                ));
+            }
+            if !accepted_before && single_valid && gate_substantive {
+                let index = register_index.expect("a single valid registration executes");
+                by_index[index] = Some(execute_one(self.executor, &calls[index]).await);
+            }
+            if available && !self.task_gate.task_accepted() {
+                for slot in &mut by_index {
+                    if slot.is_none() {
+                        *slot = Some(ToolOutcome::error(
+                            "no calls executed without accepted task registration; resubmit one valid register_task call with the intended work.",
+                        ));
+                    }
+                }
+            }
+        }
+
+        let registered = self.task_gate.task_accepted();
+        let registered_now = registered && !accepted_before;
+        let blocked = available && !registered;
+
+        let mcp_only = gate_substantive
+            && calls.iter().all(|call| {
+                call.name == register_name
+                    || call.name == report_name
+                    || call.invalid_arguments.is_some()
+                    || !ctx.offered_names.iter().any(|name| name == &call.name)
+                    || (call.name != "web_search" && call.name != "web_fetch")
+            });
+
+        let arg_values: Vec<Option<Value>> = calls
+            .iter()
+            .map(|call| {
+                call.invalid_arguments
+                    .is_none()
+                    .then(|| Value::Object(call.arguments.clone()))
+            })
+            .collect();
+        let round_calls: Vec<RoundCall<'_>> = calls
+            .iter()
+            .zip(arg_values.iter())
+            .map(|(call, arguments)| RoundCall {
+                name: call.name.as_str(),
+                arguments: arguments.as_ref(),
+            })
+            .collect();
+        let round = ToolRound {
+            iteration: ctx.steps + 1,
+            calls: &round_calls,
+            blocked,
+            registered,
+            registered_now,
+            mcp_only,
+        };
+        self.plan.hook.on_tool_round(&round);
+
+        let pending_indices: Vec<usize> = (0..calls.len())
+            .filter(|index| by_index[*index].is_none())
+            .collect();
+        let executor = self.executor;
+        let rest: Vec<(usize, ToolOutcome)> = join_all(pending_indices.iter().map(|&index| {
+            let call = &calls[index];
+            async move { (index, execute_one(executor, call).await) }
+        }))
+        .await;
+        for (index, outcome) in rest {
+            by_index[index] = Some(outcome);
+        }
+
+        let mut outcomes: Vec<ToolOutcome> = by_index
+            .into_iter()
+            .map(|outcome| outcome.expect("every call dispatched exactly once"))
+            .collect();
+        if outcomes.iter().any(|outcome| outcome.deadline_exceeded) {
+            return ToolBatchDecision::DeadlineExceeded;
+        }
+
+        let next_steps = ctx.steps + 1;
+        if next_steps > self.compaction.limits.max_steps {
+            return ToolBatchDecision::Abort(format!(
+                "generation recursion limit exceeded after {next_steps} tool rounds"
+            ));
+        }
+
+        self.plan.notify_and_reconcile(&round, calls, &mut outcomes);
+
+        let mut answers = Vec::with_capacity(calls.len());
+        let mut reports = Vec::with_capacity(calls.len());
+        for (call, outcome) in calls.iter().zip(outcomes) {
+            reports.push(report_for_call(call, &outcome, ctx.steps));
+            answers.push(outcome.text);
+        }
+        clamp_tool_budget(&mut answers, &mut reports, ctx.tool_budget_used);
+
+        ToolBatchDecision::Continue {
+            answers,
+            reports,
+            increment_step: true,
+            increment_tool_turn: substantive && !blocked,
+        }
+    }
+
+    async fn after_tools<'a>(
+        &'a mut self,
+        session: &'a mut RunSession,
+        usage_steps: &'a mut Vec<Usage>,
+        spec: &'a GenSpec,
+        client: &'a LlmClient,
+    ) {
+        self.steering.drain(session).await;
+        self.compaction
+            .maybe_compact(session, usage_steps, spec, client)
+            .await;
+    }
+
+    async fn after_short_circuit<'a>(&'a mut self, session: &'a mut RunSession) {
+        self.steering.drain(session).await;
+    }
+}
+
+async fn execute_one(executor: &impl ToolExecutor, call: &PendingCall) -> ToolOutcome {
+    let tool_span = tracing::info_span!(
+        target: "rig::tools",
+        "execute_tool",
+        gen_ai.operation.name = "execute_tool",
+        gen_ai.tool.name = call.name.as_str(),
+        gen_ai.tool.call.id = call.id.as_str(),
+        gen_ai.tool.call.outcome = tracing::field::Empty,
+        gen_ai.tool.error.type = tracing::field::Empty,
+    );
+    async {
+        let started = std::time::Instant::now();
+        let mut outcome = match &call.invalid_arguments {
+            Some(raw) => ToolOutcome::error(format!("invalid tool arguments: {raw}")),
+            None => {
+                executor
+                    .execute(&ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: Value::Object(call.arguments.clone()),
+                    })
+                    .await
+            }
+        };
+        if call.invalid_arguments.is_none() {
+            outcome.latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        let span = tracing::Span::current();
+        span.record(
+            "gen_ai.tool.call.outcome",
+            if outcome.is_error { "error" } else { "ok" },
+        );
+        if let Some(err) = outcome.error.as_deref() {
+            span.record("gen_ai.tool.error.type", err);
+        }
+        outcome
+    }
+    .instrument(tool_span)
+    .await
+}
+
+fn report_for_call(call: &PendingCall, outcome: &ToolOutcome, round_index: u64) -> ToolCallReport {
+    ToolCallReport {
+        tool: call.name.clone(),
+        ok: !outcome.is_error,
+        error: outcome.error.clone(),
+        latency_ms: outcome.latency_ms,
+        result_count: outcome.result_count,
+        provider: outcome.provider.clone(),
+        tier: outcome.tier.clone(),
+        served_mode: outcome.served_mode.clone(),
+        fetch: outcome.fetch_stats.clone(),
+        input: Some(Value::Object(call.arguments.clone()).to_string()),
+        shrink: outcome.shrink.clone(),
+        ask: outcome.ask.clone(),
+        output: outcome.text.clone(),
+        round_index,
+    }
+}
+
+fn clamp_tool_budget(
+    answers: &mut [String],
+    reports: &mut [ToolCallReport],
+    tool_budget_used: &mut u64,
+) {
+    for (index, text) in answers.iter_mut().enumerate() {
+        let bytes = text.len() as u64;
+        let remaining = TOOL_CONTEXT_MAX_BYTES.saturating_sub(*tool_budget_used);
+        if bytes <= remaining {
+            *tool_budget_used += bytes;
+            continue;
+        }
+        let clamped = ToolOutcome::error(format!(
+            "tool output ({bytes} bytes) exceeds remaining per-attempt tool context budget ({remaining} of {TOOL_CONTEXT_MAX_BYTES} bytes remaining); synthesize from gathered evidence or issue a narrower query"
+        ));
+        *text = clamped.text;
+        *tool_budget_used =
+            TOOL_CONTEXT_MAX_BYTES.min(tool_budget_used.saturating_add(text.len() as u64));
+        if let Some(report) = reports.get_mut(index) {
+            report.ok = false;
+            report.error = Some("tool_context_budget_exceeded".into());
+        }
+        tracing::warn!(
+            bytes,
+            remaining,
+            max_bytes = TOOL_CONTEXT_MAX_BYTES,
+            "tool output exceeds the per-attempt tool context budget; clamped to an error observation"
+        );
+    }
+}

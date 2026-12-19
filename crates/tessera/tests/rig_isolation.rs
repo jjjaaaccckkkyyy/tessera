@@ -1,4 +1,4 @@
-//! rig is pre-1.0; ADR-0003 confines every rig import to `tessera::generation`
+//! rig is pre-1.0; ADR-0003 confines every rig import to `tessera-llm`
 //! so the inference leg can be swapped. This test is the CI gate for that.
 
 use std::path::{Path, PathBuf};
@@ -14,8 +14,8 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn generation_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/generation")
+fn llm_dir() -> PathBuf {
+    workspace_root().join("crates/tessera-llm/src")
 }
 
 /// True when `line` names a rig crate as a path root (`rig_core::x`) or in a
@@ -99,8 +99,8 @@ fn rig_lines(path: &Path) -> Vec<String> {
 }
 
 #[test]
-fn no_rig_import_exists_outside_the_generation_module() {
-    let allowed = generation_dir();
+fn no_rig_import_exists_outside_the_llm_crate() {
+    let allowed = llm_dir();
     let mut files = Vec::new();
     rust_files(&workspace_root(), &mut files);
     let offenders: Vec<String> = files
@@ -117,12 +117,12 @@ fn no_rig_import_exists_outside_the_generation_module() {
 }
 
 #[test]
-fn the_generation_module_is_where_rig_lives() {
+fn the_llm_crate_is_where_rig_lives() {
     let mut files = Vec::new();
-    rust_files(&generation_dir(), &mut files);
+    rust_files(&llm_dir(), &mut files);
     assert!(
         files.iter().any(|p| !rig_lines(p).is_empty()),
-        "the scanner found no rig import under the generation module; it is probably broken"
+        "the scanner found no rig import under the llm crate; it is probably broken"
     );
 }
 

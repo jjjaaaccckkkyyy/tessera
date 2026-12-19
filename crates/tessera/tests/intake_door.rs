@@ -10,13 +10,26 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use chrono::{Duration, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use tessera::claim_check::{CLAIM_CHECK_MAX_BODY_BYTES, SQS_INLINE_BYTES};
-use tessera::config::{InferenceConfig, IntakeConfig, IntakeKey};
+use tessera::config::{InferenceConfig, IntakeConfig};
 use tessera::envelope::{InferenceRoute, parse_inference_policy, validate_envelope};
-use tessera::intake::{Door, Inlet, InletOutcome, Push};
+use tessera::intake::{Access, Door, Inlet, InletOutcome, Push};
 use tower::ServiceExt;
 
-const KEY: &str = "producer-key-0001";
-const ACTOR_KEY: &str = "actor-key-0000002";
+fn producer_token() -> String {
+    tessera_auth::test_token(
+        "sub-producer",
+        "producer",
+        "envelopes:write tasks:read steering:write",
+    )
+}
+
+fn actor_token() -> String {
+    tessera_auth::test_token(
+        "sub-actor",
+        "actor-caller",
+        "envelopes:write tasks:read steering:write actor",
+    )
+}
 
 #[derive(Clone)]
 struct FakeInlet {
@@ -59,18 +72,6 @@ impl Inlet for FakeInlet {
 fn intake_config() -> IntakeConfig {
     IntakeConfig {
         port: 0,
-        keys: vec![
-            IntakeKey {
-                name: "producer".into(),
-                key: KEY.into(),
-                actor: false,
-            },
-            IntakeKey {
-                name: "actor-caller".into(),
-                key: ACTOR_KEY.into(),
-                actor: true,
-            },
-        ],
         body_warn_bytes: 1_048_576,
         seen_ttl_seconds: 3600,
         max_backlog: 16,
@@ -117,7 +118,12 @@ impl Harness {
     fn with(config: IntakeConfig, inference: InferenceConfig, claim_check: bool) -> Self {
         let inlet = FakeInlet::new(claim_check);
         Self {
-            door: Door::new(config, inference, inlet.clone()),
+            door: Door::new(
+                config,
+                inference,
+                inlet.clone(),
+                Access::harness(tessera_auth::test_auth()),
+            ),
             inlet,
         }
     }
@@ -140,19 +146,22 @@ impl Harness {
 
     async fn post(
         &self,
-        key: Option<&str>,
+        token: Option<&str>,
         body: impl Into<Body>,
     ) -> (StatusCode, HeaderMap, Value) {
         let mut request = Request::post("/v1/envelopes").header("content-type", "application/json");
-        if let Some(key) = key {
-            request = request.header("x-api-key", key);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
         }
         self.send(request.body(body.into()).unwrap()).await
     }
 
     async fn post_json(&self, envelope: &Value) -> (StatusCode, HeaderMap, Value) {
-        self.post(Some(KEY), serde_json::to_vec(envelope).unwrap())
-            .await
+        self.post(
+            Some(&producer_token()),
+            serde_json::to_vec(envelope).unwrap(),
+        )
+        .await
     }
 }
 
@@ -211,6 +220,7 @@ async fn every_schema_failure_in_the_reference_table_is_a_400_with_nothing_pushe
         },
         false,
     );
+    let auth = producer_token();
     let mut rows = 0;
     for case in fixture["cases"].as_array().unwrap() {
         let Some(detail) = case["detail"].as_str() else {
@@ -218,7 +228,7 @@ async fn every_schema_failure_in_the_reference_table_is_a_400_with_nothing_pushe
         };
         rows += 1;
         let body = case["body"].as_str().unwrap().to_owned();
-        let (status, _, got) = h.post(Some(KEY), body).await;
+        let (status, _, got) = h.post(Some(&auth), body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{}", case["name"]);
         assert_eq!(got, schema_400(detail), "{}", case["name"]);
     }
@@ -232,12 +242,13 @@ async fn every_schema_failure_in_the_reference_table_is_a_400_with_nothing_pushe
 #[tokio::test]
 async fn unparseable_json_is_a_400_with_the_parser_detail() {
     let h = Harness::new();
-    let (status, headers, body) = h.post(Some(KEY), "definitely not json").await;
+    let auth = producer_token();
+    let (status, headers, body) = h.post(Some(&auth), "definitely not json").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "schema");
     assert_eq!(body["detail"], "expected value at line 1 column 1");
     assert!(headers.get("connection").is_none());
-    let (status, _, body) = h.post(Some(KEY), "").await;
+    let (status, _, body) = h.post(Some(&auth), "").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         body["detail"],
@@ -272,27 +283,43 @@ async fn retired_context_keys_get_pointed_400s() {
 #[tokio::test]
 async fn missing_wrong_empty_or_repeated_keys_are_401_before_the_body_is_read() {
     let h = Harness::new();
-    for key in [
+    let valid = producer_token();
+    let mut tampered = valid.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    for token in [
         None,
         Some(""),
-        Some("producer-key-0002"),
-        Some("producer-key-000"),
-        Some("producer-key-00011"),
+        Some("not-a-jwt"),
+        Some("a.b.c"),
+        Some(tampered.as_str()),
     ] {
-        let (status, headers, body) = h.post(key, "definitely not json").await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "key {key:?}");
+        let (status, headers, body) = h.post(token, "definitely not json").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "token {token:?}");
+        assert_eq!(body, json!({"error": "unauthorized"}));
+        assert_eq!(headers["connection"], "close");
+    }
+    for header_value in ["", "Bearer", "Basic producer-key-0001"] {
+        let request = Request::post("/v1/envelopes")
+            .header("authorization", header_value)
+            .body(Body::from("definitely not json"))
+            .unwrap();
+        let (status, headers, body) = h.send(request).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "header {header_value:?}");
         assert_eq!(body, json!({"error": "unauthorized"}));
         assert_eq!(headers["connection"], "close");
     }
     let request = Request::post("/v1/envelopes")
-        .header("x-api-key", KEY)
-        .header("x-api-key", KEY)
+        .header("authorization", format!("Bearer {valid}"))
+        .header("authorization", format!("Bearer {valid}"))
         .body(Body::from(serde_json::to_vec(&envelope()).unwrap()))
         .unwrap();
-    let (status, _, _) = h.send(request).await;
+    let (status, headers, body) = h.send(request).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, json!({"error": "unauthorized"}));
+    assert_eq!(headers["connection"], "close");
     let request = Request::post("/v1/envelopes")
-        .header("authorization", format!("Bearer {KEY}"))
+        .header("x-api-key", "producer-key-0001")
         .body(Body::from(serde_json::to_vec(&envelope()).unwrap()))
         .unwrap();
     assert_eq!(h.send(request).await.0, StatusCode::UNAUTHORIZED);
@@ -327,9 +354,10 @@ async fn other_paths_and_methods_are_404_before_auth() {
 async fn a_draining_door_answers_503_before_routing() {
     let h = Harness::new();
     h.door.start_draining();
+    let auth = producer_token();
     for uri in ["/v1/envelopes", "/nowhere"] {
         let request = Request::post(uri)
-            .header("x-api-key", KEY)
+            .header("authorization", format!("Bearer {auth}"))
             .body(Body::from("{}"))
             .unwrap();
         let (status, headers, body) = h.send(request).await;
@@ -352,7 +380,7 @@ fn inline_bound_413() -> Value {
 async fn a_declared_length_over_the_inline_bound_is_413_without_a_claim_check_store() {
     let h = Harness::new();
     let request = Request::post("/v1/envelopes")
-        .header("x-api-key", KEY)
+        .header("authorization", format!("Bearer {}", producer_token()))
         .header("content-length", (SQS_INLINE_BYTES + 1).to_string())
         .body(Body::from(vec![b' '; SQS_INLINE_BYTES + 1]))
         .unwrap();
@@ -378,7 +406,7 @@ async fn a_streamed_body_over_the_cap_is_413_even_without_a_declared_length() {
     let chunks =
         (0..17).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b' '; 64 * 1024])));
     let request = Request::post("/v1/envelopes")
-        .header("x-api-key", KEY)
+        .header("authorization", format!("Bearer {}", producer_token()))
         .body(Body::from_stream(futures::stream::iter(chunks)))
         .unwrap();
     let (status, headers, body) = h.send(request).await;
@@ -392,7 +420,7 @@ async fn a_streamed_body_over_the_cap_is_413_even_without_a_declared_length() {
 async fn with_a_claim_check_store_the_cap_is_sixteen_mebibytes() {
     let h = Harness::with(intake_config(), inference(), true);
     let request = Request::post("/v1/envelopes")
-        .header("x-api-key", KEY)
+        .header("authorization", format!("Bearer {}", producer_token()))
         .header(
             "content-length",
             (CLAIM_CHECK_MAX_BODY_BYTES + 1).to_string(),
@@ -423,7 +451,7 @@ async fn a_normalized_envelope_over_sixteen_mebibytes_is_413_before_the_inlet() 
     wire["messageText"] = json!("x".repeat(CLAIM_CHECK_MAX_BODY_BYTES - skeleton));
     let raw = serde_json::to_vec(&wire).unwrap();
     assert_eq!(raw.len(), CLAIM_CHECK_MAX_BODY_BYTES);
-    let (status, _, body) = h.post(Some(KEY), raw).await;
+    let (status, _, body) = h.post(Some(&producer_token()), raw).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         body,
@@ -476,9 +504,10 @@ async fn actor_fields_need_an_actor_enabled_caller() {
     );
     assert!(h.inlet.pushes().is_empty());
 
+    let actor = actor_token();
     for wire in [&wire, &inline] {
         let (status, _, _) = h
-            .post(Some(ACTOR_KEY), serde_json::to_vec(wire).unwrap())
+            .post(Some(&actor), serde_json::to_vec(wire).unwrap())
             .await;
         assert_eq!(status, StatusCode::ACCEPTED);
     }
@@ -641,11 +670,16 @@ async fn a_wedged_push_answers_408_inside_the_request_cap() {
             std::future::pending().await
         }
     }
-    let door = Door::new(intake_config(), inference(), Hang);
+    let door = Door::new(
+        intake_config(),
+        inference(),
+        Hang,
+        Access::harness(tessera_auth::test_auth()),
+    );
     let wire = serde_json::to_vec(&envelope()).unwrap();
     let request = Request::post("/v1/envelopes")
         .header("content-type", "application/json")
-        .header("x-api-key", KEY)
+        .header("authorization", format!("Bearer {}", producer_token()))
         .body(Body::from(wire))
         .unwrap();
     let answering = tokio::spawn(async move { door.router().oneshot(request).await });
@@ -675,7 +709,12 @@ async fn shutdown_abandons_a_wedged_request_at_the_cap() {
             std::future::pending().await
         }
     }
-    let door = Door::new(intake_config(), inference(), Hang);
+    let door = Door::new(
+        intake_config(),
+        inference(),
+        Hang,
+        Access::harness(tessera_auth::test_auth()),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -689,7 +728,7 @@ async fn shutdown_abandons_a_wedged_request_at_the_cap() {
     let wedged = tokio::spawn(async move {
         reqwest::Client::new()
             .post(format!("{base}/v1/envelopes"))
-            .header("x-api-key", KEY)
+            .bearer_auth(producer_token())
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&envelope()).unwrap())
             .send()

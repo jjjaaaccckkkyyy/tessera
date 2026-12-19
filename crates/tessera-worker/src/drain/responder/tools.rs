@@ -1,0 +1,301 @@
+//! Per-attempt tool executor wiring, mid-turn steering boundary, and usage/tool-call trace helpers.
+
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+/// One steering boundary drain: the push's pending list, or empty on a Redis
+/// failure — fail open with one WARN so generation continues unread.
+pub(super) async fn drain_boundary(
+    redis: &mut redis::aio::ConnectionManager,
+    keys: &crate::keys::Keys,
+    message_id: &str,
+) -> crate::steering::SteeringRead {
+    match crate::steering::drain(redis, keys, message_id).await {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::warn!(%error, message_id, "steer read failed; generation continues unread");
+            crate::steering::SteeringRead::default()
+        }
+    }
+}
+
+/// The mid-generation steering boundary: the tool loop drains the push's list
+/// after every executed tool round, and what it reads rides the next model
+/// request. Ids fold into the attempt's session, so `applied` still reports
+/// every steer.
+pub(super) struct MidTurnSteering<'a> {
+    pub(super) redis: redis::aio::ConnectionManager,
+    pub(super) keys: crate::keys::Keys,
+    pub(super) message_id: String,
+    pub(super) session: &'a mut crate::steering::SteeringSession,
+    pub(super) task: Option<crate::task::TaskToolExecutor>,
+}
+
+impl crate::generation::BetweenTurns for MidTurnSteering<'_> {
+    async fn between_turns(&mut self) -> Vec<crate::generation::Turn> {
+        let read = drain_boundary(&mut self.redis, &self.keys, &self.message_id).await;
+        // The steer node revises the registered description from the first
+        // steered entry at every boundary once a registration landed; a
+        // failed commit only warns, generation continues.
+        if let (Some(task), Some(first)) = (&self.task, read.entries.first()) {
+            task.steer_update(first.text.clone()).await;
+        }
+        self.session
+            .inject(&read)
+            .into_iter()
+            .map(crate::generation::Turn::user)
+            .collect()
+    }
+}
+
+/// The billed-step frame for one executed leg: the terminal turn's reported
+/// tokens ride as one step; a leg that reported no usable frame taints the
+/// push total instead of recording a partial sum.
+pub(super) fn usage_frame(usage: &crate::generation::Usage) -> Option<crate::usage::UsageFrame> {
+    let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) else {
+        return None;
+    };
+    Some(crate::usage::UsageFrame {
+        input_tokens: input as i64,
+        output_tokens: output as i64,
+        total_tokens: (input as i64).saturating_add(output as i64),
+        cost_usd: usage.cost_usd,
+        cached_input_tokens: usage.cached_input_tokens.map(|cached| cached as i64),
+        cost_estimated: usage.cost_estimated,
+    })
+}
+
+/// Records every executed call on the attempt trace: one round span per
+/// loop iteration, with each call a member span carrying its input, the
+/// answered observation, the serving dialect, and shrink/retry telemetry.
+/// Failed calls (error observations) end ERROR. Reports carry only the
+/// error mark, so failures ride without a status message. The loop owner
+/// calls this for every executed call, so the trace shows the turn's tool
+/// work even when the attempt later settles failed.
+pub(super) fn record_tool_calls(
+    attempt: &crate::observability::Attempt,
+    calls: &[crate::generation::ToolCallReport],
+) {
+    let mut index = 0;
+    while index < calls.len() {
+        let round_index = calls[index].round_index;
+        let end = calls[index..]
+            .iter()
+            .position(|call| call.round_index != round_index)
+            .map(|offset| index + offset)
+            .unwrap_or(calls.len());
+        let round = attempt.start_tool_round();
+        for call in &calls[index..end] {
+            attempt.record_tool_observation(call, Some(&round));
+        }
+        round.end();
+        index = end;
+    }
+}
+
+/// Routes one model-requested call: `register_task` to the task seam,
+/// `web_search` and `web_fetch` to the bound rings, everything else to the
+/// bound MCP tools. Without a tasks seam the working-lines tool is never
+/// offered, so its calls can only arrive from a forged history and are
+/// refused; unbound search, fetch, and MCP siblings answer unbound the same
+/// way.
+#[derive(Clone)]
+pub(super) struct CombinedExecutor {
+    pub(super) task: Option<crate::task::TaskToolExecutor>,
+    pub(super) search: Option<SearchExecutor>,
+    pub(super) fetch: Option<FetchExecutor>,
+    pub(super) mcp: Option<crate::generation::mcp::McpExecutor>,
+}
+
+/// One bound `web_search` call: the resolved ladder plus the registry the
+/// providers call through. Failures ride error observations, never loop
+/// errors, like every other tool.
+#[derive(Clone)]
+pub(super) struct SearchExecutor {
+    pub(super) bound: crate::generation::search::BoundSearch,
+    pub(super) registry: crate::generation::search_providers::ProviderRegistry,
+    pub(super) config: crate::generation::SearchConfig,
+    pub(super) cancel: CancellationToken,
+}
+
+impl crate::generation::ToolExecutor for SearchExecutor {
+    async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        let query = call
+            .arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (execution, warnings) = crate::generation::search::execute_search(
+            query,
+            &self.bound,
+            &self.registry,
+            &self.config,
+            &self.cancel,
+        )
+        .await;
+        crate::generation::search::log_bind_warnings(&warnings);
+        let mut outcome = call_outcome_to_tool_outcome(execution.outcome);
+        outcome.result_count = execution.result_count;
+        outcome.provider = execution.provider;
+        outcome.tier = execution.tier;
+        outcome.served_mode = execution.served_mode;
+        outcome.ask = self.bound.ask.as_ref().map(|ask| {
+            crate::generation::search::asked_features(ask)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        });
+        outcome
+    }
+}
+
+/// One bound `web_fetch` call: the narrowed methods and clamped limits plus
+/// the guarded engine. Transport failures and refusals ride error
+/// observations, never loop errors, like every other tool.
+#[derive(Clone)]
+pub(super) struct FetchExecutor {
+    pub(super) bound: crate::generation::fetch::BoundFetch,
+    pub(super) config: crate::generation::FetchConfig,
+    pub(super) http: reqwest::Client,
+    pub(super) cancel: CancellationToken,
+}
+
+impl crate::generation::ToolExecutor for FetchExecutor {
+    async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        let Some(args) = call.arguments.as_object() else {
+            return crate::generation::ToolOutcome::error(
+                "invalid tool arguments: a web_fetch call names method and url at the call's top level",
+            );
+        };
+        let engine = crate::generation::fetch::GuardedFetch::new(&self.config, &self.http);
+        let outcome =
+            crate::generation::fetch::execute_fetch_call(args, &self.bound, &engine, &self.cancel)
+                .await;
+        let mut outcome = call_outcome_to_tool_outcome(outcome);
+        // The engine counted the chains behind the observation text; the
+        // report carries the counts, never the text.
+        outcome.fetch_stats = crate::generation::fetch::FetchEngine::last_stats(&engine);
+        outcome
+    }
+}
+
+/// Bridges the ring outcome into the tool loop: answered text rides as-is,
+/// and an `{"error": ...}` observation keeps its error mark so the report
+/// stays honest. An expired attempt deadline rides
+/// [`ToolOutcome::deadline`] so the loop fails the attempt retryable, like
+/// the source `deadlineExceededOutcome`.
+fn call_outcome_to_tool_outcome(
+    outcome: crate::generation::CallOutcome,
+) -> crate::generation::ToolOutcome {
+    match outcome {
+        crate::generation::CallOutcome::Answered(text) if is_error_observation(&text) => {
+            // The ring answered failure as text: the report carries the
+            // observation's own error message, like a directly failed call.
+            let message = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "the call answered an error observation".into());
+            crate::generation::ToolOutcome {
+                text,
+                is_error: true,
+                deadline_exceeded: false,
+                error: Some(message),
+                latency_ms: 0,
+                result_count: 0,
+                provider: None,
+                tier: None,
+                served_mode: None,
+                fetch_stats: None,
+                shrink: None,
+                ask: None,
+            }
+        }
+        crate::generation::CallOutcome::Answered(text) => crate::generation::ToolOutcome {
+            text,
+            is_error: false,
+            deadline_exceeded: false,
+            error: None,
+            latency_ms: 0,
+            result_count: 0,
+            provider: None,
+            tier: None,
+            served_mode: None,
+            fetch_stats: None,
+            shrink: None,
+            ask: None,
+        },
+        crate::generation::CallOutcome::DeadlineExceeded => {
+            crate::generation::ToolOutcome::deadline("the attempt deadline expired during the call")
+        }
+    }
+}
+
+/// Whether answered text is an error observation: `{"error": ...}` or a
+/// structured fetch refusal payload (`{"error": ..., "status": ..., "finalUrl": ...}`).
+/// Success shapes never match: search answers ride arrays, fetch answers ride
+/// envelopes with `"body"` and no `"error"`.
+fn is_error_observation(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|value| {
+        value.as_object().is_some_and(|object| {
+            object.get("error").is_some_and(Value::is_string) && !object.contains_key("body")
+        })
+    })
+}
+
+/// Converts one ring definition (`{"type": "function", "function": {...}}`)
+/// into the loop's tool shape. The rings author the model-facing contract as
+/// MCP wire JSON; the loop offers [`ToolSpec`].
+pub(super) fn tool_spec_from_definition(definition: &Value) -> Option<crate::generation::ToolSpec> {
+    let function = definition.get("function")?;
+    Some(crate::generation::ToolSpec {
+        name: function.get("name")?.as_str()?.to_owned(),
+        description: function.get("description")?.as_str()?.to_owned(),
+        parameters: function.get("parameters")?.clone(),
+    })
+}
+
+impl crate::generation::ToolExecutor for CombinedExecutor {
+    async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        if call.name == crate::task::REGISTER_TASK_TOOL_NAME {
+            return match &self.task {
+                Some(executor) => executor.execute(call).await,
+                None => crate::generation::ToolOutcome::error(
+                    "register_task is not bound for this push",
+                ),
+            };
+        }
+        // The tool names ride the ring definitions below; a renamed tool
+        // would miss both arms and fall to the MCP sibling, which refuses it
+        // as unbound. The first-batch registration gate lives in the loop's
+        // batch protocol, not here: blocked rounds never dispatch, so this
+        // executor only sees calls the batch already cleared.
+        if call.name == crate::generation::plan::REPORT_PLAN_TOOL_NAME {
+            // The working-line tool never needs the batch gate: blocked
+            // rounds never dispatch, so a call reaching here already passed
+            // it. The executor never submits anything itself.
+            return crate::generation::plan::PlanToolExecutor
+                .execute(call)
+                .await;
+        }
+        if call.name == "web_search" {
+            return match &self.search {
+                Some(executor) => executor.execute(call).await,
+                None => {
+                    crate::generation::ToolOutcome::error("web_search is not bound for this push")
+                }
+            };
+        }
+        if call.name == "web_fetch" {
+            return match &self.fetch {
+                Some(executor) => executor.execute(call).await,
+                None => {
+                    crate::generation::ToolOutcome::error("web_fetch is not bound for this push")
+                }
+            };
+        }
+        match &self.mcp {
+            Some(mcp) if mcp.is_bound(&call.name) => mcp.execute(call).await,
+            _ => crate::generation::ToolOutcome::error(format!("unknown tool: {}", call.name)),
+        }
+    }
+}
