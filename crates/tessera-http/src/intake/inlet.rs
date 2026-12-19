@@ -94,7 +94,7 @@ pub async fn release_claim(
     let _: () = redis::cmd("WATCH").arg(key).query_async(&mut con).await?;
     let current: Option<String> = redis::cmd("GET").arg(key).query_async(&mut con).await?;
     if current.as_deref() != Some(token) {
-        let _: () = redis::cmd("UNWATCH").arg(key).query_async(&mut con).await?;
+        let _: () = redis::cmd("UNWATCH").query_async(&mut con).await?;
         return Ok(());
     }
     let mut pipe = redis::pipe();

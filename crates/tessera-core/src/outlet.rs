@@ -162,7 +162,7 @@ pub enum OutletError {
 #[derive(Clone)]
 enum Transport {
     Callback(reqwest::Client),
-    Streaming(Streams),
+    Streaming(Box<Streams>),
 }
 
 #[derive(Clone)]
@@ -199,7 +199,7 @@ impl Outlet {
     pub fn streaming(config: OutletConfig, streams: Streams) -> Self {
         Self {
             config,
-            transport: Transport::Streaming(streams),
+            transport: Transport::Streaming(Box::new(streams)),
         }
     }
 
