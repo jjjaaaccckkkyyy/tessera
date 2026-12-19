@@ -5,11 +5,13 @@ use std::io::IsTerminal;
 
 use anyhow::Context;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::claim_check::ClaimCheckStore;
 use crate::config::{RunArgs, RunConfig, SqsConfig};
 use crate::drain::{DrainKnobs, DrainParts, GenerationResponder};
-use crate::intake::{Door, InletKnobs, SqsInlet, serve};
+use crate::intake::{Access, Door, InletKnobs, SqsInlet, serve};
 use crate::keys::Keys;
 use crate::outlet::Outlet;
 use crate::sqs::SqsFabric;
@@ -17,11 +19,21 @@ use crate::usage::UsageLedger;
 
 /// Logs go to stderr; `RUST_LOG` overrides the `info` default.
 pub fn init_tracing() {
+    init_tracing_with_tracer(&crate::observability::Tracer::disabled());
+}
+
+/// Initialize stderr logging plus optional OpenTelemetry span bridging so
+/// Rig's GenAI `tracing` spans (`invoke_agent`, `chat`, `execute_tool`)
+/// export through the configured `Tracer`.
+pub fn init_tracing_with_tracer(tracer: &crate::observability::Tracer) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
+        .with_ansi(std::io::stderr().is_terminal());
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt_layer)
+        .with(tracer.tracing_layer())
         .try_init();
 }
 
@@ -36,14 +48,37 @@ pub async fn aws_config(sqs: &SqsConfig) -> aws_config::SdkConfig {
 }
 
 pub async fn run(args: RunArgs) -> anyhow::Result<()> {
-    init_tracing();
     let config = RunConfig::from_args(&args)?;
+    let auth_config: tessera_auth::AuthConfig = serde_json::from_slice(
+        &tokio::fs::read(&config.auth_config_file)
+            .await
+            .context("reading AUTH_CONFIG_FILE")?,
+    )
+    .map_err(|_| anyhow::anyhow!("invalid AUTH_CONFIG_FILE"))?;
+    anyhow::ensure!(
+        auth_config.table != config.context_table,
+        "auth and context require separate DynamoDB tables"
+    );
+    let tracer = crate::observability::Tracer::new(&config.langfuse);
+    init_tracing_with_tracer(&tracer);
     let mut redis = crate::redis_client::connect(&config.redis.uri)
         .await
         .context("connecting to Redis")?;
     crate::redis_client::check_floor(&mut redis).await?;
 
     let sdk = aws_config(&config.sqs).await;
+    let db = aws_sdk_dynamodb::Client::new(&sdk);
+    let auth_table = auth_config.table.clone();
+    let auth = tessera_auth::Auth::new(auth_config, db.clone())?;
+    let redis_pubsub_client = redis::Client::open(config.redis.uri.as_str())
+        .expect("redis client builds from a connected URI");
+    let streams = tessera_transport::Streams::redis_with_pubsub(
+        redis.clone(),
+        redis_pubsub_client,
+        &config.redis.key_prefix,
+    );
+    let access = Access::dynamodb(auth, db.clone(), auth_table, streams.clone());
+    let outlet = Outlet::streaming(config.outlet.clone(), streams);
     let fabric = SqsFabric::new(&sdk, &config.sqs.queue_url);
     // Derive the bucket's home region once at boot: the queue's region is
     // not necessarily the bucket's, and a wrong-region client only learns
@@ -54,15 +89,6 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         }
         None => None,
     };
-    // The settle-time postprocess feed: when the queue URL is set, every
-    // settle mints one job onto it for the `tessera postprocess` consumer.
-    // Oversize jobs ride the same claim-check bucket as envelopes.
-    let postprocess = config.postprocess.queue_url.as_ref().map(|queue_url| {
-        crate::postprocess::PostprocessPublisher::new(
-            SqsFabric::new(&sdk, queue_url),
-            store.clone(),
-        )
-    });
     let keys = Keys::with_prefix(&config.redis.key_prefix);
     let steering = crate::steering::SteeringDeps {
         redis: redis.clone(),
@@ -94,7 +120,6 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         );
     }
     let prompts = crate::generation::PromptSource::from_langfuse(&config.langfuse);
-    let tracer = crate::observability::Tracer::new(&config.langfuse);
     // Boot-warm the served prompts behind their own budgets; a degraded
     // fetch only logs, and warming never refuses boot.
     tokio::spawn({
@@ -106,8 +131,9 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         redis.clone(),
         config.redis.key_prefix.clone(),
     );
-    let context_store = crate::context::ContextStore::new(
-        redis.clone(),
+    let context_store = crate::context::ContextStore::dynamodb(
+        db,
+        &config.context_table,
         keys.clone(),
         config.worker.context_idle_ttl_seconds,
     );
@@ -117,7 +143,12 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     let tasks = crate::task::TaskRegistry::new(
         redis.clone(),
         keys.clone(),
-        crate::task::TaskKnobs::from_config(&config),
+        crate::task::TaskKnobs {
+            register_min_turns: config.worker.task_register_min_turns,
+            description_max_bytes: config.worker.task_description_max_bytes,
+            entry_ttl_seconds: config.worker.task_entry_ttl_seconds,
+            list_max: config.worker.task_list_max,
+        },
     );
     // The billed-step ledger: the responder records every executed leg, and
     // the drain merges the settled total into delivered outcomes.
@@ -139,26 +170,31 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         // Working-line plan events ride their own outlet handle; the operator
         // knob gates them, and the envelope `reportPlan: false` still opts a
         // push out.
-        .with_plans(
-            Outlet::new(config.outlet.clone()),
-            config.outlet.report_plan_enabled,
-        );
-    let compactor = crate::compaction::Compactor::new(generator, generation_config, context_store)
-        .with_tracer(tracer.clone());
+        .with_plans(outlet.clone(), config.outlet.report_plan_enabled);
+    let compactor =
+        crate::compaction::Compactor::new(generator, generation_config, context_store.clone())
+            .with_tracer(tracer.clone());
     let drain = crate::drain::start(
         DrainParts {
+            context: context_store,
             redis: redis.clone(),
             keys: keys.clone(),
             fabric: fabric.clone(),
-            outlet: Outlet::new(config.outlet.clone()),
+            outlet,
             responder,
             default_route: config.inference.default_route.clone(),
             store: store.clone(),
             usage: Some(usage),
             compactor: Some(compactor),
-            postprocess,
         },
-        DrainKnobs::from_config(&config),
+        DrainKnobs::from_worker_knobs(
+            config.worker.concurrency,
+            config.worker.hold_deadline_ms,
+            config.worker.stale_envelope_ms,
+            config.worker.record_ttl_seconds,
+            config.worker.context_idle_ttl_seconds,
+            config.worker.shutdown_grace_ms,
+        ),
     );
     // Cancelling the door's uploads on shutdown: an in-flight
     // claim-check PUT stops with the daemon instead of riding its cap.
@@ -173,9 +209,14 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         InletKnobs::from(&config.intake),
     )
     .with_cancel(intake_cancel.clone());
-    let door = Door::new(config.intake.clone(), config.inference.clone(), inlet)
-        .with_tasks(std::sync::Arc::new(tasks), config.worker.task_list_max)
-        .with_steering(steering);
+    let door = Door::new(
+        config.intake.clone(),
+        config.inference.clone(),
+        inlet,
+        access,
+    )
+    .with_tasks(std::sync::Arc::new(tasks), config.worker.task_list_max)
+    .with_steering(steering);
 
     // Keepalive on the bound socket: dead peers stop holding intake
     // slots forever. Timeouts cap the request (408) and the shutdown

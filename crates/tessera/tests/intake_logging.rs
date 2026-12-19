@@ -9,12 +9,18 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::{SecondsFormat, Utc};
 use serde_json::json;
-use tessera::config::{InferenceConfig, IntakeConfig, IntakeKey};
+use tessera::config::{InferenceConfig, IntakeConfig};
 use tessera::envelope::InferenceRoute;
-use tessera::intake::{Door, Inlet, InletOutcome, Push};
+use tessera::intake::{Access, Door, Inlet, InletOutcome, Push};
 use tower::ServiceExt;
 
-const KEY: &str = "producer-key-0001";
+fn token() -> String {
+    tessera_auth::test_token(
+        "sub-producer",
+        "producer",
+        "envelopes:write tasks:read steering:write",
+    )
+}
 
 #[derive(Clone)]
 struct AcceptingInlet;
@@ -34,11 +40,6 @@ impl Inlet for AcceptingInlet {
 fn intake_config() -> IntakeConfig {
     IntakeConfig {
         port: 0,
-        keys: vec![IntakeKey {
-            name: "producer".into(),
-            key: KEY.into(),
-            actor: false,
-        }],
         body_warn_bytes: 64,
         seen_ttl_seconds: 3600,
         max_backlog: 16,
@@ -96,7 +97,12 @@ async fn a_body_over_the_warn_threshold_logs_a_warn_and_is_still_processed() {
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let door = Door::new(intake_config(), inference(), AcceptingInlet);
+    let door = Door::new(
+        intake_config(),
+        inference(),
+        AcceptingInlet,
+        Access::harness(tessera_auth::test_auth()),
+    );
     let raw = serde_json::to_vec(&json!({
         "v": 1, "agentId": "agent-7", "interfaceId": "web", "messageText": "hello there",
         "messageId": "msg-log-1", "triage": {"confidence": 1, "gate": 0.5, "questions": []},
@@ -104,7 +110,7 @@ async fn a_body_over_the_warn_threshold_logs_a_warn_and_is_still_processed() {
     }))
     .unwrap();
     let request = Request::post("/v1/envelopes")
-        .header("x-api-key", KEY)
+        .header("authorization", format!("Bearer {}", token()))
         .body(Body::from(raw.clone()))
         .unwrap();
     let response = door.router().oneshot(request).await.unwrap();

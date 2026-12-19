@@ -10,12 +10,15 @@ mod support;
 
 use std::time::Duration;
 
+use aws_config::BehaviorVersion;
+use aws_sdk_dynamodb::Client as DynamoClient;
+use aws_sdk_dynamodb::config::{Credentials, Region};
 use chrono::{SecondsFormat, Utc};
 use it_support::loopback::{OUTLET_SECRET, fast_knobs};
 use it_support::run_suffix;
 use serde_json::{Value, json};
 use support::outlet_receiver::OutletReceiver;
-use tessera::context::ContextStore;
+use tessera::context::{ContextStore, ensure_context_table};
 use tessera::drain::GenerationResponder;
 
 const SETTLE_WITHIN: Duration = Duration::from_secs(20);
@@ -65,7 +68,21 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
     let infra = Infra::with_dlq(2).await;
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
     let mock = support::mock_openai::start().await;
-    let store = ContextStore::new(infra.redis.clone(), infra.keys.clone(), 2_592_000);
+    let ddb_endpoint = std::env::var("TEST_DYNAMODB_ENDPOINT_URL")
+        .or_else(|_| std::env::var("TEST_SQS_ENDPOINT_URL"))
+        .expect("TEST_DYNAMODB_ENDPOINT_URL or TEST_SQS_ENDPOINT_URL is required");
+    let ddb_sdk = aws_config::defaults(BehaviorVersion::latest())
+        .endpoint_url(ddb_endpoint)
+        .region(Region::new("us-east-1"))
+        .credentials_provider(Credentials::new("test", "test", None, None, "it"))
+        .load()
+        .await;
+    let ddb = DynamoClient::new(&ddb_sdk);
+    let table = format!("tessera-it-cont-{}", run_suffix());
+    ensure_context_table(&ddb, &table)
+        .await
+        .expect("ensure context table");
+    let store = ContextStore::dynamodb(ddb.clone(), &table, infra.keys.clone(), 2_592_000);
     let responder = GenerationResponder::new(
         Generator::openrouter(
             OpenRouterConfig::new("sk-or-test").with_base_url(mock.base_url.clone()),
@@ -91,13 +108,19 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
         },
     )
     .with_context(store.clone());
-    let drain = infra.start_drain(&receiver.url(), responder, fast_knobs());
+    let mut parts = infra.drain_parts(&receiver.url(), responder);
+    parts.context = store.clone();
+    let drain = tessera::drain::start(parts, fast_knobs());
 
     let first_id = id("first");
     infra
         .send_envelope(&envelope(&first_id, "first question"))
         .await;
     receiver.wait_for(1, SETTLE_WITHIN).await;
+    it_support::loopback::wait_until(SETTLE_WITHIN, "first settle to commit context", || async {
+        infra.record_status(&first_id).await.as_deref() == Some("settled")
+    })
+    .await;
 
     // Only after the first settle landed its pair does the second push go
     // in carrying no history at all.
@@ -106,6 +129,10 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
         .send_envelope(&envelope(&second_id, "second question"))
         .await;
     receiver.wait_for(2, SETTLE_WITHIN).await;
+    it_support::loopback::wait_until(SETTLE_WITHIN, "second settle to commit context", || async {
+        infra.record_status(&second_id).await.as_deref() == Some("settled")
+    })
+    .await;
 
     let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
     assert_eq!(callbacks.len(), 2, "both pushes deliver");
@@ -148,5 +175,6 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
 
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert!(drain.shutdown().await);
+    let _ = ddb.delete_table().table_name(&table).send().await;
     infra.teardown().await;
 }

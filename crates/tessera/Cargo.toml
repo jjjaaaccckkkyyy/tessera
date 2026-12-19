@@ -10,37 +10,40 @@ publish.workspace = true
 # Service-backed test tiers. They need TEST_REDIS_URL (db 25..=31) and, for
 # it-sqs, TEST_SQS_ENDPOINT_URL; a selected tier fails rather than skips when
 # its service variable is missing. `.cargo/config.toml` supplies dev defaults.
-it-redis = []
-it-sqs = ["it-redis"]
+it-redis = ["tessera-transport/it-redis"]
+it-sqs = ["it-redis", "tessera-auth/it-dynamodb", "tessera-store/it-dynamodb"]
 
 [dependencies]
+tessera-auth.workspace = true
+tessera-transport.workspace = true
+aws-sdk-dynamodb.workspace = true
+async-stream.workspace = true
+tessera-core.workspace = true
+tessera-queue.workspace = true
+tessera-store.workspace = true
+tessera-tools.workspace = true
+tessera-mcp.workspace = true
+tessera-generation.workspace = true
+tessera-observability.workspace = true
+tessera-sim.workspace = true
+tessera-http.workspace = true
+tessera-worker.workspace = true
 anyhow.workspace = true
 aws-config.workspace = true
-aws-sdk-s3.workspace = true
-aws-sdk-sqs.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
-ed25519-dalek.workspace = true
-encoding_rs.workspace = true
 futures.workspace = true
 hex.workspace = true
-hyper.workspace = true
-hmac.workspace = true
 opentelemetry.workspace = true
-opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
-pkcs8.workspace = true
 redis.workspace = true
-rsa.workspace = true
 reqwest.workspace = true
-rig-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sha3.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -51,7 +54,11 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-stream.workspace = true
+ed25519-dalek.workspace = true
+tempfile = "3"
+tessera-auth = { workspace = true, features = ["test-support"] }
+aws-sdk-s3.workspace = true
+aws-sdk-sqs.workspace = true
 bytes.workspace = true
 # Paused-clock tests of the heartbeat hold.
 tokio = { workspace = true, features = ["test-util"] }

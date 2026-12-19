@@ -260,6 +260,7 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
                 spec: &spec,
                 tools: &tools,
                 executor: &AlwaysOk,
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
                     max_steps: 17,

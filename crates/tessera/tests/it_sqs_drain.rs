@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use it_support::loopback::{
     OUTLET_SECRET, Scripted, ServedDoor, Step, envelope, fast_knobs, normalized, wait_until,
 };
-use it_support::{Infra, KEY, localstack_config, redis_url, run_suffix, sqs_endpoint};
+use it_support::{Infra, localstack_config, redis_url, run_suffix, sqs_endpoint};
 use serde_json::{Value, json};
 use support::outlet_receiver::{Callback, OutletReceiver};
 use tessera::drain::{
@@ -180,6 +180,10 @@ async fn a_kill_mid_generation_redelivers_and_still_settles_exactly_once() {
         let redis = tessera::redis_client::connect(&redis_url()).await.unwrap();
         let sdk = localstack_config().await;
         let parts = tessera::drain::DrainParts {
+            context: tessera::context::ContextStore::memory(
+                tessera::keys::Keys::with_prefix(&prefix),
+                2592000,
+            ),
             redis,
             keys: tessera::keys::Keys::with_prefix(&prefix),
             fabric: tessera::sqs::SqsFabric::new(&sdk, &queue_url),
@@ -189,7 +193,6 @@ async fn a_kill_mid_generation_redelivers_and_still_settles_exactly_once() {
             store: None,
             usage: None,
             compactor: None,
-            postprocess: None,
         };
         let _drain = tessera::drain::start(parts, fast_knobs());
         std::future::pending::<()>().await;
@@ -529,14 +532,145 @@ async fn past_the_grace_an_attempt_is_cancelled_unsettled_and_its_message_releas
     infra.teardown().await;
 }
 
+struct DaemonFixture {
+    db: aws_sdk_dynamodb::Client,
+    table: String,
+    context: String,
+    config: tempfile::NamedTempFile,
+    token: String,
+}
+
+impl DaemonFixture {
+    async fn new() -> Self {
+        use aws_sdk_dynamodb::types::{
+            AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
+        };
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
+        let db = aws_sdk_dynamodb::Client::new(&localstack_config().await);
+        let table = format!("tessera-it-auth-{}", uuid::Uuid::new_v4());
+        let context = format!("tessera-it-context-{}", uuid::Uuid::new_v4());
+        db.create_table()
+            .table_name(&table)
+            .billing_mode(BillingMode::PayPerRequest)
+            .attribute_definitions(
+                AttributeDefinition::builder()
+                    .attribute_name("pk")
+                    .attribute_type(ScalarAttributeType::S)
+                    .build()
+                    .unwrap(),
+            )
+            .key_schema(
+                KeySchemaElement::builder()
+                    .attribute_name("pk")
+                    .key_type(KeyType::Hash)
+                    .build()
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        tessera::context::ensure_context_table(&db, &context)
+            .await
+            .unwrap();
+        let mut config = tempfile::NamedTempFile::new().unwrap();
+        let mut seed = [0; 32];
+        for chunk in seed.chunks_mut(16) {
+            chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        }
+        let key = SigningKey::from_bytes(&seed);
+        let origin = "https://example.test";
+        let pem = key.to_pkcs8_pem(Default::default()).unwrap();
+        serde_json::to_writer(&mut config, &json!({
+            "origin":origin,"rpId":"example.test","mailUrl":"https://mail.example.test","mailToken":"test-only",
+            "cookieSecret":uuid::Uuid::new_v4().to_string(),
+            "table":table,"audience":origin,"issuer":origin,
+            "signingKeys":[{"kid":"test","active":true,"privateKeyPem":pem.as_str()}],
+            "clients":[{"clientId":"itest","redirectUris":["https://example.test/callback"]}]
+        })).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"at+jwt","kid":"test"}"#);
+        let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+            "iss":origin,"aud":origin,"sub":"it-user","client_id":"itest","iat":now,"exp":now+300,
+            "jti":uuid::Uuid::new_v4().to_string(),
+            "scope":"agents:write envelopes:write outlets:write outlets:read"
+        })).unwrap());
+        let input = format!("{header}.{claims}");
+        let signature = URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()).to_bytes());
+        Self {
+            db,
+            table,
+            context,
+            config,
+            token: format!("{input}.{signature}"),
+        }
+    }
+
+    async fn push(&self, port: u16, message: &str) -> (String, String) {
+        let http = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        let agent = http
+            .post(format!("{base}/v1/agents"))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["agentId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let outlet = http
+            .post(format!("{base}/v1/outlets"))
+            .bearer_auth(&self.token)
+            .json(&json!({"agentId":agent}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["outletId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut wire = envelope(message);
+        wire["agentId"] = json!(agent);
+        wire["outletId"] = json!(outlet);
+        let response = http
+            .post(format!("{base}/v1/envelopes"))
+            .bearer_auth(&self.token)
+            .json(&wire)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 202);
+        (agent, outlet)
+    }
+
+    async fn teardown(self) {
+        for name in [self.table, self.context] {
+            self.db
+                .delete_table()
+                .table_name(name)
+                .send()
+                .await
+                .unwrap();
+        }
+    }
+}
+
 #[tokio::test]
-async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm() {
+async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let infra = Infra::new(false).await;
-    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let fixture = DaemonFixture::new().await;
     let mock = support::mock_openai::start().await;
-    let keys = format!(r#"[{{"name":"it","key":"{KEY}"}}]"#);
     // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
     // https-or-loopback rule refuses; the path-style loopback form is the same queue.
     let queue_name = infra.queue_url.rsplit('/').next().unwrap();
@@ -547,7 +681,8 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
         .arg("run")
         .env("INTAKE_PORT", "0")
-        .env("INTAKE_KEYS_JSON", keys)
+        .env("AUTH_CONFIG_FILE", fixture.config.path())
+        .env("CONTEXT_TABLE", &fixture.context)
         .env("ENVELOPE_QUEUE_URL", &queue_url)
         .env("RUN_SQS_S3_ENDPOINT_URL", sqs_endpoint())
         .env("AWS_REGION", "us-east-1")
@@ -557,8 +692,6 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
         .env("REDIS_KEY_PREFIX", &infra.prefix)
         .env("OPENROUTER_API_KEY", "sk-or-test")
         .env("OPENROUTER_BASE_URL", &mock.base_url)
-        .env("CALLBACK_URL", receiver.url())
-        .env("CALLBACK_SECRET", OUTLET_SECRET)
         .env("RUST_LOG", "info")
         .env_remove("S3_CLAIM_CHECK_BUCKET")
         .stderr(std::process::Stdio::piped())
@@ -593,17 +726,39 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
     });
 
     let message_id = id("run");
-    let response = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/v1/envelopes"))
-        .header("x-api-key", KEY)
-        .json(&envelope(&message_id))
+    let (agent, outlet) = fixture.push(port, &message_id).await;
+    infra.wait_queue_empty(SETTLE_WITHIN).await;
+    let mut feed = reqwest::Client::new()
+        .get(format!(
+            "http://127.0.0.1:{port}/v1/outlets/{outlet}/events"
+        ))
+        .bearer_auth(&fixture.token)
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap();
-    assert_eq!(response.status().as_u16(), 202);
-    receiver.wait_for(1, SETTLE_WITHIN).await;
-    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    assert_eq!(feed.headers()["content-type"], "text/event-stream");
+    let frame = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut bytes = Vec::new();
+        while !bytes.windows(2).any(|w| w == b"\n\n") {
+            bytes.extend(feed.chunk().await.unwrap().unwrap());
+        }
+        String::from_utf8(bytes).unwrap()
+    })
+    .await
+    .unwrap();
+    drop(feed);
+    assert!(frame.contains("event: reply"));
+    let reply: Value = serde_json::from_str(
+        frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
     let mut expected = delivered_body(&message_id);
+    expected["agentId"] = json!(agent);
     expected["replyText"] = serde_json::json!("Hello world");
     expected["usage"] = serde_json::json!({
         "inputTokens": 42,
@@ -612,7 +767,7 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
         "costUsd": 0.000123,
     });
     expected["generationId"] = serde_json::json!("gen-mock-1");
-    assert_eq!(only(&callbacks).body, expected);
+    assert_eq!(&reply, &expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(infra.seen(&message_id).await.as_deref(), Some("1"));
     assert_eq!(
@@ -633,6 +788,7 @@ async fn tessera_run_drains_through_to_a_verified_callback_and_stops_on_sigterm(
     let logs = logs.await.unwrap().join("\n");
     assert!(exit.success(), "exit {exit:?}\n{logs}");
     assert!(logs.contains("drain stopped"), "{logs}");
+    fixture.teardown().await;
     infra.teardown().await;
 }
 
@@ -641,9 +797,8 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let infra = Infra::new(false).await;
-    let receiver = OutletReceiver::start(OUTLET_SECRET).await;
+    let fixture = DaemonFixture::new().await;
     let mock = support::mock_openai::start().await;
-    let keys = format!(r#"[{{"name":"it","key":"{KEY}"}}]"#);
     // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
     // https-or-loopback rule refuses; the path-style loopback form is the same queue.
     let queue_name = infra.queue_url.rsplit('/').next().unwrap();
@@ -654,7 +809,8 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
         .arg("run")
         .env("INTAKE_PORT", "0")
-        .env("INTAKE_KEYS_JSON", keys)
+        .env("AUTH_CONFIG_FILE", fixture.config.path())
+        .env("CONTEXT_TABLE", &fixture.context)
         .env("ENVELOPE_QUEUE_URL", &queue_url)
         .env("RUN_SQS_S3_ENDPOINT_URL", sqs_endpoint())
         .env("AWS_REGION", "us-east-1")
@@ -667,8 +823,6 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         // Trickle streams one chunk per ~150 ms, so generation is still in
         // flight when SIGTERM lands instead of racing it.
         .env("OPENROUTER_MODEL", "mock/trickle")
-        .env("CALLBACK_URL", receiver.url())
-        .env("CALLBACK_SECRET", OUTLET_SECRET)
         .env("RUST_LOG", "info")
         .env_remove("S3_CLAIM_CHECK_BUCKET")
         .stderr(std::process::Stdio::piped())
@@ -703,14 +857,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     });
 
     let message_id = id("run-inflight");
-    let response = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/v1/envelopes"))
-        .header("x-api-key", KEY)
-        .json(&envelope(&message_id))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 202);
+    let (agent, outlet) = fixture.push(port, &message_id).await;
     // Wait until the model request arrives: generation is in flight, so the
     // SIGTERM below lands mid-stream rather than on an idle daemon.
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -733,10 +880,14 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         .unwrap();
     let logs = logs.await.unwrap().join("\n");
     assert!(exit.success(), "exit {exit:?}\n{logs}");
-    // The in-flight push settles exactly once instead of being dropped: one
-    // verified callback with the full trickle text, nothing left to redeliver.
-    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
+    // No browser was connected at shutdown. The event must still be available.
+    let streams = tessera_transport::Streams::redis(infra.redis.clone(), &infra.prefix);
+    let events = streams.read(&outlet, "0-0").await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "reply");
+    let reply = events.into_iter().next().unwrap().payload;
     let mut expected = delivered_body(&message_id);
+    expected["agentId"] = json!(agent);
     expected["replyText"] = serde_json::json!("abcdefgh");
     expected["usage"] = serde_json::json!({
         "inputTokens": 42,
@@ -745,7 +896,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         "costUsd": 0.000123,
     });
     expected["generationId"] = serde_json::json!("gen-mock-1");
-    assert_eq!(only(&callbacks).body, expected);
+    assert_eq!(&reply, &expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(
         infra.record_status(&message_id).await.as_deref(),
@@ -760,6 +911,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         shutdown_at < reply_at,
         "SIGTERM landed mid-generation:\n{logs}"
     );
+    fixture.teardown().await;
     infra.teardown().await;
 }
 

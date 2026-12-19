@@ -1,6 +1,6 @@
 # Configuration reference
 
-Every operator knob: flag wins over env wins over the built-in default (precedence in src/config.rs). Generated from the live --help of each subcommand; the config-doc-flags-named test fails if any served --flag below goes missing.
+Every operator knob: flag wins over env wins over the built-in default (precedence in crates/tessera/src/config/args.rs). Generated from the live --help of each subcommand; the config-doc-flags-named test fails if any served --flag below goes missing.
 
 ## tessera run
 
@@ -10,8 +10,8 @@ Run the daemon: intake door, drain workers, and outlet
 Usage: tessera run [OPTIONS]
 
 Options:
-      --keys-json <KEYS_JSON>
-          Intake keys: a JSON array of `{name, key, actor?}` [env: INTAKE_KEYS_JSON]
+      --auth-config-file <AUTH_CONFIG_FILE>
+          Path to the JSON OAuth/auth configuration file [env: AUTH_CONFIG_FILE=]
       --port <PORT>
           Intake listen port; 0 asks the kernel for one [env: INTAKE_PORT=] [default: 8090]
       --body-warn-bytes <BODY_WARN_BYTES>
@@ -29,9 +29,7 @@ Options:
       --s3-claim-check-bucket <S3_CLAIM_CHECK_BUCKET>
           Bucket for envelopes over the SQS inline bound; unset disables the claim-check [env: S3_CLAIM_CHECK_BUCKET=]
       --run-sqs-s3-endpoint-url <RUN_SQS_S3_ENDPOINT_URL>
-          Endpoint override for SQS and S3 (LocalStack) [env: RUN_SQS_S3_ENDPOINT_URL=]
-      --postprocess-queue-url <POSTPROCESS_QUEUE_URL>
-          Postprocess queue URL the settle hookup mints one job per settled attempt onto; unset disables the postprocess feed (the settle never waits on it either way) [env: POSTPROCESS_QUEUE_URL=]
+          Endpoint override for SQS, S3 and DynamoDB (LocalStack) [env: RUN_SQS_S3_ENDPOINT_URL=]
       --redis-uri <REDIS_URI>
           [env: REDIS_URI] [default: redis://:password@localhost:6382/24]
       --redis-key-prefix <REDIS_KEY_PREFIX>
@@ -122,10 +120,6 @@ Options:
           The signer seam, reserved: only `none` boots; any other value refuses [env: FETCH_SIGNER=] [default: none]
       --fetch-signer-key-ref <FETCH_SIGNER_KEY_REF>
           The reserved signer's key reference: accepted and inert [env: FETCH_SIGNER_KEY_REF]
-      --callback-url <CALLBACK_URL>
-          The configured Outlet: where outcomes go when an envelope has no replyTo [env: CALLBACK_URL=]
-      --callback-secret <CALLBACK_SECRET>
-          Keys the outcome Digest proof on the configured Outlet; at least 16 characters [env: CALLBACK_SECRET]
       --callback-attempts <CALLBACK_ATTEMPTS>
           Outlet attempts per outcome (1..=10) [env: CALLBACK_ATTEMPTS=] [default: 3]
       --callback-timeout-ms <CALLBACK_TIMEOUT_MS>
@@ -133,13 +127,15 @@ Options:
       --callback-retry-backoff-base-ms <CALLBACK_RETRY_BACKOFF_BASE_MS>
           Outlet backoff base; attempt n waits base × 2^(n-1) before the next [env: CALLBACK_RETRY_BACKOFF_BASE_MS=] [default: 1000]
       --working-line-reporting-enabled <WORKING_LINE_REPORTING_ENABLED>
-          Best-effort working-line plan POSTs to the outcome route; `off` overrides every envelope `reportPlan` ask (default `on`; deploy compatible receivers first) [env: WORKING_LINE_REPORTING_ENABLED=] [default: on]
+          Best-effort plan events on the registered Outlet; `off` overrides `reportPlan` [env: WORKING_LINE_REPORTING_ENABLED=] [default: on]
       --steering-settled-window-seconds <STEERING_SETTLED_WINDOW_SECONDS>
           How long a `settled` record refuses steering, in seconds [env: STEERING_SETTLED_WINDOW_SECONDS=] [default: 300]
       --steering-max-text-bytes <STEERING_MAX_TEXT_BYTES>
           The UTF-8 byte bound on one steering text [env: STEERING_MAX_TEXT_BYTES=] [default: 8192]
       --generation-total-timeout-ceiling-ms <GENERATION_TOTAL_TIMEOUT_CEILING_MS>
           The hard ceiling on one generation; it also bounds the heartbeat hold [env: GENERATION_TOTAL_TIMEOUT_CEILING_MS=] [default: 115000]
+      --context-table <CONTEXT_TABLE>
+          DynamoDB table for Agent context, separate from the auth table [env: CONTEXT_TABLE=] [default: tessera-context]
       --context-idle-ttl-seconds <CONTEXT_IDLE_TTL_SECONDS>
           Idle TTL for server-owned Agent context: every delivered append refreshes it [env: CONTEXT_IDLE_TTL_SECONDS=] [default: 2592000]
       --task-persist-estimated-turns-threshold <TASK_PERSIST_ESTIMATED_TURNS_THRESHOLD>
@@ -286,86 +282,10 @@ Options:
           The steering text POSTed `steer-after-ms` after the accepted push
       --intake-url <INTAKE_URL>
           Base URL of the intake door to drive instead of the local loopback inlet (external-daemon mode; `SIMULATOR_INTAKE_URL`) [env: SIMULATOR_INTAKE_URL=]
-      --intake-key <INTAKE_KEY>
-          One of the door's per-caller key values, sent as the `x-api-key` header (`SIMULATOR_INTAKE_KEY`) [env: SIMULATOR_INTAKE_KEY]
-      --port <PORT>
-          Port the loopback outlet endpoint listens on in external-daemon mode [default: 8099]
+      --access-token <ACCESS_TOKEN>
+          OAuth access token for external-daemon API calls, sent as `Authorization: Bearer <token>` (`SIMULATOR_ACCESS_TOKEN`) [env: SIMULATOR_ACCESS_TOKEN]
       --pending-warn-ms <PENDING_WARN_MS>
           Session only: warn once per still-pending turn after this long — a retry hint, never an expiry (turns never expire; 0 disables) [env: SIMULATOR_PENDING_WARN_MS=] [default: 60000]
-  -h, --help
-          Print help
-```
-
-## tessera postprocess
-
-```text
-Run the post-processor that compacts stored Agent context from the postprocess queue and delivers fresh summaries to the sink
-
-Usage: tessera postprocess [OPTIONS]
-
-Options:
-      --postprocess-queue-url <POSTPROCESS_QUEUE_URL>
-          SQS queue URL the consumer drains — one postprocess job per settled attempt (standard queue; dead-lettering is the queue's redrive policy). Full HTTPS URL (a plain-http loopback URL is admitted for the LocalStack dev profile). Required [env: POSTPROCESS_QUEUE_URL=]
-      --aws-region <AWS_REGION>
-          AWS region of the postprocess queue (unset = the standard AWS chain resolves region and credentials) [env: AWS_REGION=]
-      --s3-claim-check-bucket <S3_CLAIM_CHECK_BUCKET>
-          The claim-check S3 bucket postprocess jobs past the SQS inline bound lift their bytes into (a bucket name, never a URL or ARN; job objects live under `gordon-postprocess/`); absent means each pointer receive logs one ERROR and leaves the message for redelivery until the queue redrive parks it on the DLQ [env: S3_CLAIM_CHECK_BUCKET=]
-      --run-sqs-s3-endpoint-url <RUN_SQS_S3_ENDPOINT_URL>
-          Endpoint override for SQS and S3 (LocalStack) [env: RUN_SQS_S3_ENDPOINT_URL=]
-      --redis-uri <REDIS_URI>
-          Redis URI backing the context store the consumer compacts [env: REDIS_URI] [default: redis://:password@localhost:6382/24]
-      --redis-key-prefix <REDIS_KEY_PREFIX>
-          Redis key prefix scoping the context store [env: REDIS_KEY_PREFIX=] [default: tessera:]
-      --postprocess-workers <POSTPROCESS_WORKERS>
-          Worker loops against the queue — one message per receive per worker, N-replica-safe against one queue (>= 1) [env: POSTPROCESS_WORKERS=] [default: 1]
-      --postprocess-visibility-timeout-seconds <POSTPROCESS_VISIBILITY_TIMEOUT_SECONDS>
-          Per-receive invisibility window (s, must exceed the derived deadline's fixed 30 s margin — the per-job deadline derives from it). Job invisibility tracks job duration without touching queue-side config [env: POSTPROCESS_VISIBILITY_TIMEOUT_SECONDS=] [default: 300]
-      --shutdown-grace-ms <SHUTDOWN_GRACE_MS>
-          SIGTERM/SIGINT drain grace before forced exit (ms, >= 1000) — the stop halts new receives, drains in-flight jobs under this bound, then exits (an unfinished job is cut UNDELETED and redelivers via visibility) [env: SHUTDOWN_GRACE_MS=] [default: 30000]
-      --postprocess-compact-inference-routing <POSTPROCESS_COMPACT_INFERENCE_ROUTING>
-          Postprocess compaction inference routes as a non-empty JSON array in fallback order (required) [env: POSTPROCESS_COMPACT_INFERENCE_ROUTING=]
-      --postprocess-compact-prompt-name <POSTPROCESS_COMPACT_PROMPT_NAME>
-          Compaction prompt name recorded on compaction runs; the bundled template serves (no upstream lookup) [env: POSTPROCESS_COMPACT_PROMPT_NAME=] [default: tessera-compaction]
-      --postprocess-compact-keep-messages <POSTPROCESS_COMPACT_KEEP_MESSAGES>
-          Minimum number of recent messages kept unsummarized verbatim from the anchor message onward (>= 1) [env: POSTPROCESS_COMPACT_KEEP_MESSAGES=] [default: 20]
-      --postprocess-compact-token-threshold <POSTPROCESS_COMPACT_TOKEN_THRESHOLD>
-          Estimated token threshold above which postprocess compaction triggers (> n, >= 0) [env: POSTPROCESS_COMPACT_TOKEN_THRESHOLD=] [default: 150000]
-      --postprocess-compact-message-threshold <POSTPROCESS_COMPACT_MESSAGE_THRESHOLD>
-          Message count threshold above which postprocess compaction triggers (> n, >= 0) [env: POSTPROCESS_COMPACT_MESSAGE_THRESHOLD=] [default: 200]
-      --postprocess-compact-summary-target-tokens <POSTPROCESS_COMPACT_SUMMARY_TARGET_TOKENS>
-          Target summary token budget; sets `{{targetWords}}` (0.75x) and `{{targetTokens}}` in the compaction system prompt (>= 1, default 8000); output token cap is configured per route in `--postprocess-compact-inference-routing` (8000 when omitted) [env: POSTPROCESS_COMPACT_SUMMARY_TARGET_TOKENS=] [default: 8000]
-      --isoquant-api-key <ISOQUANT_API_KEY>
-          Isoquant [env: ISOQUANT_API_KEY]
-      --isoquant-base-url <ISOQUANT_BASE_URL>
-          Isoquant Chat Completions base URL [env: ISOQUANT_BASE_URL=] [default: https://api.isoquant.ai/v1]
-      --isoquant-pricing <ISOQUANT_PRICING>
-          Isoquant per-model USD rates per million tokens as a strict JSON object; explicit entries override the built-in defaults per model [env: ISOQUANT_PRICING=]
-      --openrouter-api-key <OPENROUTER_API_KEY>
-          OpenRouter API key, required when postprocess inference selects OpenRouter [env: OPENROUTER_API_KEY]
-      --openrouter-base-url <OPENROUTER_BASE_URL>
-          OpenRouter OpenAI-compatible base URL [env: OPENROUTER_BASE_URL=]
-      --openrouter-site-url <OPENROUTER_SITE_URL>
-          Reserved OpenRouter attribution URL (accepted for source parity; the inference client sends no attribution headers yet) [env: OPENROUTER_SITE_URL=]
-      --openrouter-site-name <OPENROUTER_SITE_NAME>
-          Reserved OpenRouter attribution name (accepted for source parity; the inference client sends no attribution headers yet) [env: OPENROUTER_SITE_NAME=]
-      --openrouter-app-categories <OPENROUTER_APP_CATEGORIES>
-          Reserved OpenRouter attribution categories (accepted for source parity; the inference client sends no attribution headers yet) [env: OPENROUTER_APP_CATEGORIES=]
-      --langfuse-public-key <LANGFUSE_PUBLIC_KEY>
-          Reserved Langfuse public key (accepted for source parity; the consumer runs untraced on the bundled template) [env: LANGFUSE_PUBLIC_KEY]
-      --langfuse-secret-key <LANGFUSE_SECRET_KEY>
-          Reserved Langfuse secret key (accepted for source parity; the consumer runs untraced on the bundled template) [env: LANGFUSE_SECRET_KEY]
-      --langfuse-base-url <LANGFUSE_BASE_URL>
-          Reserved Langfuse base URL (accepted for source parity) [env: LANGFUSE_BASE_URL=] [default: https://cloud.langfuse.com]
-      --langfuse-environment <LANGFUSE_ENVIRONMENT>
-          Reserved Langfuse environment label (accepted for source parity) [env: LANGFUSE_ENVIRONMENT=]
-      --langfuse-mask-ambient <LANGFUSE_MASK_AMBIENT>
-          Reserved ambient-facts mask posture (accepted for source parity; must be `on` or `off`) [env: LANGFUSE_MASK_AMBIENT=] [default: on]
-      --langfuse-prompt-resolution-budget-ms <LANGFUSE_PROMPT_RESOLUTION_BUDGET_MS>
-          Reserved prompt-resolution budget in ms (accepted for source parity; >= 100) [env: LANGFUSE_PROMPT_RESOLUTION_BUDGET_MS=] [default: 5000]
-      --postprocess-compact-sink-url <POSTPROCESS_COMPACT_SINK_URL>
-          Compaction sink URL the fresh summary POSTs to — digest-proved egress (the outlet proof scheme reused verbatim); required with `--postprocess-compact-sink-secret` [env: POSTPROCESS_COMPACT_SINK_URL=]
-      --postprocess-compact-sink-secret <POSTPROCESS_COMPACT_SINK_SECRET>
-          Shared secret keying the sink POST's digest proof (HMAC-SHA3-512, `x-timestamp` + `x-digest`); required with `--postprocess-compact-sink-url` [env: POSTPROCESS_COMPACT_SINK_SECRET]
   -h, --help
           Print help
 ```

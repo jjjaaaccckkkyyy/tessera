@@ -79,6 +79,7 @@ async fn an_over_threshold_transcript_compacts_older_rounds_mid_loop() {
                 executor: &Counting {
                     count: count.clone(),
                 },
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
                     max_steps: 17,
@@ -134,6 +135,7 @@ async fn compact_requests(spec: GenSpec, model: &str, threshold: u64) -> Vec<ser
                 executor: &Counting {
                     count: Arc::default(),
                 },
+                task_gate: None,
                 limits: LoopLimits {
                     compaction_enabled: true,
                     compaction_token_threshold: threshold,
@@ -222,6 +224,7 @@ async fn a_gated_check_leaves_history_untouched() {
                 executor: &Counting {
                     count: count.clone(),
                 },
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
                     max_steps: 17,

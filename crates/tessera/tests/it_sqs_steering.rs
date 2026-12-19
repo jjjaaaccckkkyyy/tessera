@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use it_support::loopback::{OUTLET_SECRET, ServedDoor, envelope, fast_knobs, wait_until};
-use it_support::{Infra, KEY};
+use it_support::{Infra, token};
 use serde_json::{Map, Value, json};
 use support::outlet_receiver::{Callback, OutletReceiver};
 use tessera::drain::{AttemptError, DrainKnobs, Reply, Responder, STUB_REPLY_TEXT, StubResponder};
@@ -56,24 +56,28 @@ fn only(callbacks: &[Callback]) -> &Callback {
 async fn door_with_steering(infra: &Infra) -> ServedDoor {
     let config = infra.intake_config(64);
     let inlet = infra.inlet(InletKnobs::from(&config));
-    let door = tessera::intake::Door::new(config, it_support::inference(), inlet).with_steering(
-        SteeringDeps {
-            redis: infra.redis.clone(),
-            keys: infra.keys.clone(),
-            knobs: SteeringKnobs {
-                settled_window_seconds: 900,
-                record_ttl_seconds: 900,
-                max_text_bytes: 8192,
-            },
+    let door = tessera::intake::Door::new(
+        config,
+        it_support::inference(),
+        inlet,
+        tessera::intake::Access::harness(tessera_auth::test_auth()),
+    )
+    .with_steering(SteeringDeps {
+        redis: infra.redis.clone(),
+        keys: infra.keys.clone(),
+        knobs: SteeringKnobs {
+            settled_window_seconds: 900,
+            record_ttl_seconds: 900,
+            max_text_bytes: 8192,
         },
-    );
+    });
     ServedDoor::start(door).await
 }
 
 async fn steer(base: &str, message_id: &str, steering_id: &str, text: &str) -> (u16, Value) {
     let response = reqwest::Client::new()
         .post(format!("{base}/v1/envelopes/{message_id}/steering"))
-        .header("x-api-key", KEY)
+        .bearer_auth(token())
         .json(&json!({"steeringId": steering_id, "text": text}))
         .send()
         .await

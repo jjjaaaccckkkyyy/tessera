@@ -1,5 +1,5 @@
-//! Operator knobs: flag > env > default, the intake key registry, the derived
-//! backlog ceiling, and the boot refusals for `tessera run`.
+//! Operator knobs: flag > env > default, auth config path and context table,
+//! derived backlog ceiling, and boot refusals for `tessera run`.
 
 use std::process::Command;
 use std::time::Duration;
@@ -7,8 +7,8 @@ use std::time::Duration;
 use clap::Parser;
 use tessera::cli::{Cli, Command as Sub};
 use tessera::config::{
-    DEV_REDIS_URI, IntakeKey, RunConfig, heartbeat_stop_bound_ms, intake_max_backlog_default,
-    parse_intake_keys,
+    DEFAULT_CONTEXT_TABLE_NAME, DEV_REDIS_URI, RunConfig, heartbeat_stop_bound_ms,
+    intake_max_backlog_default,
 };
 use tessera::envelope::InferenceRoute;
 
@@ -22,40 +22,38 @@ fn run_config_raw(args: &[&str]) -> Result<RunConfig, String> {
     RunConfig::from_args(&run).map_err(|e| e.to_string())
 }
 
-/// With a valid configured Outlet, so other refusals can be reached.
+/// With an OpenRouter key so other boot refusals can be reached.
 fn run_config(args: &[&str]) -> Result<RunConfig, String> {
-    let mut argv = vec![
-        "--callback-url",
-        CALLBACK,
-        "--callback-secret",
-        CALLBACK_SECRET,
-        "--openrouter-api-key",
-        "test-openrouter-key",
-    ];
+    let mut argv = vec!["--openrouter-api-key", "test-openrouter-key"];
     argv.extend_from_slice(args);
     run_config_raw(&argv)
 }
 
-const KEYS: &str = r#"[{"name":"local","key":"change-me-intake-key"}]"#;
+const AUTH_CONFIG: &str = "/tmp/tessera-auth.json";
 const QUEUE: &str = "http://localhost:4566/000000000000/tessera-envelopes";
-const CALLBACK: &str = "http://127.0.0.1:9/cb";
-const CALLBACK_SECRET: &str = "callback-secret-0123456789";
 
 #[test]
 fn outlet_and_drain_defaults_apply() {
-    let config = run_config(&["--keys-json", KEYS, "--envelope-queue-url", QUEUE]).unwrap();
-    assert_eq!(config.outlet.callback_url, CALLBACK);
-    assert_eq!(config.outlet.callback_secret, CALLBACK_SECRET);
+    let config = run_config(&[
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ])
+    .unwrap();
+    assert!(config.outlet.callback_url.is_empty());
+    assert!(config.outlet.callback_secret.is_empty());
     assert_eq!(config.outlet.attempts, 3);
     assert_eq!(config.outlet.attempt_timeout, Duration::from_millis(5_000));
     assert_eq!(config.outlet.backoff_base, Duration::from_millis(1_000));
+    assert_eq!(config.auth_config_file, AUTH_CONFIG);
+    assert_eq!(config.context_table, DEFAULT_CONTEXT_TABLE_NAME);
     assert_eq!(config.worker.record_ttl_seconds, 3600);
     assert_eq!(config.worker.generation_total_ceiling_ms, 115_000);
     // 115000 + (3 × 5000 + 1000 × (2² − 1)) + 5000
     assert_eq!(config.worker.hold_deadline_ms, 138_000);
     assert_eq!(config.worker.shutdown_grace_ms, 138_000);
     assert_eq!(heartbeat_stop_bound_ms(115_000, &config.outlet), 138_000);
-    assert!(!format!("{:?}", config.outlet).contains(CALLBACK_SECRET));
 }
 
 #[test]
@@ -65,14 +63,10 @@ fn an_isoquant_default_policy_refuses_boot_without_its_key() {
     // passes an explicit flag, which wins over env.
     unsafe { std::env::remove_var("ISOQUANT_API_KEY") };
     let err = run_config_raw(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
-        "--callback-url",
-        CALLBACK,
-        "--callback-secret",
-        CALLBACK_SECRET,
         "--generation-inference-routing",
         r#"[{"service":"isoquant","model":"glm-5.3-flash"}]"#,
         "--openrouter-api-key",
@@ -90,8 +84,8 @@ fn an_isoquant_default_policy_refuses_boot_without_its_key() {
 #[test]
 fn isoquant_pricing_merges_explicit_entries_over_the_builtins() {
     let config = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--isoquant-api-key",
@@ -119,8 +113,8 @@ fn isoquant_pricing_merges_explicit_entries_over_the_builtins() {
 #[test]
 fn isoquant_pricing_rejects_malformed_rates() {
     let err = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--isoquant-pricing",
@@ -133,8 +127,8 @@ fn isoquant_pricing_rejects_malformed_rates() {
 #[test]
 fn an_openrouter_model_variant_suffix_becomes_the_route_variant() {
     let config = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--openrouter-model",
@@ -150,14 +144,10 @@ fn an_openrouter_model_variant_suffix_becomes_the_route_variant() {
 #[test]
 fn run_refuses_boot_without_an_inference_key() {
     let err = run_config_raw(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
-        "--callback-url",
-        CALLBACK,
-        "--callback-secret",
-        CALLBACK_SECRET,
     ])
     .unwrap_err();
     assert!(
@@ -169,41 +159,16 @@ fn run_refuses_boot_without_an_inference_key() {
 }
 
 #[test]
-fn run_refuses_a_missing_or_malformed_outlet() {
-    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
-    let err = run_config_raw(&base).unwrap_err();
-    assert!(
-        err.contains("missing required configuration: CALLBACK_URL"),
-        "{err}"
-    );
-    let mut args = base.to_vec();
-    args.extend([
-        "--callback-url",
-        "ftp://example/cb",
-        "--callback-secret",
-        CALLBACK_SECRET,
-    ]);
-    let err = run_config_raw(&args).unwrap_err();
-    assert!(err.contains("CALLBACK_URL must be an http(s) URL"), "{err}");
-    let mut args = base.to_vec();
-    args.extend(["--callback-url", CALLBACK]);
-    let err = run_config_raw(&args).unwrap_err();
-    assert!(
-        err.contains("missing required configuration: CALLBACK_SECRET"),
-        "{err}"
-    );
-    let mut args = base.to_vec();
-    args.extend([
-        "--callback-url",
-        CALLBACK,
-        "--callback-secret",
-        "fifteen-chars-x",
-    ]);
-    let err = run_config_raw(&args).unwrap_err();
-    assert!(
-        err.contains("CALLBACK_SECRET must be at least 16 characters"),
-        "{err}"
-    );
+fn run_requires_no_callback_config_and_refuses_bad_outlet_knobs() {
+    let base = [
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ];
+    let config = run_config(&base).expect("daemon boots with no callback url or secret");
+    assert!(config.outlet.callback_url.is_empty());
+    assert!(config.outlet.callback_secret.is_empty());
 
     let refusals = [
         (
@@ -263,89 +228,64 @@ fn run_refuses_a_missing_or_malformed_outlet() {
 }
 
 #[test]
-fn keys_parse_with_actor_defaulting_to_false() {
-    let keys = parse_intake_keys(
-        "INTAKE_KEYS_JSON",
-        Some(r#"[{"name":"a","key":"k1"},{"name":"b","key":"k2","actor":true}]"#),
-    )
-    .unwrap();
-    assert_eq!(
-        keys,
-        vec![
-            IntakeKey {
-                name: "a".into(),
-                key: "k1".into(),
-                actor: false
-            },
-            IntakeKey {
-                name: "b".into(),
-                key: "k2".into(),
-                actor: true
-            },
-        ]
+fn auth_config_file_is_mandatory_and_nonempty() {
+    let err = run_config(&["--envelope-queue-url", QUEUE]).unwrap_err();
+    assert!(
+        err.contains("missing required configuration: AUTH_CONFIG_FILE"),
+        "{err}"
     );
+    for blank in ["", "   "] {
+        let err =
+            run_config(&["--auth-config-file", blank, "--envelope-queue-url", QUEUE]).unwrap_err();
+        assert!(
+            err.contains("missing required configuration: AUTH_CONFIG_FILE"),
+            "{blank:?}: {err}"
+        );
+    }
+    let config = run_config(&[
+        "--auth-config-file",
+        "/nonexistent/tessera/auth.json",
+        "--envelope-queue-url",
+        QUEUE,
+    ])
+    .expect("RunConfig validates nonempty path without reading disk");
+    assert_eq!(config.auth_config_file, "/nonexistent/tessera/auth.json");
 }
 
 #[test]
-fn malformed_key_registries_refuse_with_the_offending_path() {
-    let o = "INTAKE_KEYS_JSON";
-    let cases = [
-        (
-            None,
-            "missing required configuration: INTAKE_KEYS_JSON".to_string(),
-        ),
-        (
-            Some(""),
-            "missing required configuration: INTAKE_KEYS_JSON".to_string(),
-        ),
-        (
-            Some("{"),
-            format!("invalid configuration: {o} is not valid JSON"),
-        ),
-        (
-            Some(r#"{"name":"a"}"#),
-            format!("invalid configuration: {o} must be a JSON array of key entries"),
-        ),
-        (
-            Some("[]"),
-            format!("invalid configuration: {o} must contain at least one key entry"),
-        ),
-        (
-            Some("[1]"),
-            format!("invalid configuration: {o}[0] must be an object"),
-        ),
-        (
-            Some(r#"[{"name":"a","key":"k","x":1,"y":2}]"#),
-            format!("invalid configuration: {o}[0] has unknown key(s): x, y"),
-        ),
-        (
-            Some(r#"[{"name":"","key":"k"}]"#),
-            format!("invalid configuration: {o}[0].name must be a non-empty string"),
-        ),
-        (
-            Some(r#"[{"name":"a","key":7}]"#),
-            format!("invalid configuration: {o}[0].key must be a non-empty string"),
-        ),
-        (
-            Some(r#"[{"name":"a","key":"k","actor":"yes"}]"#),
-            format!("invalid configuration: {o}[0].actor must be a boolean"),
-        ),
-        (
-            Some(r#"[{"name":"a","key":"k1"},{"name":"a","key":"k2"}]"#),
-            format!(
-                "invalid configuration: {o}[1].name ('a') duplicates {o}[0].name — key names must be unique"
-            ),
-        ),
-        (
-            Some(r#"[{"name":"a","key":"k"},{"name":"b","key":"k"}]"#),
-            format!(
-                "invalid configuration: {o}[1].key duplicates {o}[0].key — key values must be unique"
-            ),
-        ),
-    ];
-    for (raw, want) in cases {
-        let err = parse_intake_keys(o, raw).unwrap_err().to_string();
-        assert!(err.starts_with(&want), "{raw:?}: {err}");
+fn context_table_defaults_and_rejects_empty() {
+    let config = run_config(&[
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ])
+    .unwrap();
+    assert_eq!(config.context_table, "tessera-context");
+    let custom = run_config(&[
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+        "--context-table",
+        "tessera-prod-context",
+    ])
+    .unwrap();
+    assert_eq!(custom.context_table, "tessera-prod-context");
+    for blank in ["", "   "] {
+        let err = run_config(&[
+            "--auth-config-file",
+            AUTH_CONFIG,
+            "--envelope-queue-url",
+            QUEUE,
+            "--context-table",
+            blank,
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("CONTEXT_TABLE must not be empty"),
+            "{blank:?}: {err}"
+        );
     }
 }
 
@@ -358,11 +298,18 @@ fn the_backlog_default_is_half_the_stale_budget_depth() {
 
 #[test]
 fn run_defaults_apply_when_neither_flag_nor_env_is_set() {
-    let config = run_config(&["--keys-json", KEYS, "--envelope-queue-url", QUEUE]).unwrap();
+    let config = run_config(&[
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ])
+    .unwrap();
     assert_eq!(config.intake.port, 8090);
     assert_eq!(config.intake.body_warn_bytes, 1_048_576);
     assert_eq!(config.intake.seen_ttl_seconds, 3600);
     assert_eq!(config.intake.max_backlog, 16);
+    assert_eq!(config.context_table, "tessera-context");
     assert_eq!(config.redis.uri, DEV_REDIS_URI);
     assert_eq!(config.redis.key_prefix, "tessera:");
     assert_eq!(config.sqs.queue_url, QUEUE);
@@ -378,8 +325,8 @@ fn run_defaults_apply_when_neither_flag_nor_env_is_set() {
 #[test]
 fn the_backlog_derives_from_the_drain_tier_unless_set_explicitly() {
     let derived = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--generation-concurrency",
@@ -388,8 +335,8 @@ fn the_backlog_derives_from_the_drain_tier_unless_set_explicitly() {
     .unwrap();
     assert_eq!(derived.intake.max_backlog, 512);
     let explicit = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--generation-concurrency",
@@ -404,8 +351,8 @@ fn the_backlog_derives_from_the_drain_tier_unless_set_explicitly() {
 #[test]
 fn inference_routing_overrides_the_openrouter_model_default() {
     let config = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--openrouter-model",
@@ -417,8 +364,8 @@ fn inference_routing_overrides_the_openrouter_model_default() {
         vec![InferenceRoute::openrouter("a/b")]
     );
     let config = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--generation-inference-routing",
@@ -430,8 +377,8 @@ fn inference_routing_overrides_the_openrouter_model_default() {
         vec![InferenceRoute::openrouter("c/d")]
     );
     let err = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--generation-inference-routing",
@@ -448,14 +395,14 @@ fn inference_routing_overrides_the_openrouter_model_default() {
 
 #[test]
 fn run_refuses_bad_queue_and_bucket_settings() {
-    let err = run_config(&["--keys-json", KEYS]).unwrap_err();
+    let err = run_config(&["--auth-config-file", AUTH_CONFIG]).unwrap_err();
     assert!(
         err.contains("missing required configuration: ENVELOPE_QUEUE_URL"),
         "{err}"
     );
     let err = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         "http://sqs.example/000/q",
     ])
@@ -465,8 +412,8 @@ fn run_refuses_bad_queue_and_bucket_settings() {
         "{err}"
     );
     let err = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--s3-claim-check-bucket",
@@ -478,8 +425,8 @@ fn run_refuses_bad_queue_and_bucket_settings() {
         "{err}"
     );
     let err = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--message-state-ttl-seconds",
@@ -491,8 +438,8 @@ fn run_refuses_bad_queue_and_bucket_settings() {
         "{err}"
     );
     let err = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--intake-queue-depth-limit",
@@ -508,8 +455,8 @@ fn run_refuses_bad_queue_and_bucket_settings() {
 #[test]
 fn run_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
     let err = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--generation-concurrency",
@@ -521,8 +468,8 @@ fn run_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
         "{err}"
     );
     let err = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--envelope-max-age-ms",
@@ -534,8 +481,8 @@ fn run_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
         "{err}"
     );
     let ok = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--envelope-max-age-ms",
@@ -548,6 +495,8 @@ fn tessera_run(env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tessera"));
     command.arg("run").args(args);
     for key in [
+        "AUTH_CONFIG_FILE",
+        "CONTEXT_TABLE",
         "INTAKE_KEYS_JSON",
         "INTAKE_PORT",
         "ENVELOPE_QUEUE_URL",
@@ -566,7 +515,15 @@ fn tessera_run(env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
 
 #[test]
 fn a_flag_beats_the_environment() {
-    let out = tessera_run(&[("INTAKE_KEYS_JSON", "not json")], &["--keys-json", KEYS]);
+    let out = tessera_run(
+        &[("AUTH_CONFIG_FILE", ""), ("CONTEXT_TABLE", "")],
+        &[
+            "--auth-config-file",
+            AUTH_CONFIG,
+            "--context-table",
+            "flag-context",
+        ],
+    );
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -577,11 +534,14 @@ fn a_flag_beats_the_environment() {
 
 #[test]
 fn the_environment_beats_the_default() {
-    let out = tessera_run(&[("INTAKE_KEYS_JSON", "not json")], &[]);
+    let out = tessera_run(
+        &[("AUTH_CONFIG_FILE", AUTH_CONFIG), ("CONTEXT_TABLE", "   ")],
+        &[],
+    );
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("INTAKE_KEYS_JSON is not valid JSON"),
+        stderr.contains("CONTEXT_TABLE must not be empty"),
         "{stderr}"
     );
     let out = tessera_run(&[("INTAKE_PORT", "eighty")], &[]);
@@ -591,19 +551,25 @@ fn the_environment_beats_the_default() {
 }
 
 #[test]
-fn run_without_keys_refuses_to_boot() {
+fn run_without_auth_config_file_refuses_to_boot() {
     let out = tessera_run(&[("ENVELOPE_QUEUE_URL", QUEUE)], &[]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("missing required configuration: INTAKE_KEYS_JSON"),
+        stderr.contains("missing required configuration: AUTH_CONFIG_FILE"),
         "{stderr}"
     );
 }
 
 #[test]
 fn context_and_task_knob_defaults_apply() {
-    let config = run_config(&["--keys-json", KEYS, "--envelope-queue-url", QUEUE]).unwrap();
+    let config = run_config(&[
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ])
+    .unwrap();
     assert_eq!(config.worker.context_idle_ttl_seconds, 2_592_000);
     assert_eq!(config.worker.task_register_min_turns, 3);
     assert_eq!(config.worker.task_description_max_bytes, 512);
@@ -613,7 +579,12 @@ fn context_and_task_knob_defaults_apply() {
 
 #[test]
 fn task_entry_ttl_floor_clamps_to_the_generation_ceiling() {
-    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let base = [
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ];
     let floor = |args: &[&str]| {
         let mut full: Vec<&str> = base.to_vec();
         full.extend_from_slice(args);
@@ -651,8 +622,8 @@ fn zero_knobs_refuse_with_the_env_name() {
         ("--task-list-max", "TASK_LIST_MAX"),
     ] {
         let error = run_config(&[
-            "--keys-json",
-            KEYS,
+            "--auth-config-file",
+            AUTH_CONFIG,
             "--envelope-queue-url",
             QUEUE,
             flag,
@@ -668,7 +639,13 @@ fn zero_knobs_refuse_with_the_env_name() {
 
 #[test]
 fn langfuse_stays_off_without_the_key_pair_and_resolves_defaults() {
-    let config = run_config(&["--keys-json", KEYS, "--envelope-queue-url", QUEUE]).unwrap();
+    let config = run_config(&[
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ])
+    .unwrap();
     assert!(config.langfuse.credentials.is_none());
     assert!(!config.langfuse.tracing_enabled());
     assert!(config.langfuse.mask_ambient);
@@ -680,8 +657,8 @@ fn langfuse_stays_off_without_the_key_pair_and_resolves_defaults() {
 #[test]
 fn langfuse_serving_knobs_need_the_key_pair() {
     let base = [
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--langfuse-public-key",
@@ -693,8 +670,8 @@ fn langfuse_serving_knobs_need_the_key_pair() {
         "{err}"
     );
     let named = [
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--langfuse-core-prompt-name",
@@ -710,8 +687,8 @@ fn langfuse_serving_knobs_need_the_key_pair() {
 #[test]
 fn langfuse_resolves_names_label_mask_and_budget_with_the_pair() {
     let config = run_config(&[
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--langfuse-public-key",
@@ -742,8 +719,8 @@ fn langfuse_resolves_names_label_mask_and_budget_with_the_pair() {
 #[test]
 fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
     let base = [
-        "--keys-json",
-        KEYS,
+        "--auth-config-file",
+        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--langfuse-public-key",
@@ -766,7 +743,12 @@ fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
 
 #[test]
 fn report_plan_defaults_on_and_parses_off() {
-    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let base = [
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ];
     let config = run_config(&base).unwrap();
     assert!(
         config.outlet.report_plan_enabled,
@@ -816,7 +798,7 @@ fn renamed_environment_variables_refuse_boot_with_a_pointer() {
             "INLINE_COMPACT_TOKEN_THRESHOLD",
         ),
     ] {
-        let out = tessera_run(&[(old, "x"), ("INTAKE_KEYS_JSON", KEYS)], &[]);
+        let out = tessera_run(&[(old, "x"), ("AUTH_CONFIG_FILE", AUTH_CONFIG)], &[]);
         assert!(!out.status.success(), "{old} must refuse boot");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -828,7 +810,12 @@ fn renamed_environment_variables_refuse_boot_with_a_pointer() {
 
 #[test]
 fn retired_flag_spellings_refuse_boot_with_a_pointer() {
-    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let base = [
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ];
     for (old_flag, new_flag) in [
         ("--sqs-queue-url", "--envelope-queue-url"),
         ("--max-backlog", "--intake-queue-depth-limit"),
@@ -865,7 +852,12 @@ fn retired_flag_spellings_refuse_boot_with_a_pointer() {
 
 #[test]
 fn inline_compact_knobs_and_reply_defaults_match_contract() {
-    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let base = [
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ];
     let mut args = base.to_vec();
     let config = run_config(&args).expect("defaults boot");
     assert_eq!(
@@ -945,6 +937,9 @@ fn retired_settings_refuse_boot_with_a_migration_pointer() {
         ),
         ("TASK_JOIN_ENABLED", "always enabled"),
         ("MCP_BUNDLE_ENABLED", "--fetch-implicit-binding-enabled"),
+        ("INTAKE_KEYS_JSON", "--auth-config-file / AUTH_CONFIG_FILE"),
+        ("CALLBACK_URL", "outlets register over HTTP"),
+        ("CALLBACK_SECRET", "outlets register over HTTP"),
     ] {
         let out = tessera_run(&[(setting, "1")], &[]);
         assert!(!out.status.success(), "{setting} must refuse boot");
@@ -959,8 +954,44 @@ fn retired_settings_refuse_boot_with_a_migration_pointer() {
 }
 
 #[test]
+fn retired_auth_and_callback_flags_refuse_boot_with_a_migration_pointer() {
+    let base = [
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ];
+    for (flag, value, pointer) in [
+        ("--keys-json", "[]", "--auth-config-file / AUTH_CONFIG_FILE"),
+        (
+            "--callback-url",
+            "http://127.0.0.1:9/cb",
+            "outlets register over HTTP",
+        ),
+        (
+            "--callback-secret",
+            "callback-secret-0123456789",
+            "outlets register over HTTP",
+        ),
+    ] {
+        let mut args = base.to_vec();
+        args.extend([flag, value]);
+        let err = run_config(&args).unwrap_err();
+        assert!(
+            err.contains("unknown retired flag") && err.contains(flag) && err.contains(pointer),
+            "{flag}: {err}"
+        );
+    }
+}
+
+#[test]
 fn generation_graph_step_ceiling_defaults_to_unset_with_a_floor() {
-    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let base = [
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ];
     let config = run_config(&base).unwrap();
     assert_eq!(config.inference.recursion_limit, None);
     let mut explicit = base.to_vec();
@@ -980,7 +1011,12 @@ fn generation_graph_step_ceiling_defaults_to_unset_with_a_floor() {
 
 #[test]
 fn legacy_openrouter_inputs_feed_the_canonical_knobs() {
-    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let base = [
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ];
     let mut args = base.to_vec();
     args.extend([
         "--openrouter-effort-default",
@@ -1020,7 +1056,12 @@ fn legacy_openrouter_inputs_feed_the_canonical_knobs() {
 
 #[test]
 fn sub_hundred_millisecond_generation_timeouts_refuse_boot() {
-    let base = ["--keys-json", KEYS, "--envelope-queue-url", QUEUE];
+    let base = [
+        "--auth-config-file",
+        AUTH_CONFIG,
+        "--envelope-queue-url",
+        QUEUE,
+    ];
     for (flag, env) in [
         (
             "--generation-total-timeout-default-ms",

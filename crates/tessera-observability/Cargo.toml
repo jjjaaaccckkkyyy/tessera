@@ -1,0 +1,20 @@
+[package]
+name = "tessera-observability"
+description = "OpenTelemetry/Langfuse attempt tracing and ambient payload masking for Tessera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+opentelemetry.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tessera-core.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

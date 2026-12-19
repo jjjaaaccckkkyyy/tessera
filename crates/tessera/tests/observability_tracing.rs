@@ -860,3 +860,105 @@ fn a_ferried_parent_roots_the_attempt_in_the_intake_trace() {
     assert_eq!(roots.len(), 2);
     assert_ne!(roots[1].span_context.trace_id(), parent.trace_id());
 }
+
+#[test]
+fn tracing_layer_exports_rig_genai_spans_through_masking_processor() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let subscriber = tracing_subscriber::registry().with(tracer.tracing_layer());
+    tracing::subscriber::with_default(subscriber, || {
+        let agent = tracing::info_span!(
+            "invoke_agent",
+            gen_ai.operation.name = "invoke_agent",
+            gen_ai.agent.name = "tessera",
+            gen_ai.provider.name = "isoquant",
+            gen_ai.request.model = "glm-5.3-flash",
+        );
+        let _agent_guard = agent.enter();
+        let chat = tracing::info_span!(
+            "chat",
+            gen_ai.operation.name = "chat",
+            gen_ai.provider.name = "isoquant",
+            gen_ai.input.messages =
+                r#"[{"role":"user","content":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}]"#,
+        );
+        let _chat_guard = chat.enter();
+    });
+    tracer.flush();
+
+    let agents = exporter.roots("invoke_agent");
+    let chats = exporter.roots("chat");
+    assert_eq!(agents.len(), 1, "invoke_agent span exported");
+    assert_eq!(chats.len(), 1, "chat span exported");
+    assert_eq!(
+        chats[0].span_context.trace_id(),
+        agents[0].span_context.trace_id(),
+        "chat nests under invoke_agent"
+    );
+    assert_eq!(chats[0].parent_span_id, agents[0].span_context.span_id());
+    let input_attr =
+        attr(&chats[0], "gen_ai.input.messages").expect("gen_ai.input.messages present");
+    let Attr::String(raw) = input_attr else {
+        panic!("gen_ai.input.messages is string");
+    };
+    assert!(
+        !raw.as_str().contains(";base64,"),
+        "MaskingProcessor redacts data URLs on gen_ai.input.messages: {raw}"
+    );
+}
+
+#[test]
+fn attempt_span_parents_rig_genai_spans_in_one_trace_tree() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let subscriber = tracing_subscriber::registry().with(tracer.tracing_layer());
+    tracing::subscriber::with_default(subscriber, || {
+        let attempt = tracer.begin_attempt(&start("agent-unified-trace"));
+        let leg = tracing::info_span!("tessera.generation.leg", attempt = 1u64);
+        attempt.attach_to_tracing_span(&leg);
+        {
+            let _leg_guard = leg.enter();
+            let agent = tracing::info_span!(
+                "invoke_agent",
+                gen_ai.operation.name = "invoke_agent",
+                gen_ai.agent.name = "tessera",
+            );
+            let _agent_guard = agent.enter();
+            let chat = tracing::info_span!("chat", gen_ai.operation.name = "chat");
+            let _chat_guard = chat.enter();
+        }
+        attempt.settle(delivered("unified reply"));
+    });
+    tracer.flush();
+
+    let roots = exporter.roots("tessera.generation");
+    let legs = exporter.roots("tessera.generation.leg");
+    let agents = exporter.roots("invoke_agent");
+    let chats = exporter.roots("chat");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(legs.len(), 1);
+    assert_eq!(agents.len(), 1);
+    assert_eq!(chats.len(), 1);
+    assert_eq!(
+        legs[0].span_context.trace_id(),
+        roots[0].span_context.trace_id(),
+        "leg shares attempt root trace_id"
+    );
+    assert_eq!(legs[0].parent_span_id, roots[0].span_context.span_id());
+    assert_eq!(
+        agents[0].span_context.trace_id(),
+        roots[0].span_context.trace_id(),
+        "invoke_agent shares attempt root trace_id"
+    );
+    assert_eq!(agents[0].parent_span_id, legs[0].span_context.span_id());
+    assert_eq!(
+        chats[0].span_context.trace_id(),
+        roots[0].span_context.trace_id(),
+        "chat shares attempt root trace_id"
+    );
+    assert_eq!(chats[0].parent_span_id, agents[0].span_context.span_id());
+}

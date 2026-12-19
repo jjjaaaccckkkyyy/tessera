@@ -16,15 +16,18 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_sqs::types::QueueAttributeName;
 use redis::aio::ConnectionManager;
 use tessera::claim_check::ClaimCheckStore;
-use tessera::config::{InferenceConfig, IntakeConfig, IntakeKey};
+use tessera::config::{InferenceConfig, IntakeConfig};
 use tessera::drain::SQS_MAX_RECEIVE_COUNT;
 use tessera::envelope::InferenceRoute;
-use tessera::intake::{Door, InletKnobs, SqsInlet};
+use tessera::intake::{Access, Door, InletKnobs, SqsInlet};
 use tessera::keys::Keys;
 use tessera::sqs::SqsFabric;
 
-pub const KEY: &str = "it-producer-key-01";
 pub const TESSERA_DBS: std::ops::RangeInclusive<i64> = 25..=31;
+
+pub fn token() -> String {
+    tessera_auth::test_token("sub-it", "it", "envelopes:write tasks:read steering:write")
+}
 
 fn required(var: &str) -> String {
     std::env::var(var).unwrap_or_else(|_| {
@@ -238,11 +241,6 @@ impl Infra {
     pub fn intake_config(&self, max_backlog: u64) -> IntakeConfig {
         IntakeConfig {
             port: 0,
-            keys: vec![IntakeKey {
-                name: "it".into(),
-                key: KEY.into(),
-                actor: false,
-            }],
             body_warn_bytes: 1_048_576,
             seen_ttl_seconds: 3600,
             max_backlog,
@@ -252,7 +250,12 @@ impl Infra {
     pub fn door(&self, max_backlog: u64) -> Door<SqsInlet> {
         let config = self.intake_config(max_backlog);
         let inlet = self.inlet(InletKnobs::from(&config));
-        Door::new(config, inference(), inlet)
+        Door::new(
+            config,
+            inference(),
+            inlet,
+            Access::harness(tessera_auth::test_auth()),
+        )
     }
 
     pub async fn seen(&self, message_id: &str) -> Option<String> {

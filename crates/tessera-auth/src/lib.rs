@@ -1,0 +1,291 @@
+//! First-party identity, OAuth 2.1 authorization server, BFF sessions, and stateless Ed25519 JWT verification.
+
+mod config;
+mod identity;
+mod keys;
+mod oauth;
+mod session;
+mod store;
+mod verifier;
+
+use std::sync::{Arc, RwLock};
+
+use axum::Router;
+use axum::http::{HeaderMap, header};
+
+pub use config::{
+    ACTOR_SCOPE, AuthConfig, DEFAULT_AUTH_TABLE, DEFAULT_SCOPES, GrantType, OAuthClientConfig,
+    PUBLIC_SCOPES, SigningKeyConfig, is_public_scope,
+};
+pub use store::ensure_auth_table;
+pub use verifier::{JwtVerifier, protected_resource_metadata_router, www_authenticate_header};
+
+use config::ValidatedConfig;
+use keys::{KeyRing, now_epoch_secs};
+use oauth::{AuthCore, oauth_router};
+use session::{authenticate_bff_with_csrf, issue_bff_session_headers};
+use store::AuthStore;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Principal {
+    pub sub: String,
+    pub client_id: String,
+    pub exp: u64,
+    pub scopes: Vec<String>,
+}
+
+impl Principal {
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+}
+
+#[derive(Clone)]
+pub struct Auth {
+    core: Arc<AuthCore>,
+    identity_router: Router,
+}
+
+impl Auth {
+    /// Constructs an [`Auth`] instance backed by a preprovisioned DynamoDB table.
+    ///
+    /// The table at `config.table` must already exist with a single string partition
+    /// key `pk` (no sort key) and TTL attribute `expires_at`.
+    pub fn new(config: AuthConfig, client: aws_sdk_dynamodb::Client) -> anyhow::Result<Self> {
+        let store = AuthStore::dynamodb(client.clone(), config.table.clone());
+        Self::build(config, store, Some(client))
+    }
+
+    /// Constructs a hermetic in-memory [`Auth`] instance for tests.
+    pub fn memory(config: AuthConfig) -> anyhow::Result<Self> {
+        let store = AuthStore::memory();
+        Self::build(config, store, None)
+    }
+
+    fn build(
+        config: AuthConfig,
+        store: AuthStore,
+        optional_client: Option<aws_sdk_dynamodb::Client>,
+    ) -> anyhow::Result<Self> {
+        let validated = ValidatedConfig::parse(&config)?;
+        let keyring = KeyRing::from_config(&config.signing_keys)?;
+        let core = Arc::new(AuthCore {
+            config: validated,
+            store,
+            keyring: RwLock::new(keyring),
+        });
+
+        let core_for_session = Arc::clone(&core);
+        let session_issuer: identity::SessionIssuer = Arc::new(move |sub: String| {
+            let core = Arc::clone(&core_for_session);
+            Box::pin(
+                async move { issue_bff_session_headers(&core.config, &core.store, &sub).await },
+            )
+        });
+
+        let id = identity::Identity::new(
+            config.origin.clone(),
+            config.rp_id.clone(),
+            config.mail_url.clone(),
+            config.mail_token.clone(),
+            optional_client,
+            config.table.clone(),
+        )?;
+        let identity_router = identity::router(id, session_issuer);
+
+        Ok(Self {
+            core,
+            identity_router,
+        })
+    }
+
+    /// Returns a state-resolved Axum router serving OAuth discovery, JWKS,
+    /// authorization/token/device/revocation/session endpoints, and merged identity routes.
+    pub fn router(&self) -> Router {
+        oauth_router(Arc::clone(&self.core)).merge(self.identity_router.clone())
+    }
+
+    /// Authenticates an incoming request from `headers`.
+    ///
+    /// - `Authorization: Bearer <jwt>` is verified statelessly with Ed25519 against
+    ///   the in-memory JWKS keyring (pinned `iss`, `aud`, `kid`, `exp`, `alg=EdDSA`)
+    ///   without touching DynamoDB.
+    /// - BFF cookie sessions require matching `Origin` (or `Referer` origin) and
+    ///   double-submit `X-CSRF-Token` bound to the server-side session record.
+    pub async fn authenticate(&self, headers: &HeaderMap) -> Option<Principal> {
+        let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
+        if let Some(authz) = credentials.next() {
+            if credentials.next().is_some() {
+                return None;
+            }
+            let raw = authz.to_str().ok()?.trim();
+            let (scheme, token) = raw.split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return None;
+            }
+            let token = token.trim();
+            if token.is_empty() {
+                return None;
+            }
+            let now = now_epoch_secs();
+            let guard = self.core.keyring.read().expect("keyring read lock");
+            return guard.verify_access_token(
+                token,
+                &self.core.config.issuer,
+                &self.core.config.audience,
+                now,
+            );
+        }
+
+        let now = now_epoch_secs();
+        authenticate_bff_with_csrf(&self.core.config, &self.core.store, headers, now)
+            .await
+            .map(|(principal, _)| principal)
+    }
+
+    /// Installs a new active Ed25519 signing key while keeping existing verification keys
+    /// in the JWKS so non-expired tokens remain valid during rotation.
+    pub fn rotate_signing_key(
+        &self,
+        kid: impl Into<String>,
+        private_key_pem: &str,
+    ) -> anyhow::Result<()> {
+        let mut guard = self.core.keyring.write().expect("keyring write lock");
+        guard.rotate_signing_key(kid.into(), private_key_pem)
+    }
+
+    /// Removes a retired verification key from the JWKS and verification map.
+    pub fn retire_verifying_key(&self, kid: &str) -> anyhow::Result<()> {
+        let mut guard = self.core.keyring.write().expect("keyring write lock");
+        guard.retire_verifying_key(kid)
+    }
+
+    pub fn active_kid(&self) -> String {
+        let guard = self.core.keyring.read().expect("keyring read lock");
+        guard.active_kid().to_owned()
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.core.config.issuer
+    }
+
+    pub fn audience(&self) -> &str {
+        &self.core.config.audience
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.core.config.origin
+    }
+
+    pub fn jwks_json(&self) -> serde_json::Value {
+        let guard = self.core.keyring.read().expect("keyring read lock");
+        guard.jwks_json()
+    }
+
+    /// Issues BFF session and CSRF `Set-Cookie` headers for an already-verified `sub`.
+    pub async fn issue_session(&self, sub: &str) -> anyhow::Result<HeaderMap> {
+        issue_bff_session_headers(&self.core.config, &self.core.store, sub).await
+    }
+}
+
+#[cfg(feature = "test-support")]
+mod test_support {
+    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::pkcs8::EncodePrivateKey;
+
+    use crate::Auth;
+    use crate::config::{
+        AuthConfig, DEFAULT_AUTH_TABLE, DEFAULT_SCOPES, GrantType, OAuthClientConfig,
+        PUBLIC_SCOPES, SigningKeyConfig,
+    };
+    use crate::keys::{KeyRing, TokenSpec, now_epoch_secs};
+
+    const TEST_ORIGIN: &str = "https://tessera.test";
+    const TEST_RP_ID: &str = "tessera.test";
+    const TEST_KID: &str = "test-key-1";
+    const TEST_SEED: [u8; 32] = [0x42; 32];
+    const TEST_COOKIE_SECRET: &str = "tessera-test-cookie-secret-0123456789abcdef";
+
+    fn test_private_key_pem() -> String {
+        let sk = SigningKey::from_bytes(&TEST_SEED);
+        sk.to_pkcs8_pem(Default::default())
+            .expect("encode deterministic test Ed25519 key")
+            .to_string()
+    }
+
+    pub fn test_auth_config() -> AuthConfig {
+        AuthConfig {
+            origin: TEST_ORIGIN.to_owned(),
+            rp_id: TEST_RP_ID.to_owned(),
+            mail_url: "https://mail.tessera.test/send".to_owned(),
+            mail_token: "test-mail-token".to_owned(),
+            table: DEFAULT_AUTH_TABLE.to_owned(),
+            issuer: None,
+            audience: None,
+            signing_keys: vec![SigningKeyConfig {
+                kid: TEST_KID.to_owned(),
+                private_key_pem: Some(test_private_key_pem()),
+                public_key_pem: None,
+                active: true,
+            }],
+            cookie_secret: TEST_COOKIE_SECRET.to_owned(),
+            session_cookie_name: "tessera_session".to_owned(),
+            csrf_cookie_name: "tessera_csrf".to_owned(),
+            access_token_ttl_secs: 900,
+            refresh_token_ttl_secs: 86_400,
+            auth_code_ttl_secs: 120,
+            device_code_ttl_secs: 600,
+            device_poll_interval_secs: 1,
+            session_ttl_secs: 3_600,
+            clients: vec![
+                OAuthClientConfig {
+                    client_id: "tessera-web".to_owned(),
+                    name: "Tessera Web".to_owned(),
+                    redirect_uris: vec!["https://tessera.test/callback".to_owned()],
+                    allowed_grants: vec![GrantType::AuthorizationCode, GrantType::RefreshToken],
+                    allowed_scopes: DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+                },
+                OAuthClientConfig {
+                    client_id: "tessera-cli".to_owned(),
+                    name: "Tessera CLI".to_owned(),
+                    redirect_uris: vec!["http://127.0.0.1/callback".to_owned()],
+                    allowed_grants: vec![
+                        GrantType::AuthorizationCode,
+                        GrantType::DeviceCode,
+                        GrantType::RefreshToken,
+                    ],
+                    allowed_scopes: PUBLIC_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+                },
+            ],
+        }
+    }
+
+    pub fn test_auth() -> Auth {
+        Auth::memory(test_auth_config()).expect("construct test Auth")
+    }
+
+    pub fn test_token(sub: &str, client_id: &str, scope: &str) -> String {
+        let cfg = test_auth_config();
+        let keyring = KeyRing::from_config(&cfg.signing_keys).expect("test keyring");
+        let scopes: Vec<String> = scope
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let now = now_epoch_secs();
+        keyring
+            .mint_access_token(TokenSpec {
+                issuer: TEST_ORIGIN,
+                audience: TEST_ORIGIN,
+                sub,
+                client_id,
+                scopes: &scopes,
+                ttl_secs: 900,
+                now,
+            })
+            .expect("sign test token")
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub use test_support::{test_auth, test_auth_config, test_token};

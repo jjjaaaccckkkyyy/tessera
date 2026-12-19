@@ -18,16 +18,14 @@ use serde_json::{Value, json};
 use support::mock_openai;
 use tessera::drain::{GenerationResponder, Responder};
 use tessera::envelope::{
-    ATTACHMENT_MAX_COUNT, ATTACHMENT_TEXT_MAX_RAW_BYTES, EnvelopeAttachment,
-    format_attachment_history_text, summarize_attachments, validate_envelope,
+    ATTACHMENT_MAX_COUNT, ATTACHMENT_TEXT_MAX_RAW_BYTES, EnvelopeAttachment, summarize_attachments,
+    validate_envelope,
 };
 use tessera::generation::{
     Effort, GenerationConfig, Generator, OpenRouterConfig, RenderedUserContent, UserContentPart,
     estimate_content_bytes, render_user_content, sanitize_content_for_compaction,
 };
 use tessera::observability::Tracer;
-use tessera::outlet::CallbackBody;
-use tessera::postprocess::{mint_job, parse_postprocess_job};
 use tessera::simulate_attachments::{
     AttachmentTray, EnvelopeFitResult, FileCommand, check_envelope_fit, compose_turn,
     execute_file_tray_command, infer_bare_mime_type, load_attachment, parse_file_command,
@@ -294,34 +292,6 @@ fn render_estimate_and_compaction_sanitize_match_contract() {
         ))
     );
     assert!(!sanitized.to_string().contains(";base64,"));
-}
-
-#[test]
-fn postprocess_strips_attachments_and_parser_rejects_foreign_attachments() {
-    let env = validate_envelope(
-        &base_wire(json!([
-            {"filename": "doc.pdf", "contentType": "application/pdf", "data": b64(&valid_pdf_bytes())}
-        ])),
-        &default_routes(),
-    )
-    .expect("validates");
-    let body = CallbackBody::delivered(&env, "ok".into(), serde_json::Map::new());
-    let job = mint_job(&env, &body, 1_700_000_000_000);
-    assert!(job.envelope.get("attachments").is_none());
-    assert_eq!(
-        job.envelope["messageText"],
-        json!(format_attachment_history_text(
-            "please inspect these",
-            &env.attachments().unwrap()
-        ))
-    );
-    let serialized = serde_json::to_string(&job).unwrap();
-    assert!(parse_postprocess_job(&serialized).is_ok());
-
-    let mut poisoned = job;
-    poisoned.envelope["attachments"] = json!([]);
-    let poisoned_json = serde_json::to_string(&poisoned).unwrap();
-    assert!(parse_postprocess_job(&poisoned_json).is_err());
 }
 
 #[tokio::test]

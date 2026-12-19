@@ -33,7 +33,7 @@ The caller's non-empty `messageId` string identifying one push. It need not be a
 _Avoid_: Request id
 
 **Intake**:
-The authenticated HTTP entry point built into the daemon. It validates envelopes and sends them to the Inlet. Each caller presents its own key. The same process hosts workers and the Outlet.
+The authenticated HTTP entry point built into the daemon. It checks the OAuth credential, required scope and ownership before sending an Envelope to the Inlet.
 _Avoid_: Intake command
 
 **Inlet**:
@@ -45,27 +45,26 @@ The transport client: send, receive-one, refresh-visibility, delete, plus approx
 _Avoid_: Envelope store, FIFO queue
 
 **Drain**:
-The path that receives an envelope, runs generation, and settles its outcome. Settlement posts the callback, writes the settled-mark and deletes steering in one Redis `MULTI`, then deletes the SQS message. Retryable generation failures leave the message for visibility expiry.
+The path that receives an envelope, runs generation, and settles its outcome. Settlement saves the reply for replay, appends delivered Agent context, writes the settled mark and clears steering in one Redis transaction, then deletes the SQS message. Retryable failures leave the message for visibility expiry.
 _Avoid_: Consume loop, processing loop
 
 **Outlet**:
-The HTTP callback reporting `delivered` or `failed-deterministic` for one message. It uses the configured callback route unless Reply-to overrides it. A Digest proof authenticates each request.
+An HTTP-registered stream for one Agent and owner. Clients read plan and terminal reply events over Server-Sent Events (SSE). A saved reply counts as delivered even if the client is offline. Each event is available for replay for 24 hours.
 _Avoid_: Poster, callback client
 
 **Digest proof**:
-The `x-timestamp` and `x-digest` headers authenticating an outcome POST. HMAC-SHA3-512 covers the timestamp and body hash using the shared secret. Stale proofs fail freshness validation.
+The `x-timestamp` and `x-digest` headers authenticating a private loopback outcome POST in the simulator. They do not authorize daemon requests.
 _Avoid_: Salted hash, API-key hash
 
-**Reply-to**:
-The optional `replyTo: {url, secret}` field selecting one envelope's callback address and credential. Without it, tessera uses the configured Outlet.
-_Avoid_: Callback override
+**Owner**:
+The combination of the authenticated subject (`sub`) and OAuth client (`client_id`). Only the Owner may register or read an Agent's Outlets, submit messages, steer them or list tasks. Each operation also requires its own scope.
 
 **Invisibility**:
 The visibility window after a drain loop receives a message from SQS. Other receives cannot normally obtain that message until the window expires. A holder refreshes the window while working; an abandoned message becomes eligible for redelivery after expiry.
 _Avoid_: Processing list
 
 **Heartbeat**:
-A holder's `ChangeMessageVisibility` request, sent on a fixed interval through generation, callback retries, and settlement. It keeps a message invisible without increasing its delivery count. Abandoned messages receive no more heartbeats.
+A holder's `ChangeMessageVisibility` request, sent on a fixed interval through generation, Outlet retries, and settlement. It keeps a message invisible without increasing its delivery count. Abandoned messages receive no more heartbeats.
 _Avoid_: Keep-alive, lease renewal
 
 **Delivery cap**:

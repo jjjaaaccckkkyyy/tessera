@@ -93,6 +93,7 @@ async fn a_length_finish_runs_no_tool_calls_and_answers_truncated_text() {
                     sleep: Duration::ZERO,
                 },
 
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -154,6 +155,7 @@ async fn oversized_tool_output_clamps_into_a_budget_error() {
 
                 executor: &Huge,
 
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -249,6 +251,7 @@ async fn a_batch_dispatches_concurrently_in_order() {
                     peak: peak.clone(),
                 },
 
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -330,6 +333,7 @@ async fn the_second_request_carries_the_turn_hint() {
                     sleep: Duration::ZERO,
                 },
 
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -419,6 +423,7 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
                     sleep: Duration::ZERO,
                 },
 
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -473,6 +478,7 @@ async fn the_hook_fires_once_per_executed_round_with_its_calls() {
                     sleep: Duration::ZERO,
                 },
 
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -522,6 +528,7 @@ async fn the_hint_rides_on_the_human_message_only_when_tools_are_offered() {
                     answer: "ran".into(),
                     sleep: Duration::ZERO,
                 },
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
                     max_steps: 17,
@@ -595,6 +602,7 @@ async fn the_step_bound_fails_past_it_while_the_hint_alone_never_stops() {
                     sleep: Duration::ZERO,
                 },
 
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -655,6 +663,7 @@ async fn a_registration_only_batch_consumes_no_turn() {
                     sleep: Duration::ZERO,
                 },
 
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -707,6 +716,7 @@ async fn a_mid_batch_deadline_resumes_instead_of_reporting() {
 
                 executor: &Wedged,
 
+                task_gate: None,
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -751,13 +761,15 @@ async fn the_first_batch_gate_holds_and_releases_atomically() {
         accepted: AtomicUsize,
         ran: Mutex<Vec<String>>,
     }
-    impl tessera::generation::ToolExecutor for GateStub {
+    impl tessera::generation::TaskGate for GateStub {
         fn registration_available(&self) -> bool {
             true
         }
         fn task_accepted(&self) -> bool {
             self.accepted.load(Ordering::SeqCst) > 0
         }
+    }
+    impl tessera::generation::ToolExecutor for GateStub {
         async fn execute(&self, call: &ToolCall) -> ToolOutcome {
             self.ran.lock().unwrap().push(call.name.clone());
             if call.name == "register_task" {
@@ -808,6 +820,7 @@ async fn the_first_batch_gate_holds_and_releases_atomically() {
 
                 executor: &stub,
 
+                task_gate: Some(&stub),
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -869,10 +882,15 @@ async fn unregistered_batches_take_the_batch_error_and_run_nothing() {
     use tessera::generation::ToolCall;
 
     struct Closed;
-    impl tessera::generation::ToolExecutor for Closed {
+    impl tessera::generation::TaskGate for Closed {
         fn registration_available(&self) -> bool {
             true
         }
+        fn task_accepted(&self) -> bool {
+            false
+        }
+    }
+    impl tessera::generation::ToolExecutor for Closed {
         async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
             panic!("blocked batches execute nothing")
         }
@@ -893,6 +911,7 @@ async fn unregistered_batches_take_the_batch_error_and_run_nothing() {
 
                 executor: &Closed,
 
+                task_gate: Some(&Closed),
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -933,10 +952,15 @@ async fn lone_registration_with_text_answers_without_executing() {
     use tessera::generation::ToolCall;
 
     struct Closed;
-    impl tessera::generation::ToolExecutor for Closed {
+    impl tessera::generation::TaskGate for Closed {
         fn registration_available(&self) -> bool {
             true
         }
+        fn task_accepted(&self) -> bool {
+            false
+        }
+    }
+    impl tessera::generation::ToolExecutor for Closed {
         async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
             panic!("lone registrations execute nothing")
         }
@@ -957,6 +981,7 @@ async fn lone_registration_with_text_answers_without_executing() {
 
                 executor: &Closed,
 
+                task_gate: Some(&Closed),
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -999,10 +1024,15 @@ async fn empty_lone_registration_recovers_without_tools() {
     use tessera::generation::ToolCall;
 
     struct Closed;
-    impl tessera::generation::ToolExecutor for Closed {
+    impl tessera::generation::TaskGate for Closed {
         fn registration_available(&self) -> bool {
             true
         }
+        fn task_accepted(&self) -> bool {
+            false
+        }
+    }
+    impl tessera::generation::ToolExecutor for Closed {
         async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
             panic!("lone registrations execute nothing")
         }
@@ -1023,6 +1053,7 @@ async fn empty_lone_registration_recovers_without_tools() {
 
                 executor: &Closed,
 
+                task_gate: Some(&Closed),
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -1064,10 +1095,15 @@ async fn recovery_tool_calls_fail_permanent() {
     use tessera::generation::ToolCall;
 
     struct Closed;
-    impl tessera::generation::ToolExecutor for Closed {
+    impl tessera::generation::TaskGate for Closed {
         fn registration_available(&self) -> bool {
             true
         }
+        fn task_accepted(&self) -> bool {
+            false
+        }
+    }
+    impl tessera::generation::ToolExecutor for Closed {
         async fn execute(&self, _call: &ToolCall) -> ToolOutcome {
             panic!("recovery calls fail before executing anything")
         }
@@ -1097,6 +1133,7 @@ async fn recovery_tool_calls_fail_permanent() {
 
                 executor: &Closed,
 
+                task_gate: Some(&Closed),
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 
@@ -1148,13 +1185,15 @@ async fn explicit_report_lines_accept_for_backed_mcp_only_rounds() {
     use tessera::generation::ToolCall;
 
     struct Backed;
-    impl tessera::generation::ToolExecutor for Backed {
+    impl tessera::generation::TaskGate for Backed {
         fn registration_available(&self) -> bool {
             true
         }
         fn task_accepted(&self) -> bool {
             true
         }
+    }
+    impl tessera::generation::ToolExecutor for Backed {
         async fn execute(&self, call: &ToolCall) -> ToolOutcome {
             if call.name == "report_plan" {
                 return ToolOutcome::ok(
@@ -1183,6 +1222,7 @@ async fn explicit_report_lines_accept_for_backed_mcp_only_rounds() {
 
                 executor: &Backed,
 
+                task_gate: Some(&Backed),
                 limits: tessera::generation::LoopLimits {
                     hint_turns: 6,
 

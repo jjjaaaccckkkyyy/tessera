@@ -5,7 +5,7 @@
 // target here — tessera names no key table and points operators at
 // `tessera run --help` instead — so this guard is a typo catcher, not a
 // coverage gate. Source of truth is static: the `#[arg]` long names in
-// crates/tessera/src/cli.rs and crates/tessera/src/config.rs.
+// crates/tessera/src/cli.rs, crates/tessera/src/config/args.rs and crates/tessera-sim/src/args.rs.
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,7 +16,7 @@ const FOREIGN: Record<string, true> = {
   'add-assignee': true, 'add-blocked-by': true, 'add-label': true, 'add-sub-issue': true, 'all-targets': true,
   'blocked-by': true, 'body': true, 'check': true, 'comment': true, 'comments': true, 'features': true, 'bin': true,
   'jq': true, 'json': true, 'label': true, 'method': true, 'paginate': true, 'parent': true, 'remove-label': true,
-  'state': true, 'title': true,
+  'state': true, 'title': true, 'workspace': true,
 };
 
 function argBlocks(text: string): string[] {
@@ -47,7 +47,7 @@ function argBlocks(text: string): string[] {
 
 export function servedFlags(): Set<string> {
   const flags = new Set<string>();
-  for (const rel of ['crates/tessera/src/cli.rs', 'crates/tessera/src/config.rs']) {
+  for (const rel of ['crates/tessera/src/cli.rs', 'crates/tessera/src/config/args.rs', 'crates/tessera-sim/src/args.rs']) {
     const text = readFileSync(join(ROOT, rel), 'utf8');
     for (const block of argBlocks(text)) {
       const at = text.indexOf(block);

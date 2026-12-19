@@ -4,6 +4,7 @@
 
 mod support;
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,56 +12,136 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::response::sse::{Event, Sse};
+use axum::routing::{get, post};
+use clap::Parser as _;
 use serde_json::{Value, json};
-use tessera::cli::SimulateArgs;
+use tessera::cli::{Cli, Command, SimulateArgs};
 use tessera::generation::Effort;
 use tessera::simulate::{
     ONE_SHOT_STEER_ID, SessionMemory, apply_envelope_knobs, parse_session_line, post_steering,
-    push_envelope,
+    prepare_run, push_envelope,
 };
 
-const KEY: &str = "simulator-test-key";
+const TOKEN: &str = "simulator-oauth-test-token";
+const OUTLET_ID: &str = "outlet-test-1";
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+fn authorize(headers: &HeaderMap) -> bool {
+    bearer_token(headers) == Some(TOKEN)
+}
 
 #[derive(Default)]
 struct DoorRecord {
-    pushes: tokio::sync::Mutex<Vec<(String, Instant)>>,
+    outlets: tokio::sync::Mutex<Vec<Value>>,
+    pushes: tokio::sync::Mutex<Vec<(String, Value, Instant)>>,
     steers: tokio::sync::Mutex<Vec<(String, Value, Instant)>>,
+    sse_connects: tokio::sync::Mutex<Vec<(Option<String>, String)>>,
     outcome_at: tokio::sync::Mutex<Option<Instant>>,
     outcome_notify: tokio::sync::Notify,
+    sse_events: tokio::sync::Mutex<Vec<(String, String, Value)>>,
+    sse_notify: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
 struct DoorState {
     record: Arc<DoorRecord>,
     generation_ms: u64,
+    drop_after_first_plan: bool,
+}
+
+async fn accept_outlet(
+    State(state): State<DoorState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !authorize(&headers) {
+        return (StatusCode::UNAUTHORIZED, "no").into_response();
+    }
+    let wire: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    state.record.outlets.lock().await.push(wire);
+    (
+        StatusCode::CREATED,
+        axum::Json(json!({
+            "outletId": OUTLET_ID,
+            "events": format!("/v1/outlets/{OUTLET_ID}/events"),
+        })),
+    )
+        .into_response()
 }
 
 async fn accept_push(
     State(state): State<DoorState>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
-    if headers.get("x-api-key").and_then(|v| v.to_str().ok()) != Some(KEY) {
+    if !authorize(&headers) {
         return (StatusCode::UNAUTHORIZED, "no").into_response();
     }
     let wire: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let message_id = wire["messageId"].as_str().unwrap_or_default().to_owned();
+    let agent_id = wire["agentId"]
+        .as_str()
+        .unwrap_or("simulate-agent")
+        .to_owned();
+    let interface_id = wire["interfaceId"].as_str().unwrap_or("web").to_owned();
     state
         .record
         .pushes
         .lock()
         .await
-        .push((message_id, Instant::now()));
-    // A slow generation: the outcome lands after the rehearsal steer.
+        .push((message_id.clone(), wire, Instant::now()));
+    // A slow generation: emit a working-line plan event first, then settle
+    // after the rehearsal steer window.
     let record = Arc::clone(&state.record);
     let generation_ms = state.generation_ms;
     tokio::spawn(async move {
+        let plan = json!({
+            "v": 1,
+            "event": "working-lines",
+            "ephemeral": true,
+            "agentId": agent_id,
+            "interfaceId": interface_id,
+            "messageId": message_id,
+            "attemptId": "att-1",
+            "iteration": 1,
+            "nextIteration": 2,
+            "emittedAt": "2026-11-20T00:00:00.000Z",
+            "text": "working through step one",
+            "sources": ["report_plan"],
+        });
+        record.sse_events.lock().await.push((
+            "1700000000000-0".to_owned(),
+            "plan".to_owned(),
+            plan,
+        ));
+        record.sse_notify.notify_waiters();
+
         tokio::time::sleep(Duration::from_millis(generation_ms)).await;
+        let reply = json!({
+            "v": 1,
+            "agentId": agent_id,
+            "interfaceId": interface_id,
+            "messageId": message_id,
+            "outcome": "delivered",
+            "replyText": "Hello from SSE",
+        });
+        record.sse_events.lock().await.push((
+            "1700000000001-0".to_owned(),
+            "reply".to_owned(),
+            reply,
+        ));
         *record.outcome_at.lock().await = Some(Instant::now());
         record.outcome_notify.notify_waiters();
+        record.sse_notify.notify_waiters();
     });
     (
         StatusCode::ACCEPTED,
@@ -71,9 +152,13 @@ async fn accept_push(
 
 async fn accept_steer(
     State(state): State<DoorState>,
+    headers: HeaderMap,
     axum::extract::Path(message_id): axum::extract::Path<String>,
     body: Bytes,
 ) -> impl IntoResponse {
+    if !authorize(&headers) {
+        return (StatusCode::UNAUTHORIZED, "no").into_response();
+    }
     let wire: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     state
         .record
@@ -84,13 +169,75 @@ async fn accept_steer(
     (StatusCode::ACCEPTED, axum::Json(json!({}))).into_response()
 }
 
-async fn stub_door(generation_ms: u64) -> (String, Arc<DoorRecord>) {
+async fn stream_outlet_events(
+    State(state): State<DoorState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    axum::extract::Path(outlet_id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    if !authorize(&headers) {
+        return (StatusCode::UNAUTHORIZED, "no").into_response();
+    }
+    if outlet_id != OUTLET_ID {
+        return (StatusCode::NOT_FOUND, "unknown outlet").into_response();
+    }
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    state
+        .record
+        .sse_connects
+        .lock()
+        .await
+        .push((last_event_id.clone(), uri.to_string()));
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(16);
+    let record = Arc::clone(&state.record);
+    let drop_first = state.drop_after_first_plan && last_event_id.is_none();
+    tokio::spawn(async move {
+        let mut cursor = last_event_id;
+        loop {
+            let batch: Vec<(String, String, Value)> = {
+                let events = record.sse_events.lock().await;
+                events
+                    .iter()
+                    .filter(|(id, _, _)| cursor.as_deref().is_none_or(|c| id.as_str() > c))
+                    .cloned()
+                    .collect()
+            };
+            for (id, kind, payload) in batch {
+                cursor = Some(id.clone());
+                let ev = Event::default()
+                    .id(&id)
+                    .event(&kind)
+                    .data(payload.to_string());
+                if tx.send(Ok(ev)).await.is_err() {
+                    return;
+                }
+                if drop_first && kind == "plan" {
+                    return;
+                }
+            }
+            record.sse_notify.notified().await;
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Sse::new(stream).into_response()
+}
+
+async fn stub_door(generation_ms: u64, drop_after_first_plan: bool) -> (String, Arc<DoorRecord>) {
     let record = Arc::new(DoorRecord::default());
     let state = DoorState {
         record: Arc::clone(&record),
         generation_ms,
+        drop_after_first_plan,
     };
     let app = axum::Router::new()
+        .route("/v1/outlets", post(accept_outlet))
+        .route("/v1/outlets/{outlet_id}/events", get(stream_outlet_events))
         .route("/v1/envelopes", post(accept_push))
         .route("/v1/envelopes/{message_id}/steering", post(accept_steer))
         .with_state(state);
@@ -110,6 +257,7 @@ fn wire() -> Value {
         "interfaceId": "web",
         "messageText": "hello",
         "messageId": format!("test-steer-{n}"),
+        "outletId": OUTLET_ID,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z"
     })
@@ -117,10 +265,10 @@ fn wire() -> Value {
 
 #[tokio::test]
 async fn rehearsal_steering_lands_mid_generation() {
-    let (door_url, record) = stub_door(400).await;
+    let (door_url, record) = stub_door(400, false).await;
     let http = reqwest::Client::new();
     let wire = wire();
-    let accepted = push_envelope(&http, &door_url, KEY, &wire)
+    let accepted = push_envelope(&http, &door_url, TOKEN, &wire)
         .await
         .expect("the door accepts the push");
     assert!(accepted, "the push is accepted, generation starts");
@@ -130,7 +278,7 @@ async fn rehearsal_steering_lands_mid_generation() {
     post_steering(
         &http,
         &door_url,
-        KEY,
+        TOKEN,
         wire["messageId"].as_str().unwrap(),
         ONE_SHOT_STEER_ID,
         "focus on latency",
@@ -149,7 +297,7 @@ async fn rehearsal_steering_lands_mid_generation() {
     assert_eq!(steers[0].1["steeringId"], json!(ONE_SHOT_STEER_ID));
     assert_eq!(steers[0].1["text"], json!("focus on latency"));
     assert!(
-        steers[0].2 > pushes[0].1,
+        steers[0].2 > pushes[0].2,
         "the steer lands after the push is accepted"
     );
     assert!(
@@ -158,13 +306,130 @@ async fn rehearsal_steering_lands_mid_generation() {
     );
 }
 
+#[tokio::test]
+async fn external_mode_registers_outlet_streams_sse_and_rehearses_steering() {
+    let (door_url, record) = stub_door(300, false).await;
+    let mut args = simulate_args();
+    args.message = Some("hello external".into());
+    args.agent_id = "existing-owned-agent".into();
+    args.intake_url = Some(door_url);
+    args.access_token = Some(TOKEN.into());
+    args.steer_after_ms = Some(80);
+    args.steer_text = Some("keep it short".into());
+    args.search_json = None;
+    args.prompt_name = None;
+    args.prompt_label = None;
+    args.ambient_json = None;
+    args.generation_json = None;
+    args.pending_warn_ms = 0;
+
+    tessera::simulate::run(args)
+        .await
+        .expect("external SSE run completes");
+
+    let outlets = record.outlets.lock().await;
+    assert_eq!(outlets.len(), 1);
+    assert_eq!(outlets[0], json!({"agentId": "existing-owned-agent"}));
+
+    let pushes = record.pushes.lock().await;
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0].1["outletId"], json!(OUTLET_ID));
+    assert!(
+        pushes[0].1.get("replyTo").is_none(),
+        "external envelopes must carry no replyTo: {}",
+        pushes[0].1
+    );
+
+    let steers = record.steers.lock().await;
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0].1["text"], json!("keep it short"));
+}
+
+#[tokio::test]
+async fn external_sse_reconnects_with_last_event_id_and_keeps_secrets_out_of_urls() {
+    let (door_url, record) = stub_door(100, true).await;
+    let mut args = simulate_args();
+    args.message = Some("reconnect please".into());
+    args.intake_url = Some(door_url);
+    args.access_token = Some(TOKEN.into());
+    args.search_json = None;
+    args.prompt_name = None;
+    args.prompt_label = None;
+    args.ambient_json = None;
+    args.generation_json = None;
+    args.pending_warn_ms = 0;
+
+    tessera::simulate::run(args)
+        .await
+        .expect("external SSE reconnect delivers");
+
+    let connects = record.sse_connects.lock().await;
+    assert!(connects.len() >= 2, "expected SSE reconnect: {connects:?}");
+    assert_eq!(connects[0].0, None);
+    assert_eq!(connects[1].0.as_deref(), Some("1700000000000-0"));
+    for (_, uri) in connects.iter() {
+        assert!(!uri.contains('?'), "no query secret in URL: {uri}");
+        assert!(!uri.contains(TOKEN), "no token in URL: {uri}");
+    }
+}
+
+#[tokio::test]
+async fn external_mode_rejects_bad_token_without_leaking_secret() {
+    let (door_url, _) = stub_door(50, false).await;
+    let mut args = simulate_args();
+    let bad_token = "secret-bad-token-xyz";
+    args.message = Some("hi".into());
+    args.intake_url = Some(door_url);
+    args.access_token = Some(bad_token.into());
+    args.pending_warn_ms = 0;
+
+    let err = tessera::simulate::run(args)
+        .await
+        .expect_err("unauthorized token fails")
+        .to_string();
+    assert!(err.contains("401"), "{err}");
+    assert!(!err.contains(bad_token), "token leaked in error: {err}");
+}
+
 /// A stub door that absorbs every push as a duplicate: 202 with
 /// `duplicate: true` and no outcome ever follows.
 async fn stub_absorbing_door() -> String {
-    let app = axum::Router::new().route(
-        "/v1/envelopes",
-        post(|| async { (StatusCode::ACCEPTED, axum::Json(json!({"duplicate": true}))) }),
-    );
+    let app = axum::Router::new()
+        .route(
+            "/v1/outlets",
+            post(|headers: HeaderMap| async move {
+                if !authorize(&headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                (
+                    StatusCode::CREATED,
+                    axum::Json(json!({
+                        "outletId": OUTLET_ID,
+                        "events": format!("/v1/outlets/{OUTLET_ID}/events"),
+                    })),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/v1/outlets/{outlet_id}/events",
+            get(|headers: HeaderMap| async move {
+                if !authorize(&headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let stream = futures::stream::pending::<Result<Event, Infallible>>();
+                Sse::new(stream).into_response()
+            }),
+        )
+        .route(
+            "/v1/envelopes",
+            post(|headers: HeaderMap| async move {
+                if !authorize(&headers) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                (StatusCode::ACCEPTED, axum::Json(json!({"duplicate": true}))).into_response()
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -175,20 +440,18 @@ async fn stub_absorbing_door() -> String {
 async fn a_duplicate_push_exits_zero_with_no_callback() {
     let door_url = stub_absorbing_door().await;
     let http = reqwest::Client::new();
-    // The door absorbs: no callback follows, and the push reports absorbed.
-    let accepted = push_envelope(&http, &door_url, KEY, &wire())
+    // The door absorbs: no event follows, and the push reports absorbed.
+    let accepted = push_envelope(&http, &door_url, TOKEN, &wire())
         .await
         .expect("push posts");
     assert!(!accepted, "the absorbed push reports no generation");
     // One-shot against the absorbing door exits 0: duplicates are not
-    // failures, like the source simulator.
+    // failures, like the source simulator, and external mode needs no
+    // local OPENROUTER_API_KEY.
     let mut args = simulate_args();
     args.message = Some("hi again".into());
-    args.api_key = Some("test-key".into());
     args.intake_url = Some(door_url);
-    args.intake_key = Some(KEY.into());
-    // The loopback outlet binds `--port`: keep clear of the shared 8099.
-    args.port = 18099;
+    args.access_token = Some(TOKEN.into());
     tessera::simulate::run(args)
         .await
         .expect("a duplicate push exits 0");
@@ -196,15 +459,58 @@ async fn a_duplicate_push_exits_zero_with_no_callback() {
 
 #[tokio::test]
 async fn a_duplicate_push_expects_no_callback() {
-    let (door_url, _) = stub_door(10).await;
+    let (door_url, _) = stub_door(10, false).await;
     let http = reqwest::Client::new();
-    // A stub that always absorbs: emulate with a duplicate answer by pushing
-    // twice against a door that 202s duplicates — here the plain stub
-    // accepts, so assert the accepted path returns true.
-    let accepted = push_envelope(&http, &door_url, KEY, &wire())
+    let accepted = push_envelope(&http, &door_url, TOKEN, &wire())
         .await
         .expect("push posts");
     assert!(accepted);
+}
+
+#[test]
+fn access_token_parses_and_retired_flags_refuse_launch() {
+    let cli = Cli::try_parse_from([
+        "tessera",
+        "simulate",
+        "--message",
+        "hi",
+        "--intake-url",
+        "http://127.0.0.1:8090",
+        "--access-token",
+        "tok-123",
+    ])
+    .expect("canonical flags parse");
+    let Command::Simulate(args) = cli.command else {
+        panic!("not simulate");
+    };
+    assert_eq!(args.access_token.as_deref(), Some("tok-123"));
+    assert!(prepare_run(&args).is_ok());
+
+    let cli = Cli::try_parse_from([
+        "tessera",
+        "simulate",
+        "--message",
+        "hi",
+        "--intake-url",
+        "http://127.0.0.1:8090",
+        "--intake-key",
+        "old-key",
+    ])
+    .expect("hidden retired flag parses into stub");
+    let Command::Simulate(args) = cli.command else {
+        panic!("not simulate");
+    };
+    let err = prepare_run(&args).err().unwrap().to_string();
+    assert!(err.contains("--intake-key"), "{err}");
+    assert!(!err.contains("old-key"), "{err}");
+
+    let cli = Cli::try_parse_from(["tessera", "simulate", "--message", "hi", "--port", "8099"])
+        .expect("hidden retired port parses into stub");
+    let Command::Simulate(args) = cli.command else {
+        panic!("not simulate");
+    };
+    let err = prepare_run(&args).err().unwrap().to_string();
+    assert!(err.contains("--port"), "{err}");
 }
 
 fn simulate_args() -> SimulateArgs {
@@ -240,8 +546,9 @@ fn simulate_args() -> SimulateArgs {
         steer_after_ms: None,
         steer_text: None,
         intake_url: None,
-        intake_key: None,
-        port: 8099,
+        access_token: None,
+        retired_intake_key: None,
+        retired_port: None,
         pending_warn_ms: 60_000,
     }
 }

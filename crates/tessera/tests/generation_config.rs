@@ -11,10 +11,6 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
     let mut argv = vec![
         "tessera",
         "run",
-        "--callback-url",
-        "http://127.0.0.1:9/cb",
-        "--callback-secret",
-        "callback-secret-0123456789",
         "--openrouter-api-key",
         "test-openrouter-key",
     ];
@@ -26,13 +22,13 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
     RunConfig::from_args(&run).map_err(|e| e.to_string())
 }
 
-const KEYS: &str = r#"[{"name":"local","key":"change-me-intake-key"}]"#;
+const AUTH_CONFIG: &str = "/tmp/tessera-auth.json";
 const QUEUE: &str = "http://localhost:4566/000000000000/tessera-envelopes";
 
 fn valid() -> Vec<String> {
     vec![
-        "--keys-json".into(),
-        KEYS.into(),
+        "--auth-config-file".into(),
+        AUTH_CONFIG.into(),
         "--envelope-queue-url".into(),
         QUEUE.into(),
     ]

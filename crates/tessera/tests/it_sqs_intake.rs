@@ -9,11 +9,11 @@ mod it_support;
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
-use it_support::{Infra, KEY, inference, redis_url};
+use it_support::{Infra, inference, redis_url, token};
 use serde_json::{Value, json};
 use tessera::claim_check::{CLAIM_CHECK_MAX_BODY_BYTES, SQS_INLINE_BYTES, claim_check_key};
 use tessera::envelope::validate_envelope;
-use tessera::intake::{Door, InletKnobs, SqsInlet, release_claim};
+use tessera::intake::{Access, Door, InletKnobs, SqsInlet, release_claim};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -45,7 +45,7 @@ impl Served {
     async fn post(&self, body: Vec<u8>) -> (u16, reqwest::header::HeaderMap, Value) {
         let response = reqwest::Client::new()
             .post(format!("{}/v1/envelopes", self.base))
-            .header("x-api-key", KEY)
+            .bearer_auth(token())
             .header("content-type", "application/json")
             .body(body)
             .send()
@@ -348,7 +348,13 @@ async fn an_unreachable_queue_is_503_without_retry_after_or_a_claim() {
         None,
         InletKnobs::from(&config),
     );
-    let served = Served::start(Door::new(config, inference(), inlet)).await;
+    let served = Served::start(Door::new(
+        config,
+        inference(),
+        inlet,
+        Access::harness(tessera_auth::test_auth()),
+    ))
+    .await;
     let (status, headers, body) = served.post_json(&envelope("noqueue-1")).await;
     assert_eq!((status, body), (503, json!({"error": "inlet unreachable"})));
     assert!(headers.get("retry-after").is_none());

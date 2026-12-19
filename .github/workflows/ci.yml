@@ -43,12 +43,12 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
       - name: Cargo check
-        run: cargo check --all-targets
+        run: cargo check --workspace --all-targets
       - name: Clippy
-        run: cargo clippy --all-targets --features it-sqs -- -D warnings
+        run: cargo clippy --workspace --all-targets --features tessera/it-sqs -- -D warnings
 
   test:
-    name: Tests (Hermetic + Redis + SQS/S3)
+    name: Tests (Hermetic + Redis + SQS/S3/DynamoDB)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -58,7 +58,7 @@ jobs:
       - name: Start Redis and LocalStack
         run: |
           docker run -d --name tessera-redis -p 127.0.0.1:6379:6379 redis:7-alpine redis-server --databases 32
-          docker run -d --name tessera-localstack -p 127.0.0.1:4566:4566 -e SERVICES=sqs,s3 localstack/localstack:4.14.0
+          docker run -d --name tessera-localstack -p 127.0.0.1:4566:4566 -e SERVICES=sqs,s3,dynamodb localstack/localstack:4.14.0
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -81,7 +81,7 @@ jobs:
 
             if [ "$localstack_ready" != "true" ]; then
               if health_json=$(curl -sf http://127.0.0.1:4566/_localstack/health 2>/dev/null); then
-                if python3 -c 'import json,sys; s=json.loads(sys.argv[1]).get("services",{}); sys.exit(0 if s.get("sqs") in ("running","available") and s.get("s3") in ("running","available") else 1)' "$health_json"; then
+                if python3 -c 'import json,sys; s=json.loads(sys.argv[1]).get("services",{}); sys.exit(0 if all(s.get(k) in ("running","available") for k in ("sqs","s3","dynamodb")) else 1)' "$health_json"; then
                   localstack_ready=true
                 fi
               fi
@@ -102,10 +102,11 @@ jobs:
         env:
           TEST_REDIS_URL: redis://127.0.0.1:6379/25
           TEST_SQS_ENDPOINT_URL: http://127.0.0.1:4566
-        run: cargo nextest run --profile ci --features it-sqs
+          TEST_DYNAMODB_ENDPOINT_URL: http://127.0.0.1:4566
+        run: cargo nextest run --workspace --profile ci --features tessera/it-sqs
       - name: Run doc tests
         if: ${{ !cancelled() }}
-        run: cargo test --doc --features it-sqs
+        run: cargo test --workspace --doc --features tessera/it-sqs
       - name: Publish JUnit test report
         if: ${{ !cancelled() && hashFiles('target/nextest/ci/junit.xml') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         uses: dorny/test-reporter@v3

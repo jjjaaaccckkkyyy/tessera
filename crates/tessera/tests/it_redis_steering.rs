@@ -20,11 +20,11 @@ use opentelemetry_sdk::{
 };
 use redis::aio::ConnectionManager;
 use serde_json::{Value, json};
-use tessera::config::{IntakeConfig, IntakeKey};
+use tessera::config::IntakeConfig;
 use tessera::drain::{GenerationResponder, Responder, TaskDoneVerdict, settle_marks};
 use tessera::envelope::validate_envelope;
 use tessera::generation::{GenerationConfig, Generator, OpenRouterConfig};
-use tessera::intake::{Door, Inlet, InletOutcome, Push, serve};
+use tessera::intake::{Access, Door, Inlet, InletOutcome, Push, serve};
 use tessera::keys::Keys;
 use tessera::observability::Tracer;
 use tessera::steering::{AppendOutcome, STEERING_CAP, SteeringDeps, SteeringKnobs, append, drain};
@@ -41,7 +41,13 @@ use tracing_subscriber::util::SubscriberInitExt;
 use it_support::{inference, redis_url, run_suffix};
 use support::mock_openai;
 
-const KEY: &str = "steering-it-key-0123456789";
+fn token() -> String {
+    tessera_auth::test_token(
+        "sub-steering-it",
+        "it",
+        "envelopes:write tasks:read steering:write",
+    )
+}
 
 #[derive(Clone)]
 struct FakeInlet {
@@ -175,16 +181,17 @@ impl DoorHarness {
         };
         let config = IntakeConfig {
             port: 0,
-            keys: vec![IntakeKey {
-                name: "it".into(),
-                key: KEY.into(),
-                actor: false,
-            }],
             body_warn_bytes: 1_048_576,
             seen_ttl_seconds: 3600,
             max_backlog: 16,
         };
-        let door = Door::new(config, inference(), inlet).with_steering(SteeringDeps {
+        let door = Door::new(
+            config,
+            inference(),
+            inlet,
+            Access::harness(tessera_auth::test_auth()),
+        )
+        .with_steering(SteeringDeps {
             redis: redis.clone(),
             keys: keys.clone(),
             knobs: SteeringKnobs {
@@ -223,7 +230,7 @@ impl DoorHarness {
             "POST",
             &format!("/v1/envelopes/{message_id}/steering"),
             Some(&body.to_string()),
-            KEY,
+            Some(&token()),
         )
         .await
     }
@@ -233,12 +240,13 @@ impl DoorHarness {
         method: &str,
         path: &str,
         body: Option<&str>,
-        key: &str,
+        token: Option<&str>,
     ) -> (u16, Value) {
         let client = reqwest::Client::new();
-        let mut request = client
-            .request(method.parse().unwrap(), format!("{}{path}", self.base))
-            .header("x-api-key", key);
+        let mut request = client.request(method.parse().unwrap(), format!("{}{path}", self.base));
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
         if let Some(body) = body {
             request = request
                 .header("content-type", "application/json")
@@ -256,8 +264,9 @@ impl DoorHarness {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let addr = self.base.trim_start_matches("http://");
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let auth = token();
         let request = format!(
-            "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\nx-api-key: {KEY}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\nauthorization: Bearer {auth}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(request.as_bytes()).await.unwrap();
@@ -497,16 +506,34 @@ async fn drain_returns_entries_in_append_order() {
 async fn bad_key_401s_and_appends_nothing() {
     let harness = DoorHarness::standard().await;
     let message_id = id("auth");
-    let (status, body) = harness
-        .request(
-            "POST",
-            &format!("/v1/envelopes/{message_id}/steering"),
-            Some(&steer_body("steer-1", "nope").to_string()),
-            "not-the-key",
-        )
-        .await;
-    assert_eq!(status, 401);
-    assert_eq!(body, json!({"error": "unauthorized"}));
+    let valid = token();
+    let mut tampered = valid.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    for cred in [None, Some(""), Some("not-the-key"), Some(tampered.as_str())] {
+        let (status, body) = harness
+            .request(
+                "POST",
+                &format!("/v1/envelopes/{message_id}/steering"),
+                Some(&steer_body("steer-1", "nope").to_string()),
+                cred,
+            )
+            .await;
+        assert_eq!(status, 401);
+        assert_eq!(body, json!({"error": "unauthorized"}));
+    }
+    let dup = reqwest::Client::new()
+        .post(format!(
+            "{}/v1/envelopes/{message_id}/steering",
+            harness.base
+        ))
+        .header("authorization", format!("Bearer {valid}"))
+        .header("authorization", format!("Bearer {valid}"))
+        .json(&steer_body("steer-1", "nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status().as_u16(), 401);
     assert!(harness.members(&message_id).await.is_empty());
     harness.teardown().await;
 }
@@ -552,7 +579,7 @@ async fn pointed_400_table_for_malformed_steering_bodies() {
             "POST",
             &format!("/v1/envelopes/{message_id}/steering"),
             Some("definitely not json"),
-            KEY,
+            Some(&token()),
         )
         .await;
     assert_eq!(status, 400);
@@ -719,12 +746,13 @@ async fn freeform_segments_accept_but_queries_methods_and_bad_encoding_404() {
             [json!({"steeringId": "dot", "text": "redirect"})]
         );
     }
+    let auth = token();
     let queried = harness
         .request(
             "POST",
             &format!("/v1/envelopes/{}/steering?x=1", id("q")),
             Some(&steer_body("s", "t").to_string()),
-            KEY,
+            Some(&auth),
         )
         .await;
     assert_eq!(queried, (404, json!({"error": "not found"})));
@@ -733,7 +761,7 @@ async fn freeform_segments_accept_but_queries_methods_and_bad_encoding_404() {
             "GET",
             &format!("/v1/envelopes/{}/steering", id("g")),
             None,
-            KEY,
+            Some(&auth),
         )
         .await;
     assert_eq!(gotten, (404, json!({"error": "not found"})));
@@ -756,15 +784,17 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
     let harness = DoorHarness::standard().await;
     let message_id = id("cap");
     let client = reqwest::Client::new();
+    let auth = token();
     let posts = (0..80).map(|n| {
         let client = client.clone();
         let base = harness.base.clone();
         let message_id = message_id.clone();
+        let auth = auth.clone();
         let body = steer_body(&format!("s-{n}"), &format!("text-{n}")).to_string();
         async move {
             let response = client
                 .post(format!("{base}/v1/envelopes/{message_id}/steering"))
-                .header("x-api-key", KEY)
+                .bearer_auth(&auth)
                 .header("content-type", "application/json")
                 .body(body)
                 .send()
