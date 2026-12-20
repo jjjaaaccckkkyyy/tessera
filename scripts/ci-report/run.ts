@@ -55,15 +55,26 @@ const TIER_ORDER: readonly TestTier[] = [
   'SQS + S3 (it-sqs)',
 ];
 
-export function classifyTier(suiteName: string): TestTier {
-  const shortName = suiteName.startsWith('tessera::')
-    ? suiteName.slice('tessera::'.length)
+export function classifyTier(suiteName: string, testName?: string): TestTier {
+  const target = suiteName.includes('::')
+    ? suiteName.slice(suiteName.lastIndexOf('::') + 2)
     : suiteName;
 
-  if (shortName.startsWith('it_redis_')) {
+  if (testName?.includes('it_sqs::') || testName?.includes('it_dynamodb::')) {
+    return 'SQS + S3 (it-sqs)';
+  }
+  if (testName?.includes('it_redis::')) {
     return 'Redis (it-redis)';
   }
-  if (shortName.startsWith('it_sqs_') || shortName === 'it_postprocess_consumer') {
+  if (target === 'it_redis' || target.startsWith('it_redis_')) {
+    return 'Redis (it-redis)';
+  }
+  if (
+    target.startsWith('it_sqs_') ||
+    target.startsWith('it_dynamodb_') ||
+    target === 'it_postprocess_consumer' ||
+    target === 'dynamodb_context'
+  ) {
     return 'SQS + S3 (it-sqs)';
   }
   return 'Hermetic';
@@ -187,7 +198,7 @@ export function parseJunitXml(xml: string): ParsedReport {
 
           failures.push({
             suite: name,
-            tier,
+            tier: classifyTier(name, caseAttrs.name),
             name: caseAttrs.name ?? 'unknown',
             durationSec: parseDuration(caseAttrs.time),
             message: failAttrs.message ?? '',

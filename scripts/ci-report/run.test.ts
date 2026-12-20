@@ -15,9 +15,18 @@ import {
 test('classifyTier maps suite names to expected tiers', () => {
   assert.equal(classifyTier('tessera'), 'Hermetic');
   assert.equal(classifyTier('tessera::rig_isolation'), 'Hermetic');
+  assert.equal(classifyTier('tessera::sse_delivery'), 'Hermetic');
   assert.equal(classifyTier('tessera::it_redis_steering'), 'Redis (it-redis)');
+  assert.equal(classifyTier('tessera-transport::it_redis'), 'Redis (it-redis)');
   assert.equal(classifyTier('tessera::it_sqs_drain'), 'SQS + S3 (it-sqs)');
+  assert.equal(classifyTier('tessera::it_sqs_sse_delivery'), 'SQS + S3 (it-sqs)');
+  assert.equal(classifyTier('tessera::it_dynamodb_compact'), 'SQS + S3 (it-sqs)');
+  assert.equal(classifyTier('tessera::it_dynamodb_context'), 'SQS + S3 (it-sqs)');
+  assert.equal(classifyTier('tessera-store::dynamodb_context'), 'SQS + S3 (it-sqs)');
   assert.equal(classifyTier('tessera::it_postprocess_consumer'), 'SQS + S3 (it-sqs)');
+  assert.equal(classifyTier('tessera::sse_delivery', 'it_sqs::case_a'), 'SQS + S3 (it-sqs)');
+  assert.equal(classifyTier('tessera::mod', 'it_dynamodb::case_b'), 'SQS + S3 (it-sqs)');
+  assert.equal(classifyTier('tessera::mod', 'it_redis::case_c'), 'Redis (it-redis)');
 });
 
 test('parseJunitXml parses multi-suite nextest XML with failures, errors, skipped, CDATA, and entities', () => {
