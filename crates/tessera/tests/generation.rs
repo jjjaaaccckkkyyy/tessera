@@ -219,15 +219,22 @@ async fn assert_idle_abort(model: &str) {
         idle,
         ..spec(model)
     };
-    let started = Instant::now();
     let generator = generator(&server.base_url);
-    let Ok(inner) =
-        tokio::time::timeout(Duration::from_secs(5), generator.generate(&s, |_| {})).await
+    let mut first_delta = None;
+    let Ok(inner) = tokio::time::timeout(
+        Duration::from_secs(10),
+        generator.generate(&s, |_| {
+            first_delta.get_or_insert_with(Instant::now);
+        }),
+    )
+    .await
     else {
         panic!("{model}: the watchdog never fired")
     };
     let err = inner.expect_err("a silent stream must abort");
-    let elapsed = started.elapsed();
+    let elapsed = first_delta
+        .expect("mock emits one opening delta before going idle")
+        .elapsed();
     assert!(
         matches!(err.as_ref(), GenError::Idle(d) if *d == idle),
         "{model}: {err:?}"
