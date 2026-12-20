@@ -2,6 +2,7 @@
 //! (`TEST_DYNAMODB_ENDPOINT_URL` or `TEST_SQS_ENDPOINT_URL`).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aws_config::BehaviorVersion;
@@ -14,7 +15,7 @@ use aws_sdk_dynamodb::types::{
 use tessera_core::keys::Keys;
 use tessera_store::context::{
     AgentContext, CONTEXT_MAX_PAIR_BYTES, CONTEXT_MAX_SUMMARY_BYTES, CompactRewriteOutcome,
-    ContextError, ContextStore, ensure_context_table,
+    ContextError, ContextKey, ContextLoader, ContextStore, ensure_context_table,
 };
 
 fn ddb_endpoint() -> String {
@@ -458,6 +459,74 @@ async fn live_turns_do_not_expire_on_refresh_and_aba_is_prevented_across_reaps()
             .await
             .unwrap(),
         CompactRewriteOutcome::StaleRevision
+    );
+
+    let _ = client.delete_table().table_name(&table).send().await;
+}
+
+#[tokio::test]
+#[cfg_attr(not(feature = "it-dynamodb"), ignore = "requires DynamoDB")]
+async fn multi_session_context_isolation_on_live_dynamodb() {
+    let client = ddb_client(&ddb_endpoint()).await;
+    let table = unique_table("multi-session");
+    ensure_context_table(&client, &table).await.unwrap();
+    let store = ContextStore::dynamodb(client.clone(), &table, Keys::with_prefix("sess:"), 60);
+    let loader: Arc<dyn ContextLoader> = Arc::new(store.clone());
+
+    let default_key = ContextKey::new("agent-iso", "default");
+    let second_key = ContextKey::new("agent-iso", "sess-2");
+
+    let empty = loader.load(&default_key).await.unwrap();
+    assert_eq!(empty.key, default_key);
+    assert_eq!(empty.epoch, None);
+    assert_eq!(empty.context, AgentContext::empty());
+
+    store
+        .append_delivered_context(&default_key, "def-h1", "def-a1")
+        .await
+        .unwrap();
+    store
+        .append_delivered_context(&default_key, "def-h2", "def-a2")
+        .await
+        .unwrap();
+    store
+        .append_delivered_context(&second_key, "s2-h1", "s2-a1")
+        .await
+        .unwrap();
+
+    let default_loaded = loader.load(&default_key).await.unwrap();
+    let second_loaded = loader.load(&second_key).await.unwrap();
+    assert!(default_loaded.epoch.is_some());
+    assert!(second_loaded.epoch.is_some());
+    assert_eq!(default_loaded.context.messages.len(), 4);
+    assert_eq!(second_loaded.context.messages.len(), 2);
+    assert_eq!(default_loaded.context.messages[0].text, "def-h1");
+    assert_eq!(second_loaded.context.messages[0].text, "s2-h1");
+
+    assert_eq!(
+        store
+            .compact_rewrite_context(
+                &default_key,
+                2,
+                "default-summary",
+                default_loaded.context.revision,
+            )
+            .await
+            .unwrap(),
+        CompactRewriteOutcome::Rewritten(2)
+    );
+
+    let default_after = loader.load(&default_key).await.unwrap();
+    let second_after = loader.load(&second_key).await.unwrap();
+    assert_eq!(default_after.context.summary, "default-summary");
+    assert_eq!(default_after.context.messages.len(), 2);
+    assert_eq!(default_after.context.messages[0].text, "def-h2");
+    assert_eq!(second_after.context.summary, "");
+    assert_eq!(second_after.context.messages.len(), 2);
+    assert_eq!(second_after.context.messages[0].text, "s2-h1");
+    assert_eq!(
+        second_after.context.revision,
+        second_loaded.context.revision
     );
 
     let _ = client.delete_table().table_name(&table).send().await;

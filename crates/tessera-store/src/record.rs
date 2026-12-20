@@ -37,6 +37,11 @@ pub const GENERATION_RECORD_SETTLED_AT_FIELD: &str = "settledAtMs";
 pub const GENERATION_RECORD_SETTLING_STATUS: &str = "settling";
 pub const GENERATION_RECORD_SETTLED_STATUS: &str = "settled";
 
+/// Canonical delivered `CallbackBody` JSON saved via `HSETNX` after
+/// `OutletStream::finish()` succeeds so SQS redeliveries converge without
+/// re-running the LLM.
+pub const GENERATION_RECORD_TERMINAL_BODY_FIELD: &str = "terminalBodyJson";
+
 /// JavaScript's `Number.MAX_SAFE_INTEGER`: timestamps outside it cannot have
 /// survived a JSON round trip intact, so they fail closed like corrupt data.
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -163,5 +168,18 @@ mod tests {
         assert_eq!(steering_array_length(r#"["a","b"]"#), 2);
         assert_eq!(steering_array_length(""), 0);
         assert_eq!(steering_array_length("{]"), 0);
+    }
+
+    #[test]
+    fn terminal_body_field_matches_wire_contract() {
+        assert_eq!(GENERATION_RECORD_TERMINAL_BODY_FIELD, "terminalBodyJson");
+        assert_ne!(
+            GENERATION_RECORD_TERMINAL_BODY_FIELD,
+            GENERATION_RECORD_STATUS_FIELD
+        );
+        assert_ne!(
+            GENERATION_RECORD_TERMINAL_BODY_FIELD,
+            GENERATION_RECORD_STEERING_JSON_FIELD
+        );
     }
 }

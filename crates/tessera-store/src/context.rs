@@ -1,5 +1,5 @@
-//! Server-owned Agent context backed by DynamoDB (ADR-0001, ADR-0007, ADR-0008):
-//! one epoch-isolated item group per `agentId` + `interfaceId`:
+//! Server-owned Agent context backed by DynamoDB (ADR-0001, ADR-0008):
+//! one epoch-isolated item group per `agentId` + `sessionId`:
 //! - `SK = "META"` holds `{summary, epoch, revision, head_seq, tail_seq, expires_at, min_item_ttl_at}`
 //! - `SK = "MSG#<20-digit-epoch>#<20-digit-seq>#<6-digit-chunk>"` holds `{role, text, chunk_idx, chunk_count, expires_at}`
 //!
@@ -7,7 +7,7 @@
 //! - Partitioning turns across sort-key items avoids DynamoDB's 400 KiB item limit
 //!   on >200-turn conversations while chunking turns at `CONTEXT_MAX_TURN_CHUNK_BYTES`
 //!   handles individual turns > 400 KiB inside one atomic `TransactWriteItems`.
-//! - `append_delivered` commits `META` sequence allocation and turn chunk writes in a
+//! - `append_delivered_context` commits `META` sequence allocation and turn chunk writes in a
 //!   single `TransactWriteItems` transaction, eliminating sequence holes and torn writes.
 //! - Embedding `epoch` in message sort keys and starting `revision` at a fresh non-zero
 //!   `u64` prevents ABA across both read-path expiry resets and background TTL reaps.
@@ -18,6 +18,8 @@
 //!   expire while `META` is active and idle partitions still reap via DynamoDB TTL.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -100,8 +102,8 @@ fn is_zero(value: &u64) -> bool {
 
 /// The stored conversation state: a compaction-written summary, the recent
 /// turns, and a monotonic compaction revision used for optimistic concurrency
-/// (CAS) in `compact_rewrite`. Empty is `{"summary":"","messages":[]}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// (CAS) in `compact_rewrite_context`. Empty is `{"summary":"","messages":[]}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentContext {
     pub summary: String,
     pub messages: Vec<ContextMessage>,
@@ -111,12 +113,54 @@ pub struct AgentContext {
 
 impl AgentContext {
     pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Session-scoped partition key for server-owned Agent context.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ContextKey {
+    pub agent_id: String,
+    pub session_id: String,
+}
+
+impl ContextKey {
+    pub fn new(agent_id: impl Into<String>, session_id: impl Into<String>) -> Self {
         Self {
-            summary: String::new(),
-            messages: Vec::new(),
-            revision: 0,
+            agent_id: agent_id.into(),
+            session_id: session_id.into(),
         }
     }
+}
+
+/// Hydrated Agent context plus partition metadata returned by [`ContextLoader::load`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadedContext {
+    pub key: ContextKey,
+    pub context: AgentContext,
+    pub epoch: Option<u64>,
+    pub loaded_at_ms: u64,
+}
+
+impl LoadedContext {
+    pub fn empty(key: ContextKey) -> Self {
+        Self {
+            key,
+            context: AgentContext::empty(),
+            epoch: None,
+            loaded_at_ms: crate::record::now_ms(),
+        }
+    }
+}
+
+/// Object-safe seam for post-SQS Agent context hydration in the worker Drain.
+pub trait ContextLoader: Send + Sync {
+    fn load<'a>(
+        &'a self,
+        key: &'a ContextKey,
+    ) -> BoxFuture<'a, Result<LoadedContext, ContextError>>;
 }
 
 /// Outcome of an optimistic-concurrency compaction rewrite.
@@ -511,8 +555,52 @@ impl ContextStore {
         }
     }
 
+    pub fn key_for_context(&self, key: &ContextKey) -> String {
+        self.keys.context(&key.agent_id, &key.session_id)
+    }
+
     pub fn key_for(&self, agent_id: &str, interface_id: &str) -> String {
-        self.keys.context(agent_id, interface_id)
+        self.key_for_context(&ContextKey::new(agent_id, interface_id))
+    }
+
+    /// Loads the session-scoped conversation state with partition metadata.
+    /// Missing, malformed, or expired contexts read as [`LoadedContext::empty`].
+    /// Store outages propagate as [`ContextError::Unavailable`], never empty.
+    pub async fn load_context(&self, key: &ContextKey) -> Result<LoadedContext, ContextError> {
+        let pk = self.key_for_context(key);
+        match &self.backend {
+            ContextBackend::Unreachable { reason } => {
+                Err(ContextError::Unavailable(reason.clone()))
+            }
+            ContextBackend::Memory { partitions } => {
+                let now = now_epoch_secs();
+                let guard = partitions.lock().expect("memory context lock");
+                let Some(part) = guard.get(&pk) else {
+                    return Ok(LoadedContext::empty(key.clone()));
+                };
+                if part.expires_at <= now {
+                    return Ok(LoadedContext::empty(key.clone()));
+                }
+                let messages = part
+                    .messages
+                    .range((part.head_seq.saturating_add(1))..)
+                    .map(|(_, msg)| msg.clone())
+                    .collect();
+                Ok(LoadedContext {
+                    key: key.clone(),
+                    context: AgentContext {
+                        summary: part.summary.clone(),
+                        messages,
+                        revision: part.revision,
+                    },
+                    epoch: Some(part.epoch),
+                    loaded_at_ms: crate::record::now_ms(),
+                })
+            }
+            ContextBackend::Dynamo { client, table_name } => {
+                load_dynamo(client, table_name, key, &pk).await
+            }
+        }
     }
 
     /// Loads the conversation state. Missing, malformed, or expired contexts
@@ -523,49 +611,22 @@ impl ContextStore {
         agent_id: &str,
         interface_id: &str,
     ) -> Result<AgentContext, ContextError> {
-        let pk = self.key_for(agent_id, interface_id);
-        match &self.backend {
-            ContextBackend::Unreachable { reason } => {
-                Err(ContextError::Unavailable(reason.clone()))
-            }
-            ContextBackend::Memory { partitions } => {
-                let now = now_epoch_secs();
-                let guard = partitions.lock().expect("memory context lock");
-                let Some(part) = guard.get(&pk) else {
-                    return Ok(AgentContext::empty());
-                };
-                if part.expires_at <= now {
-                    return Ok(AgentContext::empty());
-                }
-                let messages = part
-                    .messages
-                    .range((part.head_seq.saturating_add(1))..)
-                    .map(|(_, msg)| msg.clone())
-                    .collect();
-                Ok(AgentContext {
-                    summary: part.summary.clone(),
-                    messages,
-                    revision: part.revision,
-                })
-            }
-            ContextBackend::Dynamo { client, table_name } => {
-                load_dynamo(client, table_name, &pk).await
-            }
-        }
+        self.load_context(&ContextKey::new(agent_id, interface_id))
+            .await
+            .map(|loaded| loaded.context)
     }
 
     /// Appends one delivered human/AI pair atomically via `TransactWriteItems`
-    /// and refreshes the idle TTL. Never trims at 200 messages. Returns the live
-    /// message count after the append.
-    pub async fn append_delivered(
+    /// for `key` and refreshes the idle TTL. Never trims at 200 messages.
+    /// Returns the live message count after the append.
+    pub async fn append_delivered_context(
         &self,
-        agent_id: &str,
-        interface_id: &str,
+        key: &ContextKey,
         human: &str,
         ai: &str,
     ) -> Result<u64, ContextError> {
         validate_pair_bounds(human, ai)?;
-        let pk = self.key_for(agent_id, interface_id);
+        let pk = self.key_for_context(key);
 
         match &self.backend {
             ContextBackend::Unreachable { reason } => {
@@ -618,18 +679,31 @@ impl ContextStore {
         }
     }
 
-    /// Rewrites the summary and advances `head_seq` past the first `drop_first`
-    /// live messages atomically when `revision == expected_revision`.
-    pub async fn compact_rewrite(
+    /// Appends one delivered human/AI pair atomically via `TransactWriteItems`
+    /// and refreshes the idle TTL. Never trims at 200 messages. Returns the live
+    /// message count after the append.
+    pub async fn append_delivered(
         &self,
         agent_id: &str,
         interface_id: &str,
+        human: &str,
+        ai: &str,
+    ) -> Result<u64, ContextError> {
+        self.append_delivered_context(&ContextKey::new(agent_id, interface_id), human, ai)
+            .await
+    }
+
+    /// Rewrites the summary and advances `head_seq` past the first `drop_first`
+    /// live messages atomically for `key` when `revision == expected_revision`.
+    pub async fn compact_rewrite_context(
+        &self,
+        key: &ContextKey,
         drop_first: u64,
         summary: &str,
         expected_revision: u64,
     ) -> Result<CompactRewriteOutcome, ContextError> {
         validate_summary_bounds(summary)?;
-        let pk = self.key_for(agent_id, interface_id);
+        let pk = self.key_for_context(key);
 
         match &self.backend {
             ContextBackend::Unreachable { reason } => {
@@ -683,6 +757,34 @@ impl ContextStore {
                 .await
             }
         }
+    }
+
+    /// Rewrites the summary and advances `head_seq` past the first `drop_first`
+    /// live messages atomically when `revision == expected_revision`.
+    pub async fn compact_rewrite(
+        &self,
+        agent_id: &str,
+        interface_id: &str,
+        drop_first: u64,
+        summary: &str,
+        expected_revision: u64,
+    ) -> Result<CompactRewriteOutcome, ContextError> {
+        self.compact_rewrite_context(
+            &ContextKey::new(agent_id, interface_id),
+            drop_first,
+            summary,
+            expected_revision,
+        )
+        .await
+    }
+}
+
+impl ContextLoader for ContextStore {
+    fn load<'a>(
+        &'a self,
+        key: &'a ContextKey,
+    ) -> BoxFuture<'a, Result<LoadedContext, ContextError>> {
+        Box::pin(self.load_context(key))
     }
 }
 
@@ -816,21 +918,22 @@ async fn query_epoch_messages(
 async fn load_dynamo(
     client: &DynamoClient,
     table_name: &str,
+    key: &ContextKey,
     pk: &str,
-) -> Result<AgentContext, ContextError> {
+) -> Result<LoadedContext, ContextError> {
     for attempt in 0..MAX_READ_ATTEMPTS {
         let now = now_epoch_secs();
         let Some(raw_meta) = get_meta_raw(client, table_name, pk).await? else {
             log::debug!(table = table_name, outcome = "missing"; "context loaded");
-            return Ok(AgentContext::empty());
+            return Ok(LoadedContext::empty(key.clone()));
         };
         let Some(meta) = parse_meta(&raw_meta) else {
             log::debug!(table = table_name, outcome = "malformed"; "context loaded");
-            return Ok(AgentContext::empty());
+            return Ok(LoadedContext::empty(key.clone()));
         };
         if meta.expires_at <= now {
             log::debug!(table = table_name, outcome = "expired"; "context loaded");
-            return Ok(AgentContext::empty());
+            return Ok(LoadedContext::empty(key.clone()));
         }
 
         let outcome = query_epoch_messages(client, table_name, pk, &meta).await?;
@@ -840,13 +943,13 @@ async fn load_dynamo(
         if outcome.saw_pagination || outcome.incomplete {
             let post_now = now_epoch_secs();
             let Some(raw_after) = get_meta_raw(client, table_name, pk).await? else {
-                return Ok(AgentContext::empty());
+                return Ok(LoadedContext::empty(key.clone()));
             };
             let Some(after) = parse_meta(&raw_after) else {
-                return Ok(AgentContext::empty());
+                return Ok(LoadedContext::empty(key.clone()));
             };
             if after.expires_at <= post_now {
-                return Ok(AgentContext::empty());
+                return Ok(LoadedContext::empty(key.clone()));
             }
             if after.epoch != meta.epoch
                 || after.revision != meta.revision
@@ -861,7 +964,7 @@ async fn load_dynamo(
                 ));
             }
         } else if meta.expires_at <= now_epoch_secs() {
-            return Ok(AgentContext::empty());
+            return Ok(LoadedContext::empty(key.clone()));
         }
 
         log::debug!(
@@ -872,10 +975,15 @@ async fn load_dynamo(
             attempt;
             "context loaded"
         );
-        return Ok(AgentContext {
-            summary: meta.summary,
-            messages: outcome.messages,
-            revision: meta.revision,
+        return Ok(LoadedContext {
+            key: key.clone(),
+            context: AgentContext {
+                summary: meta.summary,
+                messages: outcome.messages,
+                revision: meta.revision,
+            },
+            epoch: Some(meta.epoch),
+            loaded_at_ms: crate::record::now_ms(),
         });
     }
 
@@ -1480,8 +1588,9 @@ async fn delete_turn_sks(client: &DynamoClient, table_name: &str, pk: &str, sks:
 /// Settle's context gate: only delivered outcomes with a reply append to the
 /// store; failed, stale, and cap-exceeded settles leave Agent context alone
 /// (ADR-0005). Returns the stored message count when an append ran.
-pub async fn append_settled_pair(
+pub async fn append_settled_pair_for_key(
     store: &ContextStore,
+    key: &ContextKey,
     envelope: &Envelope,
     body: &CallbackBody,
 ) -> Result<Option<u64>, ContextError> {
@@ -1501,16 +1610,12 @@ pub async fn append_settled_pair(
         return Ok(None);
     };
     let count = store
-        .append_delivered(
-            envelope.agent_id(),
-            envelope.interface_id(),
-            envelope.message_text(),
-            reply,
-        )
+        .append_delivered_context(key, envelope.message_text(), reply)
         .await?;
     log::debug!(
         message_id:% = envelope.message_id(),
-        agent_id:% = envelope.agent_id(),
+        agent_id:% = key.agent_id,
+        session_id:% = key.session_id,
         interface_id:% = envelope.interface_id(),
         human_bytes = envelope.message_text().len(),
         ai_bytes = reply.len(),
@@ -1518,6 +1623,17 @@ pub async fn append_settled_pair(
         "context pair appended"
     );
     Ok(Some(count))
+}
+
+/// Settle's context gate using `interface_id` as the legacy partition suffix
+/// until callers migrate to [`append_settled_pair_for_key`].
+pub async fn append_settled_pair(
+    store: &ContextStore,
+    envelope: &Envelope,
+    body: &CallbackBody,
+) -> Result<Option<u64>, ContextError> {
+    let key = ContextKey::new(envelope.agent_id(), envelope.interface_id());
+    append_settled_pair_for_key(store, &key, envelope, body).await
 }
 
 #[cfg(test)]
@@ -1727,5 +1843,152 @@ mod tests {
         }
         let loaded = store.load("a", "web").await.unwrap();
         assert_eq!(loaded.messages.len(), 210);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn context_loader_trait_object_loads_present_absent_and_expired_sessions() {
+        let store = ContextStore::memory(Keys::with_prefix("loader:"), 1);
+        let loader: Arc<dyn ContextLoader> = Arc::new(store.clone());
+        let key = ContextKey::new("agent-1", "default");
+
+        let absent = loader.load(&key).await.expect("absent reads empty");
+        assert_eq!(absent.key, key);
+        assert_eq!(absent.context, AgentContext::empty());
+        assert_eq!(absent.epoch, None);
+
+        store
+            .append_delivered_context(&key, "hello", "world")
+            .await
+            .unwrap();
+        let present = loader.load(&key).await.expect("present loads");
+        assert_eq!(present.key, key);
+        assert!(present.epoch.is_some());
+        assert!(present.loaded_at_ms > 0);
+        assert_eq!(present.context.messages.len(), 2);
+        assert_eq!(present.context.messages[0].text, "hello");
+        assert_eq!(present.context.messages[1].text, "world");
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let expired = loader.load(&key).await.expect("expired reads empty");
+        assert_eq!(expired.key, key);
+        assert_eq!(expired.context, AgentContext::empty());
+        assert_eq!(expired.epoch, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn context_loader_trait_object_propagates_unavailable_without_substituting_empty() {
+        let loader: Arc<dyn ContextLoader> = Arc::new(ContextStore::unreachable("dynamo outage"));
+        let key = ContextKey::new("agent-1", "default");
+        let err = loader.load(&key).await.unwrap_err();
+        assert!(matches!(err, ContextError::Unavailable(msg) if msg == "dynamo outage"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn memory_store_isolates_sessions_for_same_agent() {
+        let store = ContextStore::memory(Keys::with_prefix("iso:"), 60);
+        let default_key = ContextKey::new("agent-1", "default");
+        let second_key = ContextKey::new("agent-1", "sess-2");
+
+        assert_ne!(
+            store.key_for_context(&default_key),
+            store.key_for_context(&second_key)
+        );
+        assert_eq!(
+            store.key_for_context(&default_key),
+            "iso:context:agent-1:default"
+        );
+        assert_eq!(
+            store.key_for_context(&second_key),
+            "iso:context:agent-1:sess-2"
+        );
+
+        store
+            .append_delivered_context(&default_key, "d-h1", "d-a1")
+            .await
+            .unwrap();
+        store
+            .append_delivered_context(&default_key, "d-h2", "d-a2")
+            .await
+            .unwrap();
+        store
+            .append_delivered_context(&second_key, "s2-h1", "s2-a1")
+            .await
+            .unwrap();
+
+        let default_loaded = store.load_context(&default_key).await.unwrap();
+        let second_loaded = store.load_context(&second_key).await.unwrap();
+        assert_eq!(default_loaded.context.messages.len(), 4);
+        assert_eq!(second_loaded.context.messages.len(), 2);
+        assert_eq!(default_loaded.context.messages[0].text, "d-h1");
+        assert_eq!(second_loaded.context.messages[0].text, "s2-h1");
+        assert_ne!(default_loaded.epoch, second_loaded.epoch);
+        assert_ne!(
+            default_loaded.context.revision,
+            second_loaded.context.revision
+        );
+
+        assert_eq!(
+            store
+                .compact_rewrite_context(
+                    &default_key,
+                    2,
+                    "default summary",
+                    default_loaded.context.revision,
+                )
+                .await
+                .unwrap(),
+            CompactRewriteOutcome::Rewritten(2)
+        );
+
+        let default_after = store.load_context(&default_key).await.unwrap();
+        let second_after = store.load_context(&second_key).await.unwrap();
+        assert_eq!(default_after.context.summary, "default summary");
+        assert_eq!(default_after.context.messages.len(), 2);
+        assert_eq!(default_after.context.messages[0].text, "d-h2");
+        assert_eq!(second_after.context.summary, "");
+        assert_eq!(second_after.context.messages.len(), 2);
+        assert_eq!(second_after.context.messages[0].text, "s2-h1");
+        assert_eq!(
+            second_after.context.revision,
+            second_loaded.context.revision
+        );
+
+        let envelope = sample_envelope();
+        let delivered =
+            CallbackBody::delivered(&envelope, "reply-s2".into(), serde_json::Map::new());
+        assert_eq!(
+            append_settled_pair_for_key(&store, &second_key, &envelope, &delivered)
+                .await
+                .unwrap(),
+            Some(4)
+        );
+        let failed = CallbackBody::failed(&envelope, "failed");
+        assert_eq!(
+            append_settled_pair_for_key(&store, &default_key, &envelope, &failed)
+                .await
+                .unwrap(),
+            None
+        );
+
+        assert_eq!(
+            store
+                .load_context(&default_key)
+                .await
+                .unwrap()
+                .context
+                .messages
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .load_context(&second_key)
+                .await
+                .unwrap()
+                .context
+                .messages
+                .len(),
+            4
+        );
     }
 }
