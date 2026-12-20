@@ -21,6 +21,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: scripts/check-mermaid/package-lock.json
       - name: Install mermaid doc-guard dependencies
         run: npm --prefix scripts/check-mermaid ci --no-audit --no-fund
       - name: Run doc guards
@@ -34,20 +36,32 @@ jobs:
   lint:
     name: Format & Clippy
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: lint-1.98.0
+          cache-workspace-crates: true
+          cache-on-failure: true
+          env-vars: CARGO_PROFILE_DEV_DEBUG RUSTC_WRAPPER
       - name: Check formatting
         run: cargo fmt --check
       - name: Cargo check
         run: cargo check --workspace --all-targets
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features tessera/it-sqs -- -D warnings
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
 
   test:
     name: Tests (Hermetic + Redis + SQS/S3/DynamoDB)
@@ -55,6 +69,12 @@ jobs:
     permissions:
       contents: read
       checks: write
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
       - name: Start Redis and LocalStack
@@ -62,12 +82,16 @@ jobs:
           docker run -d --name tessera-redis -p 127.0.0.1:6379:6379 redis:7-alpine redis-server --databases 32
           docker run -d --name tessera-localstack -p 127.0.0.1:4566:4566 -e SERVICES=sqs,s3,dynamodb localstack/localstack:4.14.0
       - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,mold
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test-1.98.0
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
+          cache-workspace-crates: true
+          cache-on-failure: true
+          env-vars: CARGO_PROFILE_DEV_DEBUG RUSTC_WRAPPER RUSTFLAGS
       - name: Wait for Redis and LocalStack
         run: |
           deadline=$((SECONDS + 60))
@@ -136,6 +160,9 @@ jobs:
           echo "::group::LocalStack logs"
           docker logs tessera-localstack || true
           echo "::endgroup::"
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
       - name: Cleanup test containers
         if: always()
         run: docker rm -f tessera-redis tessera-localstack || true

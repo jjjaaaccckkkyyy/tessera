@@ -44,6 +44,7 @@ export function checkMermaid(): Promise<void> {
     const dom = new JSDOM('<!DOCTYPE html>');
     (globalThis as Record<string, unknown>).window = dom.window;
     (globalThis as Record<string, unknown>).document = dom.window.document;
+    (globalThis as Record<string, unknown>).Element = dom.window.Element;
     (globalThis as Record<string, unknown>).DOMPurify = { sanitize: (x: unknown) => x, addHook: () => {} };
     const mermaid = (await import('mermaid')).default ?? await import('mermaid');
     mermaid.initialize({ startOnLoad: false });
