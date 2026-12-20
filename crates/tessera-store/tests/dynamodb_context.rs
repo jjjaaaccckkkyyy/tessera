@@ -98,13 +98,13 @@ async fn prototype_layout_a_vs_layout_b_on_live_dynamodb() {
         .await
         .expect("create table B");
     let store = ContextStore::dynamodb(client.clone(), &table_b, Keys::with_prefix("proto:"), 60);
+    let big_key = ContextKey::new("agent-big", "web");
 
     let t0 = Instant::now();
     for pair in 0..100usize {
         let count = store
             .append_delivered(
-                "agent-big",
-                "web",
+                &big_key,
                 &format!("h{pair}:{chunk_2500}"),
                 &format!("a{pair}:{chunk_2500}"),
             )
@@ -115,7 +115,7 @@ async fn prototype_layout_a_vs_layout_b_on_live_dynamodb() {
     let append_ms = t0.elapsed().as_millis();
 
     let t1 = Instant::now();
-    let loaded = store.load("agent-big", "web").await.expect("Layout B load");
+    let loaded = store.load(&big_key).await.expect("Layout B load").context;
     let load_ms = t1.elapsed().as_millis();
     assert_eq!(loaded.messages.len(), 200);
     let total_bytes: usize = loaded.messages.iter().map(|m| m.text.len()).sum();
@@ -125,23 +125,23 @@ async fn prototype_layout_a_vs_layout_b_on_live_dynamodb() {
     );
 
     store
-        .append_delivered("agent-big", "web", "late-h", "late-a")
+        .append_delivered(&big_key, "late-h", "late-a")
         .await
         .unwrap();
     let t2 = Instant::now();
     let r1 = store
-        .compact_rewrite("agent-big", "web", 150, "folded summary", loaded.revision)
+        .compact_rewrite(&big_key, 150, "folded summary", loaded.revision)
         .await
         .unwrap();
     let compact_ms = t2.elapsed().as_millis();
     assert_eq!(r1, CompactRewriteOutcome::Rewritten(52));
     let r2 = store
-        .compact_rewrite("agent-big", "web", 150, "stale winner", loaded.revision)
+        .compact_rewrite(&big_key, 150, "stale winner", loaded.revision)
         .await
         .unwrap();
     assert_eq!(r2, CompactRewriteOutcome::StaleRevision);
 
-    let after = store.load("agent-big", "web").await.unwrap();
+    let after = store.load(&big_key).await.unwrap().context;
     assert_eq!(after.messages.len(), 52);
     assert_eq!(after.summary, "folded summary");
     assert_eq!(after.revision, loaded.revision + 1);
@@ -150,22 +150,23 @@ async fn prototype_layout_a_vs_layout_b_on_live_dynamodb() {
 
     let short_store =
         ContextStore::dynamodb(client.clone(), &table_b, Keys::with_prefix("ttl:"), 2);
+    let ttl_key = ContextKey::new("agent-ttl", "web");
     short_store
-        .append_delivered("agent-ttl", "web", "old-h", "old-a")
+        .append_delivered(&ttl_key, "old-h", "old-a")
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(2200)).await;
-    let expired = short_store.load("agent-ttl", "web").await.unwrap();
+    let expired = short_store.load(&ttl_key).await.unwrap().context;
     assert!(
         expired.messages.is_empty(),
         "expired context must read empty before DynamoDB reaper runs"
     );
     let new_count = short_store
-        .append_delivered("agent-ttl", "web", "fresh-h", "fresh-a")
+        .append_delivered(&ttl_key, "fresh-h", "fresh-a")
         .await
         .unwrap();
     assert_eq!(new_count, 2);
-    let fresh = short_store.load("agent-ttl", "web").await.unwrap();
+    let fresh = short_store.load(&ttl_key).await.unwrap().context;
     assert_eq!(fresh.messages.len(), 2);
     assert_eq!(fresh.messages[0].text, "fresh-h");
 
@@ -184,13 +185,15 @@ async fn transactional_concurrent_appends_allocate_contiguous_sequences_without_
     let table = unique_table("concurrent");
     ensure_context_table(&client, &table).await.unwrap();
     let store = ContextStore::dynamodb(client.clone(), &table, Keys::with_prefix("conc:"), 60);
+    let key = ContextKey::new("agent-c", "web");
 
     let mut handles = Vec::new();
     for i in 0..8usize {
         let store = store.clone();
+        let key = key.clone();
         handles.push(tokio::spawn(async move {
             store
-                .append_delivered("agent-c", "web", &format!("h-{i}"), &format!("a-{i}"))
+                .append_delivered(&key, &format!("h-{i}"), &format!("a-{i}"))
                 .await
                 .unwrap()
         }));
@@ -203,7 +206,7 @@ async fn transactional_concurrent_appends_allocate_contiguous_sequences_without_
     counts.sort_unstable();
     assert_eq!(counts, vec![2, 4, 6, 8, 10, 12, 14, 16]);
 
-    let loaded = store.load("agent-c", "web").await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.messages.len(), 16);
     let mut seen = HashSet::new();
     for pair in loaded.messages.as_chunks::<2>().0 {
@@ -223,6 +226,7 @@ async fn oversized_individual_turns_over_400kb_and_paginated_reads_round_trip() 
     let table = unique_table("oversized");
     ensure_context_table(&client, &table).await.unwrap();
     let store = ContextStore::dynamodb(client.clone(), &table, Keys::with_prefix("big:"), 60);
+    let key = ContextKey::new("agent-big", "web");
 
     let human_big = "🦀a".repeat(130_000); // 650,000 bytes > 400 KiB
     let ai_big = "βb".repeat(170_000); // 510,000 bytes > 400 KiB
@@ -230,7 +234,7 @@ async fn oversized_individual_turns_over_400kb_and_paginated_reads_round_trip() 
     assert!(ai_big.len() > 409_600);
 
     let count1 = store
-        .append_delivered("agent-big", "web", &human_big, &ai_big)
+        .append_delivered(&key, &human_big, &ai_big)
         .await
         .expect("oversized pair >400 KiB succeeds transactionally");
     assert_eq!(count1, 2);
@@ -238,13 +242,10 @@ async fn oversized_individual_turns_over_400kb_and_paginated_reads_round_trip() 
     // Second large pair pushes total > 1.7 MiB, forcing DynamoDB Query pagination (> 1 MiB page).
     let human_2 = "y".repeat(350_000);
     let ai_2 = "z".repeat(350_000);
-    let count2 = store
-        .append_delivered("agent-big", "web", &human_2, &ai_2)
-        .await
-        .unwrap();
+    let count2 = store.append_delivered(&key, &human_2, &ai_2).await.unwrap();
     assert_eq!(count2, 4);
 
-    let loaded = store.load("agent-big", "web").await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.messages.len(), 4);
     assert_eq!(loaded.messages[0].text, human_big);
     assert_eq!(loaded.messages[1].text, ai_big);
@@ -253,12 +254,12 @@ async fn oversized_individual_turns_over_400kb_and_paginated_reads_round_trip() 
 
     // Compaction dropping the first 2 multi-chunk messages removes all chunks cleanly.
     let res = store
-        .compact_rewrite("agent-big", "web", 2, "folded oversized", loaded.revision)
+        .compact_rewrite(&key, 2, "folded oversized", loaded.revision)
         .await
         .unwrap();
     assert_eq!(res, CompactRewriteOutcome::Rewritten(2));
 
-    let after = store.load("agent-big", "web").await.unwrap();
+    let after = store.load(&key).await.unwrap().context;
     assert_eq!(after.summary, "folded oversized");
     assert_eq!(after.messages.len(), 2);
     assert_eq!(after.messages[0].text, human_2);
@@ -267,14 +268,14 @@ async fn oversized_individual_turns_over_400kb_and_paginated_reads_round_trip() 
     // Documented bounds fail closed.
     let over_pair = "x".repeat(CONTEXT_MAX_PAIR_BYTES + 1);
     let pair_err = store
-        .append_delivered("agent-big", "web", &over_pair, "ok")
+        .append_delivered(&key, &over_pair, "ok")
         .await
         .unwrap_err();
     assert!(matches!(pair_err, ContextError::Unavailable(_)));
 
     let over_summary = "s".repeat(CONTEXT_MAX_SUMMARY_BYTES + 1);
     let summary_err = store
-        .compact_rewrite("agent-big", "web", 0, &over_summary, after.revision)
+        .compact_rewrite(&key, 0, &over_summary, after.revision)
         .await
         .unwrap_err();
     assert!(matches!(summary_err, ContextError::Unavailable(_)));
@@ -289,26 +290,23 @@ async fn coherent_paginated_read_never_tears_under_compaction() {
     let table = unique_table("coherent");
     ensure_context_table(&client, &table).await.unwrap();
     let store = ContextStore::dynamodb(client.clone(), &table, Keys::with_prefix("coh:"), 60);
+    let key = ContextKey::new("agent-coh", "web");
 
     let chunk = "m".repeat(70_000);
     for i in 0..10usize {
         store
-            .append_delivered(
-                "agent-coh",
-                "web",
-                &format!("h{i}:{chunk}"),
-                &format!("a{i}:{chunk}"),
-            )
+            .append_delivered(&key, &format!("h{i}:{chunk}"), &format!("a{i}:{chunk}"))
             .await
             .unwrap();
     }
-    let initial = store.load("agent-coh", "web").await.unwrap();
+    let initial = store.load(&key).await.unwrap().context;
     assert_eq!(initial.messages.len(), 20);
 
     let reader_store = store.clone();
+    let reader_key = key.clone();
     let reader = tokio::spawn(async move {
         for _ in 0..10 {
-            let ctx = reader_store.load("agent-coh", "web").await.unwrap();
+            let ctx = reader_store.load(&reader_key).await.unwrap().context;
             if ctx.summary.is_empty() {
                 assert_eq!(
                     ctx.messages.len(),
@@ -328,10 +326,11 @@ async fn coherent_paginated_read_never_tears_under_compaction() {
     });
 
     let compactor_store = store.clone();
+    let compactor_key = key.clone();
     let compactor = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(10)).await;
         compactor_store
-            .compact_rewrite("agent-coh", "web", 12, "compacted prefix", initial.revision)
+            .compact_rewrite(&compactor_key, 12, "compacted prefix", initial.revision)
             .await
             .unwrap()
     });
@@ -353,12 +352,13 @@ async fn live_turns_do_not_expire_on_refresh_and_aba_is_prevented_across_reaps()
     ensure_context_table(&client, &table).await.unwrap();
     let keys = Keys::with_prefix("ttl:");
     let store = ContextStore::dynamodb(client.clone(), &table, keys.clone(), 4);
+    let key = ContextKey::new("agent-t", "web");
 
     store
-        .append_delivered("agent-t", "web", "turn-1-h", "turn-1-a")
+        .append_delivered(&key, "turn-1-h", "turn-1-a")
         .await
         .unwrap();
-    let snap1 = store.load("agent-t", "web").await.unwrap();
+    let snap1 = store.load(&key).await.unwrap().context;
     let pk = keys.context("agent-t", "web");
     let meta1 = client
         .get_item()
@@ -386,29 +386,24 @@ async fn live_turns_do_not_expire_on_refresh_and_aba_is_prevented_across_reaps()
     for turn in 2..=4 {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         store
-            .append_delivered(
-                "agent-t",
-                "web",
-                &format!("turn-{turn}-h"),
-                &format!("turn-{turn}-a"),
-            )
+            .append_delivered(&key, &format!("turn-{turn}-h"), &format!("turn-{turn}-a"))
             .await
             .unwrap();
     }
 
-    let still_live = store.load("agent-t", "web").await.unwrap();
+    let still_live = store.load(&key).await.unwrap().context;
     assert_eq!(still_live.messages.len(), 8);
     assert_eq!(still_live.messages[0].text, "turn-1-h");
 
     // Wait past the 4s idle TTL without writes -> enforced on read before DynamoDB's reaper runs.
     tokio::time::sleep(Duration::from_millis(4500)).await;
     assert_eq!(
-        store.load("agent-t", "web").await.unwrap(),
+        store.load(&key).await.unwrap().context,
         AgentContext::empty()
     );
     assert_eq!(
         store
-            .compact_rewrite("agent-t", "web", 2, "expired", snap1.revision)
+            .compact_rewrite(&key, 2, "expired", snap1.revision)
             .await
             .unwrap(),
         CompactRewriteOutcome::Missing
@@ -416,16 +411,16 @@ async fn live_turns_do_not_expire_on_refresh_and_aba_is_prevented_across_reaps()
 
     // Appending after read-path expiry starts a new epoch and advances revision -> no ABA.
     store
-        .append_delivered("agent-t", "web", "fresh-h", "fresh-a")
+        .append_delivered(&key, "fresh-h", "fresh-a")
         .await
         .unwrap();
-    let after_reset = store.load("agent-t", "web").await.unwrap();
+    let after_reset = store.load(&key).await.unwrap().context;
     assert_eq!(after_reset.messages.len(), 2);
     assert_eq!(after_reset.messages[0].text, "fresh-h");
     assert_ne!(after_reset.revision, snap1.revision);
     assert_eq!(
         store
-            .compact_rewrite("agent-t", "web", 2, "aba-stale", snap1.revision)
+            .compact_rewrite(&key, 2, "aba-stale", snap1.revision)
             .await
             .unwrap(),
         CompactRewriteOutcome::StaleRevision
@@ -442,20 +437,20 @@ async fn live_turns_do_not_expire_on_refresh_and_aba_is_prevented_across_reaps()
         .await
         .unwrap();
     assert_eq!(
-        store.load("agent-t", "web").await.unwrap(),
+        store.load(&key).await.unwrap().context,
         AgentContext::empty()
     );
     store
-        .append_delivered("agent-t", "web", "post-reap-h", "post-reap-a")
+        .append_delivered(&key, "post-reap-h", "post-reap-a")
         .await
         .unwrap();
-    let post_reap = store.load("agent-t", "web").await.unwrap();
+    let post_reap = store.load(&key).await.unwrap().context;
     assert_eq!(post_reap.messages.len(), 2);
     assert_eq!(post_reap.messages[0].text, "post-reap-h");
     assert_ne!(post_reap.revision, after_reset.revision);
     assert_eq!(
         store
-            .compact_rewrite("agent-t", "web", 2, "reap-aba", after_reset.revision)
+            .compact_rewrite(&key, 2, "reap-aba", after_reset.revision)
             .await
             .unwrap(),
         CompactRewriteOutcome::StaleRevision
@@ -482,15 +477,15 @@ async fn multi_session_context_isolation_on_live_dynamodb() {
     assert_eq!(empty.context, AgentContext::empty());
 
     store
-        .append_delivered_context(&default_key, "def-h1", "def-a1")
+        .append_delivered(&default_key, "def-h1", "def-a1")
         .await
         .unwrap();
     store
-        .append_delivered_context(&default_key, "def-h2", "def-a2")
+        .append_delivered(&default_key, "def-h2", "def-a2")
         .await
         .unwrap();
     store
-        .append_delivered_context(&second_key, "s2-h1", "s2-a1")
+        .append_delivered(&second_key, "s2-h1", "s2-a1")
         .await
         .unwrap();
 
@@ -505,7 +500,7 @@ async fn multi_session_context_isolation_on_live_dynamodb() {
 
     assert_eq!(
         store
-            .compact_rewrite_context(
+            .compact_rewrite(
                 &default_key,
                 2,
                 "default-summary",

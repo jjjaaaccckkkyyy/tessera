@@ -27,10 +27,13 @@ use crate::claim_check::{
     SQS_INLINE_BYTES, claim_check_key,
 };
 
-use crate::context::ContextStore;
+use crate::context::{ContextKey, ContextLoader, ContextStore};
 use crate::envelope::{Envelope, InferencePolicy, validate_envelope};
 use crate::keys::Keys;
-use crate::outlet::{CallbackBody, DELIVERY_CAP_EXCEEDED, Outlet, STALE_ENVELOPE_DROPPED};
+use crate::outlet::{
+    CallbackBody, DEFAULT_OUTLET_SERVICE, DELIVERY_CAP_EXCEEDED, OutletError, OutletRegistry,
+    STALE_ENVELOPE_DROPPED, StreamOpen,
+};
 use crate::sqs::{Received, SqsFabric};
 use crate::usage::UsageLedger;
 
@@ -99,11 +102,12 @@ impl DrainKnobs {
 
 /// Everything the drain talks to.
 pub struct DrainParts<R> {
+    pub context_loader: Arc<dyn ContextLoader>,
     pub context: ContextStore,
     pub redis: ConnectionManager,
     pub keys: Keys,
     pub fabric: SqsFabric,
-    pub outlet: Outlet,
+    pub outlet_registry: Arc<OutletRegistry>,
     pub responder: R,
     /// Re-validating a queued envelope needs the same default the door used.
     pub default_route: InferencePolicy,
@@ -124,13 +128,14 @@ struct Shared<R> {
     keys: Keys,
     fabric: SqsFabric,
     extender: Arc<SqsFabric>,
-    outlet: Outlet,
+    outlet_registry: Arc<OutletRegistry>,
     responder: R,
     default_route: InferencePolicy,
     store: Option<ClaimCheckStore>,
     usage: Option<UsageLedger>,
     compactor: Option<Compactor>,
     knobs: DrainKnobs,
+    context_loader: Arc<dyn ContextLoader>,
     context: ContextStore,
     cancel: CancellationToken,
     /// Receipts with an attempt in flight, like the source
@@ -171,12 +176,13 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
         keys: parts.keys.clone(),
         extender: Arc::new(parts.fabric.clone()),
         fabric: parts.fabric.clone(),
-        outlet: parts.outlet,
+        outlet_registry: parts.outlet_registry,
         responder: parts.responder,
         default_route: parts.default_route,
         store: parts.store,
         usage: parts.usage,
         compactor: parts.compactor,
+        context_loader: parts.context_loader,
         context: parts.context,
         knobs,
         cancel: cancel.clone(),
@@ -315,6 +321,36 @@ pub fn stale_bound(
     None
 }
 
+fn envelope_log_fields(envelope: &Envelope, delivery: u32) -> Vec<(&'static str, String)> {
+    let mut fields = vec![
+        ("message_id", envelope.message_id().to_owned()),
+        ("agent_id", envelope.agent_id().to_owned()),
+        ("session_id", envelope.session_id().to_owned()),
+        ("interface_id", envelope.interface_id().to_owned()),
+        ("outlet_service", envelope.outlet_service().to_owned()),
+        ("delivery", delivery.to_string()),
+        ("delivery_attempt", delivery.to_string()),
+    ];
+    if envelope.outlet_service() == DEFAULT_OUTLET_SERVICE {
+        fields.push((
+            "outlet_id",
+            envelope.outlet().outlet_id().unwrap_or("").to_owned(),
+        ));
+    }
+    fields
+}
+
+fn stream_open_for(envelope: &Envelope) -> StreamOpen {
+    StreamOpen {
+        agent_id: envelope.agent_id().to_owned(),
+        session_id: envelope.session_id().to_owned(),
+        interface_id: envelope.interface_id().to_owned(),
+        attempt_id: uuid::Uuid::new_v4().to_string(),
+        target: envelope.outlet().to_target(),
+        envelope_report_plan: envelope.report_plan(),
+    }
+}
+
 async fn process<R: Responder>(shared: &Shared<R>, message: Received) {
     let delivery = message.receive_count.unwrap_or(1);
     let wire: Value = match serde_json::from_str(&message.body) {
@@ -342,20 +378,10 @@ async fn process<R: Responder>(shared: &Shared<R>, message: Received) {
             return;
         }
     };
-    tessera_core::log_context::with_fields(
-        [
-            ("message_id", envelope.message_id().to_owned()),
-            ("agent_id", envelope.agent_id().to_owned()),
-            ("interface_id", envelope.interface_id().to_owned()),
-            ("outlet_id", envelope.outlet_id().unwrap_or("").to_owned()),
-            ("delivery", delivery.to_string()),
-            ("delivery_attempt", delivery.to_string()),
-        ],
-        async {
-            log::debug!(path = "inline", bytes = message.body.len(); "drain attempt started");
-            attempt_inline(shared, &envelope, &message, delivery).await;
-        },
-    )
+    tessera_core::log_context::with_fields(envelope_log_fields(&envelope, delivery), async {
+        log::debug!(path = "inline", bytes = message.body.len(); "drain attempt started");
+        attempt_inline(shared, &envelope, &message, delivery).await;
+    })
     .await;
 }
 
@@ -530,30 +556,20 @@ async fn process_pointer<R: Responder>(
         hold.release().await;
         return;
     };
-    tessera_core::log_context::with_fields(
-        [
-            ("message_id", envelope.message_id().to_owned()),
-            ("agent_id", envelope.agent_id().to_owned()),
-            ("interface_id", envelope.interface_id().to_owned()),
-            ("outlet_id", envelope.outlet_id().unwrap_or("").to_owned()),
-            ("delivery", delivery.to_string()),
-            ("delivery_attempt", delivery.to_string()),
-        ],
-        async {
-            log::debug!(path = "claim_check", bytes = bytes.len(); "drain attempt started");
-            attempt_claimed(ClaimedAttempt {
-                shared,
-                envelope: &envelope,
-                message,
-                delivery,
-                hold,
-                cancel,
-                claim,
-                started,
-            })
-            .await;
-        },
-    )
+    tessera_core::log_context::with_fields(envelope_log_fields(&envelope, delivery), async {
+        log::debug!(path = "claim_check", bytes = bytes.len(); "drain attempt started");
+        attempt_claimed(ClaimedAttempt {
+            shared,
+            envelope: &envelope,
+            message,
+            delivery,
+            hold,
+            cancel,
+            claim,
+            started,
+        })
+        .await;
+    })
     .await;
 }
 
@@ -666,6 +682,60 @@ async fn delete_claim(claim: &Claim, message_id: &str) {
     }
 }
 
+async fn settle_without_generation<R: Responder>(
+    shared: &Shared<R>,
+    envelope: &Envelope,
+    body: CallbackBody,
+    receipt: &str,
+    disposition: Disposition,
+    claim: Option<&Claim>,
+    cancel: CancellationToken,
+) {
+    match shared
+        .outlet_registry
+        .open_stream(stream_open_for(envelope), cancel)
+        .await
+    {
+        Ok(stream) => {
+            settle::settle(
+                shared,
+                envelope,
+                stream,
+                body,
+                receipt,
+                disposition,
+                claim,
+                None,
+            )
+            .await;
+        }
+        Err(OutletError::UnknownService { service }) => {
+            log::warn!(
+                outlet_service = service,
+                disposition:?;
+                "unknown outlet service during non-generation settle — marking poison"
+            );
+            settle::mark_poison_and_cleanup(shared, envelope, receipt, disposition, claim).await;
+        }
+        Err(OutletError::Permanent { code, reason }) => {
+            log::warn!(
+                error_code = code,
+                reason:%,
+                disposition:?;
+                "permanent outlet failure during non-generation settle — marking poison"
+            );
+            settle::mark_poison_and_cleanup(shared, envelope, receipt, disposition, claim).await;
+        }
+        Err(err) => {
+            log::warn!(
+                error:% = err,
+                disposition:?;
+                "transient outlet failure during non-generation settle — leaving SQS for redelivery"
+            );
+        }
+    }
+}
+
 async fn attempt_inline<R: Responder>(
     shared: &Shared<R>,
     envelope: &Envelope,
@@ -681,14 +751,14 @@ async fn attempt_inline<R: Responder>(
     ) {
         log::warn!(bound:?; "stale envelope dropped");
         let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
-        settle::settle(
+        settle_without_generation(
             shared,
             envelope,
             body,
             receipt,
             Disposition::Delete,
             None,
-            None,
+            shared.cancel.child_token(),
         )
         .await;
         return;
@@ -699,14 +769,14 @@ async fn attempt_inline<R: Responder>(
             "message past the delivery cap — settled without generating; the queue-side redrive owns the DLQ audit copy"
         );
         let body = CallbackBody::failed(envelope, DELIVERY_CAP_EXCEEDED);
-        settle::settle(
+        settle_without_generation(
             shared,
             envelope,
             body,
             receipt,
             Disposition::KeepForRedrive,
             None,
-            None,
+            shared.cancel.child_token(),
         )
         .await;
         return;
@@ -757,14 +827,14 @@ async fn attempt_claimed<R: Responder>(params: ClaimedAttempt<'_, R>) {
     ) {
         log::warn!(bound:?; "stale envelope dropped");
         let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
-        settle::settle(
+        settle_without_generation(
             shared,
             envelope,
             body,
             receipt,
             Disposition::Delete,
             Some(&claim),
-            None,
+            cancel,
         )
         .await;
         hold.release().await;
@@ -776,14 +846,14 @@ async fn attempt_claimed<R: Responder>(params: ClaimedAttempt<'_, R>) {
             "message past the delivery cap — settled without generating; the queue-side redrive owns the DLQ audit copy"
         );
         let body = CallbackBody::failed(envelope, DELIVERY_CAP_EXCEEDED);
-        settle::settle(
+        settle_without_generation(
             shared,
             envelope,
             body,
             receipt,
             Disposition::KeepForRedrive,
             Some(&claim),
-            None,
+            cancel,
         )
         .await;
         hold.release().await;
@@ -848,7 +918,44 @@ async fn start_hold<R>(shared: &Shared<R>, receipt: &str, on_lost: &Cancellation
     hold
 }
 
-/// Generates under the hold and settles, then releases the hold exactly once.
+enum RedeliveryState {
+    AlreadySettled,
+    ResumePostFinish(CallbackBody),
+    Fresh,
+    Unavailable,
+}
+
+async fn read_redelivery_state<R>(shared: &Shared<R>, message_id: &str) -> RedeliveryState {
+    let record = shared.keys.generation_record(message_id);
+    let mut con = shared.redis.clone();
+    let res: redis::RedisResult<(Option<String>, Option<String>)> = redis::cmd("HMGET")
+        .arg(&record)
+        .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
+        .arg(crate::record::GENERATION_RECORD_TERMINAL_BODY_FIELD)
+        .query_async(&mut con)
+        .await;
+    match res {
+        Ok((Some(status), _)) if status == crate::record::GENERATION_RECORD_SETTLED_STATUS => {
+            RedeliveryState::AlreadySettled
+        }
+        Ok((_, Some(raw))) if !raw.is_empty() => match serde_json::from_str::<CallbackBody>(&raw) {
+            Ok(body) => RedeliveryState::ResumePostFinish(body),
+            Err(error) => {
+                log::warn!(error:%, message_id; "corrupt terminalBodyJson in generation record — ignoring");
+                RedeliveryState::Fresh
+            }
+        },
+        Ok(_) => RedeliveryState::Fresh,
+        Err(error) => {
+            log::warn!(error:%, message_id; "redelivery status check failed — abandoning for redelivery");
+            RedeliveryState::Unavailable
+        }
+    }
+}
+
+/// Checks redelivery short-circuit, opens the outlet stream, hydrates context
+/// via `ContextLoader`, generates under the hold, settles, then releases the
+/// hold exactly once.
 async fn run_generation<R: Responder>(
     shared: &Shared<R>,
     envelope: &Envelope,
@@ -859,21 +966,124 @@ async fn run_generation<R: Responder>(
     started: Instant,
 ) {
     let receipt = message.receipt_handle.as_str();
+    match read_redelivery_state(shared, envelope.message_id()).await {
+        RedeliveryState::AlreadySettled => {
+            log::info!("redelivery short-circuit: generation already settled — cleaning up SQS/S3");
+            if let Some(claim) = &claim {
+                delete_claim(claim, envelope.message_id()).await;
+            }
+            shared.delete(receipt).await;
+            release_tail(shared, receipt, hold).await;
+            return;
+        }
+        RedeliveryState::ResumePostFinish(canonical) => {
+            log::info!(
+                outcome:? = canonical.outcome;
+                "redelivery short-circuit: resuming post-finish settlement from terminalBodyJson"
+            );
+            settle::resume_post_finish_settle(
+                shared,
+                envelope,
+                canonical,
+                receipt,
+                Disposition::Delete,
+                claim.as_ref(),
+                None,
+            )
+            .await;
+            release_tail(shared, receipt, hold).await;
+            return;
+        }
+        RedeliveryState::Unavailable => {
+            release_tail(shared, receipt, hold).await;
+            return;
+        }
+        RedeliveryState::Fresh => {}
+    }
+
+    let stream = match shared
+        .outlet_registry
+        .open_stream(stream_open_for(envelope), cancel.clone())
+        .await
+    {
+        Ok(stream) => stream,
+        Err(OutletError::UnknownService { service }) => {
+            log::warn!(
+                outlet_service = service;
+                "unknown outlet service — abandoning SQS message for rolling-deploy redelivery"
+            );
+            release_tail(shared, receipt, hold).await;
+            return;
+        }
+        Err(OutletError::Permanent { code, reason }) => {
+            log::warn!(
+                error_code = code,
+                reason:%;
+                "permanent outlet open failure — marking poison and deleting SQS message"
+            );
+            settle::mark_poison_and_cleanup(
+                shared,
+                envelope,
+                receipt,
+                Disposition::Delete,
+                claim.as_ref(),
+            )
+            .await;
+            release_tail(shared, receipt, hold).await;
+            return;
+        }
+        Err(err) => {
+            log::warn!(
+                error:% = err;
+                "outlet open failed — abandoning SQS message for redelivery"
+            );
+            release_tail(shared, receipt, hold).await;
+            return;
+        }
+    };
+
+    let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
+    let loaded_context = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            stream.abort().await;
+            release_tail(shared, receipt, hold).await;
+            return;
+        }
+        res = shared.context_loader.load(&key) => match res {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                log::warn!(
+                    error:%,
+                    session_id = key.session_id;
+                    "post-SQS context load failed — aborting outlet stream and abandoning SQS message"
+                );
+                stream.abort().await;
+                release_tail(shared, receipt, hold).await;
+                return;
+            }
+        },
+    };
+
+    let emitter = stream.emitter();
     let answer = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
-        answer = shared.responder.respond(envelope, message.receive_count, cancel.clone()) => Some(answer),
+        answer = shared.responder.respond(envelope, loaded_context, emitter, message.receive_count, cancel.clone()) => Some(answer),
     };
     let generation_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match answer {
         _ if cancel.is_cancelled() => {
+            stream.abort().await;
             log::warn!(
                 loss:? = hold.loss(),
                 generation_ms;
                 "aborted attempt will not settle — no outcome post, no settled-mark, no delete"
             );
         }
-        None => {}
+        None => {
+            stream.abort().await;
+        }
         Some(Ok(reply)) => {
             let reply_bytes = reply.reply_text.len();
             log::info!(generation_ms, outcome = "delivered"; "reply generated");
@@ -887,6 +1097,7 @@ async fn run_generation<R: Responder>(
             settle::settle(
                 shared,
                 envelope,
+                stream,
                 body,
                 receipt,
                 Disposition::Delete,
@@ -904,6 +1115,7 @@ async fn run_generation<R: Responder>(
             settle::settle(
                 shared,
                 envelope,
+                stream,
                 body,
                 receipt,
                 Disposition::Delete,
@@ -913,6 +1125,7 @@ async fn run_generation<R: Responder>(
             .await;
         }
         Some(Err(AttemptError::Retryable(error))) => {
+            stream.abort().await;
             log::warn!(
                 error:%,
                 generation_ms;

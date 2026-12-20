@@ -63,12 +63,26 @@ impl OutletService for SseService {
                     reason: "outlet.target.outletId: sse target requires non-empty outletId".into(),
                 });
             };
-            Ok(Box::new(SseSink {
-                streams: self.streams.clone(),
-                outlet_id: outlet_id.to_owned(),
-                agent_id: open.agent_id.clone(),
-                attempt_id: open.attempt_id.clone(),
-            }) as Box<dyn OutletSink>)
+            match self.streams.registered_agent(outlet_id).await {
+                Ok(Some(owner)) if owner == open.agent_id => Ok(Box::new(SseSink {
+                    streams: self.streams.clone(),
+                    outlet_id: outlet_id.to_owned(),
+                    agent_id: open.agent_id.clone(),
+                    attempt_id: open.attempt_id.clone(),
+                })
+                    as Box<dyn OutletSink>),
+                Ok(Some(_)) => Err(OutletError::Permanent {
+                    code: "agent_mismatch",
+                    reason: format!(
+                        "outlet.target.outletId: stream {outlet_id:?} belongs to another agent"
+                    ),
+                }),
+                Ok(None) => Err(OutletError::Permanent {
+                    code: "stream_not_found",
+                    reason: format!("outlet.target.outletId: stream {outlet_id:?} not found"),
+                }),
+                Err(err) => Err(classify_transport_error(err)),
+            }
         })
     }
 }

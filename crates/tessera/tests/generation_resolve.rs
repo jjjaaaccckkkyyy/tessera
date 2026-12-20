@@ -232,7 +232,13 @@ async fn a_clamped_recursion_ask_delivers_the_ceiling_value() {
         json!([{"service": "openrouter", "model": "mock/text"}]),
     );
     let reply = responder
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("a clamped recursion ask still delivers");
     assert_eq!(
@@ -274,7 +280,13 @@ async fn drained_envelope_generates_a_model_reply_end_to_end() {
         config(),
     );
     let reply = responder
-        .respond(&envelope(base("m-e2e")), None, CancellationToken::new())
+        .respond(
+            &envelope(base("m-e2e")),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("generation succeeds");
     assert_eq!(reply.reply_text, "Hello world");
@@ -351,7 +363,13 @@ async fn per_envelope_overrides_reach_the_request_within_ceilings() {
     );
     let wire = with(wire, "prompt", json!({"name": "tessera-core"}));
     let reply = responder
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("generation succeeds");
     assert_eq!(reply.reply_text, "Hello world");
@@ -406,7 +424,13 @@ async fn every_accepted_provider_pref_reaches_the_wire_verbatim() {
     });
     let wire = with(base("m-prefs"), "openrouter_provider", prefs.clone());
     responder
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("a pref-pinned push generates");
 
@@ -434,7 +458,13 @@ async fn a_clamped_ask_still_generates_with_the_ceiling_value() {
     let wire = with(base("m-clamp"), "effort", json!("max"));
     let wire = with(wire, "maxOutputTokens", json!(9000));
     responder
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("a clamped ask still generates");
     let (_, body) = server.recorded.last().await;
@@ -461,7 +491,13 @@ async fn a_silent_stream_settles_retryable_for_redelivery() {
         json!([{"service": "openrouter", "model": "mock/silent"}]),
     );
     let err = responder
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect_err("a silent stream must abort");
     assert!(matches!(err, AttemptError::Retryable(_)), "{err:?}");
@@ -486,9 +522,16 @@ async fn the_total_deadline_is_retryable_even_when_the_stream_would_not_idle() {
         "inference",
         json!([{"service": "openrouter", "model": "mock/silent"}]),
     );
+    let stream = support::test_stream(false).await;
     let err = tokio::time::timeout(
         Duration::from_secs(10),
-        responder.respond(&envelope(wire), None, CancellationToken::new()),
+        responder.respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
+            None,
+            CancellationToken::new(),
+        ),
     )
     .await
     .expect("the deadline fires long before the test timeout")
@@ -515,7 +558,13 @@ async fn a_retryable_route_falls_back_and_a_permanent_one_does_not() {
         ]),
     );
     let reply = responder
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("the next route serves after a retryable failure");
     assert_eq!(reply.reply_text, "Hello world");
@@ -531,7 +580,13 @@ async fn a_retryable_route_falls_back_and_a_permanent_one_does_not() {
     );
     let before = server.recorded.bodies().await.len();
     let err = responder
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect_err("a permanent failure never falls back");
     assert!(matches!(err, AttemptError::Permanent { .. }), "{err:?}");
@@ -554,7 +609,13 @@ async fn an_empty_reply_is_permanent() {
         json!([{"service": "openrouter", "model": "mock/empty-reply"}]),
     );
     let err = responder
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect_err("an empty reply is permanent");
     assert!(matches!(err, AttemptError::Permanent { .. }), "{err:?}");
@@ -575,7 +636,13 @@ async fn a_missing_credential_fails_closed_before_dispatch() {
         },
     );
     let err = responder
-        .respond(&envelope(base("m-nokey")), None, CancellationToken::new())
+        .respond(
+            &envelope(base("m-nokey")),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect_err("no key means no dispatch");
     assert!(matches!(err, AttemptError::Permanent { .. }), "{err:?}");

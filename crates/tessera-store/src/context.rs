@@ -555,19 +555,15 @@ impl ContextStore {
         }
     }
 
-    pub fn key_for_context(&self, key: &ContextKey) -> String {
+    pub fn key_for(&self, key: &ContextKey) -> String {
         self.keys.context(&key.agent_id, &key.session_id)
-    }
-
-    pub fn key_for(&self, agent_id: &str, interface_id: &str) -> String {
-        self.key_for_context(&ContextKey::new(agent_id, interface_id))
     }
 
     /// Loads the session-scoped conversation state with partition metadata.
     /// Missing, malformed, or expired contexts read as [`LoadedContext::empty`].
     /// Store outages propagate as [`ContextError::Unavailable`], never empty.
-    pub async fn load_context(&self, key: &ContextKey) -> Result<LoadedContext, ContextError> {
-        let pk = self.key_for_context(key);
+    pub async fn load(&self, key: &ContextKey) -> Result<LoadedContext, ContextError> {
+        let pk = self.key_for(key);
         match &self.backend {
             ContextBackend::Unreachable { reason } => {
                 Err(ContextError::Unavailable(reason.clone()))
@@ -603,30 +599,17 @@ impl ContextStore {
         }
     }
 
-    /// Loads the conversation state. Missing, malformed, or expired contexts
-    /// read as empty. Store outages propagate as [`ContextError::Unavailable`],
-    /// never empty.
-    pub async fn load(
-        &self,
-        agent_id: &str,
-        interface_id: &str,
-    ) -> Result<AgentContext, ContextError> {
-        self.load_context(&ContextKey::new(agent_id, interface_id))
-            .await
-            .map(|loaded| loaded.context)
-    }
-
     /// Appends one delivered human/AI pair atomically via `TransactWriteItems`
     /// for `key` and refreshes the idle TTL. Never trims at 200 messages.
     /// Returns the live message count after the append.
-    pub async fn append_delivered_context(
+    pub async fn append_delivered(
         &self,
         key: &ContextKey,
         human: &str,
         ai: &str,
     ) -> Result<u64, ContextError> {
         validate_pair_bounds(human, ai)?;
-        let pk = self.key_for_context(key);
+        let pk = self.key_for(key);
 
         match &self.backend {
             ContextBackend::Unreachable { reason } => {
@@ -679,23 +662,9 @@ impl ContextStore {
         }
     }
 
-    /// Appends one delivered human/AI pair atomically via `TransactWriteItems`
-    /// and refreshes the idle TTL. Never trims at 200 messages. Returns the live
-    /// message count after the append.
-    pub async fn append_delivered(
-        &self,
-        agent_id: &str,
-        interface_id: &str,
-        human: &str,
-        ai: &str,
-    ) -> Result<u64, ContextError> {
-        self.append_delivered_context(&ContextKey::new(agent_id, interface_id), human, ai)
-            .await
-    }
-
     /// Rewrites the summary and advances `head_seq` past the first `drop_first`
     /// live messages atomically for `key` when `revision == expected_revision`.
-    pub async fn compact_rewrite_context(
+    pub async fn compact_rewrite(
         &self,
         key: &ContextKey,
         drop_first: u64,
@@ -703,7 +672,7 @@ impl ContextStore {
         expected_revision: u64,
     ) -> Result<CompactRewriteOutcome, ContextError> {
         validate_summary_bounds(summary)?;
-        let pk = self.key_for_context(key);
+        let pk = self.key_for(key);
 
         match &self.backend {
             ContextBackend::Unreachable { reason } => {
@@ -758,25 +727,6 @@ impl ContextStore {
             }
         }
     }
-
-    /// Rewrites the summary and advances `head_seq` past the first `drop_first`
-    /// live messages atomically when `revision == expected_revision`.
-    pub async fn compact_rewrite(
-        &self,
-        agent_id: &str,
-        interface_id: &str,
-        drop_first: u64,
-        summary: &str,
-        expected_revision: u64,
-    ) -> Result<CompactRewriteOutcome, ContextError> {
-        self.compact_rewrite_context(
-            &ContextKey::new(agent_id, interface_id),
-            drop_first,
-            summary,
-            expected_revision,
-        )
-        .await
-    }
 }
 
 impl ContextLoader for ContextStore {
@@ -784,7 +734,7 @@ impl ContextLoader for ContextStore {
         &'a self,
         key: &'a ContextKey,
     ) -> BoxFuture<'a, Result<LoadedContext, ContextError>> {
-        Box::pin(self.load_context(key))
+        Box::pin(self.load(key))
     }
 }
 
@@ -1588,7 +1538,7 @@ async fn delete_turn_sks(client: &DynamoClient, table_name: &str, pk: &str, sks:
 /// Settle's context gate: only delivered outcomes with a reply append to the
 /// store; failed, stale, and cap-exceeded settles leave Agent context alone
 /// (ADR-0005). Returns the stored message count when an append ran.
-pub async fn append_settled_pair_for_key(
+pub async fn append_settled_pair(
     store: &ContextStore,
     key: &ContextKey,
     envelope: &Envelope,
@@ -1610,7 +1560,7 @@ pub async fn append_settled_pair_for_key(
         return Ok(None);
     };
     let count = store
-        .append_delivered_context(key, envelope.message_text(), reply)
+        .append_delivered(key, envelope.message_text(), reply)
         .await?;
     log::debug!(
         message_id:% = envelope.message_id(),
@@ -1623,17 +1573,6 @@ pub async fn append_settled_pair_for_key(
         "context pair appended"
     );
     Ok(Some(count))
-}
-
-/// Settle's context gate using `interface_id` as the legacy partition suffix
-/// until callers migrate to [`append_settled_pair_for_key`].
-pub async fn append_settled_pair(
-    store: &ContextStore,
-    envelope: &Envelope,
-    body: &CallbackBody,
-) -> Result<Option<u64>, ContextError> {
-    let key = ContextKey::new(envelope.agent_id(), envelope.interface_id());
-    append_settled_pair_for_key(store, &key, envelope, body).await
 }
 
 #[cfg(test)]
@@ -1718,9 +1657,10 @@ mod tests {
     async fn failed_settles_never_touch_the_context_store() {
         let store = ContextStore::unreachable("must not be called");
         let envelope = sample_envelope();
+        let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
         let failed = CallbackBody::failed(&envelope, "stale-envelope-dropped");
         assert_eq!(
-            append_settled_pair(&store, &envelope, &failed)
+            append_settled_pair(&store, &key, &envelope, &failed)
                 .await
                 .expect("failed settle skips the store"),
             None,
@@ -1730,38 +1670,30 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn memory_store_enforces_revision_cas_and_preserves_concurrent_appends() {
         let store = ContextStore::memory(Keys::with_prefix("test:"), 60);
-        store
-            .append_delivered("a", "web", "h1", "a1")
-            .await
-            .unwrap();
-        store
-            .append_delivered("a", "web", "h2", "a2")
-            .await
-            .unwrap();
-        let snap = store.load("a", "web").await.unwrap();
+        let key = ContextKey::new("a", "default");
+        store.append_delivered(&key, "h1", "a1").await.unwrap();
+        store.append_delivered(&key, "h2", "a2").await.unwrap();
+        let snap = store.load(&key).await.unwrap().context;
         assert_eq!(snap.messages.len(), 4);
         assert!(snap.revision > 0);
 
-        store
-            .append_delivered("a", "web", "h3", "a3")
-            .await
-            .unwrap();
+        store.append_delivered(&key, "h3", "a3").await.unwrap();
 
         assert_eq!(
             store
-                .compact_rewrite("a", "web", 2, "sum1", snap.revision)
+                .compact_rewrite(&key, 2, "sum1", snap.revision)
                 .await
                 .unwrap(),
             CompactRewriteOutcome::Rewritten(4)
         );
         assert_eq!(
             store
-                .compact_rewrite("a", "web", 2, "stale", snap.revision)
+                .compact_rewrite(&key, 2, "stale", snap.revision)
                 .await
                 .unwrap(),
             CompactRewriteOutcome::StaleRevision
         );
-        let after = store.load("a", "web").await.unwrap();
+        let after = store.load(&key).await.unwrap().context;
         assert_eq!(after.summary, "sum1");
         assert_eq!(after.revision, snap.revision + 1);
         assert_eq!(after.messages.len(), 4);
@@ -1772,25 +1704,20 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn memory_store_rejects_oversized_pairs_and_summaries() {
         let store = ContextStore::memory(Keys::with_prefix("bounds:"), 60);
+        let key = ContextKey::new("a", "default");
         let too_big = "x".repeat(CONTEXT_MAX_PAIR_BYTES + 1);
         let err = store
-            .append_delivered("a", "web", &too_big, "ok")
+            .append_delivered(&key, &too_big, "ok")
             .await
             .unwrap_err();
         assert!(matches!(err, ContextError::Unavailable(_)));
 
         let ok_big = "x".repeat(CONTEXT_MAX_PAIR_BYTES);
-        assert_eq!(
-            store
-                .append_delivered("a", "web", &ok_big, "")
-                .await
-                .unwrap(),
-            2
-        );
-        let snap = store.load("a", "web").await.unwrap();
+        assert_eq!(store.append_delivered(&key, &ok_big, "").await.unwrap(), 2);
+        let snap = store.load(&key).await.unwrap().context;
         let big_summary = "s".repeat(CONTEXT_MAX_SUMMARY_BYTES + 1);
         let err = store
-            .compact_rewrite("a", "web", 2, &big_summary, snap.revision)
+            .compact_rewrite(&key, 2, &big_summary, snap.revision)
             .await
             .unwrap_err();
         assert!(matches!(err, ContextError::Unavailable(_)));
@@ -1799,32 +1726,30 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn memory_store_enforces_idle_ttl_and_avoids_revision_aba() {
         let store = ContextStore::memory(Keys::with_prefix("aba:"), 1);
-        store
-            .append_delivered("a", "web", "h1", "a1")
-            .await
-            .unwrap();
-        let before_expiry = store.load("a", "web").await.unwrap();
+        let key = ContextKey::new("a", "default");
+        store.append_delivered(&key, "h1", "a1").await.unwrap();
+        let before_expiry = store.load(&key).await.unwrap().context;
         assert!(before_expiry.revision > 0);
 
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert_eq!(store.load("a", "web").await.unwrap(), AgentContext::empty());
+        assert_eq!(
+            store.load(&key).await.unwrap().context,
+            AgentContext::empty()
+        );
         assert_eq!(
             store
-                .compact_rewrite("a", "web", 2, "expired", before_expiry.revision)
+                .compact_rewrite(&key, 2, "expired", before_expiry.revision)
                 .await
                 .unwrap(),
             CompactRewriteOutcome::Missing
         );
 
-        store
-            .append_delivered("a", "web", "h2", "a2")
-            .await
-            .unwrap();
-        let after_reset = store.load("a", "web").await.unwrap();
+        store.append_delivered(&key, "h2", "a2").await.unwrap();
+        let after_reset = store.load(&key).await.unwrap().context;
         assert_ne!(after_reset.revision, before_expiry.revision);
         assert_eq!(
             store
-                .compact_rewrite("a", "web", 2, "aba", before_expiry.revision)
+                .compact_rewrite(&key, 2, "aba", before_expiry.revision)
                 .await
                 .unwrap(),
             CompactRewriteOutcome::StaleRevision
@@ -1834,14 +1759,15 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn memory_store_keeps_past_200_messages_until_compaction() {
         let store = ContextStore::memory(Keys::with_prefix("cap:"), 60);
+        let key = ContextKey::new("a", "default");
         for i in 0..105 {
             let count = store
-                .append_delivered("a", "web", &format!("h{i}"), &format!("a{i}"))
+                .append_delivered(&key, &format!("h{i}"), &format!("a{i}"))
                 .await
                 .unwrap();
             assert_eq!(count, ((i + 1) * 2) as u64);
         }
-        let loaded = store.load("a", "web").await.unwrap();
+        let loaded = store.load(&key).await.unwrap().context;
         assert_eq!(loaded.messages.len(), 210);
     }
 
@@ -1857,7 +1783,7 @@ mod tests {
         assert_eq!(absent.epoch, None);
 
         store
-            .append_delivered_context(&key, "hello", "world")
+            .append_delivered(&key, "hello", "world")
             .await
             .unwrap();
         let present = loader.load(&key).await.expect("present loads");
@@ -1889,34 +1815,25 @@ mod tests {
         let default_key = ContextKey::new("agent-1", "default");
         let second_key = ContextKey::new("agent-1", "sess-2");
 
-        assert_ne!(
-            store.key_for_context(&default_key),
-            store.key_for_context(&second_key)
-        );
-        assert_eq!(
-            store.key_for_context(&default_key),
-            "iso:context:agent-1:default"
-        );
-        assert_eq!(
-            store.key_for_context(&second_key),
-            "iso:context:agent-1:sess-2"
-        );
+        assert_ne!(store.key_for(&default_key), store.key_for(&second_key));
+        assert_eq!(store.key_for(&default_key), "iso:context:agent-1:default");
+        assert_eq!(store.key_for(&second_key), "iso:context:agent-1:sess-2");
 
         store
-            .append_delivered_context(&default_key, "d-h1", "d-a1")
+            .append_delivered(&default_key, "d-h1", "d-a1")
             .await
             .unwrap();
         store
-            .append_delivered_context(&default_key, "d-h2", "d-a2")
+            .append_delivered(&default_key, "d-h2", "d-a2")
             .await
             .unwrap();
         store
-            .append_delivered_context(&second_key, "s2-h1", "s2-a1")
+            .append_delivered(&second_key, "s2-h1", "s2-a1")
             .await
             .unwrap();
 
-        let default_loaded = store.load_context(&default_key).await.unwrap();
-        let second_loaded = store.load_context(&second_key).await.unwrap();
+        let default_loaded = store.load(&default_key).await.unwrap();
+        let second_loaded = store.load(&second_key).await.unwrap();
         assert_eq!(default_loaded.context.messages.len(), 4);
         assert_eq!(second_loaded.context.messages.len(), 2);
         assert_eq!(default_loaded.context.messages[0].text, "d-h1");
@@ -1929,7 +1846,7 @@ mod tests {
 
         assert_eq!(
             store
-                .compact_rewrite_context(
+                .compact_rewrite(
                     &default_key,
                     2,
                     "default summary",
@@ -1940,8 +1857,8 @@ mod tests {
             CompactRewriteOutcome::Rewritten(2)
         );
 
-        let default_after = store.load_context(&default_key).await.unwrap();
-        let second_after = store.load_context(&second_key).await.unwrap();
+        let default_after = store.load(&default_key).await.unwrap();
+        let second_after = store.load(&second_key).await.unwrap();
         assert_eq!(default_after.context.summary, "default summary");
         assert_eq!(default_after.context.messages.len(), 2);
         assert_eq!(default_after.context.messages[0].text, "d-h2");
@@ -1957,14 +1874,14 @@ mod tests {
         let delivered =
             CallbackBody::delivered(&envelope, "reply-s2".into(), serde_json::Map::new());
         assert_eq!(
-            append_settled_pair_for_key(&store, &second_key, &envelope, &delivered)
+            append_settled_pair(&store, &second_key, &envelope, &delivered)
                 .await
                 .unwrap(),
             Some(4)
         );
         let failed = CallbackBody::failed(&envelope, "failed");
         assert_eq!(
-            append_settled_pair_for_key(&store, &default_key, &envelope, &failed)
+            append_settled_pair(&store, &default_key, &envelope, &failed)
                 .await
                 .unwrap(),
             None
@@ -1972,7 +1889,7 @@ mod tests {
 
         assert_eq!(
             store
-                .load_context(&default_key)
+                .load(&default_key)
                 .await
                 .unwrap()
                 .context
@@ -1982,7 +1899,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .load_context(&second_key)
+                .load(&second_key)
                 .await
                 .unwrap()
                 .context

@@ -573,6 +573,19 @@ impl Streams {
         Ok(agent)
     }
 
+    /// Looks up the registered `agent_id` for `id` without caller `(sub, client_id)`
+    /// scoping (used by workers verifying an already-admitted stream exists and
+    /// belongs to the envelope's agent).
+    pub async fn registered_agent(&self, id: &str) -> anyhow::Result<Option<String>> {
+        if id.is_empty() {
+            return Ok(None);
+        }
+        match &self.backend {
+            Backend::Redis(r) => r.registered_agent(id).await,
+            Backend::Memory(m) => m.registered_agent(id),
+        }
+    }
+
     /// Atomically publishes an event onto stream `id` and returns its canonical
     /// Redis event ID (`"<ms>-<seq>"`).
     ///

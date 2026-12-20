@@ -18,7 +18,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::context::{AgentContext, CONTEXT_MESSAGE_CAP, ContextError, ContextStore};
+use crate::context::{AgentContext, CONTEXT_MESSAGE_CAP, ContextError, ContextKey, ContextStore};
 use crate::envelope::Envelope;
 use crate::generation::{GenerationConfig, Generator, Turn, resolve};
 use crate::outlet::{CallbackBody, Outcome};
@@ -304,9 +304,8 @@ impl Compactor {
                 CompactionDetail::skipped("non-delivered-outcome"),
             ));
         }
-        let agent_id = envelope.agent_id();
-        let interface_id = envelope.interface_id();
-        let context = self.store.load(agent_id, interface_id).await?;
+        let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
+        let context = self.store.load(&key).await?.context;
         match compact_loaded(
             &self.generator,
             &self.config,
@@ -335,13 +334,7 @@ impl Compactor {
                 let drop_first = read_len.saturating_sub(retain);
                 match self
                     .store
-                    .compact_rewrite(
-                        agent_id,
-                        interface_id,
-                        drop_first,
-                        &loaded.summary,
-                        context.revision,
-                    )
+                    .compact_rewrite(&key, drop_first, &loaded.summary, context.revision)
                     .await?
                 {
                     crate::context::CompactRewriteOutcome::Missing => {

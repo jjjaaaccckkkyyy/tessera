@@ -963,7 +963,7 @@ async fn conformance_6_permanent_errors_stop_at_attempt_1_and_never_leak_secrets
         ));
     }
 
-    // SSE StreamNotFound & AgentMismatch stop on attempt 1.
+    // SSE StreamNotFound & AgentMismatch fail fast at open_stream without retry.
     {
         let streams = Streams::memory();
         let other_id = streams
@@ -972,17 +972,14 @@ async fn conformance_6_permanent_errors_stop_at_attempt_1_and_never_leak_secrets
             .unwrap();
         let reg = OutletRegistry::with_sse(fast_knobs(), streams);
 
-        let s_missing = reg
+        let err_missing = reg
             .open_stream(
                 open_for(OutletTarget::sse("does-not-exist"), "att-sse-404", None),
                 CancellationToken::new(),
             )
             .await
-            .unwrap();
-        let err_missing = s_missing
-            .finish(make_body("agent-1", "msg-404", "x"))
-            .await
-            .unwrap_err();
+            .err()
+            .expect("missing stream rejected at open");
         assert!(matches!(
             err_missing,
             OutletError::Permanent {
@@ -991,17 +988,14 @@ async fn conformance_6_permanent_errors_stop_at_attempt_1_and_never_leak_secrets
             }
         ));
 
-        let s_mismatch = reg
+        let err_mismatch = reg
             .open_stream(
                 open_for(OutletTarget::sse(&other_id), "att-sse-403", None),
                 CancellationToken::new(),
             )
             .await
-            .unwrap();
-        let err_mismatch = s_mismatch
-            .finish(make_body("agent-1", "msg-403", "x"))
-            .await
-            .unwrap_err();
+            .err()
+            .expect("cross-agent stream rejected at open");
         assert!(matches!(
             err_mismatch,
             OutletError::Permanent {

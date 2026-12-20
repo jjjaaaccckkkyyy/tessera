@@ -43,6 +43,10 @@ impl OutletEmitter {
     pub fn dropped_events(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    pub fn report_plan_enabled(&self) -> bool {
+        self.report_plan
+    }
 }
 
 enum ControlCmd {

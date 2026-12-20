@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::{ConfigError, RunArgs, invalid, on_off, present};
 use crate::envelope::{InferencePolicy, parse_inference_policy};
 use crate::generation::{IsoquantModelPricing, IsoquantPricing, default_isoquant_pricing};
-use crate::outlet::{CALLBACK_ATTEMPTS_MAX, OutletConfig};
+use crate::outlet::{OUTLET_ATTEMPTS_MAX, StreamKnobs};
 use tessera_core::types::{
     DEFAULT_CORE_PROMPT_NAME, DEFAULT_IDENTITY_PROMPT_NAME, DEFAULT_LANGFUSE_BASE_URL,
     DEFAULT_PERSONA_PROMPT_NAME, DEFAULT_PROMPT_LABEL, DEFAULT_TOOLS_GUIDE_PROMPT_NAME,
@@ -144,10 +144,10 @@ pub(super) fn parse_mcp(args: &RunArgs) -> Result<crate::generation::mcp::McpCon
     Ok(config)
 }
 
-pub(super) fn parse_outlet(args: &RunArgs) -> Result<OutletConfig, ConfigError> {
-    if !(1..=CALLBACK_ATTEMPTS_MAX).contains(&args.callback_attempts) {
+pub(super) fn parse_outlet(args: &RunArgs) -> Result<StreamKnobs, ConfigError> {
+    if !(1..=OUTLET_ATTEMPTS_MAX).contains(&args.callback_attempts) {
         return Err(invalid(format!(
-            "CALLBACK_ATTEMPTS must be between 1 and {CALLBACK_ATTEMPTS_MAX}"
+            "CALLBACK_ATTEMPTS must be between 1 and {OUTLET_ATTEMPTS_MAX}"
         )));
     }
     if args.callback_timeout_ms < 100 {
@@ -158,16 +158,22 @@ pub(super) fn parse_outlet(args: &RunArgs) -> Result<OutletConfig, ConfigError> 
             "CALLBACK_RETRY_BACKOFF_BASE_MS must be at least 10",
         ));
     }
-    Ok(OutletConfig {
-        callback_url: String::new(),
-        callback_secret: String::new(),
-        attempts: args.callback_attempts,
-        attempt_timeout: Duration::from_millis(args.callback_timeout_ms),
-        backoff_base: Duration::from_millis(args.callback_retry_backoff_base_ms),
+    if args.outlet_flush_timeout_ms < 10 {
+        return Err(invalid("OUTLET_FLUSH_TIMEOUT_MS must be at least 10"));
+    }
+    if args.outlet_channel_capacity < 1 {
+        return Err(invalid("OUTLET_CHANNEL_CAPACITY must be at least 1"));
+    }
+    Ok(StreamKnobs {
         report_plan_enabled: on_off(
             "WORKING_LINE_REPORTING_ENABLED",
             &args.working_line_reporting_enabled,
         )?,
+        attempts: args.callback_attempts,
+        attempt_timeout: Duration::from_millis(args.callback_timeout_ms),
+        backoff_base: Duration::from_millis(args.callback_retry_backoff_base_ms),
+        flush_timeout: Duration::from_millis(args.outlet_flush_timeout_ms),
+        channel_capacity: args.outlet_channel_capacity,
     })
 }
 

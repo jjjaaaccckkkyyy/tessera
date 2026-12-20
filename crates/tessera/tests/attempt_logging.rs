@@ -9,7 +9,9 @@ use tessera::observability::{AttemptStart, LogFormat, Tracer};
 fn start(ambient: Option<&serde_json::Value>) -> AttemptStart<'_> {
     AttemptStart {
         agent_id: "agent-ambient",
+        session_id: "web",
         interface_id: "web",
+        outlet_service: "sse",
         agent_name: None,
         message_id: "m-ambient-1",
         message_text: "hello",

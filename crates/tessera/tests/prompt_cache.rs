@@ -159,6 +159,8 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
     responder
         .respond(
             &make_env(InferenceRoute::openrouter("anthropic/claude-sonnet-4.5")),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -177,6 +179,8 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
             &make_env(InferenceRoute::openrouter(
                 "deepseek/deepseek-v4.1-flash-1017",
             )),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -193,6 +197,8 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
     responder
         .respond(
             &make_env(InferenceRoute::isoquant("glm-5.3-flash")),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )

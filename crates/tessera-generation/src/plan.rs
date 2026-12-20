@@ -1,20 +1,18 @@
 //! Working-line plan reporting: best-effort per-turn status emitted through
-//! [`Outlet`] while a push generates.
+//! [`OutletEmitter`] while a push generates.
 //!
 //! The loop calls the hook after registration and before dispatching work.
-//! The outlet spawns delivery so the tools do not wait.
+//! The emitter enqueues onto the stream's bounded channel so the tools do not wait.
 //!
-//! GATING: the operator knob wins over the envelope ask —
-//! `WORKING_LINE_REPORTING_ENABLED=off` drops every line, `reportPlan: false` drops the
-//! push's lines, and an absent ask defaults on. A repeated iteration
-//! (redelivered round) submits once: the reporter remembers the newest
-//! submitted iteration per attempt.
+//! GATING: [`OutletEmitter`] enforces the operator kill-switch over the
+//! envelope ask (`operator_enabled && envelope_report_plan.unwrap_or(true)`).
+//! A repeated iteration (redelivered round) submits once: the reporter
+//! remembers the newest submitted iteration per attempt.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tessera_core::envelope::ReplyTo;
 pub use tessera_core::envelope::{PLAN_TEXT_MAX_BYTES, PLAN_TEXT_MAX_WORDS, PlanEvent, PlanSource};
-use tessera_core::outlet::Outlet;
+use tessera_core::outlet::{OutletEmitter, OutletEvent};
 
 /// One model-requested call of the executed round, in execution order.
 /// `arguments` is `None` when the call's arguments were unparseable; such
@@ -55,74 +53,52 @@ impl PlanHook for NoopPlanHook {
     fn on_tool_round(&self, _round: &ToolRound<'_>) {}
 }
 
-/// The per-attempt plan reporter: gates on the knob and the envelope ask,
-/// deduplicates by iteration, derives the line, and submits it through `outlet`.
+/// The per-attempt plan reporter: deduplicates by iteration, derives the line,
+/// and emits `OutletEvent::Plan` through `emitter`. The `reportPlan`
+/// kill-switch is enforced once inside `OutletEmitter::emit`.
 pub struct PlanReporter {
-    outlet: Outlet,
-    report_plan_enabled: bool,
-    report_plan: bool,
+    emitter: OutletEmitter,
     agent_id: String,
     interface_id: String,
     message_id: String,
     attempt_id: String,
-    outlet_id: Option<String>,
-    reply_to: Option<ReplyTo>,
     notified_iteration: AtomicU64,
 }
 
 impl std::fmt::Debug for PlanReporter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PlanReporter")
-            .field("report_plan_enabled", &self.report_plan_enabled)
-            .field("report_plan", &self.report_plan)
+            .field("report_plan", &self.emitter.report_plan_enabled())
             .field("agent_id", &self.agent_id)
             .field("interface_id", &self.interface_id)
             .field("message_id", &self.message_id)
             .field("attempt_id", &self.attempt_id)
-            .field("outlet_id", &self.outlet_id)
             .finish()
     }
 }
 
 impl PlanReporter {
-    /// Builds the attempt's reporter. `report_plan` is the envelope's raw
-    /// ask: `None` (absent) defaults on here, so the wiring passes the
-    /// envelope flag straight through.
-    #[allow(clippy::too_many_arguments)]
+    /// Builds the attempt's reporter around the attempt's [`OutletEmitter`].
     pub fn new(
-        outlet: Outlet,
-        report_plan_enabled: bool,
-        report_plan: Option<bool>,
+        emitter: OutletEmitter,
         agent_id: impl Into<String>,
         interface_id: impl Into<String>,
         message_id: impl Into<String>,
         attempt_id: impl Into<String>,
-        reply_to: Option<ReplyTo>,
     ) -> Self {
         Self {
-            outlet,
-            report_plan_enabled,
-            report_plan: report_plan.unwrap_or(true),
+            emitter,
             agent_id: agent_id.into(),
             interface_id: interface_id.into(),
             message_id: message_id.into(),
             attempt_id: attempt_id.into(),
-            outlet_id: None,
-            reply_to,
             notified_iteration: AtomicU64::new(0),
         }
     }
 
-    /// Attaches the registered SSE `outletId` so streaming outlets publish
-    /// plan events onto the envelope's registered stream.
-    pub fn with_outlet_id(mut self, outlet_id: Option<&str>) -> Self {
-        self.outlet_id = outlet_id.map(str::to_owned);
-        self
-    }
-
-    /// Whether this attempt reports at all: the knob wins over the ask.
+    /// Whether this attempt reports at all: delegates to `OutletEmitter`.
     pub fn reporting(&self) -> bool {
-        self.report_plan_enabled && self.report_plan
+        self.emitter.report_plan_enabled()
     }
 }
 
@@ -174,12 +150,10 @@ impl PlanHook for PlanReporter {
         };
         log::debug!(
             message_id:% = self.message_id,
-            outlet_id = self.outlet_id.as_deref().unwrap_or(""),
             iteration = round.iteration;
             "plan line submitted"
         );
-        self.outlet
-            .submit_plan_to(&event, self.outlet_id.as_deref(), self.reply_to.as_ref());
+        self.emitter.emit(OutletEvent::Plan(event));
     }
 }
 

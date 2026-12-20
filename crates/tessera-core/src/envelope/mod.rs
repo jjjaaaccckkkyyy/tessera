@@ -32,7 +32,6 @@ pub const SESSION_ID_MAX: usize = AGENT_ID_MAX;
 pub const OUTLET_ID_MAX: usize = 256;
 pub const ACTOR_ASSERTION_CAP: usize = 8192;
 pub const MCP_SERVERS_CAP: usize = 16;
-pub const REPLY_TO_SECRET_MIN: usize = 16;
 pub const MODEL_VARIANTS: &[&str] = &["nitro", "floor"];
 pub const EFFORT_VOCABULARY: &[&str] =
     &["max", "xhigh", "high", "medium", "low", "minimal", "none"];
@@ -403,21 +402,6 @@ pub fn compaction_output_budget_issue(
 /// Routes in fallback order; index 0 is tried first.
 pub type InferencePolicy = Vec<InferenceRoute>;
 
-/// An envelope's own outcome route and the secret keying its Digest proof.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ReplyTo {
-    pub url: String,
-    pub secret: String,
-}
-
-impl std::fmt::Debug for ReplyTo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReplyTo")
-            .field("url", &self.url)
-            .field("secret", &"<redacted>")
-            .finish()
-    }
-}
 /// Whether the envelope carried a `generation` field, plus each asked bound.
 /// The effective bounds derive in `tessera::generation` against the operator
 /// ceilings.
@@ -582,31 +566,6 @@ impl Envelope {
             .target
             .insert("outletId".into(), Value::String(outlet_id));
         self.set_outlet(outlet);
-    }
-
-    /// Temporary compile shim until T4 removes `ReplyTo` from worker/generation.
-    pub fn reply_to(&self) -> Option<ReplyTo> {
-        None
-    }
-
-    /// Temporary compile shim returning `outlet.target.outletId` only when
-    /// `outlet.service == "sse"`.
-    pub fn outlet_id(&self) -> Option<&str> {
-        if self.outlet_service() != DEFAULT_OUTLET_SERVICE {
-            return None;
-        }
-        self.json
-            .get("outlet")
-            .and_then(|v| v.get("target"))
-            .and_then(|t| t.get("outletId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    }
-
-    /// Temporary compile shim delegating to [`Envelope::set_sse_outlet_id`].
-    pub fn set_outlet_id(&mut self, value: String) {
-        self.set_sse_outlet_id(value);
     }
 
     /// The first field that asserts an actor: `actor`, else the first inline

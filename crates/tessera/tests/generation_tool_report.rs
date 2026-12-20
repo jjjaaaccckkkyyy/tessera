@@ -82,9 +82,16 @@ async fn a_delivered_tool_turn_carries_the_tool_report() {
     // answers.
     let mut wire = base("m-tools", "mock/search-then-answer");
     wire["search"] = json!({"provider": ["brave"]});
+    let stream = support::test_stream(false).await;
     let reply = responder(&server.base_url)
         .with_search(keyless_search())
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("the tool turn delivers");
     assert_eq!(reply.reply_text, "Searched and done.");
@@ -140,6 +147,7 @@ async fn a_delivered_tool_turn_carries_the_tool_report() {
 #[tokio::test]
 async fn a_delivered_fetch_carries_the_fetch_dialect() {
     let server = mock_openai::start().await;
+    let stream = support::test_stream(false).await;
     let mut wire = base("m-fetch", "mock/fetch-self-then-answer");
     wire["fetch"] = json!({});
     let reply = responder(&server.base_url)
@@ -159,7 +167,13 @@ async fn a_delivered_fetch_carries_the_fetch_dialect() {
             signer: "none".into(),
             signer_key_ref: None,
         })
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("the fetch turn delivers");
     assert_eq!(reply.reply_text, "Fetched and done.");
@@ -191,9 +205,12 @@ async fn a_delivered_fetch_carries_the_fetch_dialect() {
 #[tokio::test]
 async fn a_tool_free_delivery_omits_the_tool_report() {
     let server = mock_openai::start().await;
+    let stream = support::test_stream(false).await;
     let reply = responder(&server.base_url)
         .respond(
             &envelope(base("m-plain", "mock/text")),
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -307,6 +324,40 @@ async fn a_successful_call_reports_ok_with_its_turn_and_generation() {
 
 /// Plan gate: without the tasks seam no estimate backs the round, so an
 /// explicit `report_plan` call sketches skipped and the hook posts no line —
+async fn plan_callback_stream(
+    url: &str,
+    secret: &str,
+    knob_enabled: bool,
+    envelope_report_plan: Option<bool>,
+) -> tessera::outlet::OutletStream {
+    use std::sync::Arc;
+    use std::time::Duration;
+    let mut registry = tessera::outlet::OutletRegistry::new(tessera::outlet::StreamKnobs {
+        report_plan_enabled: knob_enabled,
+        attempts: 1,
+        attempt_timeout: Duration::from_millis(2_000),
+        backoff_base: Duration::from_millis(10),
+        ..tessera::outlet::StreamKnobs::default()
+    });
+    registry.register(Arc::new(tessera::outlet::CallbackService::new(
+        url, secret, true,
+    )));
+    registry
+        .open_stream(
+            tessera::outlet::StreamOpen {
+                agent_id: "agent-1".into(),
+                session_id: "web".into(),
+                interface_id: "web".into(),
+                attempt_id: "attempt-1".into(),
+                target: tessera::outlet::OutletTarget::callback(),
+                envelope_report_plan,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("callback stream opens")
+}
+
 /// on the production path (real responder, real loop, real hook).
 #[tokio::test]
 async fn an_unbacked_report_plan_round_skips_and_posts_nothing() {
@@ -315,20 +366,15 @@ async fn an_unbacked_report_plan_round_skips_and_posts_nothing() {
 
     let server = mock_openai::start().await;
     let receiver = OutletReceiver::start("plan-secret-0123456789").await;
+    let env = envelope(base("m-plan", "mock/report-then-answer"));
+    let stream =
+        plan_callback_stream(&receiver.url(), receiver.secret(), true, env.report_plan()).await;
     let reply = responder(&server.base_url)
-        .with_plans(
-            tessera::outlet::Outlet::new(tessera::outlet::OutletConfig {
-                callback_url: receiver.url(),
-                callback_secret: receiver.secret().to_owned(),
-                attempts: 1,
-                attempt_timeout: Duration::from_millis(2_000),
-                backoff_base: Duration::from_millis(10),
-                report_plan_enabled: true,
-            }),
-            true,
-        )
+        .with_plans(true)
         .respond(
-            &envelope(base("m-plan", "mock/report-then-answer")),
+            &env,
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -366,20 +412,15 @@ async fn a_disabled_knob_suppresses_plans() {
 
     let server = mock_openai::start().await;
     let receiver = OutletReceiver::start("plan-secret-0123456789").await;
+    let env = envelope(base("m-plan-off", "mock/report-then-answer"));
+    let stream =
+        plan_callback_stream(&receiver.url(), receiver.secret(), false, env.report_plan()).await;
     let reply = responder(&server.base_url)
-        .with_plans(
-            tessera::outlet::Outlet::new(tessera::outlet::OutletConfig {
-                callback_url: receiver.url(),
-                callback_secret: receiver.secret().to_owned(),
-                attempts: 1,
-                attempt_timeout: Duration::from_millis(2_000),
-                backoff_base: Duration::from_millis(10),
-                report_plan_enabled: true,
-            }),
-            false,
-        )
+        .with_plans(false)
         .respond(
-            &envelope(base("m-plan-off", "mock/report-then-answer")),
+            &env,
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -413,19 +454,18 @@ async fn an_envelope_opt_out_suppresses_plans_when_the_knob_is_on() {
     let receiver = OutletReceiver::start("plan-secret-0123456789").await;
     let mut wire = base("m-plan-opt-out", "mock/report-then-answer");
     wire["reportPlan"] = json!(false);
+    let env = envelope(wire);
+    let stream =
+        plan_callback_stream(&receiver.url(), receiver.secret(), true, env.report_plan()).await;
     let reply = responder(&server.base_url)
-        .with_plans(
-            tessera::outlet::Outlet::new(tessera::outlet::OutletConfig {
-                callback_url: receiver.url(),
-                callback_secret: receiver.secret().to_owned(),
-                attempts: 1,
-                attempt_timeout: Duration::from_millis(2_000),
-                backoff_base: Duration::from_millis(10),
-                report_plan_enabled: true,
-            }),
-            true,
+        .with_plans(true)
+        .respond(
+            &env,
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
+            None,
+            CancellationToken::new(),
         )
-        .respond(&envelope(wire), None, CancellationToken::new())
         .await
         .expect("the report round delivers");
     assert_eq!(reply.reply_text, "Reported and done.");

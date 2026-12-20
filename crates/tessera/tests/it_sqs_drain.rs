@@ -179,15 +179,19 @@ async fn a_kill_mid_generation_redelivers_and_still_settles_exactly_once() {
     runtime.spawn(async move {
         let redis = tessera::redis_client::connect(&redis_url()).await.unwrap();
         let sdk = localstack_config().await;
+        let context = tessera::context::ContextStore::memory(
+            tessera::keys::Keys::with_prefix(&prefix),
+            2592000,
+        );
+        let context_loader: std::sync::Arc<dyn tessera::context::ContextLoader> =
+            std::sync::Arc::new(context.clone());
         let parts = tessera::drain::DrainParts {
-            context: tessera::context::ContextStore::memory(
-                tessera::keys::Keys::with_prefix(&prefix),
-                2592000,
-            ),
+            context,
+            context_loader,
             redis,
             keys: tessera::keys::Keys::with_prefix(&prefix),
             fabric: tessera::sqs::SqsFabric::new(&sdk, &queue_url),
-            outlet: it_support::loopback::outlet(&outlet_url),
+            outlet_registry: it_support::loopback::outlet_registry(&outlet_url),
             responder,
             default_route: it_support::inference().default_route,
             store: None,
@@ -273,6 +277,8 @@ impl Responder for SteeringProbe {
     async fn respond(
         &self,
         _envelope: &Envelope,
+        _context: tessera::context::LoadedContext,
+        _emitter: tessera::outlet::OutletEmitter,
         _delivery_count: Option<u32>,
         _cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
@@ -436,25 +442,6 @@ async fn an_exhausted_outlet_loses_the_reply_but_the_mark_and_delete_still_land(
         3
     );
     assert_eq!(responder.calls(), 1, "a lost reply is never regenerated");
-    assert!(drain.shutdown().await);
-    infra.teardown().await;
-}
-
-#[tokio::test]
-async fn reply_to_routes_the_outcome_away_from_the_configured_outlet() {
-    let infra = Infra::with_dlq(2).await;
-    let configured = OutletReceiver::start(OUTLET_SECRET).await;
-    let reply = OutletReceiver::start("reply-to-secret-0123456789").await;
-    let drain = infra.start_drain(&configured.url(), StubResponder::default(), fast_knobs());
-    let message_id = id("replyto");
-    let mut wire = envelope(&message_id);
-    wire["replyTo"] = json!({"url": reply.url(), "secret": reply.secret()});
-    infra.send_envelope(&wire).await;
-
-    reply.wait_for(1, SETTLE_WITHIN).await;
-    let callbacks = reply.settle_quietly(Duration::from_secs(2)).await;
-    assert_eq!(only(&callbacks).body, delivered_body(&message_id));
-    assert!(configured.received().is_empty());
     assert!(drain.shutdown().await);
     infra.teardown().await;
 }
@@ -1343,6 +1330,8 @@ impl Responder for Recording {
     async fn respond(
         &self,
         envelope: &Envelope,
+        _context: tessera::context::LoadedContext,
+        _emitter: tessera::outlet::OutletEmitter,
         _delivery_count: Option<u32>,
         _cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {

@@ -117,7 +117,7 @@ impl Access {
         envelope: &mut Envelope,
     ) -> Result<Option<String>, Box<Response>> {
         let Some(registry) = &self.registry else {
-            return Ok(envelope.outlet_id().map(str::to_owned));
+            return Ok(envelope.outlet().outlet_id().map(str::to_owned));
         };
         let agent = envelope.agent_id().to_owned();
         let message_id = envelope.message_id().to_owned();
@@ -163,7 +163,7 @@ impl Access {
             return Ok(None);
         }
 
-        if let Some(explicit_id) = envelope.outlet_id().map(str::to_owned) {
+        if let Some(explicit_id) = envelope.outlet().outlet_id().map(str::to_owned) {
             if !registry
                 .streams
                 .authorized(&explicit_id, &agent, subject, client)

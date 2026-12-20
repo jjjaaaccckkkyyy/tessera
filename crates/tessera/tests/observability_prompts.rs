@@ -269,7 +269,13 @@ async fn an_expired_budget_serves_bundled_and_never_stalls_a_reply() {
     )
     .with_prompts(PromptSource::new(config));
     let reply = responder
-        .respond(&envelope(base("m-budget")), None, CancellationToken::new())
+        .respond(
+            &envelope(base("m-budget")),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("an expired budget still delivers");
     assert_eq!(reply.reply_text, "Hello world");
@@ -303,7 +309,13 @@ async fn the_outcome_echoes_the_served_version_for_an_envelope_selection() {
         json!({"name": "materialized-x"}),
     );
     let reply = responder
-        .respond(&envelope(wire), None, CancellationToken::new())
+        .respond(
+            &envelope(wire),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("generation succeeds");
     assert_eq!(reply.reply_text, "Hello world");

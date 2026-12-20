@@ -326,8 +326,15 @@ async fn responder_sends_multimodal_parts_and_langfuse_redacts_data_urls_uncondi
     )
     .expect("validates");
 
+    let stream = support::test_stream(false).await;
     let reply = responder
-        .respond(&env, None, CancellationToken::new())
+        .respond(
+            &env,
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("generation succeeds");
     assert_eq!(reply.reply_text, "Hello world");

@@ -1,14 +1,17 @@
 //! `tessera run`: boot validations, shared clients, the intake door, and
 //! the drain that answers queued envelopes through the outlet.
 
+use std::sync::Arc;
+
 use anyhow::Context;
 
 use crate::claim_check::ClaimCheckStore;
 use crate::config::{RunArgs, RunConfig, SqsConfig};
+use crate::context::ContextLoader;
 use crate::drain::{DrainKnobs, DrainParts, GenerationResponder};
 use crate::intake::{Access, Door, InletKnobs, SqsInlet, serve};
 use crate::keys::Keys;
-use crate::outlet::Outlet;
+use crate::outlet::{OutletCatalog, OutletRegistry};
 use crate::sqs::SqsFabric;
 use crate::usage::UsageLedger;
 
@@ -58,7 +61,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         &config.redis.key_prefix,
     );
     let access = Access::dynamodb(auth, db.clone(), auth_table, streams.clone());
-    let outlet = Outlet::streaming(config.outlet.clone(), streams);
+    let outlet_registry = Arc::new(OutletRegistry::with_sse(config.outlet.clone(), streams));
+    let outlet_catalog = OutletCatalog::from_registry(&outlet_registry);
     let fabric = SqsFabric::new(&sdk, &config.sqs.queue_url);
     // Derive the bucket's home region once at boot: the queue's region is
     // not necessarily the bucket's, and a wrong-region client only learns
@@ -137,8 +141,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         &config.redis.key_prefix,
         config.intake.seen_ttl_seconds,
     );
+    let context_loader: Arc<dyn ContextLoader> = Arc::new(context_store.clone());
     let responder = GenerationResponder::new(generator.clone(), generation_config.clone())
-        .with_context(context_store.clone())
         .with_steering(steering.clone())
         .with_mcp(mcp)
         .with_prompts(prompts)
@@ -147,20 +151,18 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .with_search(config.search.clone())
         .with_fetch(config.fetch.clone())
         .with_usage(usage.clone())
-        // Working-line plan events ride their own outlet handle; the operator
-        // knob gates them, and the envelope `reportPlan: false` still opts a
-        // push out.
-        .with_plans(outlet.clone(), config.outlet.report_plan_enabled);
+        .with_plans(config.outlet.report_plan_enabled);
     let compactor =
         crate::compaction::Compactor::new(generator, generation_config, context_store.clone())
             .with_tracer(tracer.clone());
     let drain = crate::drain::start(
         DrainParts {
+            context_loader,
             context: context_store,
             redis: redis.clone(),
             keys: keys.clone(),
             fabric: fabric.clone(),
-            outlet,
+            outlet_registry,
             responder,
             default_route: config.inference.default_route.clone(),
             store: store.clone(),
@@ -195,6 +197,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         inlet,
         access,
     )
+    .with_outlet_catalog(outlet_catalog)
     .with_tasks(std::sync::Arc::new(tasks), config.worker.task_list_max)
     .with_steering(steering);
 

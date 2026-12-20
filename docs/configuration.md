@@ -128,6 +128,10 @@ Options:
           Outlet backoff base; attempt n waits base × 2^(n-1) before the next [env: CALLBACK_RETRY_BACKOFF_BASE_MS=] [default: 1000]
       --working-line-reporting-enabled <WORKING_LINE_REPORTING_ENABLED>
           Best-effort plan events on the registered Outlet; `off` overrides `reportPlan` [env: WORKING_LINE_REPORTING_ENABLED=] [default: on]
+      --outlet-flush-timeout-ms <OUTLET_FLUSH_TIMEOUT_MS>
+          Drain timeout for queued intermediate outlet frames before terminal `finish()` [env: OUTLET_FLUSH_TIMEOUT_MS=] [default: 250]
+      --outlet-channel-capacity <OUTLET_CHANNEL_CAPACITY>
+          Bounded FIFO channel capacity per open `OutletStream` [env: OUTLET_CHANNEL_CAPACITY=] [default: 256]
       --steering-settled-window-seconds <STEERING_SETTLED_WINDOW_SECONDS>
           How long a `settled` record refuses steering, in seconds [env: STEERING_SETTLED_WINDOW_SECONDS=] [default: 300]
       --steering-max-text-bytes <STEERING_MAX_TEXT_BYTES>

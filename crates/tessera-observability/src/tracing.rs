@@ -123,7 +123,9 @@ pub struct AttemptSettlement {
 /// Everything a trace records about the push the attempt answers.
 pub struct AttemptStart<'a> {
     pub agent_id: &'a str,
+    pub session_id: &'a str,
     pub interface_id: &'a str,
+    pub outlet_service: &'a str,
     pub agent_name: Option<&'a str>,
     pub message_id: &'a str,
     pub message_text: &'a str,
@@ -368,9 +370,11 @@ impl Tracer {
         if let Some(system_message) = start.system_message {
             input.insert("systemMessage".into(), Value::String(system_message.into()));
         }
-        let session = format!("{}:{}", start.agent_id, start.interface_id);
+        let session = format!("{}:{}", start.agent_id, start.session_id);
         let mut attributes = vec![
             KeyValue::new("session.id", session.clone()),
+            KeyValue::new("session_id", start.session_id.to_owned()),
+            KeyValue::new("outlet.service", start.outlet_service.to_owned()),
             KeyValue::new("user.id", start.agent_id.to_owned()),
             KeyValue::new(
                 "langfuse.tags",

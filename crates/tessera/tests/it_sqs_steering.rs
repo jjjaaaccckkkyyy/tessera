@@ -122,6 +122,8 @@ impl Responder for TwoBoundary {
     async fn respond(
         &self,
         envelope: &Envelope,
+        _context: tessera::context::LoadedContext,
+        _emitter: tessera::outlet::OutletEmitter,
         _delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {

@@ -4,7 +4,6 @@
 
 mod callback;
 mod catalog;
-mod legacy;
 mod registry;
 mod sse;
 
@@ -19,7 +18,6 @@ use crate::envelope::{Envelope, PlanEvent};
 
 pub use callback::CallbackService;
 pub use catalog::{OutletCatalog, OutletCatalogEntry};
-pub use legacy::{CALLBACK_ATTEMPTS_MAX, LegacyOutletError, Outlet, OutletConfig, PreferredOutlet};
 pub use registry::{OutletEmitter, OutletRegistry, OutletStream};
 pub use sse::SseService;
 

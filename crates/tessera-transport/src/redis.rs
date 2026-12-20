@@ -320,6 +320,17 @@ impl RedisBackend {
         Ok(agent)
     }
 
+    pub(crate) async fn registered_agent(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let mut con = self.redis.clone();
+        let agent: Option<String> = redis::cmd("HGET")
+            .arg(self.reg_key(id))
+            .arg("agentId")
+            .query_async(&mut con)
+            .await
+            .context("lookup registered outlet agent in redis")?;
+        Ok(agent)
+    }
+
     pub(crate) async fn publish_delta(
         &self,
         id: &str,

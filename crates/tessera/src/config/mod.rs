@@ -12,7 +12,7 @@ use crate::envelope::{
     InferencePolicy, https_or_loopback_http, missing_route_credential, openrouter_only,
 };
 use crate::generation::IsoquantPricing;
-use crate::outlet::OutletConfig;
+use crate::outlet::StreamKnobs;
 use crate::steering::SteeringKnobs;
 use crate::task::task_entry_ttl_floor;
 
@@ -197,7 +197,7 @@ pub struct RunConfig {
     pub inference: InferenceConfig,
     pub search: crate::generation::SearchConfig,
     pub fetch: crate::generation::FetchConfig,
-    pub outlet: OutletConfig,
+    pub outlet: StreamKnobs,
     pub worker: WorkerConfig,
     pub langfuse: LangfuseConfig,
     pub mcp: crate::generation::mcp::McpConfig,
@@ -565,7 +565,7 @@ fn task_entry_ttl(args: &RunArgs) -> u64 {
 
 /// The heartbeat hold's stop bound: the generation ceiling, then the worst
 /// outlet ladder, then the reclaim margin.
-pub fn heartbeat_stop_bound_ms(generation_total_ceiling_ms: u64, outlet: &OutletConfig) -> u64 {
+pub fn heartbeat_stop_bound_ms(generation_total_ceiling_ms: u64, outlet: &StreamKnobs) -> u64 {
     let ladder = u64::try_from(outlet.worst_case().as_millis()).unwrap_or(u64::MAX);
     generation_total_ceiling_ms
         .saturating_add(ladder)

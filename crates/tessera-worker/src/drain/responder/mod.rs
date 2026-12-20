@@ -17,8 +17,9 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::context::ContextStore;
+use crate::context::LoadedContext;
 use crate::envelope::Envelope;
+use crate::outlet::{OutletEmitter, OutletEvent};
 
 pub const STUB_REPLY_TEXT: &str = "Tessera received your message.";
 
@@ -105,6 +106,8 @@ pub trait Responder: Send + Sync + 'static {
     fn respond(
         &self,
         envelope: &Envelope,
+        context: LoadedContext,
+        emitter: OutletEmitter,
         delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> impl Future<Output = Result<Reply, AttemptError>> + Send;
@@ -114,10 +117,12 @@ impl<T: Responder> Responder for std::sync::Arc<T> {
     fn respond(
         &self,
         envelope: &Envelope,
+        context: LoadedContext,
+        emitter: OutletEmitter,
         delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> impl Future<Output = Result<Reply, AttemptError>> + Send {
-        T::respond(self, envelope, delivery_count, cancel)
+        T::respond(self, envelope, context, emitter, delivery_count, cancel)
     }
 }
 
@@ -137,6 +142,8 @@ impl Responder for StubResponder {
     async fn respond(
         &self,
         _envelope: &Envelope,
+        _context: LoadedContext,
+        _emitter: OutletEmitter,
         _delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
@@ -152,12 +159,10 @@ impl Responder for StubResponder {
 /// the envelope against the operator ceilings, serves the prompt stack
 /// (envelope selection, environment default, bundled fallback), traces the
 /// attempt with prompt provenance plus settlement metadata, binds MCP tools
-/// for the push, hydrates the summary and exchanges from the store, injects
-/// steered turns at the start boundary, runs the idle watchdog under the
-/// total deadline, and falls back across the inference policy on retryable
-/// failures.
-/// With [`GenerationResponder::with_context`] the summary and exchanges
-/// hydrate from the store; without it they ride empty.
+/// for the push, uses the Drain-hydrated [`LoadedContext`], injects steered
+/// turns at the start boundary, runs the idle watchdog under the total
+/// deadline, emits stream events via [`OutletEmitter`], and falls back across
+/// the inference policy on retryable failures.
 #[derive(Clone)]
 pub struct GenerationResponder {
     generator: crate::generation::Generator,
@@ -165,22 +170,12 @@ pub struct GenerationResponder {
     prompts: crate::generation::PromptSource,
     tracer: crate::observability::Tracer,
     mcp: Option<std::sync::Arc<crate::generation::mcp::McpHandle>>,
-    context: Option<ContextStore>,
     steering: Option<crate::steering::SteeringDeps>,
     tasks: Option<crate::task::TaskRegistry>,
     search: Option<SearchState>,
     fetch: Option<FetchState>,
     usage: Option<crate::usage::UsageLedger>,
-    plans: Option<PlanDeps>,
-}
-
-/// The working-line plan seam: the outlet handle the per-round plan events
-/// POST through, plus the operator knob. Without this seam no `report_plan`
-/// tool is offered and every round drops through the noop hook.
-#[derive(Clone)]
-struct PlanDeps {
-    outlet: crate::outlet::Outlet,
-    enabled: bool,
+    report_plan_enabled: bool,
 }
 
 /// The search seam: the operator config a push binds against, plus the HTTP
@@ -205,7 +200,7 @@ impl std::fmt::Debug for GenerationResponder {
             .field("generator", &"<openrouter client>")
             .field("config", &self.config)
             .field("mcp", &self.mcp.as_ref().map(|_| "<mcp handle>"))
-            .field("context_hydrated", &self.context.is_some())
+            .field("report_plan_enabled", &self.report_plan_enabled)
             .finish()
     }
 }
@@ -221,13 +216,12 @@ impl GenerationResponder {
             prompts: crate::generation::PromptSource::bundled(),
             tracer: crate::observability::Tracer::disabled(),
             mcp: None,
-            context: None,
             steering: None,
             tasks: None,
             search: None,
             fetch: None,
             usage: None,
-            plans: None,
+            report_plan_enabled: false,
         }
     }
 
@@ -248,15 +242,6 @@ impl GenerationResponder {
     /// call execution. Without it the push proceeds MCP-free.
     pub fn with_mcp(mut self, handle: crate::generation::mcp::McpHandle) -> Self {
         self.mcp = Some(std::sync::Arc::new(handle));
-        self
-    }
-
-    /// Hydrates the prompt stack from the Agent context store: the stored
-    /// summary rides as a system message, the stored turns replay in order,
-    /// and the incoming human message stays last — so multi-turn continuity
-    /// comes from the store alone.
-    pub fn with_context(mut self, context: ContextStore) -> Self {
-        self.context = Some(context);
         self
     }
 
@@ -307,14 +292,11 @@ impl GenerationResponder {
         self
     }
 
-    /// Reports working-line plan events through `outlet` while a push
-    /// generates: every executed tool round POSTs its derived line,
-    /// best-effort. `enabled` is the operator knob — `false` drops every
-    /// line, and the envelope's `reportPlan: false` drops the push's lines.
-    /// Without this seam no `report_plan` tool is offered and every round
-    /// drops through the noop hook.
-    pub fn with_plans(mut self, outlet: crate::outlet::Outlet, enabled: bool) -> Self {
-        self.plans = Some(PlanDeps { outlet, enabled });
+    /// Enables offering the built-in `report_plan` tool when tasks are wired
+    /// and the envelope does not opt out. Actual `OutletEvent::Plan` emission
+    /// gating lives in `OutletEmitter::emit`.
+    pub fn with_plans(mut self, enabled: bool) -> Self {
+        self.report_plan_enabled = enabled;
         self
     }
 
@@ -356,6 +338,8 @@ impl Responder for GenerationResponder {
     async fn respond(
         &self,
         envelope: &Envelope,
+        context: LoadedContext,
+        emitter: OutletEmitter,
         delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
@@ -428,7 +412,9 @@ impl Responder for GenerationResponder {
             .tracer
             .begin_attempt(&crate::observability::AttemptStart {
                 agent_id: envelope.agent_id(),
+                session_id: envelope.session_id(),
                 interface_id: envelope.interface_id(),
+                outlet_service: envelope.outlet_service(),
                 agent_name: envelope.agent_name(),
                 message_id: envelope.message_id(),
                 message_text: envelope.message_text(),
@@ -486,10 +472,7 @@ impl Responder for GenerationResponder {
             .get("reportPlan")
             .and_then(serde_json::Value::as_bool)
             == Some(false);
-        if task.is_some()
-            && self.plans.as_ref().is_some_and(|plans| plans.enabled)
-            && !report_plan_opt_out
-        {
+        if task.is_some() && self.report_plan_enabled && !report_plan_opt_out {
             tools.push(crate::generation::plan::report_plan_tool_spec());
         }
         if let Some(bound) = bound_search.as_ref() {
@@ -549,29 +532,13 @@ impl Responder for GenerationResponder {
             compaction_timeout_ms: self.config.compaction_timeout_ms,
             compaction_routes,
         };
-        let (summary, exchanges) = match &self.context {
-            Some(store) => {
-                match store
-                    .load(envelope.agent_id(), envelope.interface_id())
-                    .await
-                {
-                    Ok(context) => {
-                        let exchanges = context
-                            .messages
-                            .iter()
-                            .map(|message| (message.role.as_str().to_owned(), message.text.clone()))
-                            .collect::<Vec<_>>();
-                        (context.summary, exchanges)
-                    }
-                    Err(error) => {
-                        return Err(AttemptError::Retryable(format!(
-                            "context load failed: {error}"
-                        )));
-                    }
-                }
-            }
-            None => (String::new(), Vec::new()),
-        };
+        let exchanges = context
+            .context
+            .messages
+            .iter()
+            .map(|message| (message.role.as_str().to_owned(), message.text.clone()))
+            .collect::<Vec<_>>();
+        let summary = context.context.summary;
         let exchange_refs = exchanges
             .iter()
             .map(|(role, text)| (role.as_str(), text.as_str()))
@@ -736,20 +703,16 @@ impl Responder for GenerationResponder {
         // twice within the attempt.
         let mut resume: Option<crate::generation::LoopResume> = None;
         // The per-attempt plan reporter: one hook per attempt, or the noop
-        // hook when reporting resolves off. `attempt_id` is minted fresh per
-        // attempt so retried attempts of one push report apart.
-        let plan_reporter = self.plans.as_ref().map(|plans| {
+        // hook when reporting resolves off in `OutletEmitter`. `attempt_id` is
+        // minted fresh per attempt so retried attempts of one push report apart.
+        let plan_reporter = self.report_plan_enabled.then(|| {
             crate::generation::plan::PlanReporter::new(
-                plans.outlet.clone(),
-                plans.enabled,
-                envelope.report_plan(),
+                emitter.clone(),
                 envelope.agent_id(),
                 envelope.interface_id(),
                 envelope.message_id(),
                 uuid::Uuid::new_v4().to_string(),
-                envelope.reply_to(),
             )
-            .with_outlet_id(envelope.outlet_id())
         });
         let plan_hook: &dyn crate::generation::plan::PlanHook = match &plan_reporter {
             Some(reporter) if reporter.reporting() => reporter,
@@ -822,27 +785,6 @@ impl Responder for GenerationResponder {
                     )
                 }),
             };
-            let delta_pipe = self
-                .plans
-                .as_ref()
-                .filter(|p| p.outlet.is_streaming())
-                .zip(envelope.outlet_id())
-                .map(|(plan_deps, oid)| {
-                    let (tx, mut rx) = tokio::sync::mpsc::channel::<(&'static str, String)>(256);
-                    let outlet = plan_deps.outlet.clone();
-                    let oid = oid.to_owned();
-                    let agent_id = envelope.agent_id().to_owned();
-                    let message_id = envelope.message_id().to_owned();
-                    let handle = tessera_core::log_context::spawn_with_context(async move {
-                        while let Some((kind, chunk)) = rx.recv().await {
-                            outlet
-                                .publish_delta(&oid, &agent_id, &message_id, kind, &chunk)
-                                .await;
-                        }
-                    });
-                    (tx, handle)
-                });
-            let delta_tx = delta_pipe.as_ref().map(|(tx, _)| tx.clone());
             let outcome = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
@@ -876,27 +818,20 @@ impl Responder for GenerationResponder {
                                     leg_first_chunk = Some(std::time::Instant::now());
                                 }
                                 attempt.mark_first_chunk();
-                                if let Some(tx) = &delta_tx {
-                                    match delta {
-                                        crate::generation::Delta::Text(s) if !s.is_empty() => {
-                                            let _ = tx.try_send(("delta", s.to_owned()));
-                                        }
-                                        crate::generation::Delta::Reasoning(s) if !s.is_empty() => {
-                                            let _ = tx.try_send(("reasoning", s.to_owned()));
-                                        }
-                                        _ => {}
+                                match delta {
+                                    crate::generation::Delta::Text(s) if !s.is_empty() => {
+                                        emitter.emit(OutletEvent::Delta(s.to_owned()));
                                     }
+                                    crate::generation::Delta::Reasoning(s) if !s.is_empty() => {
+                                        emitter.emit(OutletEvent::Reasoning(s.to_owned()));
+                                    }
+                                    _ => {}
                                 }
                             },
                         ),
                     ),
                 ) => outcome,
             };
-            drop(delta_tx);
-            if let Some((tx, handle)) = delta_pipe {
-                drop(tx);
-                let _ = tokio::time::timeout(std::time::Duration::from_millis(250), handle).await;
-            }
             let leg_ttft_ms = leg_first_chunk.map(|at| {
                 u64::try_from(at.saturating_duration_since(leg_start).as_millis())
                     .unwrap_or(u64::MAX)

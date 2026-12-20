@@ -39,8 +39,6 @@ fn outlet_and_drain_defaults_apply() {
         QUEUE,
     ])
     .unwrap();
-    assert!(config.outlet.callback_url.is_empty());
-    assert!(config.outlet.callback_secret.is_empty());
     assert_eq!(config.outlet.attempts, 3);
     assert_eq!(config.outlet.attempt_timeout, Duration::from_millis(5_000));
     assert_eq!(config.outlet.backoff_base, Duration::from_millis(1_000));
@@ -48,10 +46,10 @@ fn outlet_and_drain_defaults_apply() {
     assert_eq!(config.context_table, DEFAULT_CONTEXT_TABLE_NAME);
     assert_eq!(config.worker.record_ttl_seconds, 3600);
     assert_eq!(config.worker.generation_total_ceiling_ms, 115_000);
-    // 115000 + (3 × 5000 + 1000 × (2² − 1)) + 5000
-    assert_eq!(config.worker.hold_deadline_ms, 138_000);
-    assert_eq!(config.worker.shutdown_grace_ms, 138_000);
-    assert_eq!(heartbeat_stop_bound_ms(115_000, &config.outlet), 138_000);
+    // 115000 + (3 × 5000 + 1000 × (2² − 1)) + 250 (flush timeout) + 5000
+    assert_eq!(config.worker.hold_deadline_ms, 138_250);
+    assert_eq!(config.worker.shutdown_grace_ms, 138_250);
+    assert_eq!(heartbeat_stop_bound_ms(115_000, &config.outlet), 138_250);
 }
 
 #[test]
@@ -165,8 +163,7 @@ fn run_requires_no_callback_config_and_refuses_bad_outlet_knobs() {
         QUEUE,
     ];
     let config = run_config(&base).expect("daemon boots with no callback url or secret");
-    assert!(config.outlet.callback_url.is_empty());
-    assert!(config.outlet.callback_secret.is_empty());
+    assert_eq!(config.outlet.attempts, 3);
 
     let refusals = [
         (
@@ -194,8 +191,8 @@ fn run_requires_no_callback_config_and_refuses_bad_outlet_knobs() {
             "GENERATION_TOTAL_TIMEOUT_CEILING_MS must be at least 100",
         ),
         (
-            ["--shutdown-grace-ms", "137999"],
-            "SHUTDOWN_GRACE_MS (137999) must be at least the heartbeat hold's stop bound (138000",
+            ["--shutdown-grace-ms", "138249"],
+            "SHUTDOWN_GRACE_MS (138249) must be at least the heartbeat hold's stop bound (138250",
         ),
     ];
     for (flags, want) in refusals {
@@ -217,12 +214,12 @@ fn run_requires_no_callback_config_and_refuses_bad_outlet_knobs() {
     args.extend(["--shutdown-grace-ms", "200000"]);
     let config = run_config(&args).unwrap();
     assert_eq!(config.worker.shutdown_grace_ms, 200_000);
-    // Ten attempts widen the ladder: 115000 + 10 × 5000 + 1000 × (2⁹ − 1) + 5000.
+    // Ten attempts widen the ladder: 115000 + 10 × 5000 + 1000 × (2⁹ − 1) + 250 (flush timeout) + 5000.
     let mut args = base.to_vec();
     args.extend(["--callback-attempts", "10"]);
     let config = run_config(&args).unwrap();
-    assert_eq!(config.worker.hold_deadline_ms, 681_000);
-    assert_eq!(config.worker.shutdown_grace_ms, 681_000);
+    assert_eq!(config.worker.hold_deadline_ms, 681_250);
+    assert_eq!(config.worker.shutdown_grace_ms, 681_250);
 }
 
 #[test]

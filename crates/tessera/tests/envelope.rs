@@ -510,13 +510,12 @@ fn outlet_descriptor_and_session_id_defaults_bounds_and_accessors() {
     assert_eq!(env.outlet_service(), "sse");
     assert_eq!(env.outlet().service, "sse");
     assert!(env.outlet().target.is_empty());
-    assert_eq!(env.outlet_id(), None);
-    assert!(env.reply_to().is_none());
+    assert_eq!(env.outlet().outlet_id(), None);
 
     // set_sse_outlet_id stamps outlet.target.outletId for sse only.
     let mut sse_env = env.clone();
     sse_env.set_sse_outlet_id("out-9".into());
-    assert_eq!(sse_env.outlet_id(), Some("out-9"));
+    assert_eq!(sse_env.outlet().outlet_id(), Some("out-9"));
     assert_eq!(sse_env.json()["outlet"]["target"]["outletId"], "out-9");
 
     // Non-sse outlet ignores set_sse_outlet_id and returns None from outlet_id().
@@ -526,7 +525,7 @@ fn outlet_descriptor_and_session_id_defaults_bounds_and_accessors() {
     push_wire["sessionId"] = json!("s".repeat(SESSION_ID_MAX));
     let mut push_env = validate_envelope(&push_wire, &route).unwrap();
     assert_eq!(push_env.outlet_service(), "push");
-    assert_eq!(push_env.outlet_id(), None);
+    assert_eq!(push_env.outlet().outlet_id(), None);
     assert_eq!(push_env.session_id().len(), SESSION_ID_MAX);
     push_env.set_sse_outlet_id("should-not-write".into());
     assert_eq!(push_env.json()["outlet"]["target"]["outletId"], "ignored");

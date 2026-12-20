@@ -1,6 +1,8 @@
 //! Hermetic drain building blocks: the Dispatch pool, the heartbeat hold,
 //! the stale bound, the SQS attribute parse, and the stub responder.
 
+mod support;
+
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -226,8 +228,15 @@ async fn the_stub_responder_answers_with_the_canned_reply() {
         &[InferenceRoute::openrouter("a/b")],
     )
     .unwrap();
+    let stream = support::test_stream(false).await;
     let reply = StubResponder::default()
-        .respond(&env, None, CancellationToken::new())
+        .respond(
+            &env,
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
     assert_eq!(reply.reply_text, STUB_REPLY_TEXT);
@@ -236,7 +245,16 @@ async fn the_stub_responder_answers_with_the_canned_reply() {
     let slow = StubResponder::with_delay(Duration::from_secs(60));
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let err = slow.respond(&env, None, cancel).await.unwrap_err();
+    let err = slow
+        .respond(
+            &env,
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
+            None,
+            cancel,
+        )
+        .await
+        .unwrap_err();
     assert!(err.is_retryable(), "{err}");
     assert!(!AttemptError::permanent("x").is_retryable());
 }
