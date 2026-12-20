@@ -266,9 +266,12 @@ mod production {
             generation_config(),
         )
         .with_fetch(test_fetch_config());
+        let stream = crate::support::test_stream(false).await;
         let reply = responder
             .respond(
                 &fetch_push("m-prod-fetch"),
+                tessera::context::LoadedContext::default(),
+                stream.emitter(),
                 None,
                 tokio_util::sync::CancellationToken::new(),
             )

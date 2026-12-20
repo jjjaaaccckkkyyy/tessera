@@ -1059,7 +1059,13 @@ async fn start_boundary_injects_pending_steering_and_reports_applied() {
         },
     });
     let reply = responder
-        .respond(&envelope, None, CancellationToken::new())
+        .respond(
+            &envelope,
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("generation succeeds");
     let (_, body) = server.recorded.last().await;
@@ -1107,7 +1113,13 @@ async fn empty_start_boundary_generates_without_steering_fields() {
         },
     });
     let reply = responder
-        .respond(&envelope, None, CancellationToken::new())
+        .respond(
+            &envelope,
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("generation succeeds");
     assert!(
@@ -1286,7 +1298,13 @@ async fn mid_generation_steer_revises_the_registered_description() {
     });
     let responding = tokio::spawn(async move {
         responder
-            .respond(&envelope, None, CancellationToken::new())
+            .respond(
+                &envelope,
+                tessera::context::LoadedContext::default(),
+                support::test_stream(false).await.emitter(),
+                None,
+                CancellationToken::new(),
+            )
             .await
     });
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1367,7 +1385,13 @@ async fn mid_generation_steer_reaches_the_next_model_turn() {
     });
     let responding = tokio::spawn(async move {
         responder
-            .respond(&envelope, None, CancellationToken::new())
+            .respond(
+                &envelope,
+                tessera::context::LoadedContext::default(),
+                support::test_stream(false).await.emitter(),
+                None,
+                CancellationToken::new(),
+            )
             .await
     });
     // The first turn holds its tool call in flight: steer through that
@@ -1505,7 +1529,13 @@ async fn production_path_trace_carries_tools_steering_and_spend() {
     .with_tracer(tracer)
     .with_search(keyless_search());
     responder
-        .respond(&envelope, None, CancellationToken::new())
+        .respond(
+            &envelope,
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("generation succeeds");
     let roots = exporter.roots("tessera.generation");

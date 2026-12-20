@@ -9,6 +9,7 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
@@ -19,12 +20,13 @@ use serde_json::{Value, json};
 use support::mock_openai;
 use tessera::cli::{Cli, Command};
 use tessera::config::{IntakeConfig, RunConfig};
+use tessera::context::LoadedContext;
 use tessera::drain::{GenerationResponder, Responder};
 use tessera::envelope::{InferenceRoute, validate_envelope};
 use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig, SearchConfig};
 use tessera::intake::{Access, Door, Inlet, InletOutcome, Push};
 use tessera::observability::{LogFormat, log_context};
-use tessera::outlet::{CallbackBody, Outlet, OutletConfig};
+use tessera::outlet::{CallbackBody, OutletRegistry, OutletTarget, StreamKnobs, StreamOpen};
 use tessera_auth::{test_auth, test_token};
 use tessera_transport::Streams;
 use tokio_util::sync::CancellationToken;
@@ -37,7 +39,7 @@ const TARGETED_DEBUG_FILTER: &str = "info,tessera_auth=debug,tessera_http=debug,
 #[derive(Clone)]
 struct PipelineInlet {
     responder: GenerationResponder,
-    outlet: Outlet,
+    outlet_registry: Arc<OutletRegistry>,
     default_route: Vec<InferenceRoute>,
 }
 
@@ -53,21 +55,50 @@ impl Inlet for PipelineInlet {
             [
                 ("message_id", envelope.message_id().to_owned()),
                 ("agent_id", envelope.agent_id().to_owned()),
+                ("session_id", envelope.session_id().to_owned()),
                 ("interface_id", envelope.interface_id().to_owned()),
-                ("outlet_id", envelope.outlet_id().unwrap_or("").to_owned()),
+                ("outlet_service", envelope.outlet_service().to_owned()),
+                (
+                    "outlet_id",
+                    envelope.outlet().outlet_id().unwrap_or("").to_owned(),
+                ),
                 ("delivery", "1".to_owned()),
                 ("delivery_attempt", "1".to_owned()),
             ],
             async {
                 let cancel = CancellationToken::new();
+                let stream = self
+                    .outlet_registry
+                    .open_stream(
+                        StreamOpen {
+                            agent_id: envelope.agent_id().to_owned(),
+                            session_id: envelope.session_id().to_owned(),
+                            interface_id: envelope.interface_id().to_owned(),
+                            attempt_id: format!("{}:1", envelope.message_id()),
+                            target: OutletTarget::new(
+                                envelope.outlet().service.clone(),
+                                envelope.outlet().target.clone(),
+                            ),
+                            envelope_report_plan: envelope.report_plan(),
+                        },
+                        cancel.clone(),
+                    )
+                    .await
+                    .expect("stream opens");
                 let reply = self
                     .responder
-                    .respond(&envelope, Some(1), cancel)
+                    .respond(
+                        &envelope,
+                        LoadedContext::default(),
+                        stream.emitter(),
+                        Some(1),
+                        cancel,
+                    )
                     .await
                     .expect("mock generation succeeds");
                 let body = CallbackBody::delivered(&envelope, reply.reply_text, reply.extra);
-                self.outlet
-                    .deliver(&body, envelope.outlet_id(), envelope.reply_to().as_ref())
+                stream
+                    .finish(body)
                     .await
                     .expect("streaming outlet delivery succeeds");
                 InletOutcome::Accepted {
@@ -153,17 +184,16 @@ async fn run_one_pipeline_request(
     let capture = support::log_capture::LogCapture::start_async(filter_expr, LogFormat::Json);
 
     let streams = Streams::memory();
-    let outlet = Outlet::streaming(
-        OutletConfig {
-            callback_url: "http://127.0.0.1:1/unused".into(),
-            callback_secret: "cb-sentinel-secret-773".into(),
+    let outlet_registry = Arc::new(OutletRegistry::with_sse(
+        StreamKnobs {
+            report_plan_enabled: true,
             attempts: 2,
             attempt_timeout: Duration::from_secs(5),
             backoff_base: Duration::from_millis(50),
-            report_plan_enabled: true,
+            ..StreamKnobs::default()
         },
         streams.clone(),
-    );
+    ));
     let responder = GenerationResponder::new(
         Generator::openrouter(OpenRouterConfig::new(api_key).with_base_url(base_url.to_owned())),
         gen_config(),
@@ -175,7 +205,7 @@ async fn run_one_pipeline_request(
         inference_config(),
         PipelineInlet {
             responder,
-            outlet,
+            outlet_registry,
             default_route,
         },
         Access::memory(test_auth(), streams),

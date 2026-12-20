@@ -18,7 +18,7 @@ use tessera::compaction::{
     compaction_messages, parse_summary,
 };
 use tessera::context::{AgentContext, ContextMessage, ContextRole, ContextStore};
-use tessera::drain::{AttemptError, GenerationResponder, Responder};
+use tessera::drain::{GenerationResponder, Responder};
 use tessera::envelope::{InferenceRoute, validate_envelope};
 use tessera::generation::{Effort, GenerationConfig};
 use tessera::observability::{AttemptSettlement, AttemptStart, SettledOutcome, Tracer};
@@ -204,34 +204,9 @@ fn unreachable_store() -> ContextStore {
 }
 
 #[tokio::test]
-async fn an_unreachable_store_fails_retryable_never_blind() {
-    let server = support::mock_openai::start().await;
-    let responder = GenerationResponder::new(
-        tessera::generation::Generator::openrouter(
-            tessera::generation::OpenRouterConfig::new("sk-or-test")
-                .with_base_url(server.base_url.clone()),
-        ),
-        config(),
-    )
-    .with_context(unreachable_store());
-    let err = responder
-        .respond(&envelope(base("m-blind")), None, CancellationToken::new())
-        .await
-        .expect_err("no store, no generation");
-    assert!(
-        matches!(err, AttemptError::Retryable(_)),
-        "the message stays for redelivery: {err:?}"
-    );
-    assert!(
-        server.recorded.bodies().await.is_empty(),
-        "nothing generated without continuity"
-    );
-}
-
-#[tokio::test]
 async fn without_a_store_the_stack_keeps_its_shape() {
-    // T4's role-shape rows pin this; one row here guards the additive
-    // `with_context` default from the T6 side.
+    // T4's role-shape rows pin this; one row here guards the empty
+    // `LoadedContext` default from the T6 side.
     let server = support::mock_openai::start().await;
     let responder = GenerationResponder::new(
         tessera::generation::Generator::openrouter(
@@ -240,8 +215,15 @@ async fn without_a_store_the_stack_keeps_its_shape() {
         ),
         config(),
     );
+    let stream = support::test_stream(false).await;
     responder
-        .respond(&envelope(base("m-shape")), None, CancellationToken::new())
+        .respond(
+            &envelope(base("m-shape")),
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("generation succeeds");
     let (_, body) = server.recorded.last().await;
@@ -354,7 +336,9 @@ fn a_skipped_compaction_writes_its_outcome_span() {
         .with_tracer(tracer.clone());
         let attempt = tracer.begin_attempt(&AttemptStart {
             agent_id: "agent-t6",
+            session_id: "web",
             interface_id: "web",
+            outlet_service: "sse",
             agent_name: Some("Atlas"),
             message_id: "m-skip-span",
             message_text: "and then?",

@@ -201,7 +201,13 @@ async fn missing_isoquant_config_falls_back_to_the_openrouter_route() {
         ),
         config(),
     )
-    .respond(&envelope, None, CancellationToken::new())
+    .respond(
+        &envelope,
+        tessera::context::LoadedContext::default(),
+        support::test_stream(false).await.emitter(),
+        None,
+        CancellationToken::new(),
+    )
     .await
     .expect("the openrouter fallback delivers");
     assert_eq!(reply.reply_text, "Hello world");
@@ -411,8 +417,15 @@ async fn a_failed_openrouter_leg_falls_back_to_the_isoquant_route() {
     });
     let envelope =
         validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap();
+    let stream = support::test_stream(false).await;
     let reply = GenerationResponder::new(isoquant_generator(&server.base_url), config())
-        .respond(&envelope, None, CancellationToken::new())
+        .respond(
+            &envelope,
+            tessera::context::LoadedContext::default(),
+            stream.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("the isoquant fallback delivers");
     assert_eq!(reply.reply_text, "Hello world");

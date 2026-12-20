@@ -125,7 +125,13 @@ async fn a_delivered_attempt_traces_its_tool_round_and_terminal_spend() {
     )
     .with_tracer(tracer)
     .with_search(keyless_search())
-    .respond(&envelope, None, CancellationToken::new())
+    .respond(
+        &envelope,
+        tessera::context::LoadedContext::default(),
+        support::test_stream(false).await.emitter(),
+        None,
+        CancellationToken::new(),
+    )
     .await
     .expect("the tool turn delivers");
     // The mock's terminal usage frame carries the billed spend.
@@ -195,7 +201,13 @@ async fn a_tool_free_attempt_omits_tool_count_and_definition_bytes_on_legs() {
         config(),
     )
     .with_tracer(tracer)
-    .respond(&envelope, None, CancellationToken::new())
+    .respond(
+        &envelope,
+        tessera::context::LoadedContext::default(),
+        support::test_stream(false).await.emitter(),
+        None,
+        CancellationToken::new(),
+    )
     .await
     .expect("tool-free attempt delivers");
     let roots = exporter.roots("tessera.generation");

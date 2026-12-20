@@ -184,6 +184,19 @@ impl MemoryBackend {
         Ok(None)
     }
 
+    pub(crate) fn registered_agent(&self, id: &str) -> anyhow::Result<Option<String>> {
+        let now = (self.now_ms)();
+        let mut guard = self.state.lock().expect("memory stream lock poisoned");
+        let Some(reg) = guard.registrations.get(id) else {
+            return Ok(None);
+        };
+        if reg.expires_at_ms <= now {
+            guard.registrations.remove(id);
+            return Ok(None);
+        }
+        Ok(Some(reg.agent_id.clone()))
+    }
+
     pub(crate) fn publish_delta(
         &self,
         id: &str,

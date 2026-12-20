@@ -3,10 +3,11 @@ use axum::response::Response;
 use serde_json::json;
 use tessera_auth::{Auth, www_authenticate_header};
 use tessera_core::envelope::Envelope;
+use tessera_core::outlet::DEFAULT_OUTLET_SERVICE;
 use tessera_transport::Streams;
 
+use super::closing;
 use super::ownership::Owners;
-use super::{closing, schema_error};
 
 pub(super) struct Caller {
     pub name: String,
@@ -108,27 +109,19 @@ impl Access {
         })
     }
 
-    /// Verifies caller ownership and resolves the SSE outlet for `envelope`.
-    ///
-    /// When the caller omits `outletId` on a registry-backed server, Intake
-    /// idempotently provisions a default SSE outlet bound to
-    /// `(subject, client, agent, messageId)` and stamps `outletId` onto
-    /// `envelope` before SQS enqueueing.
+    /// Verifies caller ownership for every outlet service and resolves or
+    /// provisions the SSE outlet stream when `outlet.service == "sse"`.
     pub(super) async fn admit(
         &self,
         caller: &Caller,
         envelope: &mut Envelope,
     ) -> Result<Option<String>, Box<Response>> {
         let Some(registry) = &self.registry else {
-            return Ok(envelope.outlet_id().map(str::to_owned));
+            return Ok(envelope.outlet().outlet_id().map(str::to_owned));
         };
-        if envelope.reply_to().is_some() {
-            return Err(
-                schema_error("replyTo: register an outlet and supply outletId instead").into(),
-            );
-        }
         let agent = envelope.agent_id().to_owned();
         let message_id = envelope.message_id().to_owned();
+        let outlet_service = envelope.outlet_service().to_owned();
         let subject = &caller.subject;
         let client = &caller.name;
 
@@ -141,7 +134,36 @@ impl Access {
             return Err(forbidden().into());
         }
 
-        if let Some(explicit_id) = envelope.outlet_id().map(str::to_owned) {
+        if outlet_service != DEFAULT_OUTLET_SERVICE {
+            if !registry
+                .owners
+                .bind_message(subject, client, &agent, &message_id)
+                .await
+                .map_err(unavailable)?
+            {
+                log::debug!(
+                    subject:% = subject,
+                    client_id:% = client,
+                    agent_id:% = agent,
+                    message_id:% = message_id,
+                    outlet_service:% = outlet_service;
+                    "intake message ownership conflict"
+                );
+                return Err(forbidden().into());
+            }
+            log::debug!(
+                subject:% = subject,
+                client_id:% = client,
+                agent_id:% = agent,
+                message_id:% = message_id,
+                outlet_service:% = outlet_service,
+                outlet_mode = "service";
+                "intake outlet admitted"
+            );
+            return Ok(None);
+        }
+
+        if let Some(explicit_id) = envelope.outlet().outlet_id().map(str::to_owned) {
             if !registry
                 .streams
                 .authorized(&explicit_id, &agent, subject, client)
@@ -158,6 +180,7 @@ impl Access {
                     client_id:% = client,
                     agent_id:% = agent,
                     message_id:% = message_id,
+                    outlet_service:% = outlet_service,
                     outlet_id:% = explicit_id;
                     "intake explicit outlet denied"
                 );
@@ -168,6 +191,7 @@ impl Access {
                 client_id:% = client,
                 agent_id:% = agent,
                 message_id:% = message_id,
+                outlet_service:% = outlet_service,
                 outlet_id:% = explicit_id,
                 outlet_mode = "explicit";
                 "intake outlet admitted"
@@ -187,7 +211,8 @@ impl Access {
                 subject:% = subject,
                 client_id:% = client,
                 agent_id:% = agent,
-                message_id:% = message_id;
+                message_id:% = message_id,
+                outlet_service:% = outlet_service;
                 "intake message ownership conflict"
             );
             return Err(forbidden().into());
@@ -197,12 +222,13 @@ impl Access {
             .ensure_for_message(&agent, subject, client, &message_id)
             .await
             .map_err(unavailable)?;
-        envelope.set_outlet_id(outlet_id.clone());
+        envelope.set_sse_outlet_id(outlet_id.clone());
         log::debug!(
             subject:% = subject,
             client_id:% = client,
             agent_id:% = agent,
             message_id:% = message_id,
+            outlet_service:% = outlet_service,
             outlet_id:% = outlet_id,
             outlet_mode = "auto";
             "intake outlet admitted"

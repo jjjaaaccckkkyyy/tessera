@@ -50,14 +50,14 @@ The 7 doc guards enforce live documentation integrity:
 
 - **Consolidate per-push state in one Generation record.** Store usage counters, pending steering, settle status, verdict, and `settledAtMs` in one Redis hash keyed through `crates/tessera-core/src/keys.rs` (`Keys::generation_record`). Read selectively with field-scoped `HMGET`, never `HGETALL`.
 - **Pair every state write with expiry inside `MULTI` / `EXEC`.** Put `EXPIRE` after the mutation inside the same atomic Redis transaction so a mid-write crash never leaves TTL-less keys. Enforce short windows (such as the post-settlement steering window) in code from `settledAtMs` rather than short key expiries.
-- **Preserve at-least-once settlement order (ADR-0004, ADR-0009).** Hold SQS messages invisible with a `Heartbeat` (`ChangeMessageVisibility`). Settle a 9th receive as `delivery-cap-exceeded` and keep it for DLQ redrive. Save the terminal Outlet event before appending context, marking settlement or deleting the SQS message.
-- **Own Agent context on the server (ADR-0001, ADR-0007, ADR-0008).** Key DynamoDB context by `agentId` plus `interfaceId`. Append delivered pairs atomically, trim only during Compaction with a matching revision, and enforce idle expiry on read.
-- **Authorize resources (ADR-0009).** Verify OAuth credentials before reading an Envelope. Check both subject and client ownership and require the operation's scope. Never accept an Intake shared key, query token or callback URL.
+- **Preserve at-least-once settlement order (ADR-0004, ADR-0009, ADR-0010).** Hold SQS messages invisible with a `Heartbeat` (`ChangeMessageVisibility`). Settle a 9th receive as `delivery-cap-exceeded` and keep it for DLQ redrive. Finish the terminal Outlet event and latch `terminalBodyJson` before appending context, marking settlement, or deleting the SQS message.
+- **Own Agent context on the server (ADR-0001, ADR-0008, ADR-0011).** Key DynamoDB context by `agentId` plus `sessionId`. Load context post-SQS in Drain through `ContextLoader`. Append delivered pairs atomically, trim only during Compaction with a matching revision, and enforce idle expiry on read.
+- **Authorize resources (ADR-0009, ADR-0010).** Verify OAuth credentials before reading an Envelope. Check both subject and client ownership and require the operation's scope. Never accept an Intake shared key, query token, or caller-supplied callback URL.
 
 ## Review discipline
 
 - **Never swallow operational failures.** Propagate errors or log them with scrubbed context. Limit best-effort swallow paths strictly to documented cleanup (socket teardown, trace flush, best-effort plan notifications).
-- **Keep credentials out of logs and errors.** Omit API keys, OAuth secrets, bearer tokens, callback secrets, `replyTo` credentials, and Redis URIs at the log or error construction site instead of relying solely on downstream scrubbing.
+- **Keep credentials out of logs and errors.** Omit API keys, OAuth secrets, bearer tokens, callback secrets, raw `outlet.target` values, and Redis URIs at the log or error construction site instead of relying solely on downstream scrubbing.
 - **Enforce every documented bound.** Every concurrency cap, byte ceiling, retry limit, delivery cap, and TTL documented in prose must be enforced in code and covered by a named test, including the lawful workload at the bound.
 - **Pin third-party contracts.** Verify upstream HTTP, queue, S3, Redis, and MCP wire shapes against real dependencies or wire-exact loopback servers before branching on response shapes.
 - **Delete dead code cleanly.** Remove obsolete shims, duplicate validators, and unused exports in the same change instead of leaving parallel paths.

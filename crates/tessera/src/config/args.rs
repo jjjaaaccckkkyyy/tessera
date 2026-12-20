@@ -216,6 +216,12 @@ pub struct RunArgs {
     /// Best-effort plan events on the registered Outlet; `off` overrides `reportPlan`.
     #[arg(long, env = "WORKING_LINE_REPORTING_ENABLED", default_value = "on")]
     pub working_line_reporting_enabled: String,
+    /// Drain timeout for queued intermediate outlet frames before terminal `finish()`.
+    #[arg(long, env = "OUTLET_FLUSH_TIMEOUT_MS", default_value_t = 250)]
+    pub outlet_flush_timeout_ms: u64,
+    /// Bounded FIFO channel capacity per open `OutletStream`.
+    #[arg(long, env = "OUTLET_CHANNEL_CAPACITY", default_value_t = 256)]
+    pub outlet_channel_capacity: usize,
     /// How long a `settled` record refuses steering, in seconds.
     #[arg(long, env = "STEERING_SETTLED_WINDOW_SECONDS", default_value_t = 300)]
     pub steering_settled_window_seconds: u64,

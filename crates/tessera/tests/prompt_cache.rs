@@ -159,13 +159,15 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
     responder
         .respond(
             &make_env(InferenceRoute::openrouter("anthropic/claude-sonnet-4.5")),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )
         .await
         .expect("anthropic succeeds");
     let (_, anthropic_body) = server.recorded.last().await;
-    assert_eq!(anthropic_body["session_id"], "agent-cache:web");
+    assert_eq!(anthropic_body["session_id"], "agent-cache:default");
     assert!(
         anthropic_body.to_string().contains("\"cache_control\""),
         "anthropic leg should carry cache_control"
@@ -177,13 +179,15 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
             &make_env(InferenceRoute::openrouter(
                 "deepseek/deepseek-v4.1-flash-1017",
             )),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )
         .await
         .expect("deepseek succeeds");
     let (_, deepseek_body) = server.recorded.last().await;
-    assert_eq!(deepseek_body["session_id"], "agent-cache:web");
+    assert_eq!(deepseek_body["session_id"], "agent-cache:default");
     assert!(
         !deepseek_body.to_string().contains("\"cache_control\""),
         "deepseek leg must not carry explicit cache_control"
@@ -193,6 +197,8 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
     responder
         .respond(
             &make_env(InferenceRoute::isoquant("glm-5.3-flash")),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )

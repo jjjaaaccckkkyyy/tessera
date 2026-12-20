@@ -240,6 +240,8 @@ async fn a_long_generation_registers_its_first_batch() {
     let reply = responder
         .respond(
             &search_envelope("msg-long", "mock/register-then-answer"),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -285,6 +287,8 @@ async fn a_short_generation_stays_unregistered() {
     let reply = responder
         .respond(
             &envelope("msg-short-gen", "mock/direct"),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -389,6 +393,8 @@ async fn unregistered_tool_work_is_blocked_before_the_first_batch() {
     let reply = responder
         .respond(
             &search_envelope("msg-gated", "mock/search-then-answer"),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -432,6 +438,8 @@ async fn registration_is_sent_before_same_batch_work() {
     let reply = responder
         .respond(
             &search_envelope("msg-ordered", "mock/register-and-search-then-answer"),
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
             None,
             CancellationToken::new(),
         )

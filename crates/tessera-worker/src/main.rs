@@ -1,16 +1,18 @@
 //! `tessera-worker`: standalone SQS drain worker, LLM generation runtime, and
 //! SSE streaming outlet publisher (zero Axum, zero OAuth signing keys).
 
+use std::sync::Arc;
+
 use anyhow::Context;
 use clap::Parser;
 use tessera_core::keys::Keys;
-use tessera_core::outlet::Outlet;
+use tessera_core::outlet::{CallbackService, OutletRegistry};
 use tessera_generation::{Generator, OpenRouterConfig, PromptSource};
 use tessera_mcp::McpHandle;
 use tessera_observability::Tracer;
 use tessera_queue::claim_check::ClaimCheckStore;
 use tessera_queue::sqs::SqsFabric;
-use tessera_store::context::ContextStore;
+use tessera_store::context::{ContextLoader, ContextStore};
 use tessera_store::redis_client;
 use tessera_store::steering::SteeringDeps;
 use tessera_store::task::{TaskKnobs, TaskRegistry};
@@ -57,7 +59,15 @@ async fn main() -> anyhow::Result<()> {
     let db = aws_sdk_dynamodb::Client::new(&sdk);
 
     let streams = Streams::redis_with_pubsub(redis.clone(), redis_client, &config.redis_key_prefix);
-    let outlet = Outlet::streaming(config.outlet.clone(), streams);
+    let mut outlet_registry = OutletRegistry::with_sse(config.stream_knobs.clone(), streams);
+    if let Some(cb) = &config.callback {
+        outlet_registry.register(Arc::new(CallbackService::new(
+            cb.url.clone(),
+            cb.secret.clone(),
+            false,
+        )));
+    }
+    let outlet_registry = Arc::new(outlet_registry);
     let fabric = SqsFabric::new(&sdk, &config.queue_url);
     let store = match config.claim_bucket.as_deref() {
         Some(bucket) => {
@@ -121,8 +131,8 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_tracer(tracer.clone());
 
+    let context_loader: Arc<dyn ContextLoader> = Arc::new(context_store.clone());
     let responder = GenerationResponder::new(generator, config.generation_config.clone())
-        .with_context(context_store.clone())
         .with_mcp(mcp)
         .with_prompts(prompts)
         .with_tracer(tracer.clone())
@@ -131,15 +141,16 @@ async fn main() -> anyhow::Result<()> {
         .with_search(config.search.clone())
         .with_fetch(config.fetch.clone())
         .with_usage(usage.clone())
-        .with_plans(outlet.clone(), config.outlet.report_plan_enabled);
+        .with_plans(config.stream_knobs.report_plan_enabled);
 
     let drain = tessera_worker::drain::start(
         DrainParts {
+            context_loader,
             context: context_store,
             redis: redis.clone(),
             keys,
             fabric,
-            outlet,
+            outlet_registry,
             responder,
             default_route: config.default_route.clone(),
             store,

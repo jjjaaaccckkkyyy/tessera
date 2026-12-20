@@ -25,8 +25,11 @@ impl Inlet for Queue {
     }
     async fn push(&self, push: Push) -> InletOutcome {
         let wire: Value = serde_json::from_str(&push.envelope_json).unwrap();
-        assert!(wire["outletId"].is_string());
+        assert_eq!(wire["outlet"]["service"], "sse");
+        assert!(wire["outlet"]["target"]["outletId"].is_string());
+        assert!(wire.get("outletId").is_none());
         assert!(wire.get("replyTo").is_none());
+        assert_eq!(wire["sessionId"], "default");
         InletOutcome::Accepted {
             promote_failed: false,
         }
@@ -85,7 +88,7 @@ async fn register(app: &Router, token: &str) -> (String, String, String) {
 }
 
 fn envelope(agent: &str, outlet: &str) -> Value {
-    json!({"v":1,"agentId":agent,"outletId":outlet,"interfaceId":"web","messageId":"sample",
+    json!({"v":1,"agentId":agent,"outlet":{"service":"sse","target":{"outletId":outlet}},"interfaceId":"web","messageId":"sample",
         "messageText":"hello","queuedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
         "triage":{"confidence":1,"gate":0.5,"questions":[]}})
 }
@@ -149,26 +152,54 @@ async fn routes_check_both_subject_and_client_and_bind_message_ids_before_push()
             .status(),
         403
     );
-    // Omitting `outletId` now defaults to an idempotently provisioned SSE outlet
+    // Omitting `outlet` now defaults to an idempotently provisioned SSE outlet
     // on the same HTTP server.
     let mut no_outlet = wire.clone();
     no_outlet["messageId"] = json!("default-sse-msg");
-    no_outlet.as_object_mut().unwrap().remove("outletId");
+    no_outlet.as_object_mut().unwrap().remove("outlet");
     let default_resp = request(&app, "POST", "/v1/envelopes", &owner, no_outlet.clone()).await;
     assert_eq!(default_resp.status(), 202);
     let default_body: Value =
         serde_json::from_slice(&to_bytes(default_resp.into_body(), 4096).await.unwrap()).unwrap();
-    assert_eq!(default_body["outlet"]["kind"], "sse");
-    let provisioned_outlet = default_body["outletId"].as_str().unwrap().to_owned();
+    assert!(default_body.get("outletId").is_none());
+    assert_eq!(default_body["outlet"]["service"], "sse");
+    let provisioned_outlet = default_body["outlet"]["target"]["outletId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        default_body["outlet"]["events"],
+        format!("/v1/outlets/{provisioned_outlet}/events")
+    );
     let retry_resp = request(&app, "POST", "/v1/envelopes", &owner, no_outlet).await;
     assert_eq!(retry_resp.status(), 202);
     let retry_body: Value =
         serde_json::from_slice(&to_bytes(retry_resp.into_body(), 4096).await.unwrap()).unwrap();
-    assert_eq!(retry_body["outletId"], provisioned_outlet);
-    let mut callback = wire;
+    assert!(retry_body.get("outletId").is_none());
+    assert_eq!(
+        retry_body["outlet"]["target"]["outletId"],
+        provisioned_outlet
+    );
+    let mut callback = wire.clone();
     callback["replyTo"] = json!({"url":"https://example.test/cb","secret":"x".repeat(16)});
     assert_eq!(
         request(&app, "POST", "/v1/envelopes", &owner, callback)
+            .await
+            .status(),
+        400
+    );
+    let mut legacy_outlet_id = wire.clone();
+    legacy_outlet_id["outletId"] = json!(outlet);
+    assert_eq!(
+        request(&app, "POST", "/v1/envelopes", &owner, legacy_outlet_id)
+            .await
+            .status(),
+        400
+    );
+    let mut legacy_pref = wire;
+    legacy_pref["PreferredOutlet"] = json!({"kind":"sse"});
+    assert_eq!(
+        request(&app, "POST", "/v1/envelopes", &owner, legacy_pref)
             .await
             .status(),
         400

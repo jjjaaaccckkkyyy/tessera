@@ -4,34 +4,37 @@
 //!    that lands while the outlet, the context append, or the marks MULTI is
 //!    still running loses its register to the task guards instead of
 //!    reviving the entry.
-//! 2. Outlet delivery. In streaming mode, publishes the terminal `"reply"`
-//!    event to the registered SSE stream with timeout/retry before context
-//!    append and settle marks: a failed SSE write returns early leaving the
-//!    SQS message for redelivery, and a retried settle converges on the
-//!    original stored reply when `publish` returns a prior event id. In local
-//!    callback mode, an exhausted outlet logs "reply lost" and the settle goes
-//!    on: a duplicate generation is worse than a lost reply.
-//! 3. The context append, for delivered outcomes only: the human text plus
-//!    the AI reply, atomically, with a refreshed idle TTL. A failed append
-//!    leaves the message for redelivery; failed, stale, and cap-exceeded
-//!    settles skip this step and never touch the store.
-//! 4. The marks `MULTI`: settled status, steering clear, task retirement,
-//!    and the record TTL refresh, atomically.
-//! 5. SQS `DeleteMessage`, last, so a crash mid-settle redelivers to an
-//!    idempotent receiver instead of losing the outcome. Delivery-cap
-//!    settles skip it so the queue-side redrive moves the message to the DLQ.
-//! 6. Compaction, for delivered outcomes only: when the store grew past the
-//!    cap, one inference folds the dropped prefix into a fresh summary and
-//!    the rewrite trims the messages back under the cap.
+//! 2. `stream.finish(body)`. When a replayable service (`sse`) returns
+//!    `TerminalReceipt { canonical: Some(stored), .. }`, `stored` becomes the
+//!    canonical `CallbackBody`. After `finish()` succeeds, `HSETNX
+//!    terminalBodyJson <canonical_json>` plus `EXPIRE` commits inside one
+//!    atomic Redis `MULTI` so redeliveries skip LLM re-generation and resume
+//!    post-finish settlement cleanly.
+//! 3. Error handling:
+//!    - `OutletError::Cancelled` / `Retryable`: return early without writing
+//!      `terminalBodyJson`, appending context, marking settled, or deleting SQS.
+//!    - `OutletError::Permanent`: skip context append, mark poison (`settled`
+//!      + `failed`), and clean up S3/SQS per `disposition`.
+//!    - `OutletError::Exhausted`: settle anyway only when the service declares
+//!      `capabilities().settle_on_exhausted == true`; otherwise return early.
+//! 4. Post-finish settlement (`resume_post_finish_settle`):
+//!    - Context append for delivered outcomes only (keyed by `ContextKey`).
+//!    - Marks `MULTI`: `settled`, verdict, `settledAtMs`, steering clear, task
+//!      retirement, and TTL refresh.
+//!    - S3 claim-check delete and SQS `DeleteMessage` (only for
+//!      `Disposition::Delete`).
+//!    - Compaction for delivered outcomes only.
 
 use super::Claim;
+use crate::context::ContextKey;
 use crate::envelope::Envelope;
 use crate::keys::Keys;
-use crate::outlet::{CallbackBody, Outcome};
+use crate::outlet::{CallbackBody, Outcome, OutletError, OutletStream};
 use crate::record::{
     GENERATION_RECORD_SETTLED_AT_FIELD, GENERATION_RECORD_SETTLED_STATUS,
     GENERATION_RECORD_STATUS_FIELD, GENERATION_RECORD_STEERING_COUNT_FIELD,
-    GENERATION_RECORD_STEERING_JSON_FIELD, GENERATION_RECORD_VERDICT_FIELD,
+    GENERATION_RECORD_STEERING_JSON_FIELD, GENERATION_RECORD_TERMINAL_BODY_FIELD,
+    GENERATION_RECORD_VERDICT_FIELD,
 };
 
 use super::Shared;
@@ -136,28 +139,77 @@ pub fn clear_stale_steering_marks(keys: &crate::keys::Keys, message_id: &str) ->
     pipe
 }
 
-pub(super) async fn settle<R: Responder>(
+/// Marks a push poison (`status = settled`, `verdict = failed`), retires task
+/// state, refreshes the TTL, deletes any claim-check object for
+/// `Disposition::Delete`, and deletes the SQS message only when
+/// `disposition == Disposition::Delete`.
+pub(super) async fn mark_poison_and_cleanup<R>(
     shared: &Shared<R>,
     envelope: &Envelope,
-    body: CallbackBody,
     receipt: &str,
     disposition: Disposition,
     claim: Option<&Claim>,
-    parent: Option<&opentelemetry::trace::SpanContext>,
 ) {
-    // The list-versus-settle race closes here: from this write until the
-    // settle MULTI below confirms, the registry refuses late task writes
-    // and the live list skips this push. The write carries the record TTL
-    // in the same MULTI — a first-delivery settle can create the record
-    // here, and a crash between two separate writes would strand it without
-    // expiry. A write failure leaves the message for redelivery.
+    let marks = settle_marks(
+        &shared.keys,
+        envelope,
+        TaskDoneVerdict::Failed,
+        shared.knobs.record_ttl_seconds,
+        crate::record::now_ms(),
+    );
+    let mut con = shared.redis.clone();
+    if let Err(error) = marks
+        .query_async::<(Vec<Option<String>>, i64, i64)>(&mut con)
+        .await
+    {
+        log::error!(
+            error:%,
+            message_id = envelope.message_id();
+            "poison marks MULTI failed — message left for redelivery"
+        );
+        return;
+    }
+    if disposition == Disposition::Delete {
+        if let Some(claim) = claim {
+            super::delete_claim(claim, envelope.message_id()).await;
+        }
+        shared.delete(receipt).await;
+    }
+    log::info!(
+        verdict = TaskDoneVerdict::Failed.as_str(),
+        disposition:?;
+        "poison settled"
+    );
+}
+
+pub(super) struct SettleContext<'a> {
+    pub envelope: &'a Envelope,
+    pub receipt: &'a str,
+    pub disposition: Disposition,
+    pub claim: Option<&'a Claim>,
+    pub parent: Option<&'a opentelemetry::trace::SpanContext>,
+}
+
+pub(super) async fn settle<R: Responder>(
+    shared: &Shared<R>,
+    ctx: SettleContext<'_>,
+    stream: OutletStream,
+    body: CallbackBody,
+) {
+    let SettleContext {
+        envelope,
+        receipt,
+        disposition,
+        claim,
+        parent,
+    } = ctx;
     let record = shared.keys.generation_record(envelope.message_id());
     let mut settling = redis::pipe();
     settling
         .atomic()
         .cmd("HSET")
         .arg(&record)
-        .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
+        .arg(GENERATION_RECORD_STATUS_FIELD)
         .arg(crate::record::GENERATION_RECORD_SETTLING_STATUS)
         .ignore()
         .cmd("EXPIRE")
@@ -166,36 +218,134 @@ pub(super) async fn settle<R: Responder>(
         .ignore();
     if let Err(error) = settling.query_async::<()>(&mut shared.redis.clone()).await {
         log::error!(error:%; "settling MULTI failed — message left for redelivery");
+        stream.abort().await;
         return;
     }
     log::debug!(stage = "settling_marked", outcome:? = body.outcome; "settle stage completed");
-    let body = match shared
-        .outlet
-        .deliver(&body, envelope.outlet_id(), envelope.reply_to().as_ref())
-        .await
-    {
-        Ok(canonical) => {
-            log::debug!(stage = "outlet_delivered", outlet_id = envelope.outlet_id().unwrap_or(""), outcome:? = canonical.outcome; "settle stage completed");
+
+    let canonical = match stream.finish(body.clone()).await {
+        Ok(terminal) => {
+            let canonical = terminal.canonical.unwrap_or(body);
+            log::debug!(
+                stage = "outlet_delivered",
+                outlet_service = envelope.outlet_service(),
+                outcome:? = canonical.outcome,
+                dropped_events = terminal.dropped_events,
+                terminal_attempts = terminal.terminal_attempts;
+                "settle stage completed"
+            );
+            if let Ok(canonical_json) = serde_json::to_string(&canonical) {
+                let mut save = redis::pipe();
+                save.atomic()
+                    .cmd("HSETNX")
+                    .arg(&record)
+                    .arg(GENERATION_RECORD_TERMINAL_BODY_FIELD)
+                    .arg(&canonical_json)
+                    .ignore()
+                    .cmd("EXPIRE")
+                    .arg(&record)
+                    .arg(shared.knobs.record_ttl_seconds)
+                    .ignore();
+                if let Err(error) = save.query_async::<()>(&mut shared.redis.clone()).await {
+                    // Continue so settle_marks can commit without re-running the LLM; if Redis is down, settle_marks fails and leaves SQS for redelivery.
+                    log::warn!(
+                        error:%,
+                        message_id = envelope.message_id();
+                        "terminalBodyJson HSETNX MULTI failed — continuing settlement"
+                    );
+                }
+            }
             canonical
         }
-        Err(error) => {
-            if shared.outlet.is_streaming() {
+        Err(OutletError::Cancelled) => {
+            log::warn!(
+                outcome:? = body.outcome;
+                "outlet finish cancelled — message left for redelivery"
+            );
+            return;
+        }
+        Err(OutletError::Permanent { code, reason }) => {
+            log::warn!(
+                error_code = code,
+                reason:%,
+                outcome:? = body.outcome;
+                "outlet finish permanently refused — marking poison"
+            );
+            mark_poison_and_cleanup(shared, envelope, receipt, disposition, claim).await;
+            return;
+        }
+        Err(OutletError::Retryable { reason }) => {
+            log::warn!(
+                reason:%,
+                outcome:? = body.outcome;
+                "outlet finish retryable failure — message left for redelivery"
+            );
+            return;
+        }
+        Err(OutletError::Exhausted { attempts, last }) => {
+            let settle_on_exhausted = shared
+                .outlet_registry
+                .capabilities(envelope.outlet_service())
+                .is_some_and(|c| c.settle_on_exhausted);
+            if !settle_on_exhausted {
                 log::error!(
-                    outcome:? = body.outcome,
-                    error:%;
-                    "streaming outlet failed — message left for redelivery"
+                    attempts,
+                    last:%,
+                    outcome:? = body.outcome;
+                    "outlet exhausted — message left for redelivery"
                 );
                 return;
             }
-            log::error!(outcome:? = body.outcome, error:%; "outlet exhausted — reply lost");
+            log::error!(
+                attempts,
+                last:%,
+                outcome:? = body.outcome;
+                "outlet exhausted — reply lost"
+            );
             body
         }
+        Err(OutletError::UnknownService { service }) => {
+            log::warn!(
+                outlet_service = service;
+                "unknown outlet service during finish — leaving SQS for redelivery"
+            );
+            return;
+        }
     };
-    // Only settled delivered pairs reach the store: the human text plus the
-    // AI reply, appended before the marks MULTI so a failed append leaves the
-    // message for redelivery instead of settling a history gap. Failed,
-    // stale, and cap-exceeded settles never touch the store.
-    if let Err(error) = crate::context::append_settled_pair(&shared.context, envelope, &body).await
+
+    resume_post_finish_settle(
+        shared,
+        SettleContext {
+            envelope,
+            receipt,
+            disposition,
+            claim,
+            parent,
+        },
+        canonical,
+    )
+    .await;
+}
+
+/// Runs post-finish durability: context append (delivered only), `settle_marks`
+/// `MULTI`, claim-check + SQS delete (for `Disposition::Delete`), and
+/// post-settle compaction. Safe to invoke on redelivery when `terminalBodyJson`
+/// is already saved in Redis.
+pub(super) async fn resume_post_finish_settle<R: Responder>(
+    shared: &Shared<R>,
+    ctx: SettleContext<'_>,
+    body: CallbackBody,
+) {
+    let SettleContext {
+        envelope,
+        receipt,
+        disposition,
+        claim,
+        parent,
+    } = ctx;
+    let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
+    if let Err(error) =
+        crate::context::append_settled_pair(&shared.context, &key, envelope, &body).await
     {
         log::error!(error:%; "context append failed — message left for redelivery");
         return;
@@ -234,17 +384,11 @@ pub(super) async fn settle<R: Responder>(
         }
     }
     if disposition == Disposition::Delete {
-        // The object goes before the SQS delete; the cap settle keeps both
-        // with the pointer for the DLQ audit copy.
         if let Some(claim) = claim {
             super::delete_claim(claim, envelope.message_id()).await;
         }
         shared.delete(receipt).await;
     }
-    // Compaction runs after the settle completed: the outcome is already
-    // durable, so a compaction failure only logs and the next over-cap
-    // settle retries. Only delivered outcomes can push the store over the
-    // cap; everything else skips inside the compactor.
     if let Some(compactor) = &shared.compactor {
         match compactor.compact_settled(envelope, &body, parent).await {
             Ok(crate::compaction::Compacted::Compacted { kept }) => {
@@ -261,7 +405,7 @@ pub(super) async fn settle<R: Responder>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -277,11 +421,14 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::context::ContextStore;
-    use crate::drain::{DrainKnobs, StubResponder};
+    use crate::context::{ContextError, ContextLoader, ContextStore, LoadedContext};
+    use crate::drain::{AttemptError, DrainKnobs, Reply, StubResponder, run_generation};
     use crate::envelope::{InferenceRoute, validate_envelope};
-    use crate::outlet::{Outlet, OutletConfig};
-    use crate::sqs::SqsFabric;
+    use crate::outlet::{
+        BoxFuture, CallbackService, OutletCapabilities, OutletEmitter, OutletEvent, OutletRegistry,
+        OutletService, OutletSink, OutletTarget, StreamKnobs, StreamOpen, TerminalReceipt,
+    };
+    use crate::sqs::{Received, SqsFabric};
 
     async fn read_resp_command<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option<Vec<String>> {
         let mut line = String::new();
@@ -316,58 +463,137 @@ mod tests {
         }
     }
 
+    fn resp_bulk(val: Option<&str>) -> String {
+        match val {
+            Some(s) => format!("${}\r\n{}\r\n", s.len(), s),
+            None => "$-1\r\n".to_owned(),
+        }
+    }
+
     async fn start_fake_redis() -> (
         redis::aio::ConnectionManager,
         Arc<Mutex<Vec<Vec<String>>>>,
+        Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
         tokio::task::JoinHandle<()>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let commands: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let store: Arc<Mutex<HashMap<String, HashMap<String, String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let recorded = Arc::clone(&commands);
+        let state = Arc::clone(&store);
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let recorded = Arc::clone(&recorded);
+                let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut reader = BufReader::new(read_half);
                     let mut in_multi = false;
-                    let mut queued: Vec<String> = Vec::new();
+                    let mut queued: Vec<Vec<String>> = Vec::new();
                     while let Some(cmd) = read_resp_command(&mut reader).await {
                         let name = cmd
                             .first()
                             .map(|s| s.to_ascii_uppercase())
                             .unwrap_or_default();
-                        recorded.lock().await.push(cmd);
+                        recorded.lock().await.push(cmd.clone());
                         if in_multi {
                             if name == "EXEC" {
                                 in_multi = false;
                                 let mut reply = format!("*{}\r\n", queued.len());
+                                let mut db = state.lock().await;
                                 for q in queued.drain(..) {
-                                    if q == "HMGET" {
-                                        reply.push_str("*1\r\n$-1\r\n");
-                                    } else {
-                                        reply.push_str(":1\r\n");
+                                    let op = q
+                                        .first()
+                                        .map(|s| s.to_ascii_uppercase())
+                                        .unwrap_or_default();
+                                    match op.as_str() {
+                                        "HMGET" => {
+                                            let key = q.get(1).cloned().unwrap_or_default();
+                                            let fields = &q[2..];
+                                            reply.push_str(&format!("*{}\r\n", fields.len()));
+                                            for f in fields {
+                                                let v = db
+                                                    .get(&key)
+                                                    .and_then(|h| h.get(f))
+                                                    .map(String::as_str);
+                                                reply.push_str(&resp_bulk(v));
+                                            }
+                                        }
+                                        "HSET" => {
+                                            let key = q.get(1).cloned().unwrap_or_default();
+                                            let hash = db.entry(key).or_default();
+                                            let mut added = 0i64;
+                                            for pair in q[2..].chunks(2) {
+                                                if pair.len() == 2
+                                                    && hash
+                                                        .insert(pair[0].clone(), pair[1].clone())
+                                                        .is_none()
+                                                {
+                                                    added += 1;
+                                                }
+                                            }
+                                            reply.push_str(&format!(":{added}\r\n"));
+                                        }
+                                        "HSETNX" => {
+                                            let key = q.get(1).cloned().unwrap_or_default();
+                                            let field = q.get(2).cloned().unwrap_or_default();
+                                            let val = q.get(3).cloned().unwrap_or_default();
+                                            let hash = db.entry(key).or_default();
+                                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                                hash.entry(field)
+                                            {
+                                                e.insert(val);
+                                                reply.push_str(":1\r\n");
+                                            } else {
+                                                reply.push_str(":0\r\n");
+                                            }
+                                        }
+                                        "HDEL" => {
+                                            let key = q.get(1).cloned().unwrap_or_default();
+                                            let mut removed = 0i64;
+                                            if let Some(hash) = db.get_mut(&key) {
+                                                for f in &q[2..] {
+                                                    if hash.remove(f).is_some() {
+                                                        removed += 1;
+                                                    }
+                                                }
+                                            }
+                                            reply.push_str(&format!(":{removed}\r\n"));
+                                        }
+                                        _ => reply.push_str(":1\r\n"),
                                     }
                                 }
                                 let _ = write_half.write_all(reply.as_bytes()).await;
                             } else {
-                                queued.push(name);
+                                queued.push(cmd);
                                 let _ = write_half.write_all(b"+QUEUED\r\n").await;
                             }
                             continue;
                         }
                         let response = match name.as_str() {
-                            "HELLO" => "-ERR unknown command 'HELLO'\r\n",
-                            "PING" => "+PONG\r\n",
+                            "HELLO" => "-ERR unknown command 'HELLO'\r\n".to_owned(),
+                            "PING" => "+PONG\r\n".to_owned(),
                             "MULTI" => {
                                 in_multi = true;
-                                "+OK\r\n"
+                                "+OK\r\n".to_owned()
                             }
-                            _ => "+OK\r\n",
+                            "HMGET" => {
+                                let db = state.lock().await;
+                                let key = cmd.get(1).cloned().unwrap_or_default();
+                                let fields = &cmd[2..];
+                                let mut out = format!("*{}\r\n", fields.len());
+                                for f in fields {
+                                    let v = db.get(&key).and_then(|h| h.get(f)).map(String::as_str);
+                                    out.push_str(&resp_bulk(v));
+                                }
+                                out
+                            }
+                            _ => "+OK\r\n".to_owned(),
                         };
                         let _ = write_half.write_all(response.as_bytes()).await;
                     }
@@ -380,7 +606,7 @@ mod tests {
                 redis::aio::ConnectionManagerConfig::new().set_number_of_retries(0),
             )
             .unwrap();
-        (manager, commands, task)
+        (manager, commands, store, task)
     }
 
     async fn start_fake_sqs() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
@@ -404,15 +630,29 @@ mod tests {
         (format!("http://{addr}"), deletes, task)
     }
 
-    async fn shared_for_test(
-        outlet: Outlet,
+    fn knobs() -> StreamKnobs {
+        StreamKnobs {
+            report_plan_enabled: true,
+            attempts: 2,
+            attempt_timeout: Duration::from_millis(250),
+            backoff_base: Duration::from_millis(10),
+            flush_timeout: Duration::from_millis(100),
+            channel_capacity: 64,
+        }
+    }
+
+    async fn shared_for_test<R: Responder>(
+        registry: OutletRegistry,
+        responder: R,
+        context_loader: Option<Arc<dyn ContextLoader>>,
     ) -> (
-        Shared<StubResponder>,
+        Shared<R>,
         Arc<Mutex<Vec<Vec<String>>>>,
+        Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
         Arc<AtomicUsize>,
         Vec<tokio::task::JoinHandle<()>>,
     ) {
-        let (redis, commands, redis_task) = start_fake_redis().await;
+        let (redis, commands, store, redis_task) = start_fake_redis().await;
         let (sqs_endpoint, sqs_deletes, sqs_task) = start_fake_sqs().await;
         let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .endpoint_url(&sqs_endpoint)
@@ -425,13 +665,14 @@ mod tests {
         let fabric = SqsFabric::new(&sdk, &format!("{sqs_endpoint}/000000000000/test-q"));
         let keys = Keys::with_prefix("test:");
         let context = ContextStore::memory(keys.clone(), 3600);
+        let loader = context_loader.unwrap_or_else(|| Arc::new(context.clone()));
         let shared = Shared {
             redis,
             keys,
             extender: Arc::new(fabric.clone()),
             fabric,
-            outlet,
-            responder: StubResponder::default(),
+            outlet_registry: Arc::new(registry),
+            responder,
             default_route: vec![InferenceRoute::openrouter("a/b")],
             store: None,
             usage: None,
@@ -449,25 +690,25 @@ mod tests {
                 error_backoff: Duration::from_millis(50),
                 shutdown_grace: Duration::from_secs(5),
             },
+            context_loader: loader,
             context,
             cancel: CancellationToken::new(),
             unsettled: Arc::new(Mutex::new(HashSet::new())),
         };
-        (shared, commands, sqs_deletes, vec![redis_task, sqs_task])
+        (
+            shared,
+            commands,
+            store,
+            sqs_deletes,
+            vec![redis_task, sqs_task],
+        )
     }
 
-    fn streaming_config() -> OutletConfig {
-        OutletConfig {
-            callback_url: String::new(),
-            callback_secret: String::new(),
-            attempts: 2,
-            attempt_timeout: Duration::from_millis(250),
-            backoff_base: Duration::from_millis(10),
-            report_plan_enabled: true,
-        }
-    }
-
-    fn envelope_with_outlet(message_id: &str, outlet_id: Option<&str>) -> Envelope {
+    fn envelope_sse(
+        message_id: &str,
+        session_id: Option<&str>,
+        outlet_id: Option<&str>,
+    ) -> Envelope {
         let mut wire = json!({
             "v": 1,
             "agentId": "agent-1",
@@ -477,34 +718,213 @@ mod tests {
             "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-20T00:00:00.000Z"
         });
+        if let Some(sid) = session_id {
+            wire["sessionId"] = json!(sid);
+        }
         if let Some(id) = outlet_id {
-            wire["outletId"] = json!(id);
+            wire["outlet"] = json!({"service": "sse", "target": {"outletId": id}});
         }
         validate_envelope(&wire, &[InferenceRoute::openrouter("a/b")]).unwrap()
     }
 
+    fn envelope_service(message_id: &str, service: &str) -> Envelope {
+        let wire = json!({
+            "v": 1,
+            "agentId": "agent-1",
+            "interfaceId": "web",
+            "messageText": "hello",
+            "messageId": message_id,
+            "outlet": {"service": service, "target": {}},
+            "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+            "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
+        validate_envelope(&wire, &[InferenceRoute::openrouter("a/b")]).unwrap()
+    }
+
+    fn received(receipt: &str, receive_count: u32) -> Received {
+        Received {
+            body: "{}".into(),
+            receipt_handle: receipt.into(),
+            sent_timestamp_ms: None,
+            receive_count: Some(receive_count),
+        }
+    }
+
+    struct FaultService {
+        name: &'static str,
+        open_err: Option<OutletError>,
+        finish_err: Option<OutletError>,
+        settle_on_exhausted: bool,
+        aborted: Arc<AtomicUsize>,
+    }
+
+    impl OutletService for FaultService {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn capabilities(&self) -> OutletCapabilities {
+            OutletCapabilities {
+                settle_on_exhausted: self.settle_on_exhausted,
+            }
+        }
+
+        fn validate_target(&self, _target: &OutletTarget) -> Result<(), OutletError> {
+            Ok(())
+        }
+
+        fn open_sink<'a>(
+            &'a self,
+            _open: &'a StreamOpen,
+        ) -> BoxFuture<'a, Result<Box<dyn OutletSink>, OutletError>> {
+            let open_err = self.open_err.clone();
+            let finish_err = self.finish_err.clone();
+            let aborted = Arc::clone(&self.aborted);
+            Box::pin(async move {
+                if let Some(err) = open_err {
+                    return Err(err);
+                }
+                Ok(Box::new(FaultSink {
+                    finish_err,
+                    aborted,
+                }) as Box<dyn OutletSink>)
+            })
+        }
+    }
+
+    struct FaultSink {
+        finish_err: Option<OutletError>,
+        aborted: Arc<AtomicUsize>,
+    }
+
+    impl OutletSink for FaultSink {
+        fn send<'a>(&'a mut self, _event: OutletEvent) -> BoxFuture<'a, Result<(), OutletError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn finish<'a>(
+            &'a mut self,
+            _body: &'a CallbackBody,
+        ) -> BoxFuture<'a, Result<TerminalReceipt, OutletError>> {
+            let err = self.finish_err.clone();
+            Box::pin(async move {
+                match err {
+                    Some(err) => Err(err),
+                    None => Ok(TerminalReceipt {
+                        canonical: None,
+                        external_id: None,
+                        dropped_events: 0,
+                        terminal_attempts: 1,
+                    }),
+                }
+            })
+        }
+
+        fn abort(self: Box<Self>) -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                self.aborted.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct CountingResponder {
+        calls: Arc<AtomicUsize>,
+        reply: &'static str,
+    }
+
+    impl Responder for CountingResponder {
+        async fn respond(
+            &self,
+            _envelope: &Envelope,
+            context: LoadedContext,
+            _emitter: OutletEmitter,
+            _delivery_count: Option<u32>,
+            _cancel: CancellationToken,
+        ) -> Result<Reply, AttemptError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Reply::text(format!(
+                "{}:ctx={}",
+                self.reply,
+                context.context.messages.len()
+            )))
+        }
+    }
+
+    struct CountingUnavailableLoader {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ContextLoader for CountingUnavailableLoader {
+        fn load<'a>(
+            &'a self,
+            _key: &'a ContextKey,
+        ) -> BoxFuture<'a, Result<LoadedContext, ContextError>> {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(ContextError::Unavailable("ddb down".into()))
+            })
+        }
+    }
+
     #[tokio::test]
-    async fn failed_sse_write_returns_early_leaving_sqs_for_redelivery() {
-        let streams = Streams::memory();
-        let outlet = Outlet::streaming(streaming_config(), streams);
-        let (shared, commands, sqs_deletes, tasks) = shared_for_test(outlet).await;
-        let env = envelope_with_outlet("m-fail-sse", Some("unregistered-outlet-id"));
+    async fn retryable_finish_returns_early_leaving_sqs_for_redelivery() {
+        let aborted = Arc::new(AtomicUsize::new(0));
+        let mut registry = OutletRegistry::new(knobs());
+        registry.register(Arc::new(FaultService {
+            name: "fault",
+            open_err: None,
+            finish_err: Some(OutletError::Retryable {
+                reason: "temporary 503".into(),
+            }),
+            settle_on_exhausted: false,
+            aborted,
+        }));
+        let (shared, commands, store, sqs_deletes, tasks) =
+            shared_for_test(registry, StubResponder::default(), None).await;
+        let env = envelope_service("m-retry-finish", "fault");
+        let stream = shared
+            .outlet_registry
+            .open_stream(
+                super::super::stream_open_for(&env),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         let body = CallbackBody::delivered(&env, "answer".into(), Map::new());
 
         settle(
             &shared,
-            &env,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-1",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
+            stream,
             body,
-            "receipt-1",
-            Disposition::Delete,
-            None,
-            None,
         )
         .await;
 
         assert_eq!(sqs_deletes.load(Ordering::SeqCst), 0);
-        let loaded = shared.context.load("agent-1", "web").await.unwrap();
-        assert!(loaded.messages.is_empty());
+        let key = ContextKey::new("agent-1", "default");
+        assert!(
+            shared
+                .context
+                .load(&key)
+                .await
+                .unwrap()
+                .context
+                .messages
+                .is_empty()
+        );
+        let db = store.lock().await;
+        assert!(
+            db.get("test:gen:m-retry-finish")
+                .and_then(|h| h.get("terminalBodyJson"))
+                .is_none()
+        );
         let cmds = commands.lock().await;
         assert!(!cmds.iter().any(|c| {
             c.first().is_some_and(|op| op.eq_ignore_ascii_case("HSET"))
@@ -516,11 +936,124 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retried_settlement_converges_on_original_stored_reply() {
+    async fn permanent_finish_marks_poison_skips_context_and_deletes_sqs() {
+        let aborted = Arc::new(AtomicUsize::new(0));
+        let mut registry = OutletRegistry::new(knobs());
+        registry.register(Arc::new(FaultService {
+            name: "fault",
+            open_err: None,
+            finish_err: Some(OutletError::Permanent {
+                code: "forbidden",
+                reason: "sink 403".into(),
+            }),
+            settle_on_exhausted: false,
+            aborted,
+        }));
+        let (shared, _commands, store, sqs_deletes, tasks) =
+            shared_for_test(registry, StubResponder::default(), None).await;
+        let env = envelope_service("m-perm-finish", "fault");
+        let stream = shared
+            .outlet_registry
+            .open_stream(
+                super::super::stream_open_for(&env),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let body = CallbackBody::delivered(&env, "answer".into(), Map::new());
+
+        settle(
+            &shared,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-perm",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
+            stream,
+            body,
+        )
+        .await;
+
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 1);
+        let key = ContextKey::new("agent-1", "default");
+        assert!(
+            shared
+                .context
+                .load(&key)
+                .await
+                .unwrap()
+                .context
+                .messages
+                .is_empty()
+        );
+        let db = store.lock().await;
+        let rec = db.get("test:gen:m-perm-finish").expect("record written");
+        assert_eq!(rec.get("status").map(String::as_str), Some("settled"));
+        assert_eq!(rec.get("verdict").map(String::as_str), Some("failed"));
+        assert!(rec.get("terminalBodyJson").is_none());
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_finish_does_not_persist_terminal_body_or_settle() {
+        let aborted = Arc::new(AtomicUsize::new(0));
+        let mut registry = OutletRegistry::new(knobs());
+        registry.register(Arc::new(FaultService {
+            name: "fault",
+            open_err: None,
+            finish_err: Some(OutletError::Cancelled),
+            settle_on_exhausted: false,
+            aborted,
+        }));
+        let (shared, _commands, store, sqs_deletes, tasks) =
+            shared_for_test(registry, StubResponder::default(), None).await;
+        let env = envelope_service("m-cancel-finish", "fault");
+        let stream = shared
+            .outlet_registry
+            .open_stream(
+                super::super::stream_open_for(&env),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let body = CallbackBody::delivered(&env, "answer".into(), Map::new());
+
+        settle(
+            &shared,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-cancel",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
+            stream,
+            body,
+        )
+        .await;
+
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 0);
+        let db = store.lock().await;
+        let rec = db
+            .get("test:gen:m-cancel-finish")
+            .expect("settling written");
+        assert_eq!(rec.get("status").map(String::as_str), Some("settling"));
+        assert!(rec.get("terminalBodyJson").is_none());
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn retried_settlement_converges_on_original_stored_reply_and_persists_terminal_body() {
         let streams = Streams::memory();
         let outlet_id = streams.register("agent-1", "sub-1", "cli-1").await.unwrap();
-        let outlet = Outlet::streaming(streaming_config(), streams.clone());
-        let env = envelope_with_outlet("m-retry-sse", Some(&outlet_id));
+        let registry = OutletRegistry::with_sse(knobs(), streams.clone());
+        let env = envelope_sse("m-retry-sse", Some("sess-a"), Some(&outlet_id));
 
         // Attempt 1 stored a delivered reply on the stream before crashing.
         let original = CallbackBody::delivered(&env, "original stored reply".into(), Map::new());
@@ -535,30 +1068,51 @@ mod tests {
             .await
             .unwrap();
 
-        // Redelivery runs settle with a divergent reply (even a different outcome).
-        let (shared, commands, sqs_deletes, tasks) = shared_for_test(outlet).await;
+        let (shared, commands, store, sqs_deletes, tasks) =
+            shared_for_test(registry, StubResponder::default(), None).await;
+        let stream = shared
+            .outlet_registry
+            .open_stream(
+                super::super::stream_open_for(&env),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         let divergent = CallbackBody::failed(&env, "divergent late failure");
         settle(
             &shared,
-            &env,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-2",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
+            stream,
             divergent,
-            "receipt-2",
-            Disposition::Delete,
-            None,
-            None,
         )
         .await;
 
         assert_eq!(sqs_deletes.load(Ordering::SeqCst), 1);
-        let loaded = shared.context.load("agent-1", "web").await.unwrap();
+        let key = ContextKey::new("agent-1", "sess-a");
+        let loaded = shared.context.load(&key).await.unwrap().context;
         assert_eq!(loaded.messages.len(), 2);
         assert_eq!(loaded.messages[0].text, "hello");
         assert_eq!(loaded.messages[1].text, "original stored reply");
 
+        let db = store.lock().await;
+        let saved = db
+            .get("test:gen:m-retry-sse")
+            .and_then(|h| h.get("terminalBodyJson"))
+            .expect("terminalBodyJson saved");
+        let parsed: CallbackBody = serde_json::from_str(saved).unwrap();
+        assert_eq!(parsed.reply_text.as_deref(), Some("original stored reply"));
+
         let cmds = commands.lock().await;
         assert!(cmds.iter().any(|c| {
-            c.first().is_some_and(|op| op.eq_ignore_ascii_case("HSET"))
-                && c.windows(2).any(|w| w == ["verdict", "accomplished"])
+            c.first()
+                .is_some_and(|op| op.eq_ignore_ascii_case("HSETNX"))
+                && c.get(2).map(String::as_str) == Some("terminalBodyJson")
         }));
         for task in tasks {
             task.abort();
@@ -566,39 +1120,354 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callback_mode_exhausted_still_settles_and_deletes() {
-        let outlet = Outlet::new(OutletConfig {
-            callback_url: "http://127.0.0.1:1/unreachable".into(),
-            callback_secret: "callback-secret-0123456789".into(),
+    async fn callback_mode_exhausted_still_settles_and_deletes_when_opted_in() {
+        let mut registry = OutletRegistry::new(StreamKnobs {
             attempts: 1,
             attempt_timeout: Duration::from_millis(100),
             backoff_base: Duration::from_millis(10),
-            report_plan_enabled: true,
+            ..knobs()
         });
-        let (shared, commands, sqs_deletes, tasks) = shared_for_test(outlet).await;
-        let env = envelope_with_outlet("m-cb-exhausted", None);
+        registry.register(Arc::new(CallbackService::new(
+            "http://127.0.0.1:1/unreachable",
+            "callback-secret-0123456789",
+            true,
+        )));
+        let (shared, _commands, store, sqs_deletes, tasks) =
+            shared_for_test(registry, StubResponder::default(), None).await;
+        let env = envelope_service("m-cb-exhausted", "callback");
+        let stream = shared
+            .outlet_registry
+            .open_stream(
+                super::super::stream_open_for(&env),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         let body = CallbackBody::delivered(&env, "local reply".into(), Map::new());
 
         settle(
             &shared,
-            &env,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-3",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
+            stream,
             body,
-            "receipt-3",
-            Disposition::Delete,
-            None,
-            None,
         )
         .await;
 
         assert_eq!(sqs_deletes.load(Ordering::SeqCst), 1);
-        let loaded = shared.context.load("agent-1", "web").await.unwrap();
+        let key = ContextKey::new("agent-1", "default");
+        let loaded = shared.context.load(&key).await.unwrap().context;
         assert_eq!(loaded.messages.len(), 2);
         assert_eq!(loaded.messages[1].text, "local reply");
-        let cmds = commands.lock().await;
-        assert!(cmds.iter().any(|c| {
-            c.first().is_some_and(|op| op.eq_ignore_ascii_case("HSET"))
-                && c.iter().any(|arg| arg == "settled")
+        let db = store.lock().await;
+        assert_eq!(
+            db.get("test:gen:m-cb-exhausted")
+                .and_then(|h| h.get("status"))
+                .map(String::as_str),
+            Some("settled")
+        );
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_service_abandons_sqs_and_past_cap_marks_poison_for_dlq() {
+        let streams = Streams::memory();
+        let registry = OutletRegistry::with_sse(knobs(), streams);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (shared, _commands, store, sqs_deletes, tasks) = shared_for_test(
+            registry,
+            CountingResponder {
+                calls: Arc::clone(&calls),
+                reply: "never",
+            },
+            None,
+        )
+        .await;
+        let env = envelope_service("m-unknown-svc", "future-service");
+
+        // Delivery 1: rolling-deploy skew abandons SQS without deleting or marking poison.
+        let cancel = CancellationToken::new();
+        let hold = super::super::start_hold(&shared, "r-1", &cancel).await;
+        run_generation(
+            &shared,
+            &env,
+            &received("r-1", 1),
+            hold,
+            cancel,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 0);
+        assert!(store.lock().await.get("test:gen:m-unknown-svc").is_none());
+
+        // Delivery 9 (past DELIVERY_CAP): marks poison and keeps SQS for DLQ redrive.
+        super::super::attempt_inline(&shared, &env, &received("r-9", 9), 9).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 0);
+        let db = store.lock().await;
+        let rec = db.get("test:gen:m-unknown-svc").expect("poison marked");
+        assert_eq!(rec.get("status").map(String::as_str), Some("settled"));
+        assert_eq!(rec.get("verdict").map(String::as_str), Some("failed"));
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn known_service_permanent_open_error_marks_poison_and_deletes_immediately() {
+        let streams = Streams::memory();
+        let registry = OutletRegistry::with_sse(knobs(), streams);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (shared, _commands, store, sqs_deletes, tasks) = shared_for_test(
+            registry,
+            CountingResponder {
+                calls: Arc::clone(&calls),
+                reply: "never",
+            },
+            None,
+        )
+        .await;
+        let env = envelope_sse("m-missing-stream", None, Some("missing-outlet-id"));
+        let cancel = CancellationToken::new();
+        let hold = super::super::start_hold(&shared, "r-miss", &cancel).await;
+        run_generation(
+            &shared,
+            &env,
+            &received("r-miss", 1),
+            hold,
+            cancel,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 1);
+        let db = store.lock().await;
+        let rec = db.get("test:gen:m-missing-stream").expect("poison marked");
+        assert_eq!(rec.get("status").map(String::as_str), Some("settled"));
+        assert_eq!(rec.get("verdict").map(String::as_str), Some("failed"));
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn redelivery_short_circuits_settled_status_and_saved_terminal_body() {
+        let streams = Streams::memory();
+        let outlet_id = streams.register("agent-1", "sub-1", "cli-1").await.unwrap();
+        let registry = OutletRegistry::with_sse(knobs(), streams);
+        let responder_calls = Arc::new(AtomicUsize::new(0));
+        let loader_calls = Arc::new(AtomicUsize::new(0));
+        let (shared, _commands, store, sqs_deletes, tasks) = shared_for_test(
+            registry,
+            CountingResponder {
+                calls: Arc::clone(&responder_calls),
+                reply: "never",
+            },
+            Some(Arc::new(CountingUnavailableLoader {
+                calls: Arc::clone(&loader_calls),
+            })),
+        )
+        .await;
+
+        let env_settled = envelope_sse("m-already-settled", Some("s1"), Some(&outlet_id));
+        store.lock().await.insert(
+            "test:gen:m-already-settled".into(),
+            HashMap::from([("status".into(), "settled".into())]),
+        );
+        let cancel = CancellationToken::new();
+        let hold = super::super::start_hold(&shared, "r-settled", &cancel).await;
+        run_generation(
+            &shared,
+            &env_settled,
+            &received("r-settled", 2),
+            hold,
+            cancel,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(responder_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 1);
+        assert!(
+            shared
+                .context
+                .load(&ContextKey::new("agent-1", "s1"))
+                .await
+                .unwrap()
+                .context
+                .messages
+                .is_empty()
+        );
+
+        let env_resume = envelope_sse("m-resume-body", Some("s2"), Some(&outlet_id));
+        let saved = CallbackBody::delivered(&env_resume, "saved reply".into(), Map::new());
+        store.lock().await.insert(
+            "test:gen:m-resume-body".into(),
+            HashMap::from([
+                ("status".into(), "settling".into()),
+                (
+                    "terminalBodyJson".into(),
+                    serde_json::to_string(&saved).unwrap(),
+                ),
+            ]),
+        );
+        let cancel = CancellationToken::new();
+        let hold = super::super::start_hold(&shared, "r-resume", &cancel).await;
+        run_generation(
+            &shared,
+            &env_resume,
+            &received("r-resume", 2),
+            hold,
+            cancel,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(responder_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 2);
+        let s2 = shared
+            .context
+            .load(&ContextKey::new("agent-1", "s2"))
+            .await
+            .unwrap()
+            .context;
+        assert_eq!(s2.messages.len(), 2);
+        assert_eq!(s2.messages[1].text, "saved reply");
+        assert_eq!(
+            store
+                .lock()
+                .await
+                .get("test:gen:m-resume-body")
+                .and_then(|h| h.get("status"))
+                .map(String::as_str),
+            Some("settled")
+        );
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn context_loader_unavailable_aborts_stream_and_abandons_sqs() {
+        let aborted = Arc::new(AtomicUsize::new(0));
+        let mut registry = OutletRegistry::new(knobs());
+        registry.register(Arc::new(FaultService {
+            name: "fault",
+            open_err: None,
+            finish_err: None,
+            settle_on_exhausted: false,
+            aborted: Arc::clone(&aborted),
         }));
+        let responder_calls = Arc::new(AtomicUsize::new(0));
+        let loader_calls = Arc::new(AtomicUsize::new(0));
+        let (shared, _commands, _store, sqs_deletes, tasks) = shared_for_test(
+            registry,
+            CountingResponder {
+                calls: Arc::clone(&responder_calls),
+                reply: "never",
+            },
+            Some(Arc::new(CountingUnavailableLoader {
+                calls: Arc::clone(&loader_calls),
+            })),
+        )
+        .await;
+        let env = envelope_service("m-ctx-down", "fault");
+        let cancel = CancellationToken::new();
+        let hold = super::super::start_hold(&shared, "r-ctx", &cancel).await;
+        run_generation(
+            &shared,
+            &env,
+            &received("r-ctx", 1),
+            hold,
+            cancel,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+
+        assert_eq!(loader_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(responder_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(aborted.load(Ordering::SeqCst), 1);
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 0);
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_isolates_multiple_sessions_for_same_agent() {
+        let streams = Streams::memory();
+        let outlet_id = streams.register("agent-1", "sub-1", "cli-1").await.unwrap();
+        let registry = OutletRegistry::with_sse(knobs(), streams);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (shared, _commands, _store, sqs_deletes, tasks) = shared_for_test(
+            registry,
+            CountingResponder {
+                calls: Arc::clone(&calls),
+                reply: "ok",
+            },
+            None,
+        )
+        .await;
+
+        // First turn on session A (0 prior messages).
+        let env_a1 = envelope_sse("m-a1", Some("sess-a"), Some(&outlet_id));
+        let cancel = CancellationToken::new();
+        let hold = super::super::start_hold(&shared, "r-a1", &cancel).await;
+        run_generation(
+            &shared,
+            &env_a1,
+            &received("r-a1", 1),
+            hold,
+            cancel,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+
+        // First turn on session B sees 0 prior messages (isolated from session A).
+        let env_b1 = envelope_sse("m-b1", Some("sess-b"), Some(&outlet_id));
+        let cancel = CancellationToken::new();
+        let hold = super::super::start_hold(&shared, "r-b1", &cancel).await;
+        run_generation(
+            &shared,
+            &env_b1,
+            &received("r-b1", 1),
+            hold,
+            cancel,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+
+        let a = shared
+            .context
+            .load(&ContextKey::new("agent-1", "sess-a"))
+            .await
+            .unwrap()
+            .context;
+        let b = shared
+            .context
+            .load(&ContextKey::new("agent-1", "sess-b"))
+            .await
+            .unwrap()
+            .context;
+        assert_eq!(a.messages[1].text, "ok:ctx=0");
+        assert_eq!(b.messages[1].text, "ok:ctx=0");
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 2);
         for task in tasks {
             task.abort();
         }

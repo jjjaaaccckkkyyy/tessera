@@ -533,9 +533,12 @@ mod production {
             generation_config(),
         )
         .with_search(keyless_config());
+        let stream = crate::support::test_stream(false).await;
         let reply = responder
             .respond(
                 &search_push("m-prod-search"),
+                tessera::context::LoadedContext::default(),
+                stream.emitter(),
                 None,
                 tokio_util::sync::CancellationToken::new(),
             )

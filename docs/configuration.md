@@ -128,6 +128,10 @@ Options:
           Outlet backoff base; attempt n waits base × 2^(n-1) before the next [env: CALLBACK_RETRY_BACKOFF_BASE_MS=] [default: 1000]
       --working-line-reporting-enabled <WORKING_LINE_REPORTING_ENABLED>
           Best-effort plan events on the registered Outlet; `off` overrides `reportPlan` [env: WORKING_LINE_REPORTING_ENABLED=] [default: on]
+      --outlet-flush-timeout-ms <OUTLET_FLUSH_TIMEOUT_MS>
+          Drain timeout for queued intermediate outlet frames before terminal `finish()` [env: OUTLET_FLUSH_TIMEOUT_MS=] [default: 250]
+      --outlet-channel-capacity <OUTLET_CHANNEL_CAPACITY>
+          Bounded FIFO channel capacity per open `OutletStream` [env: OUTLET_CHANNEL_CAPACITY=] [default: 256]
       --steering-settled-window-seconds <STEERING_SETTLED_WINDOW_SECONDS>
           How long a `settled` record refuses steering, in seconds [env: STEERING_SETTLED_WINDOW_SECONDS=] [default: 300]
       --steering-max-text-bytes <STEERING_MAX_TEXT_BYTES>
@@ -211,3 +215,26 @@ Options:
   -h, --help
           Print help
 ```
+
+## tessera-http environment variables
+
+The standalone HTTP Intake binary (`crates/tessera-http/src/config.rs`) holds no LLM credentials and no outbound Outlet sink secrets. The built-in `sse` service is always enabled.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `OUTLET_CATALOG_JSON` | unset (`sse` only) | Secret-free JSON array declaring additional non-`sse` outlet services and target key rules, such as `[{"service":"push","requiredTargetKeys":["channel"],"optionalTargetKeys":["topic"]}]`. Target keys named `url`, `callbackUrl`, `webhookUrl`, or `replyTo` are rejected. |
+
+## tessera-worker environment variables
+
+The standalone worker binary (`crates/tessera-worker/src/config.rs`) owns `OutletRegistry`, shared `StreamKnobs`, and opt-in `CallbackService` registration. The `sse` service is always enabled. All-in-one `tessera run` derives its `OutletCatalog` from its `OutletRegistry` and uses the `CALLBACK_*` and `OUTLET_*` flags listed under `tessera run`.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `OUTLET_REPORT_PLAN_ENABLED` | `true` | Emit best-effort `plan` events through `OutletEmitter` when the envelope permits `reportPlan`. |
+| `OUTLET_ATTEMPTS` | `3` | Terminal `finish()` delivery attempts per outcome, bounded to `1..=10`. |
+| `OUTLET_ATTEMPT_TIMEOUT_MS` | `5000` | Per-attempt timeout in milliseconds (minimum `100`). |
+| `OUTLET_BACKOFF_BASE_MS` | `200` | Exponential retry backoff base in milliseconds (minimum `10`). Note that `tessera run` uses `CALLBACK_RETRY_BACKOFF_BASE_MS` with default `1000`. |
+| `OUTLET_FLUSH_TIMEOUT_MS` | `250` | Drain timeout in milliseconds for queued intermediate frames before terminal `finish()` (minimum `10`). |
+| `OUTLET_CHANNEL_CAPACITY` | `256` | Bounded FIFO channel capacity per open `OutletStream` (minimum `1`). |
+| `CALLBACK_URL` | unset | Opt-in worker-only loopback HTTP callback endpoint. Must be set together with `CALLBACK_SECRET` and must be a valid URL. Never accepted on `tessera-http` or `tessera run`. |
+| `CALLBACK_SECRET` | unset | Opt-in worker-only HMAC-SHA3-512 Digest proof secret for `CALLBACK_URL`. Must be non-empty and set together with `CALLBACK_URL`. Never accepted on `tessera-http` or `tessera run`. |

@@ -115,7 +115,13 @@ async fn a_retryable_failure_mid_loop_resumes_history_on_the_next_route() {
         config(),
     )
     .with_search(search_config(brave_base_url))
-    .respond(&envelope(wire), None, CancellationToken::new())
+    .respond(
+        &envelope(wire),
+        tessera::context::LoadedContext::default(),
+        support::test_stream(false).await.emitter(),
+        None,
+        CancellationToken::new(),
+    )
     .await
     .expect("the fallback leg delivers");
     assert_eq!(reply.reply_text, "Recovered with history.");

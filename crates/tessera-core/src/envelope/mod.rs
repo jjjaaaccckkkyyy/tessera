@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
 use serde_json::{Map, Value, json};
 
+use crate::outlet::{DEFAULT_OUTLET_SERVICE, OutletDescriptor, is_valid_service_slug};
 use schema::{
     Issue, Keys, NumCheck, Presence, Schema, Seg, SizeCheck, StrCheck, canonical_numbers,
 };
@@ -26,10 +27,11 @@ pub use attachments::{
     is_canonical_base64, is_text_mime_type, sniff_magic_mime, summarize_attachments,
 };
 pub const AGENT_ID_MAX: usize = 256;
+pub const DEFAULT_SESSION_ID: &str = "default";
+pub const SESSION_ID_MAX: usize = AGENT_ID_MAX;
 pub const OUTLET_ID_MAX: usize = 256;
 pub const ACTOR_ASSERTION_CAP: usize = 8192;
 pub const MCP_SERVERS_CAP: usize = 16;
-pub const REPLY_TO_SECRET_MIN: usize = 16;
 pub const MODEL_VARIANTS: &[&str] = &["nitro", "floor"];
 pub const EFFORT_VOCABULARY: &[&str] =
     &["max", "xhigh", "high", "medium", "low", "minimal", "none"];
@@ -41,17 +43,33 @@ pub const MCP_PROTOCOL_VERSIONS: &[&str] = &[
     "2024-11-05",
 ];
 
-const REMOVED_ROOT_KEYS: [(&str, &str); 5] = [
+const REMOVED_ROOT_KEYS: [(&str, &str); 9] = [
     ("bundle", "was removed; use fetch.off to opt out of fetch"),
     ("provider", "was removed; use openrouter_provider"),
     ("persona", "was removed; use prompt"),
     (
         "context",
-        "was removed; Tessera loads Agent context from its store by agentId + interfaceId",
+        "was removed; Tessera loads Agent context from its store by agentId + sessionId",
     ),
     (
         "conversationId",
-        "was removed; Agent context is keyed by agentId + interfaceId",
+        "was removed; Agent context is keyed by agentId + sessionId",
+    ),
+    (
+        "outletId",
+        "was removed; use outlet: { service: \"sse\", target: { outletId } }",
+    ),
+    (
+        "PreferredOutlet",
+        "was removed; use outlet: { service, target? }",
+    ),
+    (
+        "preferredOutlet",
+        "was removed; use outlet: { service, target? }",
+    ),
+    (
+        "replyTo",
+        "was removed; use an operator-registered outlet service via outlet: { service, target? }",
     ),
 ];
 
@@ -384,21 +402,6 @@ pub fn compaction_output_budget_issue(
 /// Routes in fallback order; index 0 is tried first.
 pub type InferencePolicy = Vec<InferenceRoute>;
 
-/// An envelope's own outcome route and the secret keying its Digest proof.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ReplyTo {
-    pub url: String,
-    pub secret: String,
-}
-
-impl std::fmt::Debug for ReplyTo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReplyTo")
-            .field("url", &self.url)
-            .field("secret", &"<redacted>")
-            .finish()
-    }
-}
 /// Whether the envelope carried a `generation` field, plus each asked bound.
 /// The effective bounds derive in `tessera::generation` against the operator
 /// ceilings.
@@ -518,26 +521,51 @@ impl Envelope {
         self.json.get("agentName").and_then(Value::as_str)
     }
 
-    /// The per-envelope outcome route, when the producer chose one.
-    pub fn reply_to(&self) -> Option<ReplyTo> {
-        let reply_to = self.json.get("replyTo")?;
-        Some(ReplyTo {
-            url: reply_to.get("url")?.as_str()?.to_owned(),
-            secret: reply_to.get("secret")?.as_str()?.to_owned(),
-        })
+    /// Agent-scoped session identifier stamped onto the normalized envelope,
+    /// defaulting to `"default"`.
+    pub fn session_id(&self) -> &str {
+        self.json
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_SESSION_ID)
     }
 
-    /// The registered SSE outlet stream id, when the producer chose one.
-    pub fn outlet_id(&self) -> Option<&str> {
-        self.json.get("outletId").and_then(Value::as_str)
+    /// Parsed `outlet` descriptor stamped onto the normalized envelope.
+    pub fn outlet(&self) -> OutletDescriptor {
+        self.json
+            .get("outlet")
+            .and_then(|v| serde_json::from_value::<OutletDescriptor>(v.clone()).ok())
+            .unwrap_or_default()
     }
 
-    /// Stamp a server-provisioned default SSE `outletId` onto the normalized
-    /// envelope before serialization and enqueueing.
-    pub fn set_outlet_id(&mut self, value: String) {
+    pub fn outlet_service(&self) -> &str {
+        self.json
+            .get("outlet")
+            .and_then(|v| v.get("service"))
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_OUTLET_SERVICE)
+    }
+
+    pub fn set_outlet(&mut self, outlet: OutletDescriptor) {
         if let Value::Object(map) = &mut self.json {
-            map.insert("outletId".into(), Value::String(value));
+            map.insert(
+                "outlet".into(),
+                serde_json::to_value(outlet).expect("OutletDescriptor serializes"),
+            );
         }
+    }
+
+    /// Stamp a server-provisioned default SSE `outletId` into
+    /// `outlet.target.outletId` when `outlet.service == "sse"`.
+    pub fn set_sse_outlet_id(&mut self, outlet_id: String) {
+        if self.outlet_service() != DEFAULT_OUTLET_SERVICE {
+            return;
+        }
+        let mut outlet = self.outlet();
+        outlet
+            .target
+            .insert("outletId".into(), Value::String(outlet_id));
+        self.set_outlet(outlet);
     }
 
     /// The first field that asserts an actor: `actor`, else the first inline
@@ -1552,26 +1580,20 @@ fn envelope_schema() -> Schema {
         Keys::Strip,
         None,
     );
-    let reply_to = Schema::Object(
-        vec![
-            req(
-                "url",
-                s(vec![StrCheck::Custom(
-                    https_or_loopback_http,
-                    "url must be https (loopback http allowed)".into(),
-                )]),
-            ),
-            req(
-                "secret",
-                s(vec![StrCheck::Min(
-                    REPLY_TO_SECRET_MIN,
-                    Some("secret must be at least 16 characters"),
-                )]),
-            ),
-        ],
-        Keys::Strip,
-        None,
-    );
+    let outlet = strict(vec![
+        req(
+            "service",
+            s(vec![StrCheck::Custom(
+                is_valid_service_slug,
+                "must match ^[a-z0-9][a-z0-9_-]{0,63}$".into(),
+            )]),
+        ),
+        (
+            "target",
+            Presence::Default(json!({})),
+            Schema::Object(vec![], Keys::Loose, None),
+        ),
+    ]);
     let model = pre(
         removed_model_keys,
         strict(vec![
@@ -1624,18 +1646,6 @@ fn envelope_schema() -> Schema {
                 "Invalid ISO datetime".into(),
             )]),
         ),
-        opt("replyTo", reply_to),
-        opt(
-            "outletId",
-            s(vec![
-                StrCheck::Min(1, None),
-                StrCheck::Max(OUTLET_ID_MAX, None),
-                StrCheck::Custom(
-                    not_blank,
-                    "outletId must not be empty or whitespace-only".into(),
-                ),
-            ]),
-        ),
         opt("reportPlan", Schema::Bool),
         opt("model", model),
         opt("inference", inference_policy()),
@@ -1680,6 +1690,26 @@ fn envelope_schema() -> Schema {
             pre(attachments::validate_attachments_pre, Schema::Unknown),
         ),
         opt("inlineCompact", Schema::Bool),
+        (
+            "outlet",
+            Presence::Default(json!({
+                "service": DEFAULT_OUTLET_SERVICE,
+                "target": {},
+            })),
+            outlet,
+        ),
+        (
+            "sessionId",
+            Presence::Default(json!(DEFAULT_SESSION_ID)),
+            s(vec![
+                StrCheck::Min(1, None),
+                StrCheck::Max(SESSION_ID_MAX, None),
+                StrCheck::Custom(
+                    not_blank,
+                    "sessionId must not be empty or whitespace-only".into(),
+                ),
+            ]),
+        ),
     ];
     pre(removed_root_keys, Schema::Object(shape, Keys::Strip, None))
 }

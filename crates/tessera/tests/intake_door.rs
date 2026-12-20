@@ -193,7 +193,18 @@ async fn a_valid_envelope_is_pushed_once_as_normalized_json() {
     let wire = envelope();
     let (status, headers, body) = h.post_json(&wire).await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(body, json!({"duplicate": false}));
+    assert_eq!(
+        body,
+        json!({
+            "duplicate": false,
+            "messageId": "msg-door-1",
+            "agentId": "agent-7",
+            "outlet": {
+                "service": "sse",
+                "target": {}
+            }
+        })
+    );
     assert_eq!(headers["content-type"], "application/json");
     let pushes = h.inlet.pushes();
     assert_eq!(pushes.len(), 1);
@@ -267,7 +278,7 @@ async fn retired_context_keys_get_pointed_400s() {
     assert_eq!(
         body,
         schema_400(
-            "context: was removed; Tessera loads Agent context from its store by agentId + interfaceId"
+            "context: was removed; Tessera loads Agent context from its store by agentId + sessionId"
         )
     );
     let mut wire = envelope();
@@ -275,7 +286,7 @@ async fn retired_context_keys_get_pointed_400s() {
     let (_, _, body) = h.post_json(&wire).await;
     assert_eq!(
         body,
-        schema_400("conversationId: was removed; Agent context is keyed by agentId + interfaceId")
+        schema_400("conversationId: was removed; Agent context is keyed by agentId + sessionId")
     );
     assert!(h.inlet.pushes().is_empty());
 }
@@ -602,13 +613,23 @@ async fn inlet_outcomes_map_onto_statuses_and_retry_after() {
                 promote_failed: true,
             },
             202,
-            json!({"duplicate": false}),
+            json!({
+                "duplicate": false,
+                "messageId": "msg-door-1",
+                "agentId": "agent-7",
+                "outlet": { "service": "sse", "target": {} }
+            }),
             None,
         ),
         (
             InletOutcome::Duplicate,
             202,
-            json!({"duplicate": true}),
+            json!({
+                "duplicate": true,
+                "messageId": "msg-door-1",
+                "agentId": "agent-7",
+                "outlet": { "service": "sse", "target": {} }
+            }),
             None,
         ),
         (

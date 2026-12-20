@@ -83,7 +83,9 @@ fn own_meta(span: &SpanData, key: &str) -> Value {
 fn start(agent: &str) -> AttemptStart<'_> {
     AttemptStart {
         agent_id: agent,
+        session_id: "web",
         interface_id: "web",
+        outlet_service: "sse",
         agent_name: Some("Atlas"),
         message_id: "m-1",
         message_text: "hello",

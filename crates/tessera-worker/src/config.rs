@@ -6,7 +6,11 @@ use std::time::Duration;
 use tessera_core::effort::Effort;
 use tessera_core::envelope::{InferencePolicy, missing_route_credential, openrouter_only};
 use tessera_core::keys::DEFAULT_KEY_PREFIX;
-use tessera_core::outlet::OutletConfig;
+use tessera_core::outlet::{
+    OUTLET_ATTEMPT_TIMEOUT_MS_DEFAULT, OUTLET_ATTEMPTS_DEFAULT, OUTLET_ATTEMPTS_MAX,
+    OUTLET_BACKOFF_BASE_MS_DEFAULT, OUTLET_CHANNEL_CAPACITY_DEFAULT,
+    OUTLET_FLUSH_TIMEOUT_MS_DEFAULT, StreamKnobs,
+};
 use tessera_core::types::{DEFAULT_OPENROUTER_MODEL, DEFAULT_SEEN_TTL_SECONDS, LangfuseConfig};
 use tessera_generation::{
     DEFAULT_ISOQUANT_BASE_URL, GenerationConfig, IsoquantConfig, IsoquantPricing,
@@ -74,6 +78,20 @@ pub struct WorkerArgs {
     pub temperature: f64,
     #[arg(long, env = "OUTLET_REPORT_PLAN_ENABLED", default_value_t = true)]
     pub report_plan_enabled: bool,
+    #[arg(long, env = "OUTLET_ATTEMPTS", default_value_t = OUTLET_ATTEMPTS_DEFAULT)]
+    pub outlet_attempts: u32,
+    #[arg(long, env = "OUTLET_ATTEMPT_TIMEOUT_MS", default_value_t = OUTLET_ATTEMPT_TIMEOUT_MS_DEFAULT)]
+    pub outlet_attempt_timeout_ms: u64,
+    #[arg(long, env = "OUTLET_BACKOFF_BASE_MS", default_value_t = OUTLET_BACKOFF_BASE_MS_DEFAULT)]
+    pub outlet_backoff_base_ms: u64,
+    #[arg(long, env = "OUTLET_FLUSH_TIMEOUT_MS", default_value_t = OUTLET_FLUSH_TIMEOUT_MS_DEFAULT)]
+    pub outlet_flush_timeout_ms: u64,
+    #[arg(long, env = "OUTLET_CHANNEL_CAPACITY", default_value_t = OUTLET_CHANNEL_CAPACITY_DEFAULT)]
+    pub outlet_channel_capacity: usize,
+    #[arg(long, env = "CALLBACK_URL")]
+    pub callback_url: Option<String>,
+    #[arg(long, env = "CALLBACK_SECRET", hide_env_values = true)]
+    pub callback_secret: Option<String>,
     #[arg(long, env = "TASK_REGISTER_MIN_TURNS", default_value_t = 3)]
     pub task_register_min_turns: u64,
     #[arg(long, env = "TASK_LIST_MAX", default_value_t = 20)]
@@ -82,6 +100,21 @@ pub struct WorkerArgs {
     pub steering_max_text_bytes: usize,
     #[arg(long, env = "STEERING_TTL_SECONDS", default_value_t = 300)]
     pub steering_ttl_seconds: u64,
+}
+
+#[derive(Clone)]
+pub struct CallbackServiceConfig {
+    pub url: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for CallbackServiceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackServiceConfig")
+            .field("url", &self.url)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -101,7 +134,8 @@ pub struct WorkerConfig {
     pub isoquant_base_url: String,
     pub isoquant_pricing: IsoquantPricing,
     pub generation_config: GenerationConfig,
-    pub outlet: OutletConfig,
+    pub stream_knobs: StreamKnobs,
+    pub callback: Option<CallbackServiceConfig>,
     pub steering: SteeringKnobs,
     pub task_register_min_turns: u64,
     pub task_list_max: usize,
@@ -135,8 +169,54 @@ impl WorkerConfig {
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid GENERATION_EFFORT_MAX"))?;
 
-        let mut outlet = OutletConfig::streaming_default();
-        outlet.report_plan_enabled = args.report_plan_enabled;
+        anyhow::ensure!(
+            (1..=OUTLET_ATTEMPTS_MAX).contains(&args.outlet_attempts),
+            "OUTLET_ATTEMPTS must be between 1 and {OUTLET_ATTEMPTS_MAX}"
+        );
+        anyhow::ensure!(
+            args.outlet_attempt_timeout_ms >= 100,
+            "OUTLET_ATTEMPT_TIMEOUT_MS must be at least 100"
+        );
+        anyhow::ensure!(
+            args.outlet_backoff_base_ms >= 10,
+            "OUTLET_BACKOFF_BASE_MS must be at least 10"
+        );
+        anyhow::ensure!(
+            args.outlet_flush_timeout_ms >= 10,
+            "OUTLET_FLUSH_TIMEOUT_MS must be at least 10"
+        );
+        anyhow::ensure!(
+            args.outlet_channel_capacity >= 1,
+            "OUTLET_CHANNEL_CAPACITY must be at least 1"
+        );
+        let stream_knobs = StreamKnobs {
+            report_plan_enabled: args.report_plan_enabled,
+            attempts: args.outlet_attempts,
+            attempt_timeout: Duration::from_millis(args.outlet_attempt_timeout_ms),
+            backoff_base: Duration::from_millis(args.outlet_backoff_base_ms),
+            flush_timeout: Duration::from_millis(args.outlet_flush_timeout_ms),
+            channel_capacity: args.outlet_channel_capacity,
+        };
+        let callback = match (
+            args.callback_url.as_deref(),
+            args.callback_secret.as_deref(),
+        ) {
+            (None, None) => None,
+            (Some(url), Some(secret)) => {
+                let url = url.trim();
+                let secret = secret.trim();
+                anyhow::ensure!(
+                    reqwest::Url::parse(url).is_ok(),
+                    "CALLBACK_URL must be a valid URL"
+                );
+                anyhow::ensure!(!secret.is_empty(), "CALLBACK_SECRET must not be empty");
+                Some(CallbackServiceConfig {
+                    url: url.to_owned(),
+                    secret: secret.to_owned(),
+                })
+            }
+            _ => anyhow::bail!("CALLBACK_URL and CALLBACK_SECRET must be set together"),
+        };
 
         let drain_knobs = DrainKnobs {
             loops: DRAIN_LOOPS,
@@ -206,7 +286,8 @@ impl WorkerConfig {
             isoquant_base_url: args.isoquant_base_url.clone(),
             isoquant_pricing: default_isoquant_pricing(),
             generation_config,
-            outlet,
+            stream_knobs,
+            callback,
             steering: SteeringKnobs {
                 max_text_bytes: args.steering_max_text_bytes.max(1),
                 settled_window_seconds: args.steering_ttl_seconds.max(60),
@@ -254,5 +335,106 @@ impl WorkerConfig {
             IsoquantConfig::new(key, self.isoquant_base_url.clone())
                 .with_pricing(self.isoquant_pricing.clone())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: WorkerArgs,
+    }
+
+    fn parse(extra: &[&str]) -> anyhow::Result<WorkerConfig> {
+        let mut argv = vec![
+            "tessera-worker",
+            "--envelope-queue-url",
+            "https://sqs.us-east-1.amazonaws.com/123/q",
+            "--openrouter-api-key",
+            "sk-test",
+        ];
+        argv.extend_from_slice(extra);
+        let parsed = Wrapper::try_parse_from(argv)?;
+        WorkerConfig::from_args(&parsed.args)
+    }
+
+    #[test]
+    fn worker_config_parses_outlet_knobs_and_defaults() {
+        let defaults = parse(&[]).expect("defaults parse");
+        assert!(defaults.stream_knobs.report_plan_enabled);
+        assert_eq!(defaults.stream_knobs.attempts, 3);
+        assert_eq!(
+            defaults.stream_knobs.attempt_timeout,
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            defaults.stream_knobs.backoff_base,
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            defaults.stream_knobs.flush_timeout,
+            Duration::from_millis(250)
+        );
+        assert_eq!(defaults.stream_knobs.channel_capacity, 256);
+        assert!(defaults.callback.is_none());
+
+        let custom = parse(&[
+            "--outlet-attempts",
+            "5",
+            "--outlet-attempt-timeout-ms",
+            "1200",
+            "--outlet-backoff-base-ms",
+            "50",
+            "--outlet-flush-timeout-ms",
+            "400",
+            "--outlet-channel-capacity",
+            "512",
+            "--callback-url",
+            "http://127.0.0.1:9000/cb",
+            "--callback-secret",
+            "super-secret-value",
+        ])
+        .expect("custom parses");
+        assert_eq!(custom.stream_knobs.attempts, 5);
+        assert_eq!(
+            custom.stream_knobs.attempt_timeout,
+            Duration::from_millis(1200)
+        );
+        assert_eq!(custom.stream_knobs.backoff_base, Duration::from_millis(50));
+        assert_eq!(
+            custom.stream_knobs.flush_timeout,
+            Duration::from_millis(400)
+        );
+        assert_eq!(custom.stream_knobs.channel_capacity, 512);
+        let cb = custom.callback.expect("callback set");
+        assert_eq!(cb.url, "http://127.0.0.1:9000/cb");
+        assert_eq!(cb.secret, "super-secret-value");
+        assert!(!format!("{cb:?}").contains("super-secret-value"));
+    }
+
+    #[test]
+    fn worker_config_rejects_half_configured_callback_and_out_of_range_knobs() {
+        assert!(parse(&["--callback-url", "http://127.0.0.1:9000/cb"]).is_err());
+        assert!(parse(&["--callback-secret", "secret"]).is_err());
+        assert!(parse(&["--callback-url", "not-a-url", "--callback-secret", "s"]).is_err());
+        assert!(
+            parse(&[
+                "--callback-url",
+                "http://127.0.0.1:9000/cb",
+                "--callback-secret",
+                " "
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--outlet-attempts", "0"]).is_err());
+        assert!(parse(&["--outlet-attempts", "11"]).is_err());
+        assert!(parse(&["--outlet-attempt-timeout-ms", "99"]).is_err());
+        assert!(parse(&["--outlet-backoff-base-ms", "9"]).is_err());
+        assert!(parse(&["--outlet-flush-timeout-ms", "9"]).is_err());
+        assert!(parse(&["--outlet-channel-capacity", "0"]).is_err());
     }
 }

@@ -106,7 +106,6 @@ impl Harness {
             ),
             config(),
         )
-        .with_context(self.store())
     }
 
     fn compactor(&self, base_url: &str) -> Compactor {
@@ -164,14 +163,20 @@ async fn the_second_push_replays_the_first_pair_from_the_store_alone() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let responder = h.responder(&server.base_url);
-    h.store()
-        .append_delivered(&h.agent, &h.interface, "first question", "first answer")
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let store = h.store();
+    store
+        .append_delivered(&key, "first question", "first answer")
         .await
         .unwrap();
+    let loaded = store.load(&key).await.unwrap();
+    let stream = support::test_stream(false).await;
 
     let reply = responder
         .respond(
             &h.envelope("msg-2", "second question", "mock/text"),
+            loaded,
+            stream.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -201,23 +206,28 @@ async fn a_stored_summary_rides_as_a_system_message() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let responder = h.responder(&server.base_url);
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     let store = h.store();
     store
-        .append_delivered(&h.agent, &h.interface, "seed-h", "seed-a")
+        .append_delivered(&key, "seed-h", "seed-a")
         .await
         .unwrap();
-    let snap = store.load(&h.agent, &h.interface).await.unwrap();
+    let snap = store.load(&key).await.unwrap().context;
     assert_eq!(
         store
-            .compact_rewrite(&h.agent, &h.interface, 2, "bridges so far", snap.revision)
+            .compact_rewrite(&key, 2, "bridges so far", snap.revision)
             .await
             .unwrap(),
         CompactRewriteOutcome::Rewritten(0)
     );
+    let loaded = store.load(&key).await.unwrap();
+    let stream = support::test_stream(false).await;
 
     responder
         .respond(
             &h.envelope("msg-1", "hello", "mock/text"),
+            loaded,
+            stream.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -243,21 +253,34 @@ async fn two_responds_chain_continuity_without_caller_state() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let responder = h.responder(&server.base_url);
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     let store = h.store();
 
     let first = h.envelope("msg-1", "hello", "mock/text");
+    let loaded1 = store.load(&key).await.unwrap();
+    let stream1 = support::test_stream(false).await;
     responder
-        .respond(&first, None, CancellationToken::new())
+        .respond(
+            &first,
+            loaded1,
+            stream1.emitter(),
+            None,
+            CancellationToken::new(),
+        )
         .await
         .expect("first turn generates");
     let body = CallbackBody::delivered(&first, "Hello world".into(), Map::new());
-    tessera::context::append_settled_pair(&store, &first, &body)
+    tessera::context::append_settled_pair(&store, &key, &first, &body)
         .await
         .unwrap();
 
+    let loaded2 = store.load(&key).await.unwrap();
+    let stream2 = support::test_stream(false).await;
     responder
         .respond(
             &h.envelope("msg-2", "and then?", "mock/text"),
+            loaded2,
+            stream2.emitter(),
             None,
             CancellationToken::new(),
         )
@@ -274,7 +297,7 @@ async fn two_responds_chain_continuity_without_caller_state() {
         second.last()
     );
 
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.messages.len(), 2, "the responder never writes");
     h.teardown().await;
 }
@@ -286,22 +309,20 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
     let compactor = h.compactor(&server.base_url).with_tracer(tracer.clone());
+    let key = tessera::context::ContextKey::new(&h.agent, tessera::envelope::DEFAULT_SESSION_ID);
     let store = h.store();
     for i in 0..105 {
         store
-            .append_delivered(
-                &h.agent,
-                &h.interface,
-                &format!("human {i}"),
-                &format!("ai {i}"),
-            )
+            .append_delivered(&key, &format!("human {i}"), &format!("ai {i}"))
             .await
             .unwrap();
     }
 
     let attempt = tracer.begin_attempt(&AttemptStart {
         agent_id: &h.agent,
+        session_id: tessera::envelope::DEFAULT_SESSION_ID,
         interface_id: &h.interface,
+        outlet_service: "sse",
         agent_name: Some("Atlas"),
         message_id: "msg-cap",
         message_text: "one more",
@@ -330,7 +351,7 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
         }
     );
 
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(
         loaded.summary, "the folded story so far: bridges, then more bridges",
         "the fresh summary covers the dropped prefix"
@@ -385,11 +406,9 @@ async fn under_cap_stores_skip_without_an_inference() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let compactor = h.compactor(&server.base_url);
+    let key = tessera::context::ContextKey::new(&h.agent, tessera::envelope::DEFAULT_SESSION_ID);
     let store = h.store();
-    store
-        .append_delivered(&h.agent, &h.interface, "hi", "hello")
-        .await
-        .unwrap();
+    store.append_delivered(&key, "hi", "hello").await.unwrap();
 
     let envelope = h.envelope("msg-small", "again", "mock/compact");
     let body = CallbackBody::delivered(&envelope, "again reply".into(), Map::new());
@@ -404,7 +423,7 @@ async fn under_cap_stores_skip_without_an_inference() {
         server.recorded.bodies().await.is_empty(),
         "no inference under the cap"
     );
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.summary, "");
     assert_eq!(loaded.messages.len(), 2);
     h.teardown().await;
@@ -415,15 +434,11 @@ async fn malformed_compaction_output_leaves_the_store_untouched() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let compactor = h.compactor(&server.base_url);
+    let key = tessera::context::ContextKey::new(&h.agent, tessera::envelope::DEFAULT_SESSION_ID);
     let store = h.store();
     for i in 0..105 {
         store
-            .append_delivered(
-                &h.agent,
-                &h.interface,
-                &format!("human {i}"),
-                &format!("ai {i}"),
-            )
+            .append_delivered(&key, &format!("human {i}"), &format!("ai {i}"))
             .await
             .unwrap();
     }
@@ -438,7 +453,7 @@ async fn malformed_compaction_output_leaves_the_store_untouched() {
         Compacted::Skipped,
         "a malformed semantic output is never retried"
     );
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.summary, "");
     assert_eq!(loaded.messages.len(), 210, "nothing trimmed on a skip");
     h.teardown().await;
@@ -447,30 +462,22 @@ async fn malformed_compaction_output_leaves_the_store_untouched() {
 #[tokio::test]
 async fn compact_rewrite_drops_only_the_read_prefix() {
     let h = Harness::new().await;
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     let store = h.store();
-    store
-        .append_delivered(&h.agent, &h.interface, "h0", "a0")
-        .await
-        .unwrap();
-    store
-        .append_delivered(&h.agent, &h.interface, "h1", "a1")
-        .await
-        .unwrap();
-    let snapshot = store.load(&h.agent, &h.interface).await.unwrap();
+    store.append_delivered(&key, "h0", "a0").await.unwrap();
+    store.append_delivered(&key, "h1", "a1").await.unwrap();
+    let snapshot = store.load(&key).await.unwrap().context;
     assert_eq!(snapshot.messages.len(), 4);
     assert!(snapshot.revision > 0);
 
-    store
-        .append_delivered(&h.agent, &h.interface, "h2", "a2")
-        .await
-        .unwrap();
+    store.append_delivered(&key, "h2", "a2").await.unwrap();
 
     let kept = store
-        .compact_rewrite(&h.agent, &h.interface, 2, "folded h0/a0", snapshot.revision)
+        .compact_rewrite(&key, 2, "folded h0/a0", snapshot.revision)
         .await
         .unwrap();
     assert_eq!(kept, CompactRewriteOutcome::Rewritten(4));
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.summary, "folded h0/a0");
     assert_eq!(loaded.revision, snapshot.revision + 1);
     assert_eq!(
@@ -485,11 +492,11 @@ async fn compact_rewrite_drops_only_the_read_prefix() {
     assert_eq!(loaded.messages.len(), 4);
 
     let stale = store
-        .compact_rewrite(&h.agent, &h.interface, 2, "stale fold", snapshot.revision)
+        .compact_rewrite(&key, 2, "stale fold", snapshot.revision)
         .await
         .unwrap();
     assert_eq!(stale, CompactRewriteOutcome::StaleRevision);
-    let after_stale = store.load(&h.agent, &h.interface).await.unwrap();
+    let after_stale = store.load(&key).await.unwrap().context;
     assert_eq!(after_stale.summary, "folded h0/a0");
     assert_eq!(after_stale.messages.len(), 4);
     h.teardown().await;
@@ -498,10 +505,11 @@ async fn compact_rewrite_drops_only_the_read_prefix() {
 #[tokio::test]
 async fn compact_rewrite_on_a_missing_key_skips() {
     let h = Harness::new().await;
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     let store = h.store();
     assert_eq!(
         store
-            .compact_rewrite(&h.agent, &h.interface, 60, "nothing to fold", 0)
+            .compact_rewrite(&key, 60, "nothing to fold", 0)
             .await
             .unwrap(),
         CompactRewriteOutcome::Missing,

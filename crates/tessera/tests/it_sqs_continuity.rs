@@ -33,6 +33,7 @@ fn envelope(message_id: &str, text: &str) -> Value {
         "agentId": "agent-it",
         "agentName": "Atlas",
         "interfaceId": "web",
+        "outlet": {"service": "callback"},
         "messageText": text,
         "messageId": message_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
@@ -106,10 +107,10 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
             has_openrouter_key: true,
             has_isoquant_key: true,
         },
-    )
-    .with_context(store.clone());
+    );
     let mut parts = infra.drain_parts(&receiver.url(), responder);
     parts.context = store.clone();
+    parts.context_loader = std::sync::Arc::new(store.clone());
     let drain = tessera::drain::start(parts, fast_knobs());
 
     let first_id = id("first");
@@ -157,9 +158,11 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
         "the incoming text stays last behind the ambient reminder: {incoming}"
     );
 
-    let loaded = store.load("agent-it", "web").await.unwrap();
+    let key = tessera::context::ContextKey::new("agent-it", tessera::envelope::DEFAULT_SESSION_ID);
+    let loaded = store.load(&key).await.unwrap();
     assert_eq!(
         loaded
+            .context
             .messages
             .iter()
             .map(|m| m.text.as_str())

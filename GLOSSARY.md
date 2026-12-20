@@ -12,20 +12,27 @@ _Avoid_: Gordon, bot
 The entity the daemon generates replies for, identified by a single `agentId` and optionally named by `agentName`.
 _Avoid_: Mind, human, mindId, humanId
 
+**Session**:
+An isolated conversation thread under one **Agent**, identified by `sessionId` (defaulting to `"default"`). Each **Agent** may have multiple **Sessions**, each with its own **Agent context**.
+_Avoid_: Conversation, thread, channel
+
 **Interface**:
-The surface the agent is interacting through (e.g. web, discord, telegram), identified by `interfaceId`. Each agent keeps one Agent context per interface; the interface is also a descriptive signal for prompts and traces.
+The descriptive surface the **Agent** is interacting through (such as web, discord, or telegram), identified by `interfaceId`. Carried as metadata for prompts and traces.
 _Avoid_: Channel, platform, source
 
 **Agent context**:
-The stored conversation state (a rolling summary plus recent messages) kept per agent and interface. Producers send ids; tessera loads and stores the context itself.
+The stored conversation state (a rolling summary plus recent messages) kept per **Agent** and **Session**. Producers send ids; tessera loads and stores the context itself.
 _Avoid_: History blob, envelope context, conversation, thread
+
+**Context loader**:
+The post-SQS **Drain** seam that hydrates a **Session**'s **Agent context** before generation begins.
 
 **Compaction**:
 The process rewriting stored Agent context into a fresh summary. It trims messages to the cap; writes never trim.
 _Avoid_: Summarizer, memory consolidation
 
 **Envelope**:
-The v1 payload a producer submits through HTTP intake for one reply. It carries ids only — agent, interface, message — plus triage and retry metadata and optional selections. It never carries context; tessera hydrates that from its store.
+The v1 payload a producer submits through HTTP intake for one reply. It carries ids only (agent, session, interface, and message), an **Outlet** descriptor, triage and retry metadata, and optional selections. It never carries context; tessera hydrates that from its store.
 _Avoid_: Message, job, task
 
 **Message id**:
@@ -45,12 +52,22 @@ The transport client: send, receive-one, refresh-visibility, delete, plus approx
 _Avoid_: Envelope store, FIFO queue
 
 **Drain**:
-The path that receives an envelope, runs generation, and settles its outcome. Settlement saves the reply for replay, appends delivered Agent context, writes the settled mark and clears steering in one Redis transaction, then deletes the SQS message. Retryable failures leave the message for visibility expiry.
+The path that receives an envelope, opens its **Outlet** stream, hydrates **Agent context** through the **Context loader**, runs generation, and settles its outcome. Settlement finishes the terminal **Outlet** event, saves the terminal body for redelivery convergence, appends delivered **Agent context**, writes the settled mark and clears steering in one Redis transaction, then deletes the SQS message. Retryable failures leave the message for visibility expiry.
 _Avoid_: Consume loop, processing loop
 
 **Outlet**:
-An HTTP-registered stream for one Agent and owner. Clients read plan and terminal reply events over Server-Sent Events (SSE). A saved reply counts as delivered even if the client is offline. Each event is available for replay for 24 hours.
+The stream delivery target selected by an **Envelope** (`outlet.service` plus routing target), defaulting to the built-in `sse` **Outlet service** with 24-hour replay.
 _Avoid_: Poster, callback client
+
+**Outlet service**:
+An operator-registered stream delivery backend selected by service name on an **Envelope**.
+_Avoid_: Webhook, callback URL
+
+**Outlet registry**:
+The worker-side map of operator-registered **Outlet services** that opens per-attempt **Outlet** streams.
+
+**Outlet catalog**:
+The secret-free **Intake**-side declaration of admitted **Outlet service** names and target validation rules.
 
 **Digest proof**:
 The `x-timestamp` and `x-digest` headers authenticating a private loopback outcome POST in tests. They do not authorize daemon requests.

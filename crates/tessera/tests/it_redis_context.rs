@@ -114,18 +114,21 @@ impl Harness {
 async fn delivered_pairs_are_readable_on_the_next_push() {
     let h = Harness::new().await;
     let store = h.store(60);
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     assert_eq!(
-        store.load(&h.agent, &h.interface).await.unwrap(),
+        store.load(&key).await.unwrap().context,
         AgentContext::empty()
     );
     let envelope = h.envelope("msg-1", "hello there");
     let body = CallbackBody::delivered(&envelope, "hi back".into(), Default::default());
     assert_eq!(
-        append_settled_pair(&store, &envelope, &body).await.unwrap(),
+        append_settled_pair(&store, &key, &envelope, &body)
+            .await
+            .unwrap(),
         Some(2)
     );
 
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.summary, "");
     assert_eq!(loaded.messages.len(), 2);
     assert_eq!(loaded.messages[0].text, "hello there");
@@ -134,12 +137,12 @@ async fn delivered_pairs_are_readable_on_the_next_push() {
     let second = h.envelope("msg-2", "and then?");
     let second_body = CallbackBody::delivered(&second, "and then this".into(), Default::default());
     assert_eq!(
-        append_settled_pair(&store, &second, &second_body)
+        append_settled_pair(&store, &key, &second, &second_body)
             .await
             .unwrap(),
         Some(4)
     );
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.messages.len(), 4);
     assert_eq!(loaded.messages[2].text, "and then?");
     assert_eq!(loaded.messages[3].text, "and then this");
@@ -150,27 +153,33 @@ async fn delivered_pairs_are_readable_on_the_next_push() {
 async fn contexts_are_scoped_by_agent_and_interface() {
     let h = Harness::new().await;
     let store = h.store(60);
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     let envelope = h.envelope("msg-1", "scoped hi");
     let body = CallbackBody::delivered(&envelope, "scoped reply".into(), Default::default());
-    append_settled_pair(&store, &envelope, &body).await.unwrap();
+    append_settled_pair(&store, &key, &envelope, &body)
+        .await
+        .unwrap();
 
     assert_eq!(
-        store.load(&h.agent, "discord").await.unwrap(),
-        AgentContext::empty()
-    );
-    assert_eq!(
-        store.load("another-agent", &h.interface).await.unwrap(),
+        store
+            .load(&tessera::context::ContextKey::new(&h.agent, "discord"))
+            .await
+            .unwrap()
+            .context,
         AgentContext::empty()
     );
     assert_eq!(
         store
-            .load(&h.agent, &h.interface)
+            .load(&tessera::context::ContextKey::new(
+                "another-agent",
+                &h.interface
+            ))
             .await
             .unwrap()
-            .messages
-            .len(),
-        2
+            .context,
+        AgentContext::empty()
     );
+    assert_eq!(store.load(&key).await.unwrap().context.messages.len(), 2);
     h.teardown().await;
 }
 
@@ -178,6 +187,7 @@ async fn contexts_are_scoped_by_agent_and_interface() {
 async fn failed_stale_and_capped_attempts_leave_the_store_untouched() {
     let h = Harness::new().await;
     let store = h.store(60);
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     let envelope = h.envelope("msg-1", "doomed hi");
     for error in [
         "stale-envelope-dropped",
@@ -186,12 +196,14 @@ async fn failed_stale_and_capped_attempts_leave_the_store_untouched() {
     ] {
         let body = CallbackBody::failed(&envelope, error);
         assert_eq!(
-            append_settled_pair(&store, &envelope, &body).await.unwrap(),
+            append_settled_pair(&store, &key, &envelope, &body)
+                .await
+                .unwrap(),
             None
         );
     }
     assert_eq!(
-        store.load(&h.agent, &h.interface).await.unwrap(),
+        store.load(&key).await.unwrap().context,
         AgentContext::empty()
     );
     assert!(h.get_meta().await.is_none());
@@ -202,9 +214,12 @@ async fn failed_stale_and_capped_attempts_leave_the_store_untouched() {
 async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
     let h = Harness::new().await;
     let store = h.store(3);
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     let envelope = h.envelope("msg-1", "short-lived hi");
     let body = CallbackBody::delivered(&envelope, "short-lived reply".into(), Default::default());
-    append_settled_pair(&store, &envelope, &body).await.unwrap();
+    append_settled_pair(&store, &key, &envelope, &body)
+        .await
+        .unwrap();
     let meta1 = h.get_meta().await.expect("meta exists");
     let exp1 = meta1["expires_at"].as_n().unwrap().parse::<u64>().unwrap();
 
@@ -212,18 +227,20 @@ async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
     tokio::time::sleep(Duration::from_millis(1600)).await;
     let env2 = h.envelope("msg-2", "refreshed hi");
     let body2 = CallbackBody::delivered(&env2, "refreshed reply".into(), Default::default());
-    append_settled_pair(&store, &env2, &body2).await.unwrap();
+    append_settled_pair(&store, &key, &env2, &body2)
+        .await
+        .unwrap();
     let meta2 = h.get_meta().await.expect("meta exists");
     let exp2 = meta2["expires_at"].as_n().unwrap().parse::<u64>().unwrap();
     assert!(exp2 > exp1, "idle ttl refreshes: {exp1} -> {exp2}");
 
     tokio::time::sleep(Duration::from_millis(1600)).await;
-    let still_live = store.load(&h.agent, &h.interface).await.unwrap();
+    let still_live = store.load(&key).await.unwrap().context;
     assert_eq!(still_live.messages.len(), 4);
 
     tokio::time::sleep(Duration::from_millis(2200)).await;
     assert_eq!(
-        store.load(&h.agent, &h.interface).await.unwrap(),
+        store.load(&key).await.unwrap().context,
         AgentContext::empty()
     );
     h.teardown().await;
@@ -233,20 +250,15 @@ async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
 async fn appends_preserve_a_compaction_written_summary() {
     let h = Harness::new().await;
     let store = h.store(60);
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     store
-        .append_delivered(&h.agent, &h.interface, "old bridge talk", "old reply")
+        .append_delivered(&key, "old bridge talk", "old reply")
         .await
         .unwrap();
-    let snap = store.load(&h.agent, &h.interface).await.unwrap();
+    let snap = store.load(&key).await.unwrap().context;
     assert_eq!(
         store
-            .compact_rewrite(
-                &h.agent,
-                &h.interface,
-                2,
-                "talked about bridges",
-                snap.revision
-            )
+            .compact_rewrite(&key, 2, "talked about bridges", snap.revision)
             .await
             .unwrap(),
         CompactRewriteOutcome::Rewritten(0)
@@ -254,11 +266,11 @@ async fn appends_preserve_a_compaction_written_summary() {
 
     let envelope = h.envelope("msg-9", "more bridge talk");
     let count = store
-        .append_delivered(&h.agent, &h.interface, envelope.message_text(), "indeed")
+        .append_delivered(&key, envelope.message_text(), "indeed")
         .await
         .unwrap();
     assert_eq!(count, 2);
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.summary, "talked about bridges");
     assert_eq!(loaded.messages.len(), 2);
     h.teardown().await;
@@ -268,6 +280,7 @@ async fn appends_preserve_a_compaction_written_summary() {
 async fn corrupt_values_read_as_empty_and_self_heal_on_append() {
     let h = Harness::new().await;
     let store = h.store(60);
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     h.ddb
         .put_item()
         .table_name(&h.table)
@@ -278,13 +291,15 @@ async fn corrupt_values_read_as_empty_and_self_heal_on_append() {
         .await
         .unwrap();
     assert_eq!(
-        store.load(&h.agent, &h.interface).await.unwrap(),
+        store.load(&key).await.unwrap().context,
         AgentContext::empty()
     );
     let envelope = h.envelope("msg-1", "fresh start");
     let body = CallbackBody::delivered(&envelope, "fresh reply".into(), Default::default());
-    append_settled_pair(&store, &envelope, &body).await.unwrap();
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    append_settled_pair(&store, &key, &envelope, &body)
+        .await
+        .unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(loaded.messages.len(), 2);
     assert_eq!(loaded.messages[0].text, "fresh start");
     h.teardown().await;
@@ -294,19 +309,15 @@ async fn corrupt_values_read_as_empty_and_self_heal_on_append() {
 async fn writes_never_trim() {
     let h = Harness::new().await;
     let store = h.store(3600);
+    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
     for i in 0..105 {
         let count = store
-            .append_delivered(
-                &h.agent,
-                &h.interface,
-                &format!("human {i}"),
-                &format!("ai {i}"),
-            )
+            .append_delivered(&key, &format!("human {i}"), &format!("ai {i}"))
             .await
             .unwrap();
         assert_eq!(count, (i as u64 + 1) * 2);
     }
-    let loaded = store.load(&h.agent, &h.interface).await.unwrap();
+    let loaded = store.load(&key).await.unwrap().context;
     assert_eq!(
         loaded.messages.len(),
         210,
@@ -339,13 +350,11 @@ async fn a_dynamodb_failure_is_unavailable_never_a_new_conversation() {
         Keys::with_prefix(&format!("tessera-test-{}:", run_suffix())),
         60,
     );
-    let error = store
-        .load("agent-7", "web")
-        .await
-        .expect_err("nothing listens");
+    let key = tessera::context::ContextKey::new("agent-7", "web");
+    let error = store.load(&key).await.expect_err("nothing listens");
     assert!(matches!(error, ContextError::Unavailable(_)));
     let error = store
-        .append_delivered("agent-7", "web", "hi", "hello")
+        .append_delivered(&key, "hi", "hello")
         .await
         .expect_err("nothing listens");
     assert!(matches!(error, ContextError::Unavailable(_)));

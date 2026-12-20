@@ -100,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
     .with_cancel(intake_cancel.clone());
 
     let door = Door::new(config.intake.clone(), config.inference, inlet, access)
+        .with_outlet_catalog(config.outlet_catalog)
         .with_tasks(Arc::new(tasks), config.task_list_max)
         .with_steering(steering)
         .with_readiness(redis);

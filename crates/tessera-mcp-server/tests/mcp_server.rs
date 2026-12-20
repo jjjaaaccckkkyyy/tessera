@@ -29,7 +29,12 @@ impl Inlet for WorkerSimInlet {
 
     async fn push(&self, push: Push) -> InletOutcome {
         let wire: Value = serde_json::from_str(&push.envelope_json).unwrap();
-        let outlet_id = wire["outletId"].as_str().unwrap().to_owned();
+        assert_eq!(wire["outlet"]["service"], "sse");
+        assert!(wire.get("outletId").is_none());
+        let outlet_id = wire["outlet"]["target"]["outletId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let agent_id = push.agent_id.clone();
         let message_id = push.message_id.clone();
         let streams = self.streams.clone();
@@ -309,4 +314,200 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_streaming_agent_tool() {
         .await
         .unwrap();
     assert_eq!(del.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn mcp_send_message_stamps_outlet_descriptor_and_session_id() {
+    use std::sync::{Arc, Mutex};
+
+    struct CapturingInlet {
+        streams: Streams,
+        captured: Arc<Mutex<Vec<Value>>>,
+    }
+    impl Inlet for CapturingInlet {
+        fn claim_check_enabled(&self) -> bool {
+            false
+        }
+        async fn push(&self, push: Push) -> InletOutcome {
+            let wire: Value = serde_json::from_str(&push.envelope_json).unwrap();
+            let outlet_id = wire["outlet"]["target"]["outletId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            self.captured.lock().unwrap().push(wire);
+            let _ = self
+                .streams
+                .publish(
+                    &outlet_id,
+                    &push.agent_id,
+                    &push.message_id,
+                    "reply",
+                    &json!({
+                        "v": 1,
+                        "agentId": push.agent_id,
+                        "interfaceId": push.interface_id,
+                        "messageId": push.message_id,
+                        "outcome": "delivered",
+                        "replyText": "ok"
+                    }),
+                )
+                .await;
+            InletOutcome::Accepted {
+                promote_failed: false,
+            }
+        }
+    }
+
+    let auth = test_auth();
+    let verifier = JwtVerifier::from_jwks_value(
+        auth.issuer().to_owned(),
+        vec![
+            auth.audience().to_owned(),
+            "https://mcp.tessera.test".into(),
+        ],
+        &auth.jwks_json(),
+    )
+    .unwrap();
+    let streams = Streams::memory();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let app = build_router(McpServerDeps {
+        public_url: "https://mcp.tessera.test".into(),
+        oauth_issuer_url: auth.issuer().to_owned(),
+        allowed_origins: vec!["https://tessera.test".into()],
+        verifier,
+        owners: Owners::memory(),
+        streams: streams.clone(),
+        inlet: CapturingInlet {
+            streams,
+            captured: Arc::clone(&captured),
+        },
+        inference: InferenceAdmission::default(),
+        tasks: None,
+        steering: None,
+        readiness: None,
+        shutdown: CancellationToken::new(),
+    });
+    let user = test_token("alice", "mcp-client", SCOPES);
+
+    // tools/list advertises optional sessionId on send_message.
+    let list = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header("authorization", format!("Bearer {user}"))
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json = body_json(list).await;
+    let send_tool = list_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "send_message")
+        .unwrap();
+    assert!(
+        send_tool["inputSchema"]["properties"]["sessionId"].is_object(),
+        "expected sessionId in send_message inputSchema: {send_tool}"
+    );
+
+    // Explicit sessionId is stamped onto submitted envelope.
+    let explicit = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header("authorization", format!("Bearer {user}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_message",
+                            "arguments": {
+                                "message": "hello session",
+                                "sessionId": "mcp-thread-7"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit.status(), StatusCode::OK);
+    let explicit_json = body_json(explicit).await;
+    assert_eq!(explicit_json["result"]["isError"], false);
+
+    // Omitting sessionId defaults to "default".
+    let defaulted = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header("authorization", format!("Bearer {user}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_message",
+                            "arguments": {
+                                "message": "hello default"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(defaulted.status(), StatusCode::OK);
+    let defaulted_json = body_json(defaulted).await;
+    assert_eq!(defaulted_json["result"]["isError"], false);
+
+    // Blank sessionId is rejected.
+    let blank = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header("authorization", format!("Bearer {user}"))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_message",
+                            "arguments": {
+                                "message": "hello blank",
+                                "sessionId": "   "
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let blank_json = body_json(blank).await;
+    assert_eq!(blank_json["result"]["isError"], true);
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["outlet"]["service"], "sse");
+    assert!(captured[0]["outlet"]["target"]["outletId"].is_string());
+    assert!(captured[0].get("outletId").is_none());
+    assert_eq!(captured[0]["sessionId"], "mcp-thread-7");
+
+    assert_eq!(captured[1]["outlet"]["service"], "sse");
+    assert!(captured[1]["outlet"]["target"]["outletId"].is_string());
+    assert!(captured[1].get("outletId").is_none());
+    assert_eq!(captured[1]["sessionId"], "default");
 }

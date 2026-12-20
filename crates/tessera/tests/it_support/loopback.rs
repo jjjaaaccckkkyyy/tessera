@@ -16,7 +16,7 @@ use tessera::drain::{
 };
 use tessera::envelope::{Envelope, validate_envelope};
 use tessera::intake::{Door, SqsInlet};
-use tessera::outlet::{Outlet, OutletConfig};
+use tessera::outlet::{CallbackService, OutletRegistry, StreamKnobs};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -30,13 +30,14 @@ pub fn init_logs() {
     let _ = tessera::observability::init_test_logging();
 }
 
-/// An Envelope with a fresh `queuedAt`.
+/// An Envelope with a fresh `queuedAt` targeting the loopback callback service.
 pub fn envelope(message_id: &str) -> Value {
     json!({
         "v": 1,
         "agentId": "agent-it",
         "agentName": "Atlas",
         "interfaceId": "web",
+        "outlet": {"service": "callback"},
         "messageText": "hello there",
         "messageId": message_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
@@ -69,15 +70,16 @@ pub fn fast_knobs() -> DrainKnobs {
     }
 }
 
-pub fn outlet(url: &str) -> Outlet {
-    Outlet::new(OutletConfig {
-        callback_url: url.to_owned(),
-        callback_secret: OUTLET_SECRET.to_owned(),
+pub fn outlet_registry(url: &str) -> Arc<OutletRegistry> {
+    let mut registry = OutletRegistry::new(StreamKnobs {
         attempts: 3,
         attempt_timeout: Duration::from_secs(2),
         backoff_base: Duration::from_millis(50),
         report_plan_enabled: true,
-    })
+        ..StreamKnobs::default()
+    });
+    registry.register(Arc::new(CallbackService::new(url, OUTLET_SECRET, true)));
+    Arc::new(registry)
 }
 
 /// What a scripted responder does on its nth call (1-based).
@@ -128,6 +130,8 @@ impl Responder for Scripted {
     async fn respond(
         &self,
         _envelope: &Envelope,
+        _context: tessera::context::LoadedContext,
+        _emitter: tessera::outlet::OutletEmitter,
         _delivery_count: Option<u32>,
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
@@ -215,12 +219,15 @@ impl ServedDoor {
 
 impl Infra {
     pub fn drain_parts<R>(&self, outlet_url: &str, responder: R) -> DrainParts<R> {
+        let context = tessera::context::ContextStore::memory(self.keys.clone(), 2_592_000);
+        let context_loader: Arc<dyn tessera::context::ContextLoader> = Arc::new(context.clone());
         DrainParts {
-            context: tessera::context::ContextStore::memory(self.keys.clone(), 2_592_000),
+            context,
+            context_loader,
             redis: self.redis.clone(),
             keys: self.keys.clone(),
             fabric: self.fabric(),
-            outlet: outlet(outlet_url),
+            outlet_registry: outlet_registry(outlet_url),
             responder,
             default_route: inference().default_route,
             store: self.store(),
