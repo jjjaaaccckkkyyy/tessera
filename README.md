@@ -74,13 +74,13 @@ Send `Authorization: Bearer <access token>` or a browser session with its CSRF h
 
 1. Create an Agent once with `POST /v1/agents` and `{}` (`agents:write`). Save the returned `agentId`.
 2. `POST /v1/outlets` with `{"agentId":"..."}` (`outlets:write`). The response contains `outletId` and the relative `events` URL.
-3. Submit `POST /v1/envelopes` with that `agentId`, `outletId`, a unique `messageId`, and the usual Envelope fields (`envelopes:write`). Do not send `replyTo` or conversation history. An actor assertion also needs `actor`.
+3. Submit `POST /v1/envelopes` with that `agentId`, `"outlet": {"service": "sse", "target": {"outletId": "..."}}`, an optional `sessionId` (defaults to `"default"`), a unique `messageId`, and the usual Envelope fields (`envelopes:write`). Do not send `replyTo`, root `outletId`, or conversation history. An actor assertion also needs `actor`.
 4. Read `GET /v1/outlets/{outletId}/events` (`outlets:read`). The SSE `data` is JSON. Match `plan` and `reply` events by `messageId`. On reconnect send `Last-Event-ID` with the last fully processed ID. Without it the stream starts with the oldest retained event. Renew the credential when it expires.
 
 The Drain saves a terminal reply before settlement, even with no client connected. Redis retains events for 24 hours. Registrations expire after 24 hours of inactivity. Configure Redis persistence and avoid eviction.
 
 **Storage limits:** a single human text and reply together must fit within 3 MiB of UTF-8. A rolling summary can use up to 300 KiB. These limits apply to context writes, not the total conversation or attachment bytes. If the context write fails, a reply may already be available for replay, but the queue message remains unsettled.
 
-**Cutover:** drain pre-migration messages before switching. Shared Intake keys and callback configuration are retired. A new DynamoDB table starts with empty histories. There is no automatic import from Redis.
+**Cutover:** drain pre-migration messages before switching. Shared Intake keys are retired, and `CALLBACK_URL` and `CALLBACK_SECRET` are retired on `tessera run` (they remain opt-in on `tessera-worker` only). Agent context now keys on `agentId` plus `sessionId` (ADR-0011). A new DynamoDB table starts with empty histories, and existing `agentId:interfaceId` partitions are not migrated automatically.
 
 `REDIS_URI` defaults to `redis://:password@localhost:6382/24`. `tessera run --help` lists every knob with its env twin. To regenerate the envelope 400 table after a schema change: `cd scripts/envelope-oracle && npm install && node run.ts` (zod 4.6.7; Node 23+ runs the `.ts` files directly).

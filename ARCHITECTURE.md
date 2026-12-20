@@ -115,23 +115,23 @@ flowchart TB
 | Crate | Primary responsibility | Key source files |
 | --- | --- | --- |
 | `tessera-transport` | Outlet registration, Redis stream event retention (24h rolling TTL), deduplication, and live pub/sub + replay | `crates/tessera-transport/src/lib.rs` |
-| `tessera-core` | v1 `Envelope` schema and validation, effort vocabulary, HMAC-SHA3-512 digest proofs, Outlet delivery, Redis key layout, tool traits, and async `log_context` | `crates/tessera-core/src/envelope/mod.rs`, `crates/tessera-core/src/log_context.rs`, `crates/tessera-core/src/outlet.rs` |
+| `tessera-core` | v1 `Envelope` schema (`sessionId`, `outlet`), effort vocabulary, HMAC-SHA3-512 digest proofs, `OutletRegistry` / `OutletStream` / `OutletCatalog` / `OutletEmitter`, Redis key layout, tool traits, and async `log_context` | `crates/tessera-core/src/envelope/mod.rs`, `crates/tessera-core/src/log_context.rs`, `crates/tessera-core/src/outlet/mod.rs`, `crates/tessera-core/src/outlet/registry.rs`, `crates/tessera-core/src/outlet/catalog.rs`, `crates/tessera-core/src/outlet/sse.rs`, `crates/tessera-core/src/outlet/callback.rs` |
 | `tessera-auth` | OAuth 2.1 authorization server, PKCE, device flow, email OTP, WebAuthn passkeys, browser sessions, and JWKS JWT verification | `crates/tessera-auth/src/oauth.rs`, `crates/tessera-auth/src/verifier.rs`, `crates/tessera-auth/src/identity/routes.rs` |
 | `tessera-queue` | SQS Standard fabric, visibility heartbeat extender, and S3 claim-check pointer store (with 5s delete abort) | `crates/tessera-queue/src/sqs.rs`, `crates/tessera-queue/src/claim_check.rs` |
-| `tessera-store` | Redis client/version floor (>= 7.0), DynamoDB Agent context store, steering queue, task registry, and usage ledger | `crates/tessera-store/src/context.rs`, `crates/tessera-store/src/steering.rs`, `crates/tessera-store/src/task.rs` |
+| `tessera-store` | Redis client/version floor (>= 7.0), session-scoped DynamoDB Agent context store (`ContextKey`, `ContextLoader`), steering queue, task registry, and usage ledger | `crates/tessera-store/src/context.rs`, `crates/tessera-store/src/record.rs`, `crates/tessera-store/src/steering.rs`, `crates/tessera-store/src/task.rs` |
 | `tessera-tools` | Built-in `web_search` ladder (Brave, Exa, Firecrawl, Octen), SSRF-guarded `web_fetch`, HTML extraction, and output shrinking | `crates/tessera-tools/src/search.rs`, `crates/tessera-tools/src/fetch.rs` |
 | `tessera-mcp` | Outbound Streamable-HTTP MCP registry, egress allowlist, OAuth2 private-key-jwt, actor assertions, and single-flight Redis tool catalog | `crates/tessera-mcp/src/registry.rs`, `crates/tessera-mcp/src/oauth.rs` |
 | `tessera-observability` | `.env` loading (`dotenvy`), `log` + `env_logger` setup with `serde_json` formatting, direct OpenTelemetry/Langfuse spans, and `MaskingProcessor` | `crates/tessera-observability/src/dotenv.rs`, `crates/tessera-observability/src/logging.rs`, `crates/tessera-observability/src/tracing.rs`, `crates/tessera-observability/src/mask.rs` |
 | `tessera-llm` | Sole `rig-core` / `rig-agent` (`=0.46.0`) crate: `AgentRun` loop driver, `RunSession`, `TurnPolicy`, OpenRouter and Isoquant providers, prompt caching, and stream watchdog | `crates/tessera-llm/src/runner.rs`, `crates/tessera-llm/src/providers.rs`, `crates/tessera-llm/src/isoquant.rs` |
 | `tessera-generation` | Rig-free domain policies: prompt resolution, inference ceilings, tool admission, `report_plan` hooks, mid-turn steering, and inline compaction | `crates/tessera-generation/src/policies.rs`, `crates/tessera-generation/src/prompt_source.rs`, `crates/tessera-generation/src/resolve.rs` |
-| `tessera-http` | Axum Intake door (`POST /v1/envelopes`, agents, outlets, steering, tasks, SSE events), OAuth router composition, and SQS Inlet | `crates/tessera-http/src/intake/mod.rs`, `crates/tessera-http/src/intake/inlet.rs` |
-| `tessera-worker` | Multi-loop SQS Drain, visibility `Hold`, `GenerationResponder` route fallback, settle-once delivery, post-settle compaction, and raw-TCP health probe | `crates/tessera-worker/src/drain/mod.rs`, `crates/tessera-worker/src/drain/responder/mod.rs`, `crates/tessera-worker/src/compaction.rs`, `crates/tessera-worker/src/health.rs` |
+| `tessera-http` | Axum Intake door (`POST /v1/envelopes`, `POST /v1/prompts`, agents, outlets, steering, tasks, SSE events), secret-free `OutletCatalog` (`OUTLET_CATALOG_JSON`), OAuth router composition, and SQS Inlet | `crates/tessera-http/src/intake/mod.rs`, `crates/tessera-http/src/intake/access.rs`, `crates/tessera-http/src/intake/inlet.rs`, `crates/tessera-http/src/config.rs` |
+| `tessera-worker` | Multi-loop SQS Drain, visibility `Hold`, `OutletRegistry` stream lifecycle, post-SQS `ContextLoader` hydration, `GenerationResponder` route fallback, `terminalBodyJson` settle-once delivery, post-settle compaction, and raw-TCP health probe | `crates/tessera-worker/src/drain/mod.rs`, `crates/tessera-worker/src/drain/settle.rs`, `crates/tessera-worker/src/drain/responder/mod.rs`, `crates/tessera-worker/src/compaction.rs`, `crates/tessera-worker/src/health.rs` |
 | `tessera-mcp-server` | Inbound OAuth-protected `/mcp` Streamable HTTP server, session registry, and `/v1/outlets/{outlet_id}/events` + `/v1/agents/{agent_id}/events` SSE streams | `crates/tessera-mcp-server/src/server.rs`, `crates/tessera-mcp-server/src/session.rs` |
 | `tessera` | Unified CLI (`tessera run`), `tessera-spike`, re-export facade, and workspace integration test suites | `crates/tessera/src/cli.rs`, `crates/tessera/src/daemon.rs` |
 
 ## 3. End-to-End Message Lifecycle
 
-Producers send only identifiers (`agentId`, `interfaceId`, `messageId`, optional `outletId`) and the new `messageText`; Tessera owns conversation history ([ADR-0001](docs/adr/0001-tessera-owns-context.md), [ADR-0007](docs/adr/0007-context-keyed-by-interface.md)).
+Producers send only identifiers (`agentId`, optional `sessionId` defaulting to `"default"`, `interfaceId`, `messageId`), an optional `outlet: { service, target? }` descriptor (defaulting to `sse`), and the new `messageText`. Tessera owns conversation history ([ADR-0001](docs/adr/0001-tessera-owns-context.md), [ADR-0011](docs/adr/0011-session-scoped-context-hydration.md)).
 
 ```mermaid
 sequenceDiagram
@@ -139,35 +139,41 @@ sequenceDiagram
     participant Door as tessera-http Door
     participant Inlet as SQS + S3 + Redis
     participant Drain as tessera-worker Drain
-    participant Responder as GenerationResponder
     participant Context as DynamoDB Context
+    participant Responder as GenerationResponder
     participant LLM as LLM + Tools
-    participant Streams as Redis SSE Outlet
+    participant Outlet as OutletStream / Sink
 
     Producer->>Door: POST /v1/envelopes (Bearer / Session)
-    Door->>Door: Auth + ownership + v1 Envelope validation
+    Door->>Door: Auth + OutletCatalog + v1 Envelope validation
     Door->>Inlet: Redis NX claim + SQS Send (S3 if > 1 MiB)
-    Door-->>Producer: 202 Accepted (or live SSE stream)
+    Door-->>Producer: 202 normalized outlet (or SSE for sse)
 
     Drain->>Inlet: Long-poll SQS + start visibility Hold
     Drain->>Inlet: Rehydrate S3 claim-check if pointer
-    Drain->>Responder: respond(envelope, delivery, cancel)
-    Responder->>Context: Hydrate summary + messages
+    Drain->>Inlet: HMGET status, terminalBodyJson
+    Drain->>Outlet: OutletRegistry::open_stream(attempt_id)
+    Drain->>Context: ContextLoader::load(ContextKey)
+    Drain->>Responder: respond(envelope, loaded, emitter, cancel)
     Responder->>LLM: Run AgentRun legs with fallback, tools, steering
-    LLM-->>Streams: Publish text/reasoning deltas and plan events
+    LLM-->>Outlet: OutletEmitter deltas + plan events
     LLM-->>Responder: Terminal reply + usage + tool reports
 
-    Responder->>Context: Append settled exchange (3 MiB limit)
-    Drain->>Streams: Publish terminal reply (idempotent by messageId)
-    Drain->>Inlet: Settle-once Redis MULTI + delete SQS + S3 object
+    Drain->>Outlet: stream.finish(CallbackBody)
+    Drain->>Inlet: HSETNX terminalBodyJson + EXPIRE
+    Drain->>Context: Append settled exchange (3 MiB limit)
+    Drain->>Inlet: Settle-once Redis MULTI + delete SQS + S3
     Drain->>Context: Post-settle async compaction if over cap
-    Streams-->>Producer: SSE events (live or Last-Event-ID replay)
+    Outlet-->>Producer: SSE replay or registered push delivery
 ```
 
 Key operational invariants:
 
-- **Idempotency and delivery cap:** Intake claims `messageId` in Redis with NX semantics; retries after settlement absorb as `duplicate`. Drain long-polls across concurrent loops with a visibility heartbeat `Hold`. Up to 8 deliveries run normally; the 9th delivery settles `delivery-cap-exceeded` and leaves the message for SQS DLQ redrive (`maxReceiveCount = 9`).
-- **Settle-once delivery:** Before publishing or posting a terminal outcome, `settle()` marks `task:settling` (15s TTL), publishes the durable reply to the Redis outlet stream so disconnected clients can replay it for 24 hours, commits Redis settled marks atomically in one `MULTI`, and deletes the SQS message and S3 object.
+- **Intake catalog admission and `406` check:** `tessera-http` validates `outlet.service` and `outlet.target` against the secret-free `OutletCatalog` (`OUTLET_CATALOG_JSON`, with `sse` always enabled). Requests asking for `Accept: text/event-stream` on a non-`sse` service return HTTP `406`. Non-SSE `202 Accepted` responses return the normalized `outlet` object without top-level `outletId`. All-in-one `tessera run` builds its catalog with `OutletCatalog::from_registry`.
+- **Stream ownership and backpressure:** `OutletRegistry::open_stream` wraps each sequential `Box<dyn OutletSink>` in a concrete `OutletStream` owned by Drain and hands a cloneable synchronous `OutletEmitter` to generation. Intermediate frames flow through a bounded FIFO `mpsc` (`OUTLET_CHANNEL_CAPACITY`, default `256`) and drop when full instead of stalling generation. Terminal `finish(self, body)` uses a dedicated `oneshot` control channel and drains queued frames within `OUTLET_FLUSH_TIMEOUT_MS` (default `250` ms).
+- **Idempotency, rolling deploys, and delivery cap:** Intake claims `messageId` in Redis with NX semantics; retries after settlement absorb as `duplicate`. On redelivery, Drain checks `status == "settled"` (SQS and S3 cleanup only) and saved `terminalBodyJson` (resume post-finish settlement without re-running the LLM). `OutletError::UnknownService` on open abandons the SQS message for rolling-deploy redelivery; `OutletError::Permanent` marks poison and deletes immediately. Up to 8 deliveries run normally; the 9th delivery settles `delivery-cap-exceeded` and leaves the message for SQS DLQ redrive (`maxReceiveCount = 9`).
+- **Post-SQS context hydration:** Drain calls `ContextLoader::load(&ContextKey)` after redelivery checks and `open_stream`, under the active heartbeat `Hold` and `CancellationToken`. A load failure aborts the opened `OutletStream` and abandons the SQS message for visibility redelivery rather than falling back to empty context.
+- **Settle-once delivery:** Before finishing the terminal outcome, `settle()` writes `status = "settling"` (with TTL refresh), calls `stream.finish(body)`, latches `terminalBodyJson` with `HSETNX` and `EXPIRE`, appends delivered context keyed by `ContextKey { agent_id, session_id }`, commits Redis settled marks atomically in one `MULTI`, and deletes the SQS message and S3 object. `OutletError::Cancelled` and `OutletError::Retryable` return early without settling; `OutletError::Exhausted` settles only when `capabilities().settle_on_exhausted` is true.
 - **Graceful shutdown:** `SIGTERM` or `Ctrl-C` cancels a `CancellationToken` (`tokio_util::sync::CancellationToken`), rejects new Intake requests with `503 draining`, and waits up to `SHUTDOWN_GRACE_MS` for in-flight attempts to settle once before exiting.
 
 ## 4. Generation Loop and Rig Isolation ([ADR-0003](docs/adr/0003-rig-generation-loop.md))
@@ -183,8 +189,8 @@ All `rig-core` and `rig-agent` (`=0.46.0`) imports are strictly isolated inside 
 | Store | Owners | What it holds | Key invariants |
 | --- | --- | --- | --- |
 | **DynamoDB Auth table** (`pk`) | `tessera-auth`, `tessera-http`, `tessera-mcp-server` | Users, email OTPs, WebAuthn passkeys, OAuth clients/codes/refresh tokens, browser sessions, agent/outlet ownership | Separate table from Context (boot fails if equal); numeric `expires_at` TTL |
-| **DynamoDB Context table** (`pk`, `sk`) | `tessera-store`, `tessera-worker` | Server-owned `{summary, messages[]}` keyed by `agentId + interfaceId` | 30-day idle TTL; 3 MiB per-exchange UTF-8 cap; 300 KiB summary cap ([ADR-0008](docs/adr/0008-dynamodb-agent-context.md)) |
-| **Redis (>= 7.0)** | `tessera-transport`, `tessera-store`, `tessera-mcp`, `tessera-http`, `tessera-worker` | SSE outlet streams & pub/sub, seen/settled marks, steering entries, task registry, usage ledgers, MCP tool catalogs | `noeviction` + persistence; 24h rolling stream retention; atomic Lua / `MULTI` updates |
+| **DynamoDB Context table** (`pk`, `sk`) | `tessera-store`, `tessera-worker` | Server-owned `{summary, messages[]}` keyed by `ContextKey { agent_id, session_id }` (`{prefix}context:{agent_id}:{session_id}`) | 30-day idle TTL; 3 MiB per-exchange UTF-8 cap; 300 KiB summary cap ([ADR-0008](docs/adr/0008-dynamodb-agent-context.md), [ADR-0011](docs/adr/0011-session-scoped-context-hydration.md)) |
+| **Redis (>= 7.0)** | `tessera-transport`, `tessera-store`, `tessera-mcp`, `tessera-http`, `tessera-worker` | SSE outlet streams & pub/sub, generation records (`status`, `verdict`, `terminalBodyJson`, steering, usage), task registry, and MCP tool catalogs | `noeviction` + persistence; 24h rolling stream retention; atomic Lua / `MULTI` updates |
 | **SQS Standard + S3** | `tessera-queue`, `tessera-http`, `tessera-worker`, `tessera-mcp-server` | Queued normalized envelopes and S3 claim-check objects for payloads over 1 MiB | Home-region resolved at boot; 5s abort on S3 delete so wedged deletes never stall settle ([ADR-0004](docs/adr/0004-queue-substrate-sqs-s3.md)) |
 
 ## 6. Runtime Stack, Logging, and Observability
@@ -196,12 +202,12 @@ Tessera's cross-cutting runtime stack centers on **`tokio`**, **`serde_json`** (
   - Strictly validates `RUST_LOG` before passing it to `env_logger::Builder::parse_filters` (preventing `env_logger`'s default silent warning on typos).
   - Supports `LOG_FORMAT=text` (compact single-line output with trailing `key=value` fields) and `LOG_FORMAT=json` (one `serde_json` object per line on `stderr`).
 - **Async correlation without `tracing` (`crates/tessera-core/src/log_context.rs`):**
-  - Uses `tokio::task_local!` (`with_fields` and `spawn_with_context`) to propagate `request_id`, `message_id`, `agent_id`, `interface_id`, `outlet_id`, `loop_index`, `attempt`, and `model` across `.await` points and spawned tasks.
+  - Uses `tokio::task_local!` (`with_fields` and `spawn_with_context`) to propagate `request_id`, `message_id`, `agent_id`, `session_id`, `interface_id`, `outlet_service`, SSE-only `outlet_id`, `loop_index`, `attempt`, and `model` across `.await` points and spawned tasks. Raw `outlet.target` maps are never auto-logged.
   - `with_fields` returns `TaskLocalFuture` directly (non-`async fn`) so nested scopes do not duplicate future state on debug stacks.
   - `crates/tessera/tests/debug_logging_contract.rs` verifies single-`message_id` JSON timeline reconstruction across intake, transport, worker, LLM/tools, and outlet delivery, enforces an `info`-vs-`debug` signal budget, and proves zero leakage of sentinel API keys, JWTs, callback secrets, or prompt text at `RUST_LOG=trace`.
 - **Langfuse / OpenTelemetry traces (`crates/tessera-observability/src/tracing.rs`):**
   - Uses `opentelemetry` + `opentelemetry_sdk` + `opentelemetry-otlp` directly (no `tracing` or `tracing-opentelemetry` crate dependency).
-  - Exports `tessera.generation` root spans with child `tessera.generation.inference`, `tessera.generation.tool_round`, `tessera.generation.tool`, and `tessera.compaction` spans through `MaskingProcessor` (`crates/tessera-observability/src/mask.rs`), which unconditionally redacts base64 data URLs and masks ambient fact values when `LANGFUSE_MASK_AMBIENT=on`.
+  - Exports `tessera.generation` root spans (with `session.id` set to `{agent_id}:{session_id}`, `session_id`, `outlet.service`, and `langfuse.trace.metadata.interfaceId`) plus child `tessera.generation.inference`, `tessera.generation.tool_round`, `tessera.generation.tool`, and `tessera.compaction` spans through `MaskingProcessor` (`crates/tessera-observability/src/mask.rs`), which unconditionally redacts base64 data URLs and masks ambient fact values when `LANGFUSE_MASK_AMBIENT=on`. Raw `outlet.target` payloads are never attached to spans.
 
 ## 7. Architecture Decision Records
 
@@ -213,9 +219,11 @@ Tessera's cross-cutting runtime stack centers on **`tokio`**, **`serde_json`** (
 | [ADR-0004](docs/adr/0004-queue-substrate-sqs-s3.md) | Queue substrate is SQS Standard plus S3 claim-check |
 | [ADR-0005](docs/adr/0005-context-store-schema.md) | Context store is append-on-deliver, trim-on-compact, lock-free |
 | [ADR-0006](docs/adr/0006-wire-identity.md) | Wire identity uses `agentId` plus optional `agentName` |
-| [ADR-0007](docs/adr/0007-context-keyed-by-interface.md) | Agent context keyed by `agentId + interfaceId`; no `conversationId` |
+| [ADR-0007](docs/adr/0007-context-keyed-by-interface.md) | Agent context keyed by `agentId + interfaceId`; no `conversationId` (superseded by [ADR-0011](docs/adr/0011-session-scoped-context-hydration.md)) |
 | [ADR-0008](docs/adr/0008-dynamodb-agent-context.md) | Store Agent context in DynamoDB |
-| [ADR-0009](docs/adr/0009-oauth-and-registered-outlets.md) | Authorize Intake via OAuth 2.1 / sessions and save replies for SSE replay |
+| [ADR-0009](docs/adr/0009-oauth-and-registered-outlets.md) | Authorize Intake via OAuth 2.1 / sessions and save replies for SSE replay (amended by [ADR-0010](docs/adr/0010-outlet-service-registry.md)) |
+| [ADR-0010](docs/adr/0010-outlet-service-registry.md) | Operator-owned Outlet service registry over stream sinks |
+| [ADR-0011](docs/adr/0011-session-scoped-context-hydration.md) | Session-scoped Agent context hydrated post-SQS in Drain |
 
 ## 8. Verification and CI Gates
 
