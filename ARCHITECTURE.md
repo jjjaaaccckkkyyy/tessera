@@ -64,7 +64,6 @@ flowchart TB
 
     tessera --> http
     tessera --> worker
-    tessera --> mcps
     tessera --> auth
     tessera --> gen
     tessera --> mcp
@@ -225,7 +224,21 @@ Tessera's cross-cutting runtime stack centers on **`tokio`**, **`serde_json`** (
 | [ADR-0010](docs/adr/0010-outlet-service-registry.md) | Operator-owned Outlet service registry over stream sinks |
 | [ADR-0011](docs/adr/0011-session-scoped-context-hydration.md) | Session-scoped Agent context hydrated post-SQS in Drain |
 
-## 8. Verification and CI Gates
+## 8. Deep-dive architecture diagrams
+
+Detailed component and logic diagrams live under [docs/architecture/README.md](docs/architecture/README.md), grounded directly in `cargo metadata --no-deps`, Rust source files, and contract tests:
+
+- [01. Topology and crates](docs/architecture/01-topology-and-crates.md)
+- [02. Auth and intake](docs/architecture/02-auth-and-intake.md)
+- [03. Queue and drain](docs/architecture/03-queue-and-drain.md)
+- [04. Settlement and recovery](docs/architecture/04-settlement-and-recovery.md)
+- [05. Context and compaction](docs/architecture/05-context-and-compaction.md)
+- [06. Generation loop and LLM](docs/architecture/06-generation-loop-and-llm.md)
+- [07. Outlets and transport](docs/architecture/07-outlets-and-transport.md)
+- [08. Tools and MCP](docs/architecture/08-tools-and-mcp.md)
+- [09. Observability and runtime](docs/architecture/09-observability-and-runtime.md)
+
+## 9. Verification and CI Gates
 
 Every pull request into `main` must pass `CI Gate` (`.github/workflows/ci.yml`):
 
