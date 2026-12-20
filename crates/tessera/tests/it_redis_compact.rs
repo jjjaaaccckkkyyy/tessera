@@ -98,6 +98,10 @@ impl Harness {
         ContextStore::dynamodb(self.ddb.clone(), &self.table, self.keys.clone(), 60)
     }
 
+    fn default_key(&self) -> tessera::context::ContextKey {
+        tessera::context::ContextKey::new(&self.agent, tessera::envelope::DEFAULT_SESSION_ID)
+    }
+
     fn responder(&self, base_url: &str) -> GenerationResponder {
         GenerationResponder::new(
             tessera::generation::Generator::openrouter(
@@ -163,7 +167,7 @@ async fn the_second_push_replays_the_first_pair_from_the_store_alone() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let responder = h.responder(&server.base_url);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     let store = h.store();
     store
         .append_delivered(&key, "first question", "first answer")
@@ -206,7 +210,7 @@ async fn a_stored_summary_rides_as_a_system_message() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let responder = h.responder(&server.base_url);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     let store = h.store();
     store
         .append_delivered(&key, "seed-h", "seed-a")
@@ -253,7 +257,7 @@ async fn two_responds_chain_continuity_without_caller_state() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let responder = h.responder(&server.base_url);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     let store = h.store();
 
     let first = h.envelope("msg-1", "hello", "mock/text");
@@ -309,7 +313,7 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
     let compactor = h.compactor(&server.base_url).with_tracer(tracer.clone());
-    let key = tessera::context::ContextKey::new(&h.agent, tessera::envelope::DEFAULT_SESSION_ID);
+    let key = h.default_key();
     let store = h.store();
     for i in 0..105 {
         store
@@ -406,7 +410,7 @@ async fn under_cap_stores_skip_without_an_inference() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let compactor = h.compactor(&server.base_url);
-    let key = tessera::context::ContextKey::new(&h.agent, tessera::envelope::DEFAULT_SESSION_ID);
+    let key = h.default_key();
     let store = h.store();
     store.append_delivered(&key, "hi", "hello").await.unwrap();
 
@@ -434,7 +438,7 @@ async fn malformed_compaction_output_leaves_the_store_untouched() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let compactor = h.compactor(&server.base_url);
-    let key = tessera::context::ContextKey::new(&h.agent, tessera::envelope::DEFAULT_SESSION_ID);
+    let key = h.default_key();
     let store = h.store();
     for i in 0..105 {
         store
@@ -462,7 +466,7 @@ async fn malformed_compaction_output_leaves_the_store_untouched() {
 #[tokio::test]
 async fn compact_rewrite_drops_only_the_read_prefix() {
     let h = Harness::new().await;
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     let store = h.store();
     store.append_delivered(&key, "h0", "a0").await.unwrap();
     store.append_delivered(&key, "h1", "a1").await.unwrap();
@@ -505,7 +509,7 @@ async fn compact_rewrite_drops_only_the_read_prefix() {
 #[tokio::test]
 async fn compact_rewrite_on_a_missing_key_skips() {
     let h = Harness::new().await;
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     let store = h.store();
     assert_eq!(
         store

@@ -88,15 +88,25 @@ impl Harness {
     }
 
     fn key(&self) -> String {
-        self.keys.context(&self.agent, &self.interface)
+        self.keys
+            .context(&self.agent, tessera::envelope::DEFAULT_SESSION_ID)
+    }
+
+    fn default_key(&self) -> tessera::context::ContextKey {
+        tessera::context::ContextKey::new(&self.agent, tessera::envelope::DEFAULT_SESSION_ID)
     }
 
     async fn teardown(self) {
         let _ = self.ddb.delete_table().table_name(&self.table).send().await;
     }
 
-    fn envelope(&self, message_id: &str, text: &str) -> Envelope {
-        let wire = serde_json::json!({
+    fn envelope_with_session(
+        &self,
+        message_id: &str,
+        text: &str,
+        session_id: Option<&str>,
+    ) -> Envelope {
+        let mut wire = serde_json::json!({
             "v": 1,
             "agentId": self.agent,
             "interfaceId": self.interface,
@@ -105,8 +115,15 @@ impl Harness {
             "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-18T10:00:00.000Z"
         });
+        if let Some(session_id) = session_id {
+            wire["sessionId"] = serde_json::json!(session_id);
+        }
         validate_envelope(&wire, &it_support::inference().default_route)
             .expect("the fixture is valid")
+    }
+
+    fn envelope(&self, message_id: &str, text: &str) -> Envelope {
+        self.envelope_with_session(message_id, text, None)
     }
 }
 
@@ -114,7 +131,7 @@ impl Harness {
 async fn delivered_pairs_are_readable_on_the_next_push() {
     let h = Harness::new().await;
     let store = h.store(60);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     assert_eq!(
         store.load(&key).await.unwrap().context,
         AgentContext::empty()
@@ -150,19 +167,52 @@ async fn delivered_pairs_are_readable_on_the_next_push() {
 }
 
 #[tokio::test]
-async fn contexts_are_scoped_by_agent_and_interface() {
+async fn contexts_are_scoped_by_agent_and_session() {
     let h = Harness::new().await;
     let store = h.store(60);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
-    let envelope = h.envelope("msg-1", "scoped hi");
-    let body = CallbackBody::delivered(&envelope, "scoped reply".into(), Default::default());
-    append_settled_pair(&store, &key, &envelope, &body)
+    let default_key = h.default_key();
+    let second_key = tessera::context::ContextKey::new(&h.agent, "sess-2");
+
+    let default_env = h.envelope_with_session("msg-1", "default hi", None);
+    assert_eq!(
+        default_env.session_id(),
+        tessera::envelope::DEFAULT_SESSION_ID
+    );
+    let default_body =
+        CallbackBody::delivered(&default_env, "default reply".into(), Default::default());
+    append_settled_pair(&store, &default_key, &default_env, &default_body)
         .await
         .unwrap();
 
+    let second_env = h.envelope_with_session("msg-2", "session-2 hi", Some("sess-2"));
+    assert_eq!(second_env.session_id(), "sess-2");
+    let second_body =
+        CallbackBody::delivered(&second_env, "session-2 reply".into(), Default::default());
+    append_settled_pair(&store, &second_key, &second_env, &second_body)
+        .await
+        .unwrap();
+
+    let default_loaded = store.load(&default_key).await.unwrap().context;
+    assert_eq!(
+        default_loaded
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["default hi", "default reply"]
+    );
+    let second_loaded = store.load(&second_key).await.unwrap().context;
+    assert_eq!(
+        second_loaded
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["session-2 hi", "session-2 reply"]
+    );
     assert_eq!(
         store
-            .load(&tessera::context::ContextKey::new(&h.agent, "discord"))
+            .load(&tessera::context::ContextKey::new(&h.agent, "sess-3"))
             .await
             .unwrap()
             .context,
@@ -172,14 +222,13 @@ async fn contexts_are_scoped_by_agent_and_interface() {
         store
             .load(&tessera::context::ContextKey::new(
                 "another-agent",
-                &h.interface
+                tessera::envelope::DEFAULT_SESSION_ID
             ))
             .await
             .unwrap()
             .context,
         AgentContext::empty()
     );
-    assert_eq!(store.load(&key).await.unwrap().context.messages.len(), 2);
     h.teardown().await;
 }
 
@@ -187,7 +236,7 @@ async fn contexts_are_scoped_by_agent_and_interface() {
 async fn failed_stale_and_capped_attempts_leave_the_store_untouched() {
     let h = Harness::new().await;
     let store = h.store(60);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     let envelope = h.envelope("msg-1", "doomed hi");
     for error in [
         "stale-envelope-dropped",
@@ -214,7 +263,7 @@ async fn failed_stale_and_capped_attempts_leave_the_store_untouched() {
 async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
     let h = Harness::new().await;
     let store = h.store(3);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     let envelope = h.envelope("msg-1", "short-lived hi");
     let body = CallbackBody::delivered(&envelope, "short-lived reply".into(), Default::default());
     append_settled_pair(&store, &key, &envelope, &body)
@@ -250,7 +299,7 @@ async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
 async fn appends_preserve_a_compaction_written_summary() {
     let h = Harness::new().await;
     let store = h.store(60);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     store
         .append_delivered(&key, "old bridge talk", "old reply")
         .await
@@ -280,7 +329,7 @@ async fn appends_preserve_a_compaction_written_summary() {
 async fn corrupt_values_read_as_empty_and_self_heal_on_append() {
     let h = Harness::new().await;
     let store = h.store(60);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     h.ddb
         .put_item()
         .table_name(&h.table)
@@ -309,7 +358,7 @@ async fn corrupt_values_read_as_empty_and_self_heal_on_append() {
 async fn writes_never_trim() {
     let h = Harness::new().await;
     let store = h.store(3600);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = h.default_key();
     for i in 0..105 {
         let count = store
             .append_delivered(&key, &format!("human {i}"), &format!("ai {i}"))
@@ -350,7 +399,7 @@ async fn a_dynamodb_failure_is_unavailable_never_a_new_conversation() {
         Keys::with_prefix(&format!("tessera-test-{}:", run_suffix())),
         60,
     );
-    let key = tessera::context::ContextKey::new("agent-7", "web");
+    let key = tessera::context::ContextKey::new("agent-7", tessera::envelope::DEFAULT_SESSION_ID);
     let error = store.load(&key).await.expect_err("nothing listens");
     assert!(matches!(error, ContextError::Unavailable(_)));
     let error = store
