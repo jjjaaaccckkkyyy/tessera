@@ -904,6 +904,11 @@ async fn handle_send_message<I: Inlet>(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("mcp")
         .to_owned();
+    let session_id = match args.get("sessionId") {
+        None => None,
+        Some(Value::String(raw)) => Some(raw.clone()),
+        Some(_) => return tool_error(id, "sessionId must be a string"),
+    };
     let wait_for_reply = args
         .get("waitForReply")
         .and_then(Value::as_bool)
@@ -948,11 +953,14 @@ async fn handle_send_message<I: Inlet>(
         sess.record_outlet(agent_id.clone(), outlet_id.clone());
     }
 
+    let session_id_log = session_id.as_deref().unwrap_or("default").to_owned();
     tessera_core::log_context::with_fields(
         [
             ("message_id", message_id.clone()),
             ("agent_id", agent_id.clone()),
+            ("session_id", session_id_log),
             ("interface_id", interface_id.clone()),
+            ("outlet_service", "sse".to_owned()),
             ("outlet_id", outlet_id.clone()),
             ("wait_for_reply", wait_for_reply.to_string()),
             ("wants_sse", wants_sse.to_string()),
@@ -967,16 +975,24 @@ async fn handle_send_message<I: Inlet>(
                 .unwrap_or_else(|_| futures::executor::block_on(Streams::memory().subscribe("")).unwrap());
 
             let queued_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-            let wire = json!({
+            let mut wire = json!({
                 "v": 1,
                 "agentId": agent_id,
-                "outletId": outlet_id,
                 "interfaceId": interface_id,
                 "messageId": message_id,
                 "messageText": message_text,
                 "queuedAt": queued_at,
+                "outlet": {
+                    "service": "sse",
+                    "target": {
+                        "outletId": outlet_id
+                    }
+                },
                 "triage": { "confidence": 1, "gate": 0.5, "questions": [] }
             });
+            if let Some(sid) = session_id {
+                wire["sessionId"] = Value::String(sid);
+            }
             let envelope = match validate_envelope(&wire, &state.deps.inference.default_route) {
                 Ok(e) => e,
                 Err(detail) => return tool_error(id, &detail),
@@ -1298,6 +1314,7 @@ fn tools_list_payload() -> Value {
                         "agentId": { "type": "string", "description": "Owned agentId (auto-created if omitted)." },
                         "message": { "type": "string", "description": "Prompt text for the agent." },
                         "interfaceId": { "type": "string", "description": "Conversation interface key (defaults to 'mcp')." },
+                        "sessionId": { "type": "string", "description": "Agent-scoped session key (defaults to 'default')." },
                         "messageId": { "type": "string", "description": "Idempotent message ID (UUID generated if omitted)." },
                         "outletId": { "type": "string", "description": "Existing owned outletId (auto-provisioned SSE outlet if omitted)." },
                         "waitForReply": { "type": "boolean", "description": "Wait/stream until terminal reply (default true)." }

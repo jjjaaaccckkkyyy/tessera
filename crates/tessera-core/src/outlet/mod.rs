@@ -106,7 +106,7 @@ pub fn is_valid_service_slug(service: &str) -> bool {
 
 /// Wire descriptor carried on Envelopes and PromptSubmissions (`outlet: { service, target? }`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct OutletDescriptor {
     pub service: String,
     #[serde(default)]

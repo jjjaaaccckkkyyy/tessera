@@ -498,3 +498,56 @@ fn a_malformed_traceparent_is_a_400() {
         assert!(validate_envelope(&wire, &route).is_err(), "{bad} must 400");
     }
 }
+
+#[test]
+fn outlet_descriptor_and_session_id_defaults_bounds_and_accessors() {
+    use tessera_core::envelope::{DEFAULT_SESSION_ID, SESSION_ID_MAX};
+    let route = vec![InferenceRoute::openrouter("a/b")];
+
+    // Defaults when omitted.
+    let env = validate_envelope(&base(), &route).unwrap();
+    assert_eq!(env.session_id(), DEFAULT_SESSION_ID);
+    assert_eq!(env.outlet_service(), "sse");
+    assert_eq!(env.outlet().service, "sse");
+    assert!(env.outlet().target.is_empty());
+    assert_eq!(env.outlet_id(), None);
+    assert!(env.reply_to().is_none());
+
+    // set_sse_outlet_id stamps outlet.target.outletId for sse only.
+    let mut sse_env = env.clone();
+    sse_env.set_sse_outlet_id("out-9".into());
+    assert_eq!(sse_env.outlet_id(), Some("out-9"));
+    assert_eq!(sse_env.json()["outlet"]["target"]["outletId"], "out-9");
+
+    // Non-sse outlet ignores set_sse_outlet_id and returns None from outlet_id().
+    let mut push_wire = base();
+    push_wire["outlet"] =
+        json!({"service": "push", "target": {"channel": "ops", "outletId": "ignored"}});
+    push_wire["sessionId"] = json!("s".repeat(SESSION_ID_MAX));
+    let mut push_env = validate_envelope(&push_wire, &route).unwrap();
+    assert_eq!(push_env.outlet_service(), "push");
+    assert_eq!(push_env.outlet_id(), None);
+    assert_eq!(push_env.session_id().len(), SESSION_ID_MAX);
+    push_env.set_sse_outlet_id("should-not-write".into());
+    assert_eq!(push_env.json()["outlet"]["target"]["outletId"], "ignored");
+
+    // Overlong and blank sessionId rejected.
+    let mut overlong = base();
+    overlong["sessionId"] = json!("s".repeat(SESSION_ID_MAX + 1));
+    assert!(validate_envelope(&overlong, &route).is_err());
+
+    let mut blank = base();
+    blank["sessionId"] = json!("   ");
+    assert!(validate_envelope(&blank, &route).is_err());
+
+    // Removed legacy keys fail with pointed messages.
+    for key in ["outletId", "PreferredOutlet", "preferredOutlet", "replyTo"] {
+        let mut wire = base();
+        wire[key] = json!("legacy");
+        let err = validate_envelope(&wire, &route).unwrap_err();
+        assert!(
+            err.starts_with(&format!("{key}: was removed")),
+            "{key}: {err}"
+        );
+    }
+}

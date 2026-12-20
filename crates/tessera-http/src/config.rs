@@ -6,6 +6,7 @@ use std::time::Duration;
 use tessera_core::effort::Effort;
 use tessera_core::envelope::{InferencePolicy, openrouter_only};
 use tessera_core::keys::DEFAULT_KEY_PREFIX;
+use tessera_core::outlet::OutletCatalog;
 use tessera_core::types::{DEFAULT_OPENROUTER_MODEL, DEFAULT_SEEN_TTL_SECONDS};
 use tessera_store::steering::SteeringKnobs;
 
@@ -98,6 +99,9 @@ pub struct HttpArgs {
     pub steering_max_text_bytes: usize,
     #[arg(long, env = "STEERING_TTL_SECONDS", default_value_t = 3600)]
     pub steering_ttl_seconds: u64,
+    /// JSON array declaring additional non-sse outlet services and target key rules.
+    #[arg(long, env = "OUTLET_CATALOG_JSON")]
+    pub outlet_catalog_json: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +109,7 @@ pub struct HttpConfig {
     pub auth_config_file: String,
     pub intake: IntakeConfig,
     pub inference: InferenceAdmission,
+    pub outlet_catalog: OutletCatalog,
     pub queue_url: String,
     pub claim_bucket: Option<String>,
     pub endpoint_url: Option<String>,
@@ -146,6 +151,8 @@ impl HttpConfig {
             .effort_max
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid GENERATION_EFFORT_MAX"))?;
+        let outlet_catalog = OutletCatalog::from_json(args.outlet_catalog_json.as_deref())
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
         Ok(Self {
             auth_config_file: args.auth_config_file.clone(),
             intake: IntakeConfig {
@@ -163,6 +170,7 @@ impl HttpConfig {
                 max_output_tokens: args.max_output_tokens,
                 temperature: args.temperature,
             },
+            outlet_catalog,
             queue_url: args.envelope_queue_url.clone(),
             claim_bucket: args
                 .s3_claim_check_bucket

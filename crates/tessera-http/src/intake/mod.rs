@@ -35,7 +35,7 @@ use tessera_core::envelope::{
     InferenceSettingsDefaults, incompatible_effort_for, missing_enabled_provider,
     resolve_route_settings, validate_envelope,
 };
-use tessera_core::outlet::PreferredOutlet;
+use tessera_core::outlet::{DEFAULT_OUTLET_SERVICE, OutletCatalog, OutletDescriptor};
 use tessera_queue::claim_check::{CLAIM_CHECK_MAX_BODY_BYTES, SQS_INLINE_BYTES};
 use tessera_store::steering::{AppendOutcome, STEERING_CAP, SteeringDeps, validate_steering_body};
 use tessera_store::task::TaskLister;
@@ -67,6 +67,7 @@ impl<I> Clone for Door<I> {
 struct DoorInner<I> {
     config: IntakeConfig,
     inference: InferenceAdmission,
+    outlet_catalog: Mutex<OutletCatalog>,
     inlet: I,
     access: Access,
     draining: CancellationToken,
@@ -88,11 +89,13 @@ struct PromptSubmission {
     #[serde(default)]
     agent_id: Option<String>,
     #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
     interface_id: Option<String>,
     #[serde(default)]
     message_id: Option<String>,
     #[serde(default)]
-    outlet: Option<PreferredOutlet>,
+    outlet: Option<OutletDescriptor>,
     #[serde(default)]
     report_plan: Option<bool>,
     #[serde(default)]
@@ -116,6 +119,7 @@ impl<I: Inlet> Door<I> {
             inner: Arc::new(DoorInner {
                 config,
                 inference: inference.into(),
+                outlet_catalog: Mutex::new(OutletCatalog::default()),
                 inlet,
                 access,
                 draining: CancellationToken::new(),
@@ -124,6 +128,15 @@ impl<I: Inlet> Door<I> {
                 readiness: Mutex::new(None),
             }),
         }
+    }
+
+    pub fn with_outlet_catalog(&self, catalog: OutletCatalog) -> Self {
+        *self
+            .inner
+            .outlet_catalog
+            .lock()
+            .expect("outlet catalog lock") = catalog;
+        self.clone()
     }
 
     pub fn with_tasks(&self, lister: Arc<dyn TaskLister>, max: usize) -> Self {
@@ -330,7 +343,6 @@ impl<I: Inlet> Door<I> {
                 }
             }
         };
-        let PreferredOutlet::Sse { outlet_id } = submission.outlet.unwrap_or_default();
         let interface_id = submission
             .interface_id
             .filter(|s| !s.trim().is_empty())
@@ -339,11 +351,18 @@ impl<I: Inlet> Door<I> {
             .message_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let outlet_service = submission
+            .outlet
+            .as_ref()
+            .map(|o| o.service.as_str())
+            .unwrap_or(DEFAULT_OUTLET_SERVICE);
+        let session_id_log = submission.session_id.as_deref().unwrap_or("default");
         log::debug!(
             message_id:% = message_id,
             agent_id:% = agent_id,
+            session_id:% = session_id_log,
             interface_id:% = interface_id,
-            outlet_id = outlet_id.as_deref().unwrap_or(""),
+            outlet_service:% = outlet_service,
             auto_created_agent,
             wants_sse,
             prompt_bytes = submission.prompt.len();
@@ -360,8 +379,14 @@ impl<I: Inlet> Door<I> {
             "triage": { "confidence": 1, "gate": 0.5, "questions": [] },
         });
         if let Value::Object(map) = &mut wire {
-            if let Some(id) = outlet_id {
-                map.insert("outletId".into(), Value::String(id));
+            if let Some(outlet) = submission.outlet {
+                map.insert(
+                    "outlet".into(),
+                    serde_json::to_value(outlet).expect("OutletDescriptor serializes"),
+                );
+            }
+            if let Some(session_id) = submission.session_id {
+                map.insert("sessionId".into(), Value::String(session_id));
             }
             if let Some(rp) = submission.report_plan {
                 map.insert("reportPlan".into(), Value::Bool(rp));
@@ -400,6 +425,42 @@ impl<I: Inlet> Door<I> {
                 return schema_error(&detail);
             }
         };
+        let requested_outlet = envelope.outlet();
+        let catalog = self
+            .inner
+            .outlet_catalog
+            .lock()
+            .expect("outlet catalog lock")
+            .clone();
+        if let Err(detail) = catalog.validate(&requested_outlet) {
+            log::debug!(
+                message_id:% = envelope.message_id(),
+                agent_id:% = envelope.agent_id(),
+                outlet_service:% = requested_outlet.service,
+                reason = "outlet_invalid";
+                "intake envelope rejected"
+            );
+            return schema_error(&detail);
+        }
+        if wants_sse && requested_outlet.service != DEFAULT_OUTLET_SERVICE {
+            log::debug!(
+                message_id:% = envelope.message_id(),
+                agent_id:% = envelope.agent_id(),
+                outlet_service:% = requested_outlet.service,
+                reason = "inline_sse_unsupported";
+                "intake envelope rejected"
+            );
+            return respond(
+                StatusCode::NOT_ACCEPTABLE,
+                json!({
+                    "error": "not acceptable",
+                    "detail": format!(
+                        "inline text/event-stream is only supported when outlet.service is \"{DEFAULT_OUTLET_SERVICE}\" (got \"{}\")",
+                        requested_outlet.service
+                    ),
+                }),
+            );
+        }
         if envelope.traceparent().is_none() {
             use opentelemetry::trace::TraceContextExt as _;
             let context = opentelemetry::Context::current()
@@ -482,12 +543,14 @@ impl<I: Inlet> Door<I> {
             return schema_error(&format!("inference: {issue}"));
         }
 
-        // Resolve/provision the default SSE outlet and stamp `outletId` BEFORE
-        // serializing `envelope_json`, checking size bounds, and enqueueing to SQS.
+        // Enforce ownership for every service and resolve/provision SSE `outletId`
+        // BEFORE serializing `envelope_json`, checking size bounds, and enqueueing to SQS.
         let resolved_outlet_id = match self.inner.access.admit(caller, &mut envelope).await {
             Ok(id) => id,
             Err(response) => return *response,
         };
+        let outlet = envelope.outlet();
+        let session_id = envelope.session_id().to_owned();
 
         let envelope_json = envelope.to_json();
         let bytes = envelope_json.len();
@@ -517,12 +580,19 @@ impl<I: Inlet> Door<I> {
             push.agent_id.clone(),
             push.interface_id.clone(),
         );
-        let outlet_id = resolved_outlet_id.as_deref().unwrap_or("").to_owned();
+        let outlet_service = outlet.service.clone();
+        let outlet_id = if outlet_service == DEFAULT_OUTLET_SERVICE {
+            resolved_outlet_id.as_deref().unwrap_or("").to_owned()
+        } else {
+            String::new()
+        };
         tessera_core::log_context::with_fields(
             [
                 ("message_id", message_id.clone()),
                 ("agent_id", agent_id.clone()),
+                ("session_id", session_id),
                 ("interface_id", interface_id.clone()),
+                ("outlet_service", outlet_service),
                 ("outlet_id", outlet_id),
                 ("bytes", bytes.to_string()),
             ],
@@ -541,6 +611,7 @@ impl<I: Inlet> Door<I> {
                             false,
                             &message_id,
                             &agent_id,
+                            outlet,
                             resolved_outlet_id,
                             wants_sse,
                         )
@@ -553,6 +624,7 @@ impl<I: Inlet> Door<I> {
                             true,
                             &message_id,
                             &agent_id,
+                            outlet,
                             resolved_outlet_id,
                             wants_sse,
                         )
@@ -600,25 +672,23 @@ impl<I: Inlet> Door<I> {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn accepted_response(
         &self,
         caller: &Caller,
         duplicate: bool,
         message_id: &str,
         agent_id: &str,
+        outlet: OutletDescriptor,
         outlet_id: Option<String>,
         wants_sse: bool,
     ) -> Response {
-        let Some(outlet_id) = outlet_id else {
-            log::debug!(
-                duplicate,
-                mode = "json_202_no_outlet";
-                "intake response mode"
-            );
-            return respond(StatusCode::ACCEPTED, json!({"duplicate": duplicate}));
-        };
-        let events_url = format!("/v1/outlets/{outlet_id}/events");
-        if wants_sse && let Some(registry) = &self.inner.access.registry {
+        if wants_sse
+            && outlet.service == DEFAULT_OUTLET_SERVICE
+            && let Some(outlet_id) = outlet_id.clone()
+            && let Some(registry) = &self.inner.access.registry
+        {
+            let events_url = format!("/v1/outlets/{outlet_id}/events");
             log::debug!(duplicate, outlet_id:% = outlet_id, mode = "inline_sse"; "intake response mode");
             let mut headers = Vec::new();
             if let Ok(v) = HeaderValue::from_str(&outlet_id) {
@@ -643,18 +713,26 @@ impl<I: Inlet> Door<I> {
             )
             .await;
         }
-        log::debug!(duplicate, outlet_id:% = outlet_id, mode = "json_202_sse_ref"; "intake response mode");
+        let mut outlet_json = serde_json::Map::new();
+        let service = outlet.service;
+        outlet_json.insert("service".into(), Value::String(service.clone()));
+        outlet_json.insert("target".into(), Value::Object(outlet.target));
+        if service == DEFAULT_OUTLET_SERVICE
+            && let Some(outlet_id) = &outlet_id
+        {
+            outlet_json.insert(
+                "events".into(),
+                Value::String(format!("/v1/outlets/{outlet_id}/events")),
+            );
+        }
+        log::debug!(duplicate, outlet_service:% = service, mode = "json_202"; "intake response mode");
         respond(
             StatusCode::ACCEPTED,
             json!({
                 "duplicate": duplicate,
                 "messageId": message_id,
                 "agentId": agent_id,
-                "outletId": outlet_id,
-                "outlet": {
-                    "kind": "sse",
-                    "events": events_url,
-                },
+                "outlet": Value::Object(outlet_json),
             }),
         )
     }
