@@ -1,5 +1,5 @@
 //! DynamoDB stores server-owned Agent context. Redis holds generation records,
-//! steering, tasks and usage. Local simulator sessions keep history in memory.
+//! steering, tasks and usage.
 
 pub mod context;
 pub mod record;

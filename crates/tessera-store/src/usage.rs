@@ -118,6 +118,7 @@ impl RedisUsageLedger {
         message_id: &str,
         step: Option<UsageFrame>,
     ) -> Option<UsageTotal> {
+        let step_present = step.is_some();
         let key = self.key(message_id);
         let mut pipe = redis::pipe();
         pipe.atomic();
@@ -203,9 +204,9 @@ impl RedisUsageLedger {
                     .lock()
                     .expect("usage taint lock")
                     .insert(message_id.to_owned());
-                tracing::warn!(
-                    %error,
-                    message_id,
+                log::warn!(
+                    error:%,
+                    message_id;
                     "usage ledger write failed — the settled usage stays absent"
                 );
                 return None;
@@ -221,8 +222,8 @@ impl RedisUsageLedger {
         }
         let total = total_from_fields(&values);
         if total.is_none() {
-            tracing::warn!(
-                message_id,
+            log::warn!(
+                message_id;
                 "usage ledger total invalid — the settled usage stays absent"
             );
         }
@@ -232,6 +233,12 @@ impl RedisUsageLedger {
                 .expect("usage totals lock")
                 .insert(message_id.to_owned(), total);
         }
+        log::debug!(
+            message_id,
+            has_step = step_present,
+            has_total = total.is_some();
+            "usage step recorded"
+        );
         total
     }
 

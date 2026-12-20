@@ -258,20 +258,6 @@ impl Tracer {
         self.inner.is_some()
     }
 
-    /// Build a `tracing-opentelemetry` layer backed by this tracer's OTel
-    /// provider (including `MaskingProcessor` and OTLP export to Langfuse),
-    /// so Rig's GenAI `tracing` spans (`invoke_agent`, `chat`, `execute_tool`)
-    /// export alongside Tessera's attempt spans.
-    pub fn tracing_layer<S>(
-        &self,
-    ) -> Option<tracing_opentelemetry::OpenTelemetryLayer<S, SdkTracer>>
-    where
-        S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
-    {
-        let inner = self.inner.as_ref()?;
-        Some(tracing_opentelemetry::layer().with_tracer(inner.tracer.clone()))
-    }
-
     /// Build the production tracer: a batch processor behind the ambient
     /// mask, exporting OTLP protobuf to the Langfuse OTel endpoint with the
     /// key pair as basic auth. An unusable endpoint degrades to disabled
@@ -300,7 +286,7 @@ impl Tracer {
         {
             Ok(exporter) => exporter,
             Err(error) => {
-                tracing::warn!(%error, "tracing degraded to off (the export endpoint is unusable)");
+                log::warn!(error:%; "tracing degraded to off (the export endpoint is unusable)");
                 return Self::disabled();
             }
         };
@@ -356,12 +342,12 @@ impl Tracer {
     /// every attempt carries it without touching the tool loop.
     pub fn begin_attempt(&self, start: &AttemptStart<'_>) -> Attempt {
         if let Some(ambient) = start.ambient {
-            tracing::debug!(
+            log::debug!(
                 narrative = "ambient-facts",
                 agent_id = start.agent_id,
                 interface_id = start.interface_id,
                 message_id = start.message_id,
-                ambient = ?ambient,
+                ambient:? = ambient;
                 "ambient facts carried — the members and values the push rode into the ambient block"
             );
         }
@@ -462,7 +448,7 @@ impl Tracer {
         if let Some(inner) = &self.inner
             && let Err(error) = inner.provider.force_flush()
         {
-            tracing::warn!(%error, "trace export flush failed — the reply already settled");
+            log::warn!(error:%; "trace export flush failed — the reply already settled");
         }
     }
 
@@ -905,22 +891,6 @@ impl Attempt {
         self.inner
             .as_ref()
             .map(|inner| inner.root_context.span().span_context().clone())
-    }
-
-    /// The attempt root's OpenTelemetry context, used to parent Rig GenAI
-    /// `tracing` spans (`invoke_agent` -> `chat` / `execute_tool`) directly
-    /// under `tessera.generation` in one unbroken trace tree.
-    pub fn otel_context(&self) -> Option<opentelemetry::Context> {
-        self.inner.as_ref().map(|inner| inner.root_context.clone())
-    }
-
-    /// Parent `span` onto this attempt's OpenTelemetry root context when
-    /// tracing is active. No-op when the tracer is disabled.
-    pub fn attach_to_tracing_span(&self, span: &tracing::Span) {
-        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-        if let Some(cx) = self.otel_context() {
-            let _ = span.set_parent(cx);
-        }
     }
 
     fn user_id(&self) -> String {

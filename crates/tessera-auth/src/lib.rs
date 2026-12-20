@@ -116,31 +116,76 @@ impl Auth {
         let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
         if let Some(authz) = credentials.next() {
             if credentials.next().is_some() {
+                log::debug!(
+                    mode = "bearer",
+                    reason = "multiple_authorization_headers";
+                    "auth rejected"
+                );
                 return None;
             }
-            let raw = authz.to_str().ok()?.trim();
-            let (scheme, token) = raw.split_once(' ')?;
+            let Some(raw) = authz.to_str().ok().map(str::trim) else {
+                log::debug!(
+                    mode = "bearer",
+                    reason = "non_utf8_authorization_header";
+                    "auth rejected"
+                );
+                return None;
+            };
+            let Some((scheme, token)) = raw.split_once(' ') else {
+                log::debug!(
+                    mode = "bearer",
+                    reason = "malformed_authorization_header";
+                    "auth rejected"
+                );
+                return None;
+            };
             if !scheme.eq_ignore_ascii_case("bearer") {
+                log::debug!(
+                    mode = "bearer",
+                    reason = "unsupported_scheme";
+                    "auth rejected"
+                );
                 return None;
             }
             let token = token.trim();
             if token.is_empty() {
+                log::debug!(mode = "bearer", reason = "empty_token"; "auth rejected");
                 return None;
             }
             let now = now_epoch_secs();
             let guard = self.core.keyring.read().expect("keyring read lock");
-            return guard.verify_access_token(
+            let principal = guard.verify_access_token(
                 token,
                 &self.core.config.issuer,
                 &self.core.config.audience,
                 now,
             );
+            if let Some(ref p) = principal {
+                log::debug!(
+                    mode = "bearer",
+                    subject:% = p.sub,
+                    client_id:% = p.client_id,
+                    scope_count = p.scopes.len();
+                    "auth accepted"
+                );
+            }
+            return principal;
         }
 
         let now = now_epoch_secs();
-        authenticate_bff_with_csrf(&self.core.config, &self.core.store, headers, now)
+        let result = authenticate_bff_with_csrf(&self.core.config, &self.core.store, headers, now)
             .await
-            .map(|(principal, _)| principal)
+            .map(|(principal, _)| principal);
+        if let Some(ref p) = result {
+            log::debug!(
+                mode = "bff",
+                subject:% = p.sub,
+                client_id:% = p.client_id,
+                scope_count = p.scopes.len();
+                "auth accepted"
+            );
+        }
+        result
     }
 
     /// Installs a new active Ed25519 signing key while keeping existing verification keys
@@ -150,14 +195,23 @@ impl Auth {
         kid: impl Into<String>,
         private_key_pem: &str,
     ) -> anyhow::Result<()> {
+        let kid = kid.into();
         let mut guard = self.core.keyring.write().expect("keyring write lock");
-        guard.rotate_signing_key(kid.into(), private_key_pem)
+        let res = guard.rotate_signing_key(kid.clone(), private_key_pem);
+        if res.is_ok() {
+            log::debug!(kid:% = kid; "signing key rotated");
+        }
+        res
     }
 
     /// Removes a retired verification key from the JWKS and verification map.
     pub fn retire_verifying_key(&self, kid: &str) -> anyhow::Result<()> {
         let mut guard = self.core.keyring.write().expect("keyring write lock");
-        guard.retire_verifying_key(kid)
+        let res = guard.retire_verifying_key(kid);
+        if res.is_ok() {
+            log::debug!(kid:% = kid; "verifying key retired");
+        }
+        res
     }
 
     pub fn active_kid(&self) -> String {

@@ -214,7 +214,7 @@ pub(crate) async fn finish_register(
     let passkey = webauthn
         .finish_passkey_registration(&credential, &reg_state)
         .map_err(|err| {
-            tracing::debug!(%err, "passkey registration verification failed");
+            log::debug!(err:%; "passkey registration verification failed");
             IdentityError::Unauthorized {
                 code: "registration_verification_failed",
             }
@@ -245,17 +245,26 @@ pub(crate) async fn finish_register(
         .await
         .map_err(IdentityError::Internal)?
     {
-        SaveCredentialOutcome::Saved => Ok(FinishRegisterResult {
-            sub: challenge.sub,
-            email: challenge.email,
-            credential_id: cred_id,
-        }),
-        SaveCredentialOutcome::AlreadyRegistered => Err(IdentityError::Conflict {
-            code: "credential_already_registered",
-        }),
-        SaveCredentialOutcome::InvalidEnrollment => Err(IdentityError::Unauthorized {
-            code: "invalid_or_expired_enrollment",
-        }),
+        SaveCredentialOutcome::Saved => {
+            log::debug!(subject:% = challenge.sub, credential_id:% = cred_id; "passkey registered");
+            Ok(FinishRegisterResult {
+                sub: challenge.sub,
+                email: challenge.email,
+                credential_id: cred_id,
+            })
+        }
+        SaveCredentialOutcome::AlreadyRegistered => {
+            log::debug!(subject:% = challenge.sub, credential_id:% = cred_id, reason = "already_registered"; "passkey register rejected");
+            Err(IdentityError::Conflict {
+                code: "credential_already_registered",
+            })
+        }
+        SaveCredentialOutcome::InvalidEnrollment => {
+            log::debug!(subject:% = challenge.sub, reason = "invalid_enrollment"; "passkey register rejected");
+            Err(IdentityError::Unauthorized {
+                code: "invalid_or_expired_enrollment",
+            })
+        }
     }
 }
 
@@ -282,6 +291,7 @@ pub(crate) async fn start_login(
         ThrottleOutcome::Throttled {
             retry_after_seconds,
         } => {
+            log::debug!(retry_after_seconds; "passkey login throttled");
             return Err(IdentityError::TooManyRequests {
                 retry_after_seconds,
             });
@@ -332,6 +342,7 @@ pub(crate) async fn start_login(
             })
             .await
             .map_err(IdentityError::Internal)?;
+        log::debug!(challenge_id:% = challenge_id, decoy = false; "passkey login challenge issued");
         Ok(StartLoginResult {
             challenge_id,
             options,
@@ -360,6 +371,7 @@ pub(crate) async fn start_login(
             })
             .await
             .map_err(IdentityError::Internal)?;
+        log::debug!(challenge_id:% = challenge_id, decoy = true; "passkey login challenge issued");
         Ok(StartLoginResult {
             challenge_id,
             options,
@@ -393,6 +405,7 @@ pub(crate) async fn finish_login(
     };
 
     if challenge.decoy {
+        log::debug!(challenge_id:% = challenge_id, reason = "decoy_challenge"; "passkey login rejected");
         return Err(IdentityError::Unauthorized {
             code: "authentication_failed",
         });
@@ -410,7 +423,7 @@ pub(crate) async fn finish_login(
     let auth_result = webauthn
         .finish_passkey_authentication(&credential, &auth_state)
         .map_err(|err| {
-            tracing::debug!(%err, "passkey assertion verification failed");
+            log::debug!(err:%; "passkey assertion verification failed");
             IdentityError::Unauthorized {
                 code: "authentication_failed",
             }
@@ -452,5 +465,6 @@ pub(crate) async fn finish_login(
         .context("non-decoy pkauth challenge missing email")
         .map_err(IdentityError::Internal)?;
 
+    log::debug!(subject:% = sub; "passkey login verified");
     Ok(FinishLoginResult { sub, email })
 }

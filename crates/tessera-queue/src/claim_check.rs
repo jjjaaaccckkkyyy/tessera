@@ -93,6 +93,11 @@ impl ClaimCheckStore {
             Some(region)
                 if sdk.region().map(aws_config::Region::as_ref) != Some(region.as_ref()) =>
             {
+                log::debug!(
+                    bucket,
+                    region = region.as_ref();
+                    "claim-check bucket region overridden"
+                );
                 let config = aws_sdk_s3::config::Builder::from(sdk)
                     .force_path_style(force_path_style)
                     .retry_config(RetryConfig::standard().with_max_attempts(3))
@@ -103,7 +108,14 @@ impl ClaimCheckStore {
                     bucket: bucket.to_owned(),
                 }
             }
-            _ => store,
+            _ => {
+                log::debug!(
+                    bucket,
+                    region = sdk.region().map(aws_config::Region::as_ref).unwrap_or("");
+                    "claim-check using configured region"
+                );
+                store
+            }
         }
     }
 
@@ -146,6 +158,7 @@ impl ClaimCheckStore {
         if cancel.is_cancelled() {
             anyhow::bail!("claim-check S3 upload cancelled");
         }
+        let bytes = body.len();
         let send = self
             .client
             .put_object()
@@ -157,11 +170,13 @@ impl ClaimCheckStore {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
+                log::debug!(bucket:% = self.bucket, key, bytes, outcome = "cancelled"; "claim-check put");
                 anyhow::bail!("claim-check S3 upload cancelled");
             }
             result = tokio::time::timeout(CLAIM_CHECK_PUT_TIMEOUT, send) => {
                 result
                     .map_err(|_| anyhow::anyhow!("claim-check S3 upload timed out"))??;
+                log::debug!(bucket:% = self.bucket, key, bytes, outcome = "ok"; "claim-check put");
                 Ok(())
             }
         }
@@ -181,6 +196,7 @@ impl ClaimCheckStore {
         )
         .await
         .map_err(|_| anyhow::anyhow!("claim-check S3 delete timed out"))??;
+        log::debug!(bucket:% = self.bucket, key; "claim-check deleted");
         Ok(())
     }
 }
@@ -227,9 +243,11 @@ impl ClaimCheckStore {
                 chunk.map_err(|error| ClaimCheckFetchError::Transient(format!("{error:?}")))?;
             buf.extend_from_slice(&chunk);
             if buf.len() > max_bytes {
+                log::debug!(bucket:% = self.bucket, key, bytes = buf.len(), max_bytes, outcome = "oversize"; "claim-check get");
                 return Err(ClaimCheckFetchError::Oversize);
             }
         }
+        log::debug!(bucket:% = self.bucket, key, bytes = buf.len(), outcome = "ok"; "claim-check get");
         Ok(buf)
     }
 }

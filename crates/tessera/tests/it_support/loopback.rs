@@ -27,12 +27,7 @@ pub const OUTLET_SECRET: &str = "it-outlet-secret-0123456789";
 
 /// Routes drain logs to the test output when `RUST_LOG` is set.
 pub fn init_logs() {
-    if std::env::var_os("RUST_LOG").is_some() {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_test_writer()
-            .try_init();
-    }
+    let _ = tessera::observability::init_test_logging();
 }
 
 /// An Envelope with a fresh `queuedAt`.

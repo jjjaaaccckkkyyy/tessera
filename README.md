@@ -1,6 +1,6 @@
 # Tessera
 
-Rust port of the HelloMinds daemon agent. Vocabulary lives in `GLOSSARY.md`; decisions in `docs/adr/`.
+Rust port of the HelloMinds daemon agent. System architecture lives in [ARCHITECTURE.md](ARCHITECTURE.md); vocabulary in `GLOSSARY.md`; decisions in `docs/adr/`.
 
 ## Pinned rig version
 
@@ -16,14 +16,13 @@ For the agent loop, start in [the LLM runner](crates/tessera-llm/src/runner.rs).
 | [tessera-auth](crates/tessera-auth/README.md) | Email codes, passkeys, OAuth grants, browser sessions and token verification |
 | [tessera-core](crates/tessera-core/README.md) | Envelope validation, shared tool contracts, key names and Outlet delivery |
 | [tessera-queue](crates/tessera-queue/README.md) | SQS operations, visibility extensions and S3 claim checks |
-| [tessera-store](crates/tessera-store/README.md) | DynamoDB Agent context, Redis generation state and simulator memory |
+| [tessera-store](crates/tessera-store/README.md) | DynamoDB Agent context and Redis generation state |
 | [tessera-generation](crates/tessera-generation/README.md) | Prompts, inference settings, tool admission, plans, steering and inline compaction |
 | [tessera-llm](crates/tessera-llm/README.md) | Agent loop, transcript, Rig integration, OpenRouter and Isoquant |
 | [tessera-tools](crates/tessera-tools/README.md) | Built-in web search, guarded fetch, content extraction and result limits |
 | [tessera-mcp](crates/tessera-mcp/README.md) | Remote tool discovery, outbound authentication and MCP calls |
 | [tessera-transport](crates/tessera-transport/README.md) | Outlet registration, event retention, deduplication and replay |
 | [tessera-observability](crates/tessera-observability/README.md) | OpenTelemetry traces, Langfuse export and masking |
-| [tessera-sim](crates/tessera-sim/README.md) | Local and external simulator sessions, attachments and SSE client |
 
 [Cargo.toml](Cargo.toml) lists workspace members and shared dependency versions. Run the commands in the crate guides from the workspace root. Many integration suites live under [the daemon's tests](crates/tessera/tests), even when they exercise another crate.
 
@@ -55,6 +54,8 @@ The spike prints the reply on stdout and a usage summary on stderr. `--base-url`
 
 ## Running the daemon locally
 
+Copy `.env.example` to `.env` to pre-populate local service variables. All five binaries (`tessera`, `tessera-http`, `tessera-worker`, `tessera-mcp-server`, `tessera-spike`) auto-load `.env` from the current directory or parent directories without overriding existing process environment variables or CLI flags. Set `TESSERA_ENV_FILE` to load a specific file instead, or `TESSERA_NO_DOTENV=1` to skip `.env` loading. Control stderr logs with `RUST_LOG` (default `info`, or `warn` in `tessera-spike`) and `LOG_FORMAT` (`text` or `json`).
+
 Use a dedicated Redis database and provision two DynamoDB tables. The [auth table](crates/tessera-auth/README.md) uses string partition key `pk` only. The [context table](crates/tessera-store/CONTEXT.md) uses string partition key `pk` and string sort key `sk`. Enable TTL on numeric `expires_at` on both. The daemon uses the AWS credential chain. `RUN_SQS_S3_ENDPOINT_URL` overrides the endpoint for all three AWS services. Keep the [auth configuration](crates/tessera-auth/README.md) outside the repository and restrict file permissions. Configure a mail endpoint for [OTP and passkey enrollment](crates/tessera-auth/IDENTITY.md).
 
 ```sh
@@ -76,7 +77,7 @@ Send `Authorization: Bearer <access token>` or a browser session with its CSRF h
 3. Submit `POST /v1/envelopes` with that `agentId`, `outletId`, a unique `messageId`, and the usual Envelope fields (`envelopes:write`). Do not send `replyTo` or conversation history. An actor assertion also needs `actor`.
 4. Read `GET /v1/outlets/{outletId}/events` (`outlets:read`). The SSE `data` is JSON. Match `plan` and `reply` events by `messageId`. On reconnect send `Last-Event-ID` with the last fully processed ID. Without it the stream starts with the oldest retained event. Renew the credential when it expires.
 
-The Drain saves a terminal reply before settlement, even with no client connected. Redis retains events for 24 hours. Registrations expire after 24 hours of inactivity. Configure Redis persistence and avoid eviction. For a live Agent, `tessera simulate` uses `SIMULATOR_INTAKE_URL` and `SIMULATOR_ACCESS_TOKEN` and registers an Outlet automatically. It needs `tasks:read` to list tasks and `steering:write` to steer a message.
+The Drain saves a terminal reply before settlement, even with no client connected. Redis retains events for 24 hours. Registrations expire after 24 hours of inactivity. Configure Redis persistence and avoid eviction.
 
 **Storage limits:** a single human text and reply together must fit within 3 MiB of UTF-8. A rolling summary can use up to 300 KiB. These limits apply to context writes, not the total conversation or attachment bytes. If the context write fails, a reply may already be available for replay, but the queue message remains unsettled.
 

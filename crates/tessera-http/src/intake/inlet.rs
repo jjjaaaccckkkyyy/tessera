@@ -101,7 +101,7 @@ pub async fn release_claim(
     pipe.atomic().cmd("DEL").arg(key);
     let executed: Option<Vec<i64>> = pipe.query_async(&mut con).await?;
     if executed.is_none() {
-        tracing::warn!(%key, "claim release lost its race — the lease expires on its own");
+        log::warn!(key:%; "claim release lost its race — the lease expires on its own");
     }
     Ok(())
 }
@@ -140,7 +140,7 @@ impl SqsInlet {
 
     async fn release(&self, key: &str, token: &str) {
         if let Err(error) = release_claim(&self.client, key, token).await {
-            tracing::warn!(%error, %key, "intake claim release failed; the lease expires on its own");
+            log::warn!(error:%, key:%; "intake claim release failed; the lease expires on its own");
         }
     }
 
@@ -151,36 +151,60 @@ impl SqsInlet {
             match redis::cmd("GET").arg(&seen_key).query_async(&mut con).await {
                 Ok(seen) => seen,
                 Err(error) => {
-                    tracing::warn!(%error, "intake seen-mark read failed");
+                    log::warn!(error:%; "intake seen-mark read failed");
                     return InletOutcome::Unreachable {
                         rollback_failed_key: None,
                     };
                 }
             };
         match seen.as_deref() {
-            Some(SEEN_COMMITTED) => return InletOutcome::Duplicate,
-            Some(_) => return InletOutcome::Inflight,
+            Some(SEEN_COMMITTED) => {
+                log::debug!(message_id:% = push.message_id; "inlet seen-mark hit: duplicate");
+                return InletOutcome::Duplicate;
+            }
+            Some(_) => {
+                log::debug!(message_id:% = push.message_id; "inlet seen-mark hit: inflight");
+                return InletOutcome::Inflight;
+            }
             None => {}
         }
         let depth = match self.fabric.depth().await {
             Ok(depth) => depth,
             Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "intake queue depth read failed");
+                log::warn!(error:% = format!("{error:#}"); "intake queue depth read failed");
                 return InletOutcome::Unreachable {
                     rollback_failed_key: None,
                 };
             }
         };
         if depth >= self.knobs.max_backlog {
+            log::debug!(
+                message_id:% = push.message_id,
+                depth,
+                max_backlog = self.knobs.max_backlog;
+                "inlet backlog saturated"
+            );
             return InletOutcome::Saturated { depth };
         }
         let bytes = push.envelope_json.len();
         let oversize = bytes > SQS_INLINE_BYTES;
         let store = match (&self.store, oversize) {
-            (None, true) => return InletOutcome::Oversize,
+            (None, true) => {
+                log::debug!(message_id:% = push.message_id, bytes; "inlet rejected oversize inline envelope");
+                return InletOutcome::Oversize;
+            }
             (store, true) => store.as_ref(),
             (_, false) => None,
         };
+        log::debug!(
+            message_id:% = push.message_id,
+            agent_id:% = push.agent_id,
+            interface_id:% = push.interface_id,
+            depth,
+            bytes,
+            claim_check = store.is_some();
+            "inlet enqueue path selected"
+        );
 
         let token = format!("{CLAIM_PREFIX}{}", uuid::Uuid::new_v4());
         let claimed: Option<String> = match redis::cmd("SET")
@@ -194,7 +218,7 @@ impl SqsInlet {
         {
             Ok(claimed) => claimed,
             Err(error) => {
-                tracing::warn!(%error, "intake claim failed");
+                log::warn!(error:%; "intake claim failed");
                 return InletOutcome::Unreachable {
                     rollback_failed_key: None,
                 };
@@ -205,7 +229,7 @@ impl SqsInlet {
                 match redis::cmd("GET").arg(&seen_key).query_async(&mut con).await {
                     Ok(current) => current,
                     Err(error) => {
-                        tracing::warn!(%error, "intake seen-mark re-read failed");
+                        log::warn!(error:%; "intake seen-mark re-read failed");
                         return InletOutcome::Unreachable {
                             rollback_failed_key: None,
                         };
@@ -231,7 +255,7 @@ impl SqsInlet {
                     .put(&key, push.envelope_json.into_bytes(), &self.cancel)
                     .await
                 {
-                    tracing::warn!(error = %format!("{error:#}"), %key, "intake claim-check upload failed");
+                    log::warn!(error:% = format!("{error:#}"), key:%; "intake claim-check upload failed");
                     self.release(&seen_key, &token).await;
                     return InletOutcome::Unreachable {
                         rollback_failed_key: None,
@@ -245,20 +269,32 @@ impl SqsInlet {
             None => (push.envelope_json, None),
         };
 
-        if let Err(error) = self.fabric.send(&body).await {
-            tracing::warn!(error = %format!("{error:#}"), "intake send failed");
-            let mut rollback_failed_key = None;
-            if let Some((store, key)) = uploaded
-                && let Err(error) = store.delete(&key).await
-            {
-                tracing::warn!(error = %format!("{error:#}"), %key, "intake claim-check delete failed");
-                rollback_failed_key = Some(key);
+        let sqs_message_id = match self.fabric.send(&body).await {
+            Ok(id) => id,
+            Err(error) => {
+                log::warn!(error:% = format!("{error:#}"); "intake send failed");
+                let mut rollback_failed_key = None;
+                if let Some((store, key)) = uploaded
+                    && let Err(error) = store.delete(&key).await
+                {
+                    log::warn!(error:% = format!("{error:#}"), key:%; "intake claim-check delete failed");
+                    rollback_failed_key = Some(key);
+                }
+                self.release(&seen_key, &token).await;
+                return InletOutcome::Unreachable {
+                    rollback_failed_key,
+                };
             }
-            self.release(&seen_key, &token).await;
-            return InletOutcome::Unreachable {
-                rollback_failed_key,
-            };
-        }
+        };
+        log::debug!(
+            message_id:% = push.message_id,
+            agent_id:% = push.agent_id,
+            interface_id:% = push.interface_id,
+            sqs_message_id:% = sqs_message_id,
+            bytes,
+            claim_check = uploaded.is_some();
+            "inlet enqueued to sqs"
+        );
 
         let promoted: redis::RedisResult<()> = redis::cmd("SET")
             .arg(&seen_key)
@@ -268,7 +304,7 @@ impl SqsInlet {
             .query_async(&mut con)
             .await;
         if let Err(error) = &promoted {
-            tracing::warn!(%error, "intake seen-mark promote failed");
+            log::warn!(error:%; "intake seen-mark promote failed");
         }
         InletOutcome::Accepted {
             promote_failed: promoted.is_err(),

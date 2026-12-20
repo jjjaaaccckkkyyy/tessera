@@ -274,9 +274,9 @@ impl PromptSource {
     ) -> ResolvedPrompts {
         let Some(inner) = &self.inner else {
             if let Some(dynamic) = dynamic_name {
-                tracing::warn!(
+                log::warn!(
                     promptName = dynamic,
-                    miss = "not-found",
+                    miss = "not-found";
                     "dynamic prompt '{dynamic}' miss (not-found): prompt serving is off, omitting the level"
                 );
             }
@@ -330,23 +330,23 @@ impl PromptSource {
         ] {
             match outcome {
                 Ok(fetched) => {
-                    tracing::info!(
+                    log::info!(
                         promptName = fetched.name,
-                        promptVersion = fetched.version,
+                        promptVersion = fetched.version;
                         "{kind} prompt resolved"
                     );
                 }
                 Err(FetchError::Timeout) => {
-                    tracing::warn!(
+                    log::warn!(
                         promptName = name,
-                        budgetMs = inner.config.budget.as_millis() as u64,
+                        budgetMs = inner.config.budget.as_millis() as u64;
                         "{kind} prompt degraded to the bundled default at boot (fetch exceeded the budget)"
                     );
                 }
                 Err(error) => {
-                    tracing::warn!(
+                    log::warn!(
                         promptName = name,
-                        err = %error,
+                        err:% = error;
                         "{kind} prompt degraded to the bundled default at boot (Langfuse unreachable)"
                     );
                 }
@@ -401,8 +401,16 @@ async fn race_fetch(
     if let Some(cached) = inner.cache.lock().await.get(&cache_key(name, label))
         && cached.1.elapsed() < CACHE_TTL
     {
+        log::trace!(
+            name,
+            label,
+            version = cached.0.version,
+            cache = "hit";
+            "prompt fetched"
+        );
         return Ok(cached.0.clone());
     }
+    log::debug!(name, label, cache = "miss"; "prompt fetching from langfuse");
     match tokio::time::timeout_at(deadline.into(), fetch_once(inner, name, label)).await {
         Ok(outcome) => outcome,
         Err(_) => Err(FetchError::Timeout),
@@ -453,10 +461,12 @@ async fn fetch_once(
             }
         })?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
+        log::debug!(name, label, status = 404; "prompt not found");
         return Err(FetchError::NotFound);
     }
     let status = response.status();
     if !status.is_success() {
+        log::debug!(name, label, status = status.as_u16(); "prompt fetch failed");
         return Err(FetchError::Failed(format!("Langfuse answered {status}")));
     }
     let body: serde_json::Value = response
@@ -531,9 +541,9 @@ async fn walk_core(
                 } else {
                     ""
                 };
-                tracing::info!(
+                log::info!(
                     promptName = fetched.name,
-                    promptVersion = fetched.version,
+                    promptVersion = fetched.version;
                     "core prompt resolved{envelope}"
                 );
                 return ResolvedCore {
@@ -544,18 +554,18 @@ async fn walk_core(
                 };
             }
             Err(FetchError::Timeout) => {
-                tracing::warn!(
+                log::warn!(
                     promptName = *name,
                     label = *label,
-                    budgetMs = budget_ms,
+                    budgetMs = budget_ms;
                     "core selection '{name}' @ '{label}' exceeded the core fetch budget ({budget_ms} ms)"
                 );
             }
             Err(error) => {
-                tracing::warn!(
+                log::warn!(
                     promptName = *name,
                     label = *label,
-                    err = %error,
+                    err:% = error;
                     "core selection '{name}' @ '{label}' degraded, {next_serves} ({error})"
                 );
             }
@@ -569,9 +579,9 @@ async fn resolve_identity(inner: &LiveInner, agent_name: Option<&str>) -> Resolv
     let label = inner.config.label.clone();
     match fetch_with_budget(inner, &name, &label).await {
         Ok(fetched) => {
-            tracing::info!(
+            log::info!(
                 promptName = fetched.name,
-                promptVersion = fetched.version,
+                promptVersion = fetched.version;
                 "identity prompt resolved"
             );
             ResolvedIdentity {
@@ -582,19 +592,19 @@ async fn resolve_identity(inner: &LiveInner, agent_name: Option<&str>) -> Resolv
             }
         }
         Err(FetchError::Timeout) => {
-            tracing::warn!(
+            log::warn!(
                 promptName = name,
                 label = label,
-                budgetMs = inner.config.budget.as_millis() as u64,
+                budgetMs = inner.config.budget.as_millis() as u64;
                 "identity selection '{name}' @ '{label}' exceeded the identity fetch budget"
             );
             bundled_identity(&inner.config.identity_name, agent_name)
         }
         Err(error) => {
-            tracing::warn!(
+            log::warn!(
                 promptName = name,
                 label = label,
-                err = %error,
+                err:% = error;
                 "identity selection '{name}' @ '{label}' degraded, serving the bundled default ({error})"
             );
             bundled_identity(&inner.config.identity_name, agent_name)
@@ -607,9 +617,9 @@ async fn resolve_persona(inner: &LiveInner) -> ResolvedPersona {
     let label = inner.config.label.clone();
     match fetch_with_budget(inner, &name, &label).await {
         Ok(fetched) => {
-            tracing::info!(
+            log::info!(
                 promptName = fetched.name,
-                promptVersion = fetched.version,
+                promptVersion = fetched.version;
                 "persona prompt resolved"
             );
             ResolvedPersona {
@@ -620,19 +630,19 @@ async fn resolve_persona(inner: &LiveInner) -> ResolvedPersona {
             }
         }
         Err(FetchError::Timeout) => {
-            tracing::warn!(
+            log::warn!(
                 promptName = name,
                 label = label,
-                budgetMs = inner.config.budget.as_millis() as u64,
+                budgetMs = inner.config.budget.as_millis() as u64;
                 "persona selection '{name}' @ '{label}' exceeded the persona fetch budget"
             );
             bundled_persona(&inner.config.persona_name)
         }
         Err(error) => {
-            tracing::warn!(
+            log::warn!(
                 promptName = name,
                 label = label,
-                err = %error,
+                err:% = error;
                 "persona selection '{name}' @ '{label}' degraded, serving the bundled default ({error})"
             );
             bundled_persona(&inner.config.persona_name)
@@ -648,9 +658,9 @@ async fn resolve_tools_guide(inner: &LiveInner) -> ResolvedToolsGuide {
     let label = inner.config.label.clone();
     match fetch_with_budget(inner, &name, &label).await {
         Ok(fetched) => {
-            tracing::info!(
+            log::info!(
                 promptName = fetched.name,
-                promptVersion = fetched.version,
+                promptVersion = fetched.version;
                 "tools-guide prompt resolved"
             );
             ResolvedToolsGuide {
@@ -661,19 +671,19 @@ async fn resolve_tools_guide(inner: &LiveInner) -> ResolvedToolsGuide {
             }
         }
         Err(FetchError::Timeout) => {
-            tracing::warn!(
+            log::warn!(
                 promptName = name,
                 label = label,
-                budgetMs = inner.config.budget.as_millis() as u64,
+                budgetMs = inner.config.budget.as_millis() as u64;
                 "tools-guide selection '{name}' @ '{label}' exceeded the tools-guide fetch budget"
             );
             bundled_tools_guide(&inner.config.tools_guide_name)
         }
         Err(error) => {
-            tracing::warn!(
+            log::warn!(
                 promptName = name,
                 label = label,
-                err = %error,
+                err:% = error;
                 "tools-guide selection '{name}' @ '{label}' degraded, serving the bundled default ({error})"
             );
             bundled_tools_guide(&inner.config.tools_guide_name)
@@ -691,9 +701,9 @@ async fn resolve_dynamic(
 ) -> Option<ResolvedDynamic> {
     let dynamic_name = dynamic_name?;
     let omit = |miss: &str, detail: String| {
-        tracing::warn!(
+        log::warn!(
             promptName = dynamic_name,
-            miss = miss,
+            miss = miss;
             "dynamic prompt '{dynamic_name}' miss ({miss}): {detail}"
         );
     };
@@ -708,9 +718,9 @@ async fn resolve_dynamic(
     }
     match race_fetch(inner, dynamic_name, &inner.config.label, walk_deadline).await {
         Ok(fetched) => {
-            tracing::info!(
+            log::info!(
                 promptName = fetched.name,
-                promptVersion = fetched.version,
+                promptVersion = fetched.version;
                 "dynamic prompt resolved"
             );
             Some(ResolvedDynamic {

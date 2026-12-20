@@ -269,6 +269,7 @@ pub(crate) async fn start_otp(
         ThrottleOutcome::Throttled {
             retry_after_seconds,
         } => {
+            log::debug!(retry_after_seconds; "otp start throttled");
             return Err(IdentityError::TooManyRequests {
                 retry_after_seconds,
             });
@@ -293,13 +294,14 @@ pub(crate) async fn start_otp(
         .map_err(IdentityError::Internal)?;
 
     if let Err(err) = mailer.send_otp(&email, &code, OTP_TTL_SECONDS).await {
-        tracing::warn!(%err, "failed to deliver OTP email");
+        log::warn!(err:%; "failed to deliver OTP email");
         if let Err(del_err) = store.delete_otp_challenge(&challenge_id).await {
-            tracing::warn!(%del_err, "failed to clean up unsent OTP challenge");
+            log::warn!(del_err:%; "failed to clean up unsent OTP challenge");
         }
         return Err(IdentityError::MailDeliveryFailed);
     }
 
+    log::debug!(challenge_id:% = challenge_id; "otp challenge issued");
     Ok(StartOtpResult {
         challenge_id,
         expires_in_seconds: OTP_TTL_SECONDS,
@@ -335,6 +337,7 @@ pub(crate) async fn verify_otp(
     {
         ConsumeOtpOutcome::Verified { email } => email,
         ConsumeOtpOutcome::InvalidOrExpired => {
+            log::debug!(challenge_id:% = challenge_id, reason = "invalid_or_expired"; "otp verify rejected");
             return Err(IdentityError::Unauthorized {
                 code: "invalid_or_expired_challenge",
             });
@@ -360,6 +363,7 @@ pub(crate) async fn verify_otp(
         .await
         .map_err(IdentityError::Internal)?;
 
+    log::debug!(challenge_id:% = challenge_id, subject:% = user.sub; "otp verified");
     Ok(VerifyOtpResult {
         sub: user.sub,
         email: user.email,

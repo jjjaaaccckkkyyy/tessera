@@ -1,8 +1,3 @@
-//! L1/L2: OpenRouter prefix prompt caching (`cache_control` breakpoints),
-//! OpenRouter `session_id` sticky routing (omitted on Isoquant), and chunked
-//! Simulator session context eviction (`CONTEXT_EVICTION_CHUNK = 40`).
-//! Hermetic: runs against local mock OpenAI/Isoquant servers; no external services.
-
 mod support;
 
 use serde_json::json;
@@ -13,7 +8,6 @@ use tessera::generation::{
     Effort, GenerationConfig, Generator, IsoquantConfig, OpenRouterConfig, PromptCacheAnchors,
     RouteService, apply_prompt_cache_breakpoints, supports_explicit_cache_control,
 };
-use tessera::simulate::{CONTEXT_EVICTION_CHUNK, SessionMemory};
 use tokio_util::sync::CancellationToken;
 
 fn config() -> GenerationConfig {
@@ -213,27 +207,4 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
         !iq_body.to_string().contains("\"cache_control\""),
         "isoquant leg must not carry OpenRouter cache_control"
     );
-}
-
-#[test]
-fn simulator_session_memory_evicts_in_chunks_of_40_messages() {
-    assert_eq!(CONTEXT_EVICTION_CHUNK, 40);
-    let mut mem = SessionMemory::default();
-    for i in 0..100 {
-        mem.record(format!("u{i}"), format!("a{i}"));
-    }
-    assert_eq!(mem.len(), 100);
-    assert_eq!(mem.exchanges()[0].1, "u0");
-
-    // Turn 101 pushes past CONTEXT_MESSAGE_CAP (200) -> drops 40 messages (20 turns)
-    mem.record("u100".into(), "a100".into());
-    assert_eq!(mem.len(), 81);
-    assert_eq!(mem.exchanges()[0].1, "u20");
-
-    // Next 19 turns keep the exact same head ("u20") for prefix cache stability!
-    for i in 101..120 {
-        mem.record(format!("u{i}"), format!("a{i}"));
-    }
-    assert_eq!(mem.len(), 100);
-    assert_eq!(mem.exchanges()[0].1, "u20");
 }

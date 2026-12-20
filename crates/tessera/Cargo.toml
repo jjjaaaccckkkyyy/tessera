@@ -25,7 +25,6 @@ tessera-tools.workspace = true
 tessera-mcp.workspace = true
 tessera-generation.workspace = true
 tessera-observability.workspace = true
-tessera-sim.workspace = true
 tessera-http.workspace = true
 tessera-worker.workspace = true
 anyhow.workspace = true
@@ -48,8 +47,7 @@ subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
+log.workspace = true
 url.workspace = true
 uuid.workspace = true
 

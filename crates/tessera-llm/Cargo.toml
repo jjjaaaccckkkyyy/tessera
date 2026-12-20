@@ -16,4 +16,4 @@ serde_json.workspace = true
 tessera-core.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
+log.workspace = true

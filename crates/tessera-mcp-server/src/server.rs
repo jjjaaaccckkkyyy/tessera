@@ -86,6 +86,32 @@ pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
         .route("/v1/agents/{agent_id}/events", get(agent_events::<I>))
         .with_state(state)
         .merge(prm_router)
+        .layer(axum::middleware::from_fn(http_request_span))
+}
+
+async fn http_request_span(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let request_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_owned());
+    let method = request.method().to_string();
+    let path = request.uri().path().to_owned();
+    tessera_core::log_context::with_fields(
+        [
+            ("request_id", request_id),
+            ("method", method),
+            ("path", path),
+        ],
+        next.run(request),
+    )
+    .await
 }
 
 async fn healthz() -> Response {
@@ -123,6 +149,7 @@ fn check_origin<I>(state: &AppState<I>, headers: &HeaderMap) -> Result<(), Box<R
     {
         return Ok(());
     }
+    log::debug!(origin = normalized; "mcp origin rejected");
     Err(Box::new(forbidden_json("origin not allowed")))
 }
 
@@ -139,7 +166,10 @@ fn check_protocol_version(headers: &HeaderMap) -> Result<&'static str, Box<Respo
         .iter()
         .copied()
         .find(|v| *v == val.trim())
-        .ok_or_else(|| Box::new(bad_request_json("unsupported MCP-Protocol-Version")))
+        .ok_or_else(|| {
+            log::debug!(version = val.trim(); "mcp protocol version rejected");
+            Box::new(bad_request_json("unsupported MCP-Protocol-Version"))
+        })
 }
 
 async fn authenticate<I>(
@@ -148,8 +178,10 @@ async fn authenticate<I>(
 ) -> Result<Principal, Box<Response>> {
     check_origin(state, headers)?;
     if let Some(principal) = state.deps.verifier.authenticate(headers).await {
+        log::debug!(subject:% = principal.sub, client_id:% = principal.client_id; "mcp request authenticated");
         return Ok(principal);
     }
+    log::debug!("mcp request unauthorized");
     let metadata_url = format!(
         "{}/.well-known/oauth-protected-resource",
         state.deps.public_url
@@ -239,6 +271,12 @@ async fn mcp_post<I: Inlet>(
         }
     };
 
+    log::debug!(
+        subject:% = principal.sub,
+        client_id:% = principal.client_id,
+        method:% = req.method;
+        "mcp json-rpc dispatch"
+    );
     if req.method == "initialize" {
         let asked = req
             .params
@@ -688,6 +726,13 @@ async fn handle_tool_call<I: Inlet>(
         )
             .into_response();
     };
+    log::debug!(
+        subject:% = principal.sub,
+        client_id:% = principal.client_id,
+        tool = name,
+        wants_sse;
+        "mcp tool call"
+    );
     let args = params
         .get("arguments")
         .cloned()
@@ -903,100 +948,207 @@ async fn handle_send_message<I: Inlet>(
         sess.record_outlet(agent_id.clone(), outlet_id.clone());
     }
 
-    // Subscribe BEFORE enqueue so zero live deltas or fast replies are missed.
-    let mut sub = state
-        .deps
-        .streams
-        .subscribe(&outlet_id)
-        .await
-        .unwrap_or_else(|_| futures::executor::block_on(Streams::memory().subscribe("")).unwrap());
+    tessera_core::log_context::with_fields(
+        [
+            ("message_id", message_id.clone()),
+            ("agent_id", agent_id.clone()),
+            ("interface_id", interface_id.clone()),
+            ("outlet_id", outlet_id.clone()),
+            ("wait_for_reply", wait_for_reply.to_string()),
+            ("wants_sse", wants_sse.to_string()),
+        ],
+        async move {
+            // Subscribe BEFORE enqueue so zero live deltas or fast replies are missed.
+            let mut sub = state
+                .deps
+                .streams
+                .subscribe(&outlet_id)
+                .await
+                .unwrap_or_else(|_| futures::executor::block_on(Streams::memory().subscribe("")).unwrap());
 
-    let queued_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let wire = json!({
-        "v": 1,
-        "agentId": agent_id,
-        "outletId": outlet_id,
-        "interfaceId": interface_id,
-        "messageId": message_id,
-        "messageText": message_text,
-        "queuedAt": queued_at,
-        "triage": { "confidence": 1, "gate": 0.5, "questions": [] }
-    });
-    let envelope = match validate_envelope(&wire, &state.deps.inference.default_route) {
-        Ok(e) => e,
-        Err(detail) => return tool_error(id, &detail),
-    };
-    let push = Push {
-        message_id: envelope.message_id().to_owned(),
-        agent_id: envelope.agent_id().to_owned(),
-        interface_id: envelope.interface_id().to_owned(),
-        envelope_json: envelope.to_json(),
-    };
-    let duplicate = match state.deps.inlet.push(push).await {
-        InletOutcome::Accepted { .. } => false,
-        InletOutcome::Duplicate => true,
-        _ => return service_unavailable(),
-    };
-
-    let events_url = format!("/v1/outlets/{outlet_id}/events");
-    if !wait_for_reply {
-        // Forward background events to the MCP session's GET /mcp SSE stream if present.
-        if let Some(sess) = session {
-            let streams = state.deps.streams.clone();
-            let oid = outlet_id.clone();
-            let mid = message_id.clone();
-            let shutdown = state.deps.shutdown.clone();
-            tokio::spawn(async move {
-                forward_outlet_to_session(streams, sub, oid, mid, sess, shutdown).await;
-            });
-        }
-        return tool_json_ok(
-            id,
-            json!({
-                "accepted": true,
-                "duplicate": duplicate,
+            let queued_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            let wire = json!({
+                "v": 1,
                 "agentId": agent_id,
-                "messageId": message_id,
                 "outletId": outlet_id,
-                "eventsUrl": events_url,
-            }),
-        );
-    }
-
-    if wants_sse {
-        let streams = state.deps.streams.clone();
-        let shutdown = state.deps.shutdown.clone();
-        let deadline = tokio::time::Instant::now() + DEFAULT_WAIT_TIMEOUT;
-        let stream = async_stream::stream! {
-            let mut after = "0-0".to_owned();
-            let mut progress: u64 = 0;
-            'outer: loop {
-                if shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
-                    let err_payload = rpc_error(id.clone(), -32000, "timed out waiting for agent reply");
-                    yield Ok::<_, Infallible>(Event::default().event("message").data(err_payload.to_string()));
-                    break;
+                "interfaceId": interface_id,
+                "messageId": message_id,
+                "messageText": message_text,
+                "queuedAt": queued_at,
+                "triage": { "confidence": 1, "gate": 0.5, "questions": [] }
+            });
+            let envelope = match validate_envelope(&wire, &state.deps.inference.default_route) {
+                Ok(e) => e,
+                Err(detail) => return tool_error(id, &detail),
+            };
+            let push = Push {
+                message_id: envelope.message_id().to_owned(),
+                agent_id: envelope.agent_id().to_owned(),
+                interface_id: envelope.interface_id().to_owned(),
+                envelope_json: envelope.to_json(),
+            };
+            let duplicate = match state.deps.inlet.push(push).await {
+                InletOutcome::Accepted { .. } => {
+                    log::debug!("mcp send_message accepted by inlet");
+                    false
                 }
-                if let Ok(batch) = streams.read(&outlet_id, &after).await {
-                    for event in batch {
-                        after = event.id.clone();
-                        let matches_msg = event.payload.get("messageId").and_then(Value::as_str) == Some(message_id.as_str());
-                        if event.kind == "plan" && matches_msg {
-                            progress += 1;
-                            let notif = json!({
-                                "jsonrpc": "2.0",
-                                "method": "notifications/progress",
-                                "params": {
-                                    "progressToken": message_id,
-                                    "progress": progress,
-                                    "message": event.payload.get("text").and_then(Value::as_str).unwrap_or(""),
-                                    "kind": "plan"
+                InletOutcome::Duplicate => {
+                    log::debug!("mcp send_message duplicate absorbed by inlet");
+                    true
+                }
+                _ => {
+                    log::debug!("mcp send_message rejected by inlet");
+                    return service_unavailable();
+                }
+            };
+
+            let events_url = format!("/v1/outlets/{outlet_id}/events");
+            if !wait_for_reply {
+                // Forward background events to the MCP session's GET /mcp SSE stream if present.
+                if let Some(sess) = session {
+                    let streams = state.deps.streams.clone();
+                    let oid = outlet_id.clone();
+                    let mid = message_id.clone();
+                    let shutdown = state.deps.shutdown.clone();
+                    tessera_core::log_context::spawn_with_context(async move {
+                        forward_outlet_to_session(streams, sub, oid, mid, sess, shutdown).await;
+                    });
+                }
+                return tool_json_ok(
+                    id,
+                    json!({
+                        "accepted": true,
+                        "duplicate": duplicate,
+                        "agentId": agent_id,
+                        "messageId": message_id,
+                        "outletId": outlet_id,
+                        "eventsUrl": events_url,
+                    }),
+                );
+            }
+
+            if wants_sse {
+                let streams = state.deps.streams.clone();
+                let shutdown = state.deps.shutdown.clone();
+                let deadline = tokio::time::Instant::now() + DEFAULT_WAIT_TIMEOUT;
+                let stream = async_stream::stream! {
+                    let mut after = "0-0".to_owned();
+                    let mut progress: u64 = 0;
+                    'outer: loop {
+                        if shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
+                            let err_payload = rpc_error(id.clone(), -32000, "timed out waiting for agent reply");
+                            yield Ok::<_, Infallible>(Event::default().event("message").data(err_payload.to_string()));
+                            break;
+                        }
+                        if let Ok(batch) = streams.read(&outlet_id, &after).await {
+                            for event in batch {
+                                after = event.id.clone();
+                                let matches_msg = event.payload.get("messageId").and_then(Value::as_str) == Some(message_id.as_str());
+                                if event.kind == "plan" && matches_msg {
+                                    progress += 1;
+                                    let notif = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "notifications/progress",
+                                        "params": {
+                                            "progressToken": message_id,
+                                            "progress": progress,
+                                            "message": event.payload.get("text").and_then(Value::as_str).unwrap_or(""),
+                                            "kind": "plan"
+                                        }
+                                    });
+                                    if let Some(sess) = &session {
+                                        sess.emit(notif.clone());
+                                    }
+                                    yield Ok::<_, Infallible>(Event::default().id(&after).event("message").data(notif.to_string()));
+                                } else if event.kind == "reply" && matches_msg {
+                                    let final_body = json!({
+                                        "agentId": agent_id,
+                                        "messageId": message_id,
+                                        "outletId": outlet_id,
+                                        "eventsUrl": events_url,
+                                        "duplicate": duplicate,
+                                        "outcome": event.payload.get("outcome").cloned().unwrap_or(json!("delivered")),
+                                        "replyText": event.payload.get("replyText").cloned().unwrap_or(Value::Null),
+                                        "error": event.payload.get("error").cloned().unwrap_or(Value::Null),
+                                    });
+                                    let result_rpc = rpc_result(
+                                        id.clone(),
+                                        json!({
+                                            "content": [{ "type": "text", "text": final_body.to_string() }],
+                                            "structuredContent": final_body,
+                                            "isError": false
+                                        }),
+                                    );
+                                    if let Some(sess) = &session {
+                                        sess.emit(json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "notifications/message",
+                                            "params": { "level": "info", "data": final_body }
+                                        }));
+                                    }
+                                    yield Ok::<_, Infallible>(Event::default().id(&after).event("message").data(result_rpc.to_string()));
+                                    break 'outer;
                                 }
-                            });
-                            if let Some(sess) = &session {
-                                sess.emit(notif.clone());
                             }
-                            yield Ok::<_, Infallible>(Event::default().id(&after).event("message").data(notif.to_string()));
-                        } else if event.kind == "reply" && matches_msg {
+                        }
+                        let poll = if sub.is_live() { Duration::from_secs(2) } else { Duration::from_millis(150) };
+                        tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => break 'outer,
+                            _ = tokio::time::sleep_until(deadline) => continue,
+                            sig = sub.recv(), if sub.is_live() => match sig {
+                                Some(LiveSignal::Delta { message_id: mid, kind, text }) if mid == message_id => {
+                                    progress += 1;
+                                    let notif = json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "notifications/progress",
+                                        "params": {
+                                            "progressToken": message_id,
+                                            "progress": progress,
+                                            "message": text,
+                                            "kind": kind
+                                        }
+                                    });
+                                    if let Some(sess) = &session {
+                                        sess.emit(notif.clone());
+                                    }
+                                    yield Ok::<_, Infallible>(Event::default().event("message").data(notif.to_string()));
+                                }
+                                Some(LiveSignal::DurableWake { .. }) | None => {}
+                                _ => {}
+                            },
+                            _ = tokio::time::sleep(poll) => {}
+                        }
+                    }
+                };
+                return (
+                    [
+                        ("x-accel-buffering", "no"),
+                        ("cache-control", "private, no-store"),
+                    ],
+                    Sse::new(stream).keep_alive(KeepAlive::default()),
+                )
+                    .into_response();
+            }
+
+            // Synchronous JSON response waiting for terminal reply on the outlet.
+            let deadline = tokio::time::Instant::now() + DEFAULT_WAIT_TIMEOUT;
+            let mut after = "0-0".to_owned();
+            loop {
+                if state.deps.shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
+                    return (
+                        StatusCode::OK,
+                        Json(rpc_error(id, -32000, "timed out waiting for agent reply")),
+                    )
+                        .into_response();
+                }
+                if let Ok(batch) = state.deps.streams.read(&outlet_id, &after).await {
+                    for event in batch {
+                        after = event.id;
+                        if event.kind == "reply"
+                            && event.payload.get("messageId").and_then(Value::as_str)
+                                == Some(message_id.as_str())
+                        {
                             let final_body = json!({
                                 "agentId": agent_id,
                                 "messageId": message_id,
@@ -1007,126 +1159,41 @@ async fn handle_send_message<I: Inlet>(
                                 "replyText": event.payload.get("replyText").cloned().unwrap_or(Value::Null),
                                 "error": event.payload.get("error").cloned().unwrap_or(Value::Null),
                             });
-                            let result_rpc = rpc_result(
-                                id.clone(),
-                                json!({
-                                    "content": [{ "type": "text", "text": final_body.to_string() }],
-                                    "structuredContent": final_body,
-                                    "isError": false
-                                }),
-                            );
-                            if let Some(sess) = &session {
-                                sess.emit(json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "notifications/message",
-                                    "params": { "level": "info", "data": final_body }
-                                }));
-                            }
-                            yield Ok::<_, Infallible>(Event::default().id(&after).event("message").data(result_rpc.to_string()));
-                            break 'outer;
+                            return tool_json_ok(id, final_body);
                         }
                     }
                 }
-                let poll = if sub.is_live() { Duration::from_secs(2) } else { Duration::from_millis(150) };
+                let poll = if sub.is_live() {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_millis(150)
+                };
                 tokio::select! {
                     biased;
-                    () = shutdown.cancelled() => break 'outer,
+                    () = state.deps.shutdown.cancelled() => continue,
                     _ = tokio::time::sleep_until(deadline) => continue,
-                    sig = sub.recv(), if sub.is_live() => match sig {
-                        Some(LiveSignal::Delta { message_id: mid, kind, text }) if mid == message_id => {
-                            progress += 1;
-                            let notif = json!({
+                    sig = sub.recv(), if sub.is_live() => {
+                        if let Some(LiveSignal::Delta { message_id: mid, kind, text }) = sig
+                            && mid == message_id
+                            && let Some(sess) = &session
+                        {
+                            sess.emit(json!({
                                 "jsonrpc": "2.0",
                                 "method": "notifications/progress",
                                 "params": {
                                     "progressToken": message_id,
-                                    "progress": progress,
                                     "message": text,
                                     "kind": kind
                                 }
-                            });
-                            if let Some(sess) = &session {
-                                sess.emit(notif.clone());
-                            }
-                            yield Ok::<_, Infallible>(Event::default().event("message").data(notif.to_string()));
+                            }));
                         }
-                        Some(LiveSignal::DurableWake { .. }) | None => {}
-                        _ => {}
-                    },
+                    }
                     _ = tokio::time::sleep(poll) => {}
                 }
             }
-        };
-        return (
-            [
-                ("x-accel-buffering", "no"),
-                ("cache-control", "private, no-store"),
-            ],
-            Sse::new(stream).keep_alive(KeepAlive::default()),
-        )
-            .into_response();
-    }
-
-    // Synchronous JSON response waiting for terminal reply on the outlet.
-    let deadline = tokio::time::Instant::now() + DEFAULT_WAIT_TIMEOUT;
-    let mut after = "0-0".to_owned();
-    loop {
-        if state.deps.shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
-            return (
-                StatusCode::OK,
-                Json(rpc_error(id, -32000, "timed out waiting for agent reply")),
-            )
-                .into_response();
-        }
-        if let Ok(batch) = state.deps.streams.read(&outlet_id, &after).await {
-            for event in batch {
-                after = event.id;
-                if event.kind == "reply"
-                    && event.payload.get("messageId").and_then(Value::as_str)
-                        == Some(message_id.as_str())
-                {
-                    let final_body = json!({
-                        "agentId": agent_id,
-                        "messageId": message_id,
-                        "outletId": outlet_id,
-                        "eventsUrl": events_url,
-                        "duplicate": duplicate,
-                        "outcome": event.payload.get("outcome").cloned().unwrap_or(json!("delivered")),
-                        "replyText": event.payload.get("replyText").cloned().unwrap_or(Value::Null),
-                        "error": event.payload.get("error").cloned().unwrap_or(Value::Null),
-                    });
-                    return tool_json_ok(id, final_body);
-                }
-            }
-        }
-        let poll = if sub.is_live() {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(150)
-        };
-        tokio::select! {
-            biased;
-            () = state.deps.shutdown.cancelled() => continue,
-            _ = tokio::time::sleep_until(deadline) => continue,
-            sig = sub.recv(), if sub.is_live() => {
-                if let Some(LiveSignal::Delta { message_id: mid, kind, text }) = sig
-                    && mid == message_id
-                    && let Some(sess) = &session
-                {
-                    sess.emit(json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {
-                            "progressToken": message_id,
-                            "message": text,
-                            "kind": kind
-                        }
-                    }));
-                }
-            }
-            _ = tokio::time::sleep(poll) => {}
-        }
-    }
+        },
+    )
+    .await
 }
 
 async fn forward_outlet_to_session(

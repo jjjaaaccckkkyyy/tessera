@@ -1,6 +1,6 @@
 //! The Outlet: outcome and working-line plan delivery over either registered
 //! SSE streams (`Outlet::streaming`, used by the production daemon) or local
-//! digest-proofed HTTP callbacks (`Outlet::new`, used by simulator and tests).
+//! digest-proofed HTTP callbacks (`Outlet::new`, used by tests).
 //!
 //! Streaming mode never falls back to HTTP callbacks and requires an `outletId`.
 //! Terminal `"reply"` events publish with the configured timeout/retry ladder
@@ -235,7 +235,7 @@ impl Outlet {
             .publish_delta(outlet_id, agent_id, message_id, kind, text)
             .await
         {
-            tracing::debug!(%error, outlet_id, message_id, "ephemeral delta publish skipped");
+            log::debug!(error:%, outlet_id, message_id; "ephemeral delta publish skipped");
         }
     }
 
@@ -325,7 +325,7 @@ async fn post_callback(
                 };
             }
         }
-        tracing::debug!(attempt, attempts, error = %last, "outlet attempt failed");
+        log::debug!(attempt, attempts, error:% = last; "outlet attempt failed");
         if attempt < attempts {
             tokio::time::sleep(config.backoff_base * (1u32 << (attempt - 1))).await;
         }
@@ -377,7 +377,7 @@ async fn publish_reply(
                 );
             }
         }
-        tracing::debug!(attempt, attempts, error = %last, "streaming outlet attempt failed");
+        log::debug!(attempt, attempts, error:% = last; "streaming outlet attempt failed");
         if attempt < attempts {
             tokio::time::sleep(config.backoff_base * (1u32 << (attempt - 1))).await;
         }
@@ -462,15 +462,15 @@ impl Outlet {
                     ),
                 };
                 let Ok(parsed) = url::Url::parse(url) else {
-                    tracing::debug!(
-                        url,
+                    log::debug!(
+                        url;
                         "plan submission skipped: the outcome route is not a URL"
                     );
                     return;
                 };
                 if !matches!(parsed.scheme(), "http" | "https") {
-                    tracing::debug!(
-                        scheme = parsed.scheme(),
+                    log::debug!(
+                        scheme = parsed.scheme();
                         "plan submission skipped: unsupported receiver protocol"
                     );
                     return;
@@ -497,18 +497,18 @@ impl Outlet {
                             // Destroy at headers, every status alike: no response
                             // body or acknowledgement participates in the plan.
                             drop(response);
-                            tracing::debug!(status, "plan submission answered");
+                            log::debug!(status; "plan submission answered");
                         }
                         Err(error) => {
-                            tracing::debug!(%error, "plan submission failed — the line is lost, generation continues");
+                            log::debug!(error:%; "plan submission failed — the line is lost, generation continues");
                         }
                     }
                 });
             }
             Transport::Streaming(streams) => {
                 let Some(outlet_id) = outlet_id.filter(|id| !id.trim().is_empty()) else {
-                    tracing::debug!(
-                        message_id = %event.message_id,
+                    log::debug!(
+                        message_id:% = event.message_id;
                         "plan submission skipped: streaming outlet requires an outletId"
                     );
                     return;
@@ -527,14 +527,14 @@ impl Outlet {
                     .await;
                     match sent {
                         Ok(Ok(stream_id)) => {
-                            tracing::debug!(%stream_id, "plan stream event published");
+                            log::debug!(stream_id:%; "plan stream event published");
                         }
                         Ok(Err(error)) => {
-                            tracing::debug!(%error, "plan stream publish failed — the line is lost, generation continues");
+                            log::debug!(error:%; "plan stream publish failed — the line is lost, generation continues");
                         }
                         Err(_) => {
-                            tracing::debug!(
-                                timeout_ms = timeout.as_millis(),
+                            log::debug!(
+                                timeout_ms = timeout.as_millis();
                                 "plan stream publish timed out — the line is lost, generation continues"
                             );
                         }

@@ -257,9 +257,21 @@ impl TaskRegistry {
         let hash = self.keys.task_entry(env.agent_id(), env.message_id());
         match self.record_status(env.message_id()).await?.as_deref() {
             Some(crate::record::GENERATION_RECORD_SETTLING_STATUS) => {
+                log::debug!(
+                    message_id = env.message_id(),
+                    agent_id = env.agent_id(),
+                    outcome = "already_settling";
+                    "task write"
+                );
                 return Ok(RegisterOutcome::AlreadySettling);
             }
             Some(crate::record::GENERATION_RECORD_SETTLED_STATUS) => {
+                log::debug!(
+                    message_id = env.message_id(),
+                    agent_id = env.agent_id(),
+                    outcome = "already_done";
+                    "task write"
+                );
                 return Ok(RegisterOutcome::AlreadyDone);
             }
             _ => {}
@@ -275,6 +287,13 @@ impl TaskRegistry {
                 .arg(env.message_id())
                 .ignore();
             pipe.query_async::<()>(&mut con).await?;
+            log::debug!(
+                message_id = env.message_id(),
+                agent_id = env.agent_id(),
+                estimated_turns = registration.estimated_turns,
+                outcome = "removed_short";
+                "task write"
+            );
             return Ok(RegisterOutcome::Fresh);
         }
         let mut record: Vec<(String, String)> = vec![
@@ -321,6 +340,15 @@ impl TaskRegistry {
             .arg(TASK_INDEX_TTL_SECONDS)
             .ignore();
         pipe.query_async::<()>(&mut con).await?;
+        log::debug!(
+            message_id = env.message_id(),
+            agent_id = env.agent_id(),
+            interface_id = env.interface_id(),
+            estimated_turns = registration.estimated_turns,
+            description_bytes = registration.description.len(),
+            outcome = "fresh";
+            "task write"
+        );
         Ok(RegisterOutcome::Fresh)
     }
 
@@ -358,9 +386,9 @@ impl TaskRegistry {
         if !exists {
             let outcome = self.write(env, registration).await?;
             if outcome != RegisterOutcome::Fresh {
-                tracing::warn!(
+                log::warn!(
                     message_id = env.message_id(),
-                    ?outcome,
+                    outcome:?;
                     "task update landed in a settled hash"
                 );
             }
@@ -439,8 +467,8 @@ impl TaskRegistry {
             }
             match parse_task_entry(&fields) {
                 Some(entry) => live.push(entry),
-                None => tracing::warn!(
-                    message_id = %id,
+                None => log::warn!(
+                    message_id:% = id;
                     "malformed task entry dropped from the list"
                 ),
             }
@@ -552,7 +580,7 @@ impl TaskToolExecutor {
             estimate_source,
         };
         if let Err(error) = self.registry.update(&self.envelope, &registration).await {
-            tracing::warn!(%error, "task commit failed; generation continues");
+            log::warn!(error:%; "task commit failed; generation continues");
         }
     }
 }
@@ -596,6 +624,15 @@ impl tessera_core::tools::ToolExecutor for TaskToolExecutor {
         }
         match self.registry.write(&self.envelope, &registration).await {
             Ok(RegisterOutcome::Fresh) => {
+                log::debug!(
+                    message_id = self.envelope.message_id(),
+                    agent_id = self.envelope.agent_id(),
+                    call_id:% = call.id,
+                    estimated_turns = registration.estimated_turns,
+                    short,
+                    outcome = "fresh";
+                    "register_task executed"
+                );
                 self.accepted.store(true, Ordering::SeqCst);
                 self.retain(&registration);
             }

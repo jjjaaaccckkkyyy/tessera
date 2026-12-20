@@ -278,7 +278,7 @@ impl BindWarning {
 /// Emit the bind warnings on the tracing log: one line per warning.
 pub fn log_bind_warnings(warnings: &[BindWarning]) {
     for warning in warnings {
-        tracing::warn!(code = warning.code, "{}", warning.message);
+        log::warn!(code = warning.code; "{}", warning.message);
     }
 }
 

@@ -164,49 +164,101 @@ impl JwtVerifier {
 
     /// Verifies `Authorization: Bearer <jwt>` against cached or remote JWKS keys.
     pub async fn authenticate(&self, headers: &HeaderMap) -> Option<Principal> {
-        let token = extract_bearer(headers)?;
-        let (header_b64, claims_b64, sig_b64) = split_jwt(token)?;
-        let header_bytes = URL_SAFE_NO_PAD.decode(header_b64).ok()?;
-        let header: JwtHeader = serde_json::from_slice(&header_bytes).ok()?;
+        let Some(token) = extract_bearer(headers) else {
+            log::debug!(
+                reason = "missing_or_invalid_bearer";
+                "jwt verifier rejected"
+            );
+            return None;
+        };
+        let Some((header_b64, claims_b64, sig_b64)) = split_jwt(token) else {
+            log::debug!(reason = "malformed_jwt"; "jwt verifier rejected");
+            return None;
+        };
+        let Some(header_bytes) = URL_SAFE_NO_PAD.decode(header_b64).ok() else {
+            log::debug!(reason = "invalid_header_b64"; "jwt verifier rejected");
+            return None;
+        };
+        let Some(header) = serde_json::from_slice::<JwtHeader>(&header_bytes).ok() else {
+            log::debug!(reason = "invalid_header_json"; "jwt verifier rejected");
+            return None;
+        };
         if header.alg != "EdDSA" {
+            log::debug!(reason = "invalid_alg", alg:% = header.alg; "jwt verifier rejected");
             return None;
         }
         if let Some(typ) = header.typ.as_deref()
             && !typ.eq_ignore_ascii_case("at+jwt")
             && !typ.eq_ignore_ascii_case("jwt")
         {
+            log::debug!(reason = "invalid_typ", kid:% = header.kid; "jwt verifier rejected");
             return None;
         }
 
-        let vk = self.resolve_key(&header.kid).await?;
-        let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
-        let sig = Signature::from_slice(&sig_bytes).ok()?;
+        let Some(vk) = self.resolve_key(&header.kid).await else {
+            log::debug!(reason = "unknown_kid", kid:% = header.kid; "jwt verifier rejected");
+            return None;
+        };
+        let Some(sig_bytes) = URL_SAFE_NO_PAD.decode(sig_b64).ok() else {
+            log::debug!(reason = "invalid_sig_b64", kid:% = header.kid; "jwt verifier rejected");
+            return None;
+        };
+        let Some(sig) = Signature::from_slice(&sig_bytes).ok() else {
+            log::debug!(reason = "invalid_sig_bytes", kid:% = header.kid; "jwt verifier rejected");
+            return None;
+        };
         let signing_input_len = header_b64.len() + 1 + claims_b64.len();
         let signing_input = token.get(..signing_input_len)?;
-        vk.verify_strict(signing_input.as_bytes(), &sig).ok()?;
+        if vk.verify_strict(signing_input.as_bytes(), &sig).is_err() {
+            log::debug!(reason = "bad_signature", kid:% = header.kid; "jwt verifier rejected");
+            return None;
+        }
 
-        let claims_bytes = URL_SAFE_NO_PAD.decode(claims_b64).ok()?;
-        let claims: JwtClaims = serde_json::from_slice(&claims_bytes).ok()?;
+        let Some(claims_bytes) = URL_SAFE_NO_PAD.decode(claims_b64).ok() else {
+            log::debug!(reason = "invalid_claims_b64", kid:% = header.kid; "jwt verifier rejected");
+            return None;
+        };
+        let Some(claims) = serde_json::from_slice::<JwtClaims>(&claims_bytes).ok() else {
+            log::debug!(reason = "invalid_claims_json", kid:% = header.kid; "jwt verifier rejected");
+            return None;
+        };
         let now = now_epoch_secs();
         if claims.iss != self.issuer {
+            log::debug!(reason = "issuer_mismatch", kid:% = header.kid; "jwt verifier rejected");
             return None;
         }
         if !claims.aud.matches_any(&self.audiences) {
+            log::debug!(reason = "audience_mismatch", kid:% = header.kid; "jwt verifier rejected");
             return None;
         }
         if claims.sub.trim().is_empty() || claims.client_id.trim().is_empty() {
+            log::debug!(reason = "empty_principal_claim", kid:% = header.kid; "jwt verifier rejected");
             return None;
         }
         if now >= claims.exp {
+            log::debug!(
+                reason = "expired",
+                kid:% = header.kid,
+                subject:% = claims.sub,
+                client_id:% = claims.client_id;
+                "jwt verifier rejected"
+            );
             return None;
         }
         if let Some(nbf) = claims.nbf
             && now < nbf
         {
+            log::debug!(
+                reason = "not_yet_valid",
+                kid:% = header.kid,
+                subject:% = claims.sub,
+                client_id:% = claims.client_id;
+                "jwt verifier rejected"
+            );
             return None;
         }
 
-        let scopes = claims
+        let scopes: Vec<String> = claims
             .scope
             .as_deref()
             .map(|s| {
@@ -217,6 +269,13 @@ impl JwtVerifier {
             })
             .unwrap_or_default();
 
+        log::debug!(
+            kid:% = header.kid,
+            subject:% = claims.sub,
+            client_id:% = claims.client_id,
+            scope_count = scopes.len();
+            "jwt verifier accepted"
+        );
         Some(Principal {
             sub: claims.sub,
             client_id: claims.client_id,
@@ -232,12 +291,14 @@ impl JwtVerifier {
                 .fetched_at
                 .is_some_and(|ts| ts.elapsed() < DEFAULT_JWKS_CACHE_TTL);
             if fresh && let Some(vk) = guard.keys.get(kid) {
+                log::trace!(kid, cache = "hit"; "jwks key resolved");
                 return Some(*vk);
             }
             self.remote.is_some()
         };
 
         if needs_refresh {
+            log::debug!(kid, cache = "miss"; "jwks refresh triggered");
             let _ = self.refresh_remote().await;
         }
 
@@ -256,6 +317,7 @@ impl JwtVerifier {
                 && !cache.keys.is_empty()
                 && ts.elapsed() < MIN_REFRESH_INTERVAL
             {
+                log::debug!(url:% = remote.url; "jwks refresh throttled");
                 return Ok(());
             }
         }
@@ -266,6 +328,7 @@ impl JwtVerifier {
             .await
             .with_context(|| format!("fetch JWKS from {}", remote.url))?;
         if !resp.status().is_success() {
+            log::debug!(url:% = remote.url, status:% = resp.status(); "jwks refresh failed");
             bail!(
                 "JWKS endpoint {} returned HTTP {}",
                 remote.url,
@@ -274,9 +337,11 @@ impl JwtVerifier {
         }
         let body: Value = resp.json().await.context("parse JWKS JSON")?;
         let keys = parse_jwks_keys(&body)?;
+        let key_count = keys.len();
         let mut cache = self.cache.write().expect("jwks cache write lock");
         cache.keys = keys;
         cache.fetched_at = Some(Instant::now());
+        log::debug!(url:% = remote.url, key_count; "jwks cache updated");
         Ok(())
     }
 }

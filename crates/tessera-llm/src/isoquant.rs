@@ -251,10 +251,19 @@ pub fn estimate_cost_details(
     cached_input_tokens: u64,
     output_tokens: u64,
 ) -> Option<CostDetails> {
-    let rate = pricing.get(model)?;
+    let Some(rate) = pricing.get(model) else {
+        log::debug!(model; "isoquant pricing lookup missed");
+        return None;
+    };
     let cached = cached_input_tokens.min(input_tokens);
     let fresh = input_tokens - cached;
     if cached_input_tokens > input_tokens {
+        log::debug!(
+            model,
+            input_tokens,
+            cached_input_tokens;
+            "isoquant cached tokens exceed input"
+        );
         return None;
     }
     let cached_rate = rate

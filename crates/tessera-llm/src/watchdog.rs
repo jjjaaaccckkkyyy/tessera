@@ -30,11 +30,31 @@ where
     let mut deadline = Instant::now() + idle;
     loop {
         let Ok(next) = tokio::time::timeout_at(deadline, stream.next()).await else {
+            log::debug!(
+                idle_ms = idle.as_millis() as u64,
+                text_bytes = text.len(),
+                reasoning_bytes = reasoning.len();
+                "llm stream idle timeout"
+            );
             return Err(Box::new(GenError::Idle(idle)));
         };
         match next {
-            None => return Ok((text, reasoning)),
-            Some(Err(err)) => return Err(Box::new(err.into())),
+            None => {
+                log::trace!(
+                    text_bytes = text.len(),
+                    reasoning_bytes = reasoning.len();
+                    "llm stream eof"
+                );
+                return Ok((text, reasoning));
+            }
+            Some(Err(err)) => {
+                log::debug!(
+                    text_bytes = text.len(),
+                    reasoning_bytes = reasoning.len();
+                    "llm stream error"
+                );
+                return Err(Box::new(err.into()));
+            }
             Some(Ok(Item::Event(StreamEvent::Text { text: t, .. }))) => {
                 deadline = Instant::now() + idle;
                 on_delta(Delta::Text(&t));

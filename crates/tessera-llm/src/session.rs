@@ -174,10 +174,16 @@ impl RunSession {
         if turns.is_empty() {
             return false;
         }
+        let count = turns.len();
         self.transcript
             .messages
             .extend(turns.into_iter().map(Message::from));
         self.dirty = true;
+        log::debug!(
+            count,
+            total_messages = self.transcript.messages.len();
+            "llm steering turns appended"
+        );
         true
     }
 
@@ -203,12 +209,23 @@ impl RunSession {
             keep
         });
         self.dirty = true;
+        log::debug!(
+            dropped = indices.len(),
+            summary_bytes = summary_text.len(),
+            remaining_messages = self.transcript.messages.len();
+            "llm inline compaction applied"
+        );
     }
 
     /// Ensure `AgentRun` is anchored to the current transcript and advance one
     /// state-machine step.
     pub(crate) fn next_step(&mut self) -> Result<AgentRunStep, Box<GenError>> {
         if self.dirty || self.run.is_none() {
+            log::trace!(
+                dirty = self.dirty,
+                messages = self.transcript.messages.len();
+                "llm run session re-anchored"
+            );
             self.run = Some(build_agent_run(&self.transcript));
             self.dirty = false;
         }

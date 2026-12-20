@@ -1,7 +1,6 @@
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use serde_json::json;
-use subtle::ConstantTimeEq;
 use tessera_auth::{Auth, www_authenticate_header};
 use tessera_core::envelope::Envelope;
 use tessera_transport::Streams;
@@ -21,13 +20,8 @@ pub(super) struct Registry {
     pub streams: Streams,
 }
 
-enum Credential {
-    OAuth(Box<Auth>),
-    Loopback(String),
-}
-
 pub struct Access {
-    credential: Credential,
+    auth: Box<Auth>,
     pub(super) registry: Option<Registry>,
 }
 
@@ -39,7 +33,7 @@ impl Access {
         streams: Streams,
     ) -> Self {
         Self {
-            credential: Credential::OAuth(Box::new(auth)),
+            auth: Box::new(auth),
             registry: Some(Registry {
                 owners: Owners::Dynamo { db, table },
                 streams,
@@ -49,7 +43,7 @@ impl Access {
 
     pub fn memory(auth: Auth, streams: Streams) -> Self {
         Self {
-            credential: Credential::OAuth(Box::new(auth)),
+            auth: Box::new(auth),
             registry: Some(Registry {
                 owners: Owners::Memory(Default::default()),
                 streams,
@@ -57,36 +51,21 @@ impl Access {
         }
     }
 
-    pub fn loopback(token: String) -> Self {
-        Self {
-            credential: Credential::Loopback(token),
-            registry: None,
-        }
-    }
-
     /// For isolated Inlet fixtures with a private in-process reply sink.
     pub fn harness(auth: Auth) -> Self {
         Self {
-            credential: Credential::OAuth(Box::new(auth)),
+            auth: Box::new(auth),
             registry: None,
         }
     }
 
     pub(super) fn router(&self) -> axum::Router {
-        match &self.credential {
-            Credential::OAuth(auth) => auth.router(),
-            Credential::Loopback(_) => axum::Router::new(),
-        }
+        self.auth.router()
     }
 
     fn www_authenticate(&self) -> HeaderValue {
-        match &self.credential {
-            Credential::OAuth(auth) => {
-                let origin = auth.origin().trim_end_matches('/');
-                www_authenticate_header(&format!("{origin}/.well-known/oauth-protected-resource"))
-            }
-            Credential::Loopback(_) => HeaderValue::from_static("Bearer"),
-        }
+        let origin = self.auth.origin().trim_end_matches('/');
+        www_authenticate_header(&format!("{origin}/.well-known/oauth-protected-resource"))
     }
 
     pub(super) async fn authorize(
@@ -101,37 +80,32 @@ impl Access {
                 .insert(header::WWW_AUTHENTICATE, self.www_authenticate());
             response
         };
-        match &self.credential {
-            Credential::OAuth(auth) => {
-                let principal = auth.authenticate(headers).await.ok_or_else(unauthorized)?;
-                if !principal.has_scope(scope) {
-                    return Err(forbidden().into());
-                }
-                Ok(Caller {
-                    actor: principal.has_scope("actor"),
-                    name: principal.client_id,
-                    subject: principal.sub,
-                    expires: principal.exp,
-                })
-            }
-            Credential::Loopback(token) => {
-                let mut values = headers.get_all(header::AUTHORIZATION).iter();
-                let supplied = values
-                    .next()
-                    .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
-                if values.next().is_some()
-                    || !supplied.is_some_and(|v| bool::from(v.ct_eq(token.as_bytes())))
-                {
-                    return Err(unauthorized().into());
-                }
-                Ok(Caller {
-                    name: "simulate".into(),
-                    subject: "simulate".into(),
-                    actor: true,
-                    expires: u64::MAX,
-                })
-            }
+        let principal = self
+            .auth
+            .authenticate(headers)
+            .await
+            .ok_or_else(unauthorized)?;
+        if !principal.has_scope(scope) {
+            log::debug!(
+                subject:% = principal.sub,
+                client_id:% = principal.client_id,
+                required_scope = scope;
+                "intake scope denied"
+            );
+            return Err(forbidden().into());
         }
+        log::debug!(
+            subject:% = principal.sub,
+            client_id:% = principal.client_id,
+            scope;
+            "intake authorized"
+        );
+        Ok(Caller {
+            actor: principal.has_scope("actor"),
+            name: principal.client_id,
+            subject: principal.sub,
+            expires: principal.exp,
+        })
     }
 
     /// Verifies caller ownership and resolves the SSE outlet for `envelope`.
@@ -179,8 +153,25 @@ impl Access {
                     .await
                     .map_err(unavailable)?
             {
+                log::debug!(
+                    subject:% = subject,
+                    client_id:% = client,
+                    agent_id:% = agent,
+                    message_id:% = message_id,
+                    outlet_id:% = explicit_id;
+                    "intake explicit outlet denied"
+                );
                 return Err(forbidden().into());
             }
+            log::debug!(
+                subject:% = subject,
+                client_id:% = client,
+                agent_id:% = agent,
+                message_id:% = message_id,
+                outlet_id:% = explicit_id,
+                outlet_mode = "explicit";
+                "intake outlet admitted"
+            );
             return Ok(Some(explicit_id));
         }
 
@@ -192,6 +183,13 @@ impl Access {
             .await
             .map_err(unavailable)?
         {
+            log::debug!(
+                subject:% = subject,
+                client_id:% = client,
+                agent_id:% = agent,
+                message_id:% = message_id;
+                "intake message ownership conflict"
+            );
             return Err(forbidden().into());
         }
         let outlet_id = registry
@@ -200,6 +198,15 @@ impl Access {
             .await
             .map_err(unavailable)?;
         envelope.set_outlet_id(outlet_id.clone());
+        log::debug!(
+            subject:% = subject,
+            client_id:% = client,
+            agent_id:% = agent,
+            message_id:% = message_id,
+            outlet_id:% = outlet_id,
+            outlet_mode = "auto";
+            "intake outlet admitted"
+        );
         Ok(Some(outlet_id))
     }
 }
@@ -209,7 +216,7 @@ pub(super) fn forbidden() -> Response {
 }
 
 pub(super) fn unavailable(error: anyhow::Error) -> Response {
-    tracing::warn!(%error, "ownership store unavailable");
+    log::warn!(error:%; "ownership store unavailable");
     closing(
         StatusCode::SERVICE_UNAVAILABLE,
         json!({"error":"inlet unreachable"}),

@@ -53,7 +53,7 @@ An HTTP-registered stream for one Agent and owner. Clients read plan and termina
 _Avoid_: Poster, callback client
 
 **Digest proof**:
-The `x-timestamp` and `x-digest` headers authenticating a private loopback outcome POST in the simulator. They do not authorize daemon requests.
+The `x-timestamp` and `x-digest` headers authenticating a private loopback outcome POST in tests. They do not authorize daemon requests.
 _Avoid_: Salted hash, API-key hash
 
 **Owner**:

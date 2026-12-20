@@ -88,7 +88,7 @@ pub(super) async fn build_sse_response(
     let mut subscription = match streams.subscribe(&outlet_id).await {
         Ok(sub) => sub,
         Err(error) => {
-            tracing::warn!(%error, outlet_id, "live outlet subscribe failed; falling back to polling");
+            log::warn!(error:%, outlet_id; "live outlet subscribe failed; falling back to polling");
             tessera_transport::Streams::memory()
                 .subscribe("")
                 .await
@@ -100,27 +100,39 @@ pub(super) async fn build_sse_response(
     } else {
         FALLBACK_POLL
     };
+    log::debug!(
+        outlet_id:% = outlet_id,
+        after:% = after,
+        live = subscription.is_live();
+        "outlet sse stream opened"
+    );
 
     let events = async_stream::stream! {
         let mut after = after;
+        let exit_reason;
         'outer: loop {
             if shutdown.is_cancelled() || chrono::Utc::now().timestamp() as u64 >= caller_expires {
+                exit_reason = if shutdown.is_cancelled() { "shutdown" } else { "token_expired" };
                 break;
             }
             // Drain all available durable replay pages first.
             loop {
                 if shutdown.is_cancelled() || chrono::Utc::now().timestamp() as u64 >= caller_expires {
+                    exit_reason = if shutdown.is_cancelled() { "shutdown" } else { "token_expired" };
                     break 'outer;
                 }
                 let Ok(batch) = streams.read(&outlet_id, &after).await else {
-                    tracing::warn!("outlet read failed; closing stream for reconnect");
+                    log::warn!("outlet read failed; closing stream for reconnect");
+                    exit_reason = "read_error";
                     break 'outer;
                 };
                 if batch.is_empty() {
                     break;
                 }
+                log::trace!(outlet_id:% = outlet_id, after:% = after, count = batch.len(); "outlet sse replay batch");
                 for event in batch {
                     if shutdown.is_cancelled() || chrono::Utc::now().timestamp() as u64 >= caller_expires {
+                        exit_reason = if shutdown.is_cancelled() { "shutdown" } else { "token_expired" };
                         break 'outer;
                     }
                     after = event.id;
@@ -136,12 +148,16 @@ pub(super) async fn build_sse_response(
             // Wait for the next live delta, durable wake, shutdown, or safety poll.
             loop {
                 if shutdown.is_cancelled() || chrono::Utc::now().timestamp() as u64 >= caller_expires {
+                    exit_reason = if shutdown.is_cancelled() { "shutdown" } else { "token_expired" };
                     break 'outer;
                 }
                 if subscription.is_live() {
                     tokio::select! {
                         biased;
-                        _ = shutdown.cancelled() => break 'outer,
+                        _ = shutdown.cancelled() => {
+                            exit_reason = "shutdown";
+                            break 'outer;
+                        }
                         sig = subscription.recv() => match sig {
                             Some(LiveSignal::DurableWake { .. }) => break,
                             Some(LiveSignal::Delta { message_id, kind, text }) => {
@@ -159,6 +175,7 @@ pub(super) async fn build_sse_response(
                             }
                             None => {
                                 // Live channel dropped; re-read durable stream before fallback sleep.
+                                log::trace!(outlet_id:% = outlet_id; "outlet live channel closed");
                                 break;
                             }
                         },
@@ -167,12 +184,16 @@ pub(super) async fn build_sse_response(
                 } else {
                     tokio::select! {
                         biased;
-                        _ = shutdown.cancelled() => break 'outer,
+                        _ = shutdown.cancelled() => {
+                            exit_reason = "shutdown";
+                            break 'outer;
+                        }
                         _ = tokio::time::sleep(poll_interval) => break,
                     }
                 }
             }
         }
+        log::debug!(outlet_id:% = outlet_id, last_id:% = after, exit_reason; "outlet sse stream closed");
     };
 
     let mut response = (

@@ -29,6 +29,13 @@ impl McpSession {
     pub fn record_outlet(&self, agent_id: String, outlet_id: String) {
         let mut guard = self.outlets.lock().expect("session outlets lock");
         if !guard.iter().any(|(_, oid)| oid == &outlet_id) {
+            log::debug!(
+                subject:% = self.subject,
+                client_id:% = self.client_id,
+                agent_id:% = agent_id,
+                outlet_id:% = outlet_id;
+                "mcp session outlet bound"
+            );
             guard.push((agent_id, outlet_id));
         }
     }
@@ -93,6 +100,7 @@ impl SessionRegistry {
             .lock()
             .expect("session registry lock")
             .insert(id, Arc::clone(&session));
+        log::debug!(subject, client_id, protocol_version; "mcp session created");
         session
     }
 
@@ -112,6 +120,7 @@ impl SessionRegistry {
         if session.subject == subject && session.client_id == client_id {
             Ok(Some(Arc::clone(session)))
         } else {
+            log::debug!(subject, client_id; "mcp session access denied");
             Err(SessionForbidden)
         }
     }
@@ -127,9 +136,11 @@ impl SessionRegistry {
             return Ok(false);
         };
         if session.subject != subject || session.client_id != client_id {
+            log::debug!(subject, client_id; "mcp session removal denied");
             return Err(SessionForbidden);
         }
         guard.remove(id);
+        log::debug!(subject, client_id; "mcp session removed");
         Ok(true)
     }
 }

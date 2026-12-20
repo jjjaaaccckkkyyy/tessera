@@ -1,9 +1,3 @@
-//! L1/L2: native Envelope attachments — schema validation, multimodal wire
-//! rendering, compaction sizing & redaction, postprocess stripping, Langfuse
-//! unconditional data-URL redaction, and simulator `--file` / `/file` tray.
-//! Hermetic: runs against the local mock OpenAI server and in-memory OTel
-//! exporter; no external services.
-
 mod support;
 
 use std::sync::{Arc, Mutex};
@@ -26,11 +20,6 @@ use tessera::generation::{
     estimate_content_bytes, render_user_content, sanitize_content_for_compaction,
 };
 use tessera::observability::Tracer;
-use tessera::simulate_attachments::{
-    AttachmentTray, EnvelopeFitResult, FileCommand, check_envelope_fit, compose_turn,
-    execute_file_tray_command, infer_bare_mime_type, load_attachment, parse_file_command,
-    remove_attachment, stage_loaded_attachment, unescape_cli_path,
-};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Default)]
@@ -402,77 +391,4 @@ async fn responder_sends_multimodal_parts_and_langfuse_redacts_data_urls_uncondi
         root_input["attachments"],
         serde_json::to_value(summarize_attachments(&env.attachments().unwrap())).unwrap()
     );
-}
-
-#[test]
-fn simulate_attachments_tray_and_commands_cover_edge_cases() {
-    assert_eq!(
-        unescape_cli_path(r#"'/tmp/my file.txt'"#).unwrap(),
-        "/tmp/my file.txt"
-    );
-    assert_eq!(
-        unescape_cli_path(r#"/tmp/trailing\  "#).unwrap(),
-        "/tmp/trailing "
-    );
-    assert!(unescape_cli_path("bad\0path").is_err());
-
-    assert_eq!(
-        infer_bare_mime_type("fake.txt", &valid_png_bytes()),
-        "image/png"
-    );
-    assert_eq!(
-        infer_bare_mime_type("notes.md", b"# title"),
-        "text/markdown"
-    );
-    assert_eq!(
-        infer_bare_mime_type("blob.bin", &[0x00, 0x01, 0xff]),
-        "application/octet-stream"
-    );
-
-    let dir = std::env::temp_dir().join(format!("tessera-att-test-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let txt_path = dir.join("hello.txt");
-    let png_path = dir.join("shot.png");
-    std::fs::write(&txt_path, b"hello attachment").unwrap();
-    std::fs::write(&png_path, valid_png_bytes()).unwrap();
-
-    let f1 = load_attachment(txt_path.to_str().unwrap(), None, None).expect("loads txt");
-    let f2 = load_attachment(png_path.to_str().unwrap(), None, None).expect("loads png");
-
-    let tray = AttachmentTray::default();
-    let s1 = stage_loaded_attachment(&tray, f1.clone()).expect("stages f1");
-    let s2 = stage_loaded_attachment(&s1.tray, f2).expect("stages f2");
-    assert_eq!(s2.tray.files.len(), 2);
-
-    // Re-staging same canonical path replaces rather than duplicating
-    let s3 = stage_loaded_attachment(&s2.tray, f1).expect("replaces f1");
-    assert_eq!(s3.tray.files.len(), 2);
-
-    let composed = compose_turn(Some("look"), &s3.tray.files);
-    assert_eq!(composed.attachments.len(), 2);
-    assert!(composed.context_text.contains("[attached file: hello.txt"));
-
-    let wire = json!({"v": 1, "attachments": composed.attachments});
-    assert!(matches!(
-        check_envelope_fit(&wire),
-        EnvelopeFitResult::Ok {
-            requires_claim_check: false,
-            ..
-        }
-    ));
-
-    let rm = remove_attachment(&s3.tray, "#1").expect("removes #1");
-    assert_eq!(rm.removed.filename, "hello.txt");
-    assert_eq!(rm.tray.files.len(), 1);
-
-    assert_eq!(parse_file_command("", None), FileCommand::List);
-    assert_eq!(
-        parse_file_command("send check this", None),
-        FileCommand::Send(Some("check this".into()))
-    );
-    let cleared = execute_file_tray_command(&rm.tray, &FileCommand::Clear);
-    assert!(cleared.changed);
-    assert!(cleared.tray.files.is_empty());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

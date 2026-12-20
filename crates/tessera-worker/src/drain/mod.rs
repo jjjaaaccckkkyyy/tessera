@@ -21,7 +21,6 @@ use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::Instrument as _;
 
 use crate::claim_check::{
     CLAIM_CHECK_FETCH_TIMEOUT, CLAIM_CHECK_MAX_BODY_BYTES, ClaimCheckFetchError, ClaimCheckStore,
@@ -143,7 +142,7 @@ struct Shared<R> {
 impl<R> Shared<R> {
     async fn delete(&self, receipt: &str) {
         if let Err(error) = self.fabric.delete(receipt).await {
-            tracing::warn!(error = %format!("{error:#}"), "sqs delete failed — the message will be redelivered");
+            log::warn!(error:% = format!("{error:#}"); "sqs delete failed — the message will be redelivered");
         }
     }
 }
@@ -183,18 +182,18 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
         cancel: cancel.clone(),
         unsettled: Arc::clone(&unsettled),
     });
-    tracing::info!(
+    log::info!(
         loops = loops_count,
         concurrency = pool.capacity(),
-        visibility_seconds = shared.knobs.visibility_seconds,
+        visibility_seconds = shared.knobs.visibility_seconds;
         "drain started"
     );
     let loops = (0..loops_count)
         .map(|i| {
-            tokio::spawn(
-                drain_loop(Arc::clone(&shared), pool.clone(), poll.clone())
-                    .instrument(tracing::info_span!("drain_loop", loop_index = i)),
-            )
+            tessera_core::log_context::spawn_with_context(tessera_core::log_context::with_fields(
+                [("loop_index", i.to_string())],
+                drain_loop(Arc::clone(&shared), pool.clone(), poll.clone()),
+            ))
         })
         .collect();
     DrainHandle {
@@ -222,10 +221,10 @@ impl DrainHandle {
             .await
             .is_ok()
         {
-            tracing::info!("drain stopped");
+            log::info!("drain stopped");
             return true;
         }
-        tracing::error!(
+        log::error!(
             "shutdown grace exceeded — cancelling unsettled attempts and releasing messages to SQS"
         );
         self.cancel.cancel();
@@ -245,7 +244,7 @@ impl DrainHandle {
             .await;
         }
         let _ = tokio::time::timeout(CANCEL_RELEASE_BUDGET, self.pool.quiesce()).await;
-        tracing::info!("drain stopped");
+        log::info!("drain stopped");
         false
     }
 }
@@ -280,7 +279,7 @@ async fn drain_loop<R: Responder>(
             }
             Err(error) => {
                 drop(permit);
-                tracing::warn!(error = %format!("{error:#}"), "sqs drain receive pass failed — backing off");
+                log::warn!(error:% = format!("{error:#}"); "sqs drain receive pass failed — backing off");
                 tokio::select! {
                     () = poll.cancelled() => return,
                     () = tokio::time::sleep(shared.knobs.error_backoff) => {}
@@ -321,33 +320,43 @@ async fn process<R: Responder>(shared: &Shared<R>, message: Received) {
     let wire: Value = match serde_json::from_str(&message.body) {
         Ok(wire) => wire,
         Err(error) => {
-            tracing::error!(%error, delivery, "malformed envelope dropped");
+            log::error!(error:%, delivery; "malformed envelope dropped");
             shared.delete(&message.receipt_handle).await;
             return;
         }
     };
     if wire.get("claimCheck").is_some() {
+        log::debug!(
+            delivery_attempt = delivery,
+            path = "claim_check";
+            "drain message received"
+        );
         process_pointer(shared, &message, delivery, &wire).await;
         return;
     }
     let envelope = match validate_envelope(&wire, &shared.default_route) {
         Ok(envelope) => envelope,
         Err(detail) => {
-            tracing::error!(%detail, delivery, "malformed envelope dropped");
+            log::error!(detail:%, delivery; "malformed envelope dropped");
             shared.delete(&message.receipt_handle).await;
             return;
         }
     };
-    let span = tracing::info_span!(
-        "attempt",
-        message_id = %envelope.message_id(),
-        agent_id = %envelope.agent_id(),
-        interface_id = %envelope.interface_id(),
-        delivery,
-    );
-    attempt_inline(shared, &envelope, &message, delivery)
-        .instrument(span)
-        .await;
+    tessera_core::log_context::with_fields(
+        [
+            ("message_id", envelope.message_id().to_owned()),
+            ("agent_id", envelope.agent_id().to_owned()),
+            ("interface_id", envelope.interface_id().to_owned()),
+            ("outlet_id", envelope.outlet_id().unwrap_or("").to_owned()),
+            ("delivery", delivery.to_string()),
+            ("delivery_attempt", delivery.to_string()),
+        ],
+        async {
+            log::debug!(path = "inline", bytes = message.body.len(); "drain attempt started");
+            attempt_inline(shared, &envelope, &message, delivery).await;
+        },
+    )
+    .await;
 }
 
 /// The S3 object a rehydrated envelope rode in on. A terminal settle deletes
@@ -424,30 +433,30 @@ async fn process_pointer<R: Responder>(
 ) {
     let receipt = message.receipt_handle.as_str();
     let Some(pointer) = parse_pointer(wire) else {
-        tracing::error!(delivery, "invalid claim-check pointer — dropping");
+        log::error!(delivery; "invalid claim-check pointer — dropping");
         shared.delete(receipt).await;
         return;
     };
     let Some(store) = shared.store.clone() else {
-        tracing::error!(
+        log::error!(
             message_id = pointer.message_id,
-            delivery,
+            delivery;
             "claim-check pointer received but no store is configured — abandoning for redelivery"
         );
         return;
     };
     if store.bucket() != pointer.bucket {
-        tracing::error!(
+        log::error!(
             message_id = pointer.message_id,
             bucket = pointer.bucket,
-            delivery,
+            delivery;
             "claim-check bucket mismatch — abandoning for redelivery"
         );
         return;
     }
     if pointer.key != claim_check_key(&pointer.message_id) {
-        tracing::error!(
-            message_id = pointer.message_id,
+        log::error!(
+            message_id = pointer.message_id;
             "claim-check key mismatch — dropping"
         );
         shared.delete(receipt).await;
@@ -479,8 +488,8 @@ async fn process_pointer<R: Responder>(
         }
         Some(Ok(bytes)) => bytes,
         Some(Err(ClaimCheckFetchError::Oversize)) => {
-            tracing::error!(
-                message_id = pointer.message_id,
+            log::error!(
+                message_id = pointer.message_id;
                 "oversize claim-check object — dropping"
             );
             delete_claim(&claim, &pointer.message_id).await;
@@ -494,16 +503,16 @@ async fn process_pointer<R: Responder>(
                 return;
             }
             if delivery > DELIVERY_CAP {
-                tracing::error!(
+                log::error!(
                     message_id = pointer.message_id,
-                    %error,
+                    error:%;
                     "claim-check fetch failed past the delivery cap — marking poison"
                 );
                 mark_poison(shared, &pointer.message_id).await;
             } else {
-                tracing::warn!(
+                log::warn!(
                     message_id = pointer.message_id,
-                    %error,
+                    error:%;
                     "claim-check fetch failed — abandoning for redelivery"
                 );
             }
@@ -521,24 +530,30 @@ async fn process_pointer<R: Responder>(
         hold.release().await;
         return;
     };
-    let span = tracing::info_span!(
-        "attempt",
-        message_id = %envelope.message_id(),
-        agent_id = %envelope.agent_id(),
-        interface_id = %envelope.interface_id(),
-        delivery,
-    );
-    attempt_claimed(ClaimedAttempt {
-        shared,
-        envelope: &envelope,
-        message,
-        delivery,
-        hold,
-        cancel,
-        claim,
-        started,
-    })
-    .instrument(span)
+    tessera_core::log_context::with_fields(
+        [
+            ("message_id", envelope.message_id().to_owned()),
+            ("agent_id", envelope.agent_id().to_owned()),
+            ("interface_id", envelope.interface_id().to_owned()),
+            ("outlet_id", envelope.outlet_id().unwrap_or("").to_owned()),
+            ("delivery", delivery.to_string()),
+            ("delivery_attempt", delivery.to_string()),
+        ],
+        async {
+            log::debug!(path = "claim_check", bytes = bytes.len(); "drain attempt started");
+            attempt_claimed(ClaimedAttempt {
+                shared,
+                envelope: &envelope,
+                message,
+                delivery,
+                hold,
+                cancel,
+                claim,
+                started,
+            })
+            .await;
+        },
+    )
     .await;
 }
 
@@ -565,8 +580,8 @@ async fn fetch_pointer(
 /// mismatched identity.
 fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Envelope> {
     if bytes.len() != pointer.bytes || bytes.len() > CLAIM_CHECK_MAX_BODY_BYTES {
-        tracing::error!(
-            message_id = pointer.message_id,
+        log::error!(
+            message_id = pointer.message_id;
             "claim-check byte mismatch — dropping"
         );
         return None;
@@ -574,9 +589,9 @@ fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Env
     let wire: Value = match serde_json::from_slice(bytes) {
         Ok(wire) => wire,
         Err(error) => {
-            tracing::error!(
+            log::error!(
                 message_id = pointer.message_id,
-                %error,
+                error:%;
                 "corrupt claim-check object — dropping"
             );
             return None;
@@ -585,9 +600,9 @@ fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Env
     let envelope = match validate_envelope(&wire, &shared.default_route) {
         Ok(envelope) => envelope,
         Err(detail) => {
-            tracing::error!(
+            log::error!(
                 message_id = pointer.message_id,
-                %detail,
+                detail:%;
                 "corrupt claim-check object — dropping"
             );
             return None;
@@ -597,8 +612,8 @@ fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Env
         || envelope.agent_id() != pointer.agent_id
         || envelope.interface_id() != pointer.interface_id
     {
-        tracing::error!(
-            message_id = pointer.message_id,
+        log::error!(
+            message_id = pointer.message_id;
             "claim-check identity mismatch — dropping"
         );
         return None;
@@ -630,9 +645,9 @@ async fn mark_poison<R>(shared: &Shared<R>, message_id: &str) {
         .query_async(&mut con)
         .await;
     if let Err(error) = result {
-        tracing::error!(
-            %error,
-            message_id,
+        log::error!(
+            error:%,
+            message_id;
             "poison marks MULTI failed — message left for redelivery"
         );
     }
@@ -642,10 +657,10 @@ async fn mark_poison<R>(shared: &Shared<R>, message_id: &str) {
 /// WARNs and the bucket lifecycle reaps the leftover.
 async fn delete_claim(claim: &Claim, message_id: &str) {
     if let Err(error) = claim.store.delete(&claim.key).await {
-        tracing::warn!(
-            error = %format!("{error:#}"),
+        log::warn!(
+            error:% = format!("{error:#}"),
             key = claim.key.as_str(),
-            message_id,
+            message_id;
             "claim-check S3 delete failed"
         );
     }
@@ -664,7 +679,7 @@ async fn attempt_inline<R: Responder>(
         shared.knobs.stale_envelope_ms,
         Utc::now().timestamp_millis(),
     ) {
-        tracing::warn!(?bound, "stale envelope dropped");
+        log::warn!(bound:?; "stale envelope dropped");
         let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
         settle::settle(
             shared,
@@ -679,8 +694,8 @@ async fn attempt_inline<R: Responder>(
         return;
     }
     if delivery > DELIVERY_CAP {
-        tracing::warn!(
-            cap = DELIVERY_CAP,
+        log::warn!(
+            cap = DELIVERY_CAP;
             "message past the delivery cap — settled without generating; the queue-side redrive owns the DLQ audit copy"
         );
         let body = CallbackBody::failed(envelope, DELIVERY_CAP_EXCEEDED);
@@ -740,7 +755,7 @@ async fn attempt_claimed<R: Responder>(params: ClaimedAttempt<'_, R>) {
         shared.knobs.stale_envelope_ms,
         Utc::now().timestamp_millis(),
     ) {
-        tracing::warn!(?bound, "stale envelope dropped");
+        log::warn!(bound:?; "stale envelope dropped");
         let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
         settle::settle(
             shared,
@@ -756,8 +771,8 @@ async fn attempt_claimed<R: Responder>(params: ClaimedAttempt<'_, R>) {
         return;
     }
     if delivery > DELIVERY_CAP {
-        tracing::warn!(
-            cap = DELIVERY_CAP,
+        log::warn!(
+            cap = DELIVERY_CAP;
             "message past the delivery cap — settled without generating; the queue-side redrive owns the DLQ audit copy"
         );
         let body = CallbackBody::failed(envelope, DELIVERY_CAP_EXCEEDED);
@@ -804,12 +819,12 @@ async fn clear_stale_steering<R>(shared: &Shared<R>, envelope: &Envelope) -> Res
         Ok((json, _)) => {
             let dropped = crate::record::cleared_steering_count(json);
             if dropped > 0 {
-                tracing::warn!(dropped, "redelivery dropped stale steering entries");
+                log::warn!(dropped; "redelivery dropped stale steering entries");
             }
             Ok(())
         }
         Err(error) => {
-            tracing::warn!(%error, "steering clear at claim failed — abandoning for redelivery");
+            log::warn!(error:%; "steering clear at claim failed — abandoning for redelivery");
             Err(())
         }
     }
@@ -852,15 +867,21 @@ async fn run_generation<R: Responder>(
     let generation_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match answer {
         _ if cancel.is_cancelled() => {
-            tracing::warn!(
-                loss = ?hold.loss(),
-                generation_ms,
+            log::warn!(
+                loss:? = hold.loss(),
+                generation_ms;
                 "aborted attempt will not settle — no outcome post, no settled-mark, no delete"
             );
         }
         None => {}
         Some(Ok(reply)) => {
-            tracing::info!(generation_ms, outcome = "delivered", "reply generated");
+            let reply_bytes = reply.reply_text.len();
+            log::info!(generation_ms, outcome = "delivered"; "reply generated");
+            log::debug!(
+                reply_bytes,
+                has_claim = claim.is_some();
+                "attempt entering settle"
+            );
             let parent = reply.span_context.clone();
             let body = delivered_with_usage(shared, envelope, reply).await;
             settle::settle(
@@ -878,7 +899,7 @@ async fn run_generation<R: Responder>(
             message: error,
             span_context,
         })) => {
-            tracing::warn!(%error, generation_ms, "deterministic agent failure");
+            log::warn!(error:%, generation_ms; "deterministic agent failure");
             let body = CallbackBody::failed(envelope, &error);
             settle::settle(
                 shared,
@@ -892,9 +913,9 @@ async fn run_generation<R: Responder>(
             .await;
         }
         Some(Err(AttemptError::Retryable(error))) => {
-            tracing::warn!(
-                %error,
-                generation_ms,
+            log::warn!(
+                error:%,
+                generation_ms;
                 "generation attempt failed — message left for its visibility to expire"
             );
         }
@@ -912,7 +933,7 @@ async fn release_tail<R>(shared: &Shared<R>, receipt: &str, hold: Hold) {
         && lost.is_none()
         && let Err(error) = shared.fabric.extend(receipt, 0).await
     {
-        tracing::warn!(%error, "releasing a cancelled attempt's message failed; it reappears at visibility expiry");
+        log::warn!(error:%; "releasing a cancelled attempt's message failed; it reappears at visibility expiry");
     }
 }
 

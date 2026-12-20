@@ -21,5 +21,5 @@ subtle.workspace = true
 tessera-transport.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
+log.workspace = true
 url.workspace = true

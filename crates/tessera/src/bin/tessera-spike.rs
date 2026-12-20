@@ -68,7 +68,15 @@ fn canned(args: &Args) -> GenSpec {
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    if let Err(err) = tessera_observability::load_dotenv() {
+        eprintln!("tessera-spike: {err:#}");
+        return std::process::ExitCode::FAILURE;
+    }
     let args = Args::parse();
+    if let Err(err) = tessera_observability::init_logging("warn") {
+        eprintln!("tessera-spike: {err:#}");
+        return std::process::ExitCode::FAILURE;
+    }
     let mut config = OpenRouterConfig::new(args.api_key.clone());
     if let Some(url) = &args.base_url {
         config = config.with_base_url(url.clone());

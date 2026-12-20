@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end verification of Tessera host binaries against Docker Compose dependent services."""
 
+import argparse
 import base64
+from collections import deque
 import hashlib
 import http.client
 import json
@@ -11,6 +13,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -87,9 +90,10 @@ def wait_ready(url, timeout=30):
 
 def base_env():
     # Minimal sanitized env so no stray host API keys leak into HTTP/MCP processes.
-    return {
+    env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": os.environ.get("HOME", "/tmp"),
+        "TESSERA_NO_DOTENV": "1",
         "RUST_LOG": os.environ.get("RUST_LOG", "info"),
         "AWS_REGION": "us-east-1",
         "AWS_ACCESS_KEY_ID": "test",
@@ -99,6 +103,38 @@ def base_env():
         "S3_CLAIM_CHECK_BUCKET": "tessera-claim-check",
         "RUN_SQS_S3_ENDPOINT_URL": f"http://127.0.0.1:{LOCALSTACK_PORT}",
     }
+    log_format = os.environ.get("LOG_FORMAT")
+    if log_format is not None:
+        env["LOG_FORMAT"] = log_format
+    return env
+
+
+def start_stderr_tee(name, proc, log_dir, stream_logs):
+    tail = deque(maxlen=80)
+    log_path = log_dir / f"{name}.log"
+
+    def _pump():
+        with log_path.open("a", encoding="utf-8") as fh:
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                tail.append(line)
+                fh.write(line)
+                fh.flush()
+                if stream_logs:
+                    sys.stderr.write(f"[{name}] {line}")
+                    sys.stderr.flush()
+
+    t = threading.Thread(target=_pump, name=f"stderr-tee-{name}", daemon=True)
+    t.start()
+    return (t, tail)
+
+
+def finish_stderr_tee(tee):
+    if tee is None:
+        return ""
+    thread, tail = tee
+    thread.join(timeout=2)
+    return "".join(tail)
 
 
 def spawn_http():
@@ -338,16 +374,42 @@ def read_sse_events(url, headers=None, method="GET", body=None, stop_on_event=No
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Smoke-test Tessera split binaries against local Docker services.")
+    parser.add_argument(
+        "--log-dir",
+        default=os.environ.get("SMOKE_LOG_DIR", str(ROOT / ".local" / "logs")),
+        help="Directory for per-service stderr logs (default: .local/logs)",
+    )
+    parser.add_argument(
+        "--stream-logs",
+        action="store_true",
+        default=os.environ.get("SMOKE_STREAM_LOGS", "").strip() in ("1", "true", "yes"),
+        help="Stream prefixed service stderr lines live",
+    )
+    args = parser.parse_args()
+    log_dir = Path(args.log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    for svc in ("http", "worker", "mcp"):
+        (log_dir / f"{svc}.log").write_text("", encoding="utf-8")
+    print(f"Service logs: {log_dir}/{{http,worker,mcp}}.log", flush=True)
+
     assert AUTH_CONFIG_FILE.exists(), f"missing {AUTH_CONFIG_FILE}; run docker compose up -d --wait && scripts/local/setup.sh first"
 
     procs = {"http": None, "worker": None, "mcp": None}
+    tees = {"http": None, "worker": None, "mcp": None}
+
+    def launch(name, spawner):
+        proc = spawner()
+        procs[name] = proc
+        tees[name] = start_stderr_tee(name, proc, log_dir, args.stream_logs)
+
     try:
         print("1. Spawning tessera-http, tessera-worker, and tessera-mcp-server with strict secret isolation...", flush=True)
-        procs["http"] = spawn_http()
-        procs["worker"] = spawn_worker()
+        launch("http", spawn_http)
+        launch("worker", spawn_worker)
         wait_ready(f"{HTTP_BASE}/readyz")
         wait_ready(f"{WORKER_HEALTH_BASE}/readyz")
-        procs["mcp"] = spawn_mcp()
+        launch("mcp", spawn_mcp)
         wait_ready(f"{MCP_BASE}/readyz")
         for url in [f"{HTTP_BASE}/healthz", f"{WORKER_HEALTH_BASE}/healthz", f"{MCP_BASE}/healthz"]:
             st, _, _, _ = req_raw("GET", url)
@@ -541,7 +603,8 @@ def main():
 
         print("7. Testing independent tessera-worker and tessera-http restarts...", flush=True)
         stop_proc(procs["worker"])
-        procs["worker"] = spawn_worker()
+        finish_stderr_tee(tees["worker"])
+        launch("worker", spawn_worker)
         wait_ready(f"{WORKER_HEALTH_BASE}/readyz")
         r_st, _, r_evs, r_err = read_sse_events(
             f"{HTTP_BASE}/v1/prompts",
@@ -554,7 +617,8 @@ def main():
         assert r_st == 200 and any(e["event"] == "reply" and json.loads(e["data"]).get("outcome") == "delivered" for e in r_evs), f"post-worker-restart failed: {r_st} {r_evs} {r_err}"
 
         stop_proc(procs["http"])
-        procs["http"] = spawn_http()
+        finish_stderr_tee(tees["http"])
+        launch("http", spawn_http)
         wait_ready(f"{HTTP_BASE}/readyz")
         st_r2, _, replay2, _ = read_sse_events(
             f"{HTTP_BASE}{events_url}",
@@ -574,20 +638,20 @@ def main():
         assert r2_st == 200 and any(e["event"] == "reply" and json.loads(e["data"]).get("outcome") == "delivered" for e in r2_evs)
         print("   PASS: independent worker & HTTP restarts preserved keys, durable streams, and live streaming", flush=True)
 
-        print("\nALL LOCAL STACK E2E PROOFS PASSED!", flush=True)
+        print(f"\nALL LOCAL STACK E2E PROOFS PASSED! Logs saved in {log_dir}", flush=True)
     except Exception:
         for name, proc in procs.items():
             if proc is not None:
                 stop_proc(proc)
-                if proc.stderr is not None:
-                    err_out = proc.stderr.read()
-                    if err_out:
-                        print(f"\n--- {name} stderr ---\n{err_out[-2500:]}", file=sys.stderr, flush=True)
+                err_out = finish_stderr_tee(tees[name])
+                if err_out:
+                    print(f"\n--- {name} stderr ---\n{err_out[-2500:]}", file=sys.stderr, flush=True)
         raise
     finally:
         for name, proc in procs.items():
             if proc is not None:
                 stop_proc(proc)
+                finish_stderr_tee(tees[name])
 
 
 if __name__ == "__main__":

@@ -48,6 +48,11 @@ pub fn assert_redis_floor(version: Option<&str>) -> Result<(), RedisFloorError> 
 /// Reads `INFO server` and refuses servers below the floor.
 pub async fn check_floor(con: &mut ConnectionManager) -> anyhow::Result<()> {
     let info: String = redis::cmd("INFO").arg("server").query_async(con).await?;
-    assert_redis_floor(parse_redis_version(&info).as_deref())?;
+    let version = parse_redis_version(&info);
+    assert_redis_floor(version.as_deref())?;
+    log::debug!(
+        version = version.as_deref().unwrap_or("");
+        "redis version floor satisfied"
+    );
     Ok(())
 }

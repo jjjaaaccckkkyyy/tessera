@@ -1,11 +1,3 @@
-// The docs-flags check, tessera direction: every `--flag` named in
-// current-facing docs that is not a known foreign-tool flag must be a flag
-// the CLI actually serves. The daemon original checks the reverse (every
-// served flag documented in docs/configuration.md); that direction has no
-// target here — tessera names no key table and points operators at
-// `tessera run --help` instead — so this guard is a typo catcher, not a
-// coverage gate. Source of truth is static: the `#[arg]` long names in
-// crates/tessera/src/cli.rs, crates/tessera/src/config/args.rs and crates/tessera-sim/src/args.rs.
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -47,12 +39,16 @@ function argBlocks(text: string): string[] {
 
 export function servedFlags(): Set<string> {
   const flags = new Set<string>();
-  for (const rel of ['crates/tessera/src/cli.rs', 'crates/tessera/src/config/args.rs', 'crates/tessera-sim/src/args.rs']) {
+  for (const rel of [
+    'crates/tessera/src/cli.rs',
+    'crates/tessera/src/config/args.rs',
+    'crates/tessera/src/bin/tessera-spike.rs',
+  ]) {
     const text = readFileSync(join(ROOT, rel), 'utf8');
     for (const block of argBlocks(text)) {
       const at = text.indexOf(block);
       const after = text.slice(at + block.length, at + block.length + 120);
-      const field = /pub\s+(\w+)\s*:/.exec(after)?.[1];
+      const field = /(?:pub\s+)?(\w+)\s*:/.exec(after)?.[1];
       const explicit = block.match(/long\s*=\s*"([^"]+)"/);
       if (explicit) {
         flags.add(explicit[1]);

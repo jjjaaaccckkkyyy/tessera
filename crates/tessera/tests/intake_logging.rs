@@ -1,9 +1,7 @@
-//! The door's log lines. Kept in its own test binary: tracing caches callsite
-//! interest per process, and a thread-local subscriber set while other tests
-//! hit the same callsites concurrently can miss events.
+//! The door's log lines. Kept in its own test binary because `log` installs
+//! one global logger per process.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+mod support;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -73,29 +71,12 @@ fn inference() -> InferenceConfig {
     }
 }
 
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn a_body_over_the_warn_threshold_logs_a_warn_and_is_still_processed() {
-    let captured = Captured::default();
-    let sink = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(move || sink.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let capture = support::log_capture::LogCapture::start_async(
+        "info",
+        tessera::observability::LogFormat::Text,
+    );
 
     let door = Door::new(
         intake_config(),
@@ -115,7 +96,7 @@ async fn a_body_over_the_warn_threshold_logs_a_warn_and_is_still_processed() {
         .unwrap();
     let response = door.router().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let log = capture.snapshot();
     let line = log
         .lines()
         .find(|l| l.contains("intake body exceeds warn threshold"))

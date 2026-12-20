@@ -1,6 +1,6 @@
 # `tessera`
 
-The daemon connects the workspace crates. Start at [CLI dispatch](./src/cli.rs) for `tessera run` or `tessera simulate`. [Daemon startup](./src/daemon.rs) builds the clients and passes them to Intake and the Drain. [Configuration](./src/config/mod.rs) resolves operator settings and rejects retired names. See the [configuration reference](../../docs/configuration.md) for flags and environment variables.
+The daemon connects the workspace crates. Start at [CLI dispatch](./src/cli.rs) for `tessera run`. [Daemon startup](./src/daemon.rs) builds the clients and passes them to Intake and the Drain. [Configuration](./src/config/mod.rs) resolves operator settings and rejects retired names. See the [configuration reference](../../docs/configuration.md) for flags and environment variables.
 
 ## Follow one message
 
@@ -11,7 +11,6 @@ The daemon connects the workspace crates. Start at [CLI dispatch](./src/cli.rs) 
 
 ## Other entry points
 
-- [Simulator wiring](./src/simulate.rs) builds the local loopback path or starts an external [simulator session](../tessera-sim/README.md).
 - [tessera-spike](./src/bin/tessera-spike.rs) runs a single model request with canned context.
 - [Integration tests](./tests) cover the public HTTP and CLI interfaces. [Shared fixtures](./tests/support) provide loopback servers; [service fixtures](./tests/it_support) provision isolated Redis and LocalStack resources.
 

@@ -49,7 +49,16 @@ impl Hold {
     ) -> Self {
         let stop = CancellationToken::new();
         let loss = Arc::new(OnceLock::new());
-        let task = tokio::spawn(beat(
+        let receipt_prefix = crate::sqs::receipt_prefix(&receipt).to_owned();
+        let receipt_len = receipt.len();
+        log::debug!(
+            receipt_prefix:% = receipt_prefix,
+            receipt_len,
+            interval_ms = knobs.interval.as_millis() as u64,
+            visibility_seconds = knobs.visibility_seconds;
+            "sqs hold started"
+        );
+        let task = tessera_core::log_context::spawn_with_context(beat(
             extender,
             receipt,
             knobs,
@@ -122,9 +131,9 @@ async fn beat<E: VisibilityExtender>(
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let lose = |reason: HoldLoss, failures: u32| {
         let _ = loss.set(reason);
-        tracing::warn!(
-            ?reason,
-            consecutive_failures = failures,
+        log::warn!(
+            reason:?,
+            consecutive_failures = failures;
             "sqs hold lost — aborting the in-flight attempt before a duplicate settle"
         );
         on_lost.cancel();
@@ -149,12 +158,18 @@ async fn beat<E: VisibilityExtender>(
             Ok(()) => {
                 failures = 0;
                 extended_until = beat_started + window;
+                log::trace!(
+                    receipt_prefix = crate::sqs::receipt_prefix(&receipt),
+                    receipt_len = receipt.len(),
+                    visibility_seconds = knobs.visibility_seconds;
+                    "sqs hold extended"
+                );
             }
             Err(error) => {
                 failures += 1;
-                tracing::warn!(
-                    %error,
-                    consecutive_failures = failures,
+                log::warn!(
+                    error:%,
+                    consecutive_failures = failures;
                     "sqs visibility heartbeat failed — the message becomes receivable if this persists"
                 );
                 if error.sender_fault {

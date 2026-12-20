@@ -1,7 +1,6 @@
 //! `tessera-mcp-server`: standalone OAuth-protected inbound MCP Streamable HTTP
 //! server and agent SSE gateway.
 
-use std::io::IsTerminal;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -18,9 +17,6 @@ use tessera_store::steering::SteeringDeps;
 use tessera_store::task::{TaskKnobs, TaskRegistry};
 use tessera_transport::Streams;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -35,17 +31,11 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tessera_observability::load_dotenv()?;
     let cli = Cli::parse();
     let config = McpServerConfig::from_args(&cli.args)?;
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal());
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt_layer)
-        .try_init();
+    tessera_observability::init_logging(tessera_observability::DEFAULT_LOG_FILTER)?;
 
     let mut redis = redis_client::connect(&config.redis_uri)
         .await
@@ -72,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
     )?;
     // Warm JWKS at startup (best-effort; also refreshes on first request if auth boots later).
     if let Err(error) = verifier.refresh_remote().await {
-        tracing::warn!(%error, jwks_url = %config.oauth_jwks_url, "initial JWKS fetch deferred");
+        log::warn!(error:%, jwks_url:% = config.oauth_jwks_url; "initial JWKS fetch deferred");
     }
 
     let streams = Streams::redis_with_pubsub(
@@ -135,10 +125,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding MCP server port {}", config.port))?;
     let port = listener.local_addr()?.port();
-    tracing::info!(
+    log::info!(
         port,
-        public_url = %config.public_url,
-        oauth_issuer = %config.oauth_issuer_url,
+        public_url:% = config.public_url,
+        oauth_issuer:% = config.oauth_issuer_url;
         "tessera-mcp-server listening"
     );
 
@@ -170,5 +160,5 @@ async fn shutdown_signal() {
         () = interrupt => {}
         () = terminate => {}
     }
-    tracing::info!("shutdown requested; stopping tessera-mcp-server");
+    log::info!("shutdown requested; stopping tessera-mcp-server");
 }

@@ -291,20 +291,26 @@ async fn handle_passkey_login_finish(
 impl IntoResponse for IdentityError {
     fn into_response(self) -> Response {
         match self {
-            Self::BadRequest { code, message } => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": code, "message": message })),
-            )
-                .into_response(),
+            Self::BadRequest { code, message } => {
+                log::debug!(code; "identity request rejected");
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": code, "message": message })),
+                )
+                    .into_response()
+            }
             Self::Unauthorized { code } => {
+                log::debug!(code; "identity request unauthorized");
                 (StatusCode::UNAUTHORIZED, Json(json!({ "error": code }))).into_response()
             }
             Self::Conflict { code } => {
+                log::debug!(code; "identity request conflict");
                 (StatusCode::CONFLICT, Json(json!({ "error": code }))).into_response()
             }
             Self::TooManyRequests {
                 retry_after_seconds,
             } => {
+                log::debug!(retry_after_seconds; "identity request throttled");
                 let mut resp = (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(json!({
@@ -324,7 +330,7 @@ impl IntoResponse for IdentityError {
             )
                 .into_response(),
             Self::Internal(err) => {
-                tracing::error!(%err, "identity handler internal error");
+                log::error!(err:%; "identity handler internal error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": "internal_error" })),

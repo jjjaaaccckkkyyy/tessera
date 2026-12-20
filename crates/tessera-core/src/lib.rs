@@ -6,6 +6,7 @@ pub mod digest_proof;
 pub mod effort;
 pub mod envelope;
 pub mod keys;
+pub mod log_context;
 pub mod outlet;
 pub mod tools;
 pub mod types;

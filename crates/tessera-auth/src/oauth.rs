@@ -392,10 +392,19 @@ async fn handle_authorize(
         expires_at: now.saturating_add(core.config.auth_code_ttl_secs),
     };
 
+    let family_id = record.family_id.clone();
+    let scope_count = record.scopes.len();
     if let Err(err) = core.store.put_auth_code(&code_hash, record).await {
-        tracing::warn!(error = %err, "failed to store authorization code");
+        log::warn!(error:% = err; "failed to store authorization code");
         return error_redirect("server_error", "failed to issue authorization code");
     }
+    log::debug!(
+        client_id:% = client.client_id,
+        subject:% = sub,
+        family_id:% = family_id,
+        scope_count;
+        "authorization code issued"
+    );
 
     let mut pairs = vec![("code", code.as_str())];
     if let Some(st) = state_param {
@@ -418,16 +427,20 @@ async fn token(State(core): State<Arc<AuthCore>>, headers: HeaderMap, body: Byte
         );
     };
 
+    log::debug!(grant_type; "oauth token request");
     match grant_type {
         "authorization_code" => token_authorization_code(&core, &form).await,
         "urn:ietf:params:oauth:grant-type:device_code" => token_device_code(&core, &form).await,
         "refresh_token" => token_refresh(&core, &form).await,
         // `password` and `client_credentials` are intentionally excluded in OAuth 2.1.
-        _ => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "unsupported_grant_type",
-            "grant_type is not supported",
-        ),
+        _ => {
+            log::debug!(grant_type; "oauth unsupported grant_type rejected");
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "unsupported_grant_type",
+                "grant_type is not supported",
+            )
+        }
     }
 }
 
@@ -469,12 +482,12 @@ async fn token_authorization_code(core: &AuthCore, form: &HashMap<String, String
     let record = match core.store.consume_auth_code(&code_hash, now).await {
         Ok(ConsumeAuthCodeOutcome::Consumed(rec)) => rec,
         Ok(ConsumeAuthCodeOutcome::Replay(family_id)) => {
-            tracing::warn!(
-                family_id = family_id.as_str(),
+            log::warn!(
+                family_id = family_id.as_str();
                 "auth-code-replay-detected: revoking token family"
             );
             if let Err(error) = core.store.revoke_family(&family_id).await {
-                tracing::error!(%error, "replay revocation failed");
+                log::error!(error:%; "replay revocation failed");
                 return oauth_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "server_error",
@@ -488,6 +501,7 @@ async fn token_authorization_code(core: &AuthCore, form: &HashMap<String, String
             );
         }
         Ok(ConsumeAuthCodeOutcome::MissingOrExpired) => {
+            log::debug!(client_id:% = client_id, reason = "auth_code_missing_or_expired"; "token exchange rejected");
             return oauth_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_grant",
@@ -495,7 +509,7 @@ async fn token_authorization_code(core: &AuthCore, form: &HashMap<String, String
             );
         }
         Err(err) => {
-            tracing::warn!(error = %err, "auth code store failure");
+            log::warn!(error:% = err; "auth code store failure");
             return oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -505,6 +519,7 @@ async fn token_authorization_code(core: &AuthCore, form: &HashMap<String, String
     };
 
     if record.client_id != *client_id || record.redirect_uri != *redirect_uri {
+        log::debug!(client_id:% = client_id, reason = "client_or_redirect_mismatch"; "token exchange rejected");
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -518,6 +533,7 @@ async fn token_authorization_code(core: &AuthCore, form: &HashMap<String, String
             .as_bytes()
             .ct_eq(record.code_challenge.as_bytes()),
     ) {
+        log::debug!(client_id:% = client_id, reason = "pkce_mismatch"; "token exchange rejected");
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
@@ -614,7 +630,7 @@ async fn device_authorization(
         .put_device_code(&sha256_hex(&device_code), record)
         .await
     {
-        tracing::warn!(error = %err, "failed to store device_code");
+        log::warn!(error:% = err; "failed to store device_code");
         return oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
@@ -750,7 +766,7 @@ async fn device_verify(
             "unknown, expired, or already-used user_code",
         ),
         Err(err) => {
-            tracing::warn!(error = %err, "device_verify store failure");
+            log::warn!(error:% = err; "device_verify store failure");
             oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -779,31 +795,46 @@ async fn token_device_code(core: &AuthCore, form: &HashMap<String, String>) -> R
     let now = now_epoch_secs();
     let hash = sha256_hex(device_code);
     match core.store.poll_device_code(&hash, client_id, now).await {
-        Ok(PollDeviceOutcome::AuthorizationPending) => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "authorization_pending",
-            "user has not yet completed authorization",
-        ),
-        Ok(PollDeviceOutcome::SlowDown) => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "slow_down",
-            "polling too frequently",
-        ),
-        Ok(PollDeviceOutcome::AccessDenied) => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "access_denied",
-            "user denied the device authorization request",
-        ),
-        Ok(PollDeviceOutcome::ExpiredToken) => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "expired_token",
-            "device_code has expired",
-        ),
-        Ok(PollDeviceOutcome::InvalidGrant) => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "invalid or already-consumed device_code",
-        ),
+        Ok(PollDeviceOutcome::AuthorizationPending) => {
+            log::trace!(client_id:% = client_id, outcome = "authorization_pending"; "device token poll");
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "authorization_pending",
+                "user has not yet completed authorization",
+            )
+        }
+        Ok(PollDeviceOutcome::SlowDown) => {
+            log::debug!(client_id:% = client_id, outcome = "slow_down"; "device token poll");
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "slow_down",
+                "polling too frequently",
+            )
+        }
+        Ok(PollDeviceOutcome::AccessDenied) => {
+            log::debug!(client_id:% = client_id, outcome = "access_denied"; "device token poll");
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "access_denied",
+                "user denied the device authorization request",
+            )
+        }
+        Ok(PollDeviceOutcome::ExpiredToken) => {
+            log::debug!(client_id:% = client_id, outcome = "expired_token"; "device token poll");
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "expired_token",
+                "device_code has expired",
+            )
+        }
+        Ok(PollDeviceOutcome::InvalidGrant) => {
+            log::debug!(client_id:% = client_id, outcome = "invalid_grant"; "device token poll");
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "invalid or already-consumed device_code",
+            )
+        }
         Ok(PollDeviceOutcome::Approved(record)) => {
             let Some(sub) = record.sub else {
                 return oauth_error(
@@ -829,7 +860,7 @@ async fn token_device_code(core: &AuthCore, form: &HashMap<String, String>) -> R
             .await
         }
         Err(err) => {
-            tracing::warn!(error = %err, "device poll store failure");
+            log::warn!(error:% = err; "device poll store failure");
             oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -917,6 +948,12 @@ async fn token_refresh(core: &AuthCore, form: &HashMap<String, String>) -> Respo
                     "failed to sign access token",
                 );
             };
+            log::debug!(
+                client_id:% = client_id,
+                subject:% = sub,
+                scope_count = effective_scopes.len();
+                "refresh token rotated"
+            );
             no_store_json(
                 StatusCode::OK,
                 json!({
@@ -928,14 +965,17 @@ async fn token_refresh(core: &AuthCore, form: &HashMap<String, String>) -> Respo
                 }),
             )
         }
-        Ok(RotateRefreshOutcome::InvalidScope) => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_scope",
-            "requested scope exceeds original grant",
-        ),
+        Ok(RotateRefreshOutcome::InvalidScope) => {
+            log::debug!(client_id:% = client_id, reason = "invalid_scope"; "refresh token rejected");
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_scope",
+                "requested scope exceeds original grant",
+            )
+        }
         Ok(RotateRefreshOutcome::ReplayRevoked) => {
-            tracing::warn!(
-                client_id = client_id.as_str(),
+            log::warn!(
+                client_id = client_id.as_str();
                 "refresh-token-replay-detected: revoked token family"
             );
             oauth_error(
@@ -944,13 +984,16 @@ async fn token_refresh(core: &AuthCore, form: &HashMap<String, String>) -> Respo
                 "refresh token replay detected; token family revoked",
             )
         }
-        Ok(RotateRefreshOutcome::InvalidGrant) => oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "invalid, expired, or revoked refresh_token",
-        ),
+        Ok(RotateRefreshOutcome::InvalidGrant) => {
+            log::debug!(client_id:% = client_id, reason = "invalid_grant"; "refresh token rejected");
+            oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "invalid, expired, or revoked refresh_token",
+            )
+        }
         Err(err) => {
-            tracing::warn!(error = %err, "refresh token rotation failure");
+            log::warn!(error:% = err; "refresh token rotation failure");
             oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1016,7 +1059,7 @@ async fn issue_token_pair(
             expires_at: now.saturating_add(core.config.refresh_token_ttl_secs),
         };
         if let Err(err) = core.store.create_refresh_family(family, &token_hash).await {
-            tracing::warn!(error = %err, "failed to store refresh family");
+            log::warn!(error:% = err; "failed to store refresh family");
             return oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1057,7 +1100,7 @@ async fn revoke(State(core): State<Arc<AuthCore>>, headers: HeaderMap, body: Byt
         .revoke_by_refresh_token(&token_hash, client_id)
         .await
     {
-        tracing::warn!(error = %err, "token revocation store error");
+        log::warn!(error:% = err; "token revocation store error");
         return oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
@@ -1097,7 +1140,7 @@ async fn logout(State(core): State<Arc<AuthCore>>, headers: HeaderMap) -> Respon
         );
     };
     if let Err(error) = core.store.delete_session(&session_hash).await {
-        tracing::error!(%error, "session deletion failed");
+        log::error!(error:%; "session deletion failed");
         return oauth_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",

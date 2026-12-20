@@ -44,9 +44,7 @@ fn setup() -> (Door<Queue>, Streams) {
         "--openrouter-api-key",
         "test",
     ]);
-    let Command::Run(args) = cli.command else {
-        unreachable!()
-    };
+    let Command::Run(args) = cli.command;
     let config = RunConfig::from_args(&args).unwrap();
     let streams = Streams::memory();
     (

@@ -7,7 +7,9 @@ use tokio::process::Command;
 
 fn spike(base_url: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tessera-spike"));
-    cmd.env_remove("OPENROUTER_API_KEY")
+    cmd.env("TESSERA_NO_DOTENV", "1")
+        .env_remove("TESSERA_ENV_FILE")
+        .env_remove("OPENROUTER_API_KEY")
         .env_remove("OPENROUTER_BASE_URL")
         .args(["--api-key", "sk-or-spike", "--base-url", base_url]);
     cmd

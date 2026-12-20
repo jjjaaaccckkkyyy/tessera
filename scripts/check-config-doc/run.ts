@@ -1,14 +1,3 @@
-// The operator-knob consistency check. The daemon original compares the
-// docs/configuration.md key tables against .env.example; neither file exists
-// here — tessera points operators at `tessera run --help` instead — so this
-// guard checks the consistency the tables used to provide, at the source:
-// every clap field in RunArgs/SimulateArgs has a well-formed long flag that
-// is unique within its Args struct, and every env twin present is
-// well-formed UPPER_SNAKE and unique within its struct. Run and simulate
-// legitimately share twins like OPENROUTER_MODEL, so the uniqueness scope is
-// per struct, not global. Env twins are optional: one-shot simulate inputs
-// like --message have none.
-
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -62,7 +51,7 @@ export function checkConfigDoc(): void {
   const seenLong = new Map<string, string>();
   const seenEnv = new Map<string, string>();
   let knobs = 0;
-  for (const rel of ['crates/tessera/src/cli.rs', 'crates/tessera/src/config/args.rs', 'crates/tessera-sim/src/args.rs']) {
+  for (const rel of ['crates/tessera/src/cli.rs', 'crates/tessera/src/config/args.rs']) {
     const text = readFileSync(join(ROOT, rel), 'utf8');
     for (const { block, field, structName } of argBlocks(text)) {
       knobs++;
