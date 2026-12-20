@@ -7,7 +7,7 @@
 
 mod it_support;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_config::BehaviorVersion;
 use aws_sdk_dynamodb::Client as DynamoClient;
@@ -259,10 +259,17 @@ async fn failed_stale_and_capped_attempts_leave_the_store_untouched() {
     h.teardown().await;
 }
 
+async fn sleep_until_epoch_secs(target_secs: u64) {
+    let target = UNIX_EPOCH + Duration::from_secs(target_secs) + Duration::from_millis(150);
+    if let Ok(wait) = target.duration_since(SystemTime::now()) {
+        tokio::time::sleep(wait).await;
+    }
+}
+
 #[tokio::test]
 async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
     let h = Harness::new().await;
-    let store = h.store(3);
+    let store = h.store(8);
     let key = h.default_key();
     let envelope = h.envelope("msg-1", "short-lived hi");
     let body = CallbackBody::delivered(&envelope, "short-lived reply".into(), Default::default());
@@ -272,8 +279,8 @@ async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
     let meta1 = h.get_meta().await.expect("meta exists");
     let exp1 = meta1["expires_at"].as_n().unwrap().parse::<u64>().unwrap();
 
-    // Refresh before 3s TTL elapses; wait past Turn 1's initial window and ensure live turns stay.
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    // Refresh well before the 8s TTL elapses; sleep past Turn 1's initial expiry and ensure live turns stay.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     let env2 = h.envelope("msg-2", "refreshed hi");
     let body2 = CallbackBody::delivered(&env2, "refreshed reply".into(), Default::default());
     append_settled_pair(&store, &key, &env2, &body2)
@@ -283,11 +290,11 @@ async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
     let exp2 = meta2["expires_at"].as_n().unwrap().parse::<u64>().unwrap();
     assert!(exp2 > exp1, "idle ttl refreshes: {exp1} -> {exp2}");
 
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    sleep_until_epoch_secs(exp1).await;
     let still_live = store.load(&key).await.unwrap().context;
     assert_eq!(still_live.messages.len(), 4);
 
-    tokio::time::sleep(Duration::from_millis(2200)).await;
+    sleep_until_epoch_secs(exp2).await;
     assert_eq!(
         store.load(&key).await.unwrap().context,
         AgentContext::empty()
