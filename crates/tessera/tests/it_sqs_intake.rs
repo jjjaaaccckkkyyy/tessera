@@ -95,7 +95,18 @@ async fn a_valid_envelope_is_queued_as_normalized_json_and_marked_seen() {
     let served = Served::start(infra.door(16)).await;
     let wire = envelope("valid-1");
     let (status, _, body) = served.post_json(&wire).await;
-    assert_eq!((status, body), (202, json!({"duplicate": false})));
+    assert_eq!(
+        (status, body),
+        (
+            202,
+            json!({
+                "duplicate": false,
+                "messageId": "valid-1",
+                "agentId": "agent-it",
+                "outlet": {"service": "sse", "target": {}}
+            })
+        )
+    );
 
     let bodies = infra.queued_bodies().await;
     assert_eq!(bodies, vec![normalized(&wire)]);
@@ -131,9 +142,28 @@ async fn a_retried_push_is_absorbed_without_a_second_copy() {
     let infra = Infra::new(false).await;
     let served = Served::start(infra.door(16)).await;
     let wire = envelope("dup-1");
-    assert_eq!(served.post_json(&wire).await.2, json!({"duplicate": false}));
+    assert_eq!(
+        served.post_json(&wire).await.2,
+        json!({
+            "duplicate": false,
+            "messageId": "dup-1",
+            "agentId": "agent-it",
+            "outlet": {"service": "sse", "target": {}}
+        })
+    );
     let (status, _, body) = served.post_json(&wire).await;
-    assert_eq!((status, body), (202, json!({"duplicate": true})));
+    assert_eq!(
+        (status, body),
+        (
+            202,
+            json!({
+                "duplicate": true,
+                "messageId": "dup-1",
+                "agentId": "agent-it",
+                "outlet": {"service": "sse", "target": {}}
+            })
+        )
+    );
     assert_eq!(infra.queued_bodies().await.len(), 1);
     served.stop().await;
     infra.teardown().await;
@@ -233,7 +263,15 @@ async fn a_saturated_backlog_answers_503_with_retry_after_five() {
     let (status, _, body) = served.post_json(&envelope("bp-1")).await;
     assert_eq!(
         (status, body),
-        (202, json!({"duplicate": true})),
+        (
+            202,
+            json!({
+                "duplicate": true,
+                "messageId": "bp-1",
+                "agentId": "agent-it",
+                "outlet": {"service": "sse", "target": {}}
+            })
+        ),
         "duplicates add no work"
     );
     served.stop().await;
@@ -274,7 +312,18 @@ async fn an_oversize_envelope_uploads_to_s3_and_queues_a_claim_check_pointer() {
     let id = "big/1 é";
     let wire = oversize(id);
     let (status, _, body) = served.post_json(&wire).await;
-    assert_eq!((status, body), (202, json!({"duplicate": false})));
+    assert_eq!(
+        (status, body),
+        (
+            202,
+            json!({
+                "duplicate": false,
+                "messageId": id,
+                "agentId": "agent-it",
+                "outlet": {"service": "sse", "target": {}}
+            })
+        )
+    );
 
     let bodies = infra.queued_bodies().await;
     assert_eq!(bodies.len(), 1);

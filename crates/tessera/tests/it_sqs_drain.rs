@@ -67,11 +67,24 @@ fn id(tag: &str) -> String {
 async fn a_queued_envelope_produces_exactly_one_verified_callback_through_the_door() {
     let infra = Infra::with_dlq(2).await;
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
-    let door = ServedDoor::start(infra.door(16)).await;
+    let catalog =
+        tessera::outlet::OutletCatalog::from_json(Some(r#"[{"service":"callback"}]"#)).unwrap();
+    let door = ServedDoor::start(infra.door(16).with_outlet_catalog(catalog)).await;
     let drain = infra.start_drain(&receiver.url(), StubResponder::default(), fast_knobs());
     let message_id = id("door");
     let (status, body) = door.post(&envelope(&message_id)).await;
-    assert_eq!((status, body), (202, json!({"duplicate": false})));
+    assert_eq!(
+        (status, body),
+        (
+            202,
+            json!({
+                "duplicate": false,
+                "messageId": message_id,
+                "agentId": "agent-it",
+                "outlet": {"service": "callback", "target": {}}
+            })
+        )
+    );
 
     receiver.wait_for(1, SETTLE_WITHIN).await;
     let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
@@ -627,7 +640,7 @@ impl DaemonFixture {
             .to_owned();
         let mut wire = envelope(message);
         wire["agentId"] = json!(agent);
-        wire["outletId"] = json!(outlet);
+        wire["outlet"] = json!({"service": "sse", "target": {"outletId": outlet}});
         let response = http
             .post(format!("{base}/v1/envelopes"))
             .bearer_auth(&self.token)

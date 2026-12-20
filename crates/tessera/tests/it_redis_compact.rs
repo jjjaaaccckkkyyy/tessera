@@ -309,7 +309,7 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
     let compactor = h.compactor(&server.base_url).with_tracer(tracer.clone());
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = tessera::context::ContextKey::new(&h.agent, tessera::envelope::DEFAULT_SESSION_ID);
     let store = h.store();
     for i in 0..105 {
         store
@@ -320,7 +320,7 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
 
     let attempt = tracer.begin_attempt(&AttemptStart {
         agent_id: &h.agent,
-        session_id: &h.interface,
+        session_id: tessera::envelope::DEFAULT_SESSION_ID,
         interface_id: &h.interface,
         outlet_service: "sse",
         agent_name: Some("Atlas"),
@@ -406,7 +406,7 @@ async fn under_cap_stores_skip_without_an_inference() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let compactor = h.compactor(&server.base_url);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = tessera::context::ContextKey::new(&h.agent, tessera::envelope::DEFAULT_SESSION_ID);
     let store = h.store();
     store.append_delivered(&key, "hi", "hello").await.unwrap();
 
@@ -434,7 +434,7 @@ async fn malformed_compaction_output_leaves_the_store_untouched() {
     let h = Harness::new().await;
     let server = support::mock_openai::start().await;
     let compactor = h.compactor(&server.base_url);
-    let key = tessera::context::ContextKey::new(&h.agent, &h.interface);
+    let key = tessera::context::ContextKey::new(&h.agent, tessera::envelope::DEFAULT_SESSION_ID);
     let store = h.store();
     for i in 0..105 {
         store

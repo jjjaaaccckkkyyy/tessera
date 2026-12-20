@@ -56,12 +56,15 @@ fn only(callbacks: &[Callback]) -> &Callback {
 async fn door_with_steering(infra: &Infra) -> ServedDoor {
     let config = infra.intake_config(64);
     let inlet = infra.inlet(InletKnobs::from(&config));
+    let catalog =
+        tessera::outlet::OutletCatalog::from_json(Some(r#"[{"service":"callback"}]"#)).unwrap();
     let door = tessera::intake::Door::new(
         config,
         it_support::inference(),
         inlet,
         tessera::intake::Access::harness(tessera_auth::test_auth()),
     )
+    .with_outlet_catalog(catalog)
     .with_steering(SteeringDeps {
         redis: infra.redis.clone(),
         keys: infra.keys.clone(),

@@ -158,7 +158,7 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
         "the incoming text stays last behind the ambient reminder: {incoming}"
     );
 
-    let key = tessera::context::ContextKey::new("agent-it", "web");
+    let key = tessera::context::ContextKey::new("agent-it", tessera::envelope::DEFAULT_SESSION_ID);
     let loaded = store.load(&key).await.unwrap();
     assert_eq!(
         loaded
