@@ -13,7 +13,9 @@ use tessera::envelope::{
     Envelope, InferenceRoute, OUTLET_ID_MAX, PlanEvent, PlanSource, ReplyTo, validate_envelope,
 };
 use tessera::generation::plan::{PlanHook, PlanReporter, RoundCall, ToolRound};
-use tessera::outlet::{CallbackBody, Outcome, Outlet, OutletConfig, OutletError};
+use tessera::outlet::{
+    CallbackBody, LegacyOutletError as OutletError, Outcome, Outlet, OutletConfig,
+};
 use tessera_transport::Streams;
 use tokio::net::TcpListener;
 

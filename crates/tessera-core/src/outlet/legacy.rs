@@ -1,79 +1,16 @@
-//! The Outlet: outcome and working-line plan delivery over either registered
-//! SSE streams (`Outlet::streaming`, used by the production daemon) or local
-//! digest-proofed HTTP callbacks (`Outlet::new`, used by tests).
-//!
-//! Streaming mode never falls back to HTTP callbacks and requires an `outletId`.
-//! Terminal `"reply"` events publish with the configured timeout/retry ladder
-//! and read back the stored event so idempotent redeliveries converge on the
-//! original reply instead of diverging.
+//! Temporary legacy `Outlet` adapter preserved during the Spec #40 expand
+//! phase so downstream crates compile untouched until Drain/Generation migrate.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use tessera_transport::{Streams, TransportError};
 
+use super::CallbackBody;
 use crate::digest_proof::{DIGEST_HEADER, TIMESTAMP_HEADER, build_digest_proof, now_seconds};
-use crate::envelope::{Envelope, PlanEvent, ReplyTo};
+use crate::envelope::{PlanEvent, ReplyTo};
 
-pub const STALE_ENVELOPE_DROPPED: &str = "stale-envelope-dropped";
-pub const DELIVERY_CAP_EXCEEDED: &str = "delivery-cap-exceeded";
 pub const CALLBACK_ATTEMPTS_MAX: u32 = 10;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Outcome {
-    #[serde(rename = "delivered")]
-    Delivered,
-    #[serde(rename = "failed-deterministic")]
-    FailedDeterministic,
-}
-
-/// The outcome callback body. Failure bodies carry only the ids and the
-/// error; `extra` holds the delivered-only report fields (usage, effective
-/// generation bounds, prompt, steering, tools) in the order they were added.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CallbackBody {
-    pub v: u8,
-    pub agent_id: String,
-    pub interface_id: String,
-    pub message_id: String,
-    pub outcome: Outcome,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
-}
-
-impl CallbackBody {
-    pub fn delivered(envelope: &Envelope, reply_text: String, extra: Map<String, Value>) -> Self {
-        Self {
-            v: 1,
-            agent_id: envelope.agent_id().to_owned(),
-            interface_id: envelope.interface_id().to_owned(),
-            message_id: envelope.message_id().to_owned(),
-            outcome: Outcome::Delivered,
-            reply_text: Some(reply_text),
-            error: None,
-            extra,
-        }
-    }
-
-    pub fn failed(envelope: &Envelope, error: impl Into<String>) -> Self {
-        Self {
-            v: 1,
-            agent_id: envelope.agent_id().to_owned(),
-            interface_id: envelope.interface_id().to_owned(),
-            message_id: envelope.message_id().to_owned(),
-            outcome: Outcome::FailedDeterministic,
-            reply_text: None,
-            error: Some(error.into()),
-            extra: Map::new(),
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct OutletConfig {
@@ -102,9 +39,6 @@ impl std::fmt::Debug for OutletConfig {
 }
 
 /// Server-approved delivery outlet preference requested at Intake.
-///
-/// Per ADR-0009, callers never supply arbitrary webhook URLs; SSE on the
-/// Intake HTTP server is the default outlet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PreferredOutlet {
@@ -142,7 +76,7 @@ impl OutletConfig {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum OutletError {
+pub enum LegacyOutletError {
     #[error(
         "callback failed after {attempts} {}: receiver refused (http {status}) — route failure, not retried",
         if *attempts == 1 { "attempt" } else { "attempts" }
@@ -218,8 +152,6 @@ impl Outlet {
         }
     }
 
-    /// Publishes an ephemeral live agent delta (`"delta"`, `"reasoning"`, or
-    /// `"tool"`) to connected SSE clients when running in streaming mode.
     pub async fn publish_delta(
         &self,
         outlet_id: &str,
@@ -239,16 +171,12 @@ impl Outlet {
         }
     }
 
-    /// Delivers a terminal outcome and returns the canonical `CallbackBody`
-    /// that reached the receiver. In streaming mode this reads back the
-    /// stored `"reply"` event when `publish` is idempotent on a redelivery so
-    /// context and settle marks never diverge from the client's SSE stream.
     pub async fn deliver(
         &self,
         body: &CallbackBody,
         outlet_id: Option<&str>,
         reply_to: Option<&ReplyTo>,
-    ) -> Result<CallbackBody, OutletError> {
+    ) -> Result<CallbackBody, LegacyOutletError> {
         match &self.transport {
             Transport::Callback(http) => {
                 post_callback(http, &self.config, body, reply_to).await?;
@@ -264,7 +192,7 @@ impl Outlet {
         &self,
         body: &CallbackBody,
         reply_to: Option<&ReplyTo>,
-    ) -> Result<(), OutletError> {
+    ) -> Result<(), LegacyOutletError> {
         self.deliver(body, None, reply_to).await.map(|_| ())
     }
 }
@@ -274,7 +202,7 @@ async fn post_callback(
     config: &OutletConfig,
     body: &CallbackBody,
     reply_to: Option<&ReplyTo>,
-) -> Result<(), OutletError> {
+) -> Result<(), LegacyOutletError> {
     let (url, secret) = match reply_to {
         Some(reply_to) => (reply_to.url.as_str(), reply_to.secret.as_str()),
         None => (
@@ -286,8 +214,6 @@ async fn post_callback(
     let attempts = config.attempts.max(1);
     let mut last = String::new();
     for attempt in 1..=attempts {
-        // Minted per attempt: a long backoff could otherwise push the
-        // proof outside the receiver's freshness window.
         let proof = build_digest_proof(secret, &raw, now_seconds());
         let sent = http
             .post(url)
@@ -301,13 +227,12 @@ async fn post_callback(
         match sent {
             Ok(response) => {
                 let status = response.status().as_u16();
-                // Dropping the response without reading it releases the body.
                 drop(response);
                 if (200..300).contains(&status) {
                     return Ok(());
                 }
                 if status == 401 || status == 403 || (300..400).contains(&status) {
-                    return Err(OutletError::Refused {
+                    return Err(LegacyOutletError::Refused {
                         attempts: attempt,
                         status,
                     });
@@ -330,7 +255,7 @@ async fn post_callback(
             tokio::time::sleep(config.backoff_base * (1u32 << (attempt - 1))).await;
         }
     }
-    Err(OutletError::Exhausted { attempts, last })
+    Err(LegacyOutletError::Exhausted { attempts, last })
 }
 
 async fn publish_reply(
@@ -338,9 +263,9 @@ async fn publish_reply(
     config: &OutletConfig,
     body: &CallbackBody,
     outlet_id: Option<&str>,
-) -> Result<CallbackBody, OutletError> {
+) -> Result<CallbackBody, LegacyOutletError> {
     let Some(outlet_id) = outlet_id.filter(|id| !id.trim().is_empty()) else {
-        return Err(OutletError::MissingOutletId);
+        return Err(LegacyOutletError::MissingOutletId);
     };
     let payload = serde_json::to_value(body).expect("a callback body serializes");
     let attempts = config.attempts.max(1);
@@ -363,7 +288,7 @@ async fn publish_reply(
             Ok(Ok(canonical)) => return Ok(canonical),
             Ok(Err(error)) => {
                 if let Some(reason) = non_retryable_transport_error(&error) {
-                    return Err(OutletError::StreamRefused {
+                    return Err(LegacyOutletError::StreamRefused {
                         attempts: attempt,
                         reason,
                     });
@@ -382,7 +307,7 @@ async fn publish_reply(
             tokio::time::sleep(config.backoff_base * (1u32 << (attempt - 1))).await;
         }
     }
-    Err(OutletError::Exhausted { attempts, last })
+    Err(LegacyOutletError::Exhausted { attempts, last })
 }
 
 fn non_retryable_transport_error(error: &anyhow::Error) -> Option<String> {
@@ -434,11 +359,6 @@ fn cursor_before(event_id: &str) -> String {
 }
 
 impl Outlet {
-    /// One best-effort working-line plan event on the configured transport:
-    /// HTTP callback when created with [`Outlet::new`], or registered SSE
-    /// stream when created with [`Outlet::streaming`]. Fire-and-forget: the
-    /// caller never waits, so an unanswered notification cannot stall
-    /// generation.
     pub fn submit_plan(&self, event: &PlanEvent, reply_to: Option<&ReplyTo>) {
         self.submit_plan_to(event, None, reply_to);
     }
@@ -494,8 +414,6 @@ impl Outlet {
                     match sent {
                         Ok(response) => {
                             let status = response.status().as_u16();
-                            // Destroy at headers, every status alike: no response
-                            // body or acknowledgement participates in the plan.
                             drop(response);
                             log::debug!(status; "plan submission answered");
                         }
