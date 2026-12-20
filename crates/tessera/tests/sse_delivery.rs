@@ -624,7 +624,7 @@ mod it_sqs {
         );
         infra.wait_queue_empty(Duration::from_secs(15)).await;
         assert_eq!(responder_fail.calls.load(Ordering::SeqCst), 0);
-        let key = ContextKey::new("agent-it", "web");
+        let key = ContextKey::new("agent-it", tessera::envelope::DEFAULT_SESSION_ID);
         assert!(
             context
                 .load(&key)
@@ -634,10 +634,10 @@ mod it_sqs {
                 .messages
                 .is_empty()
         );
-        assert_eq!(
-            infra.record_status(&missing_msg).await.as_deref(),
-            Some("poison")
-        );
+        let record = infra.record(&missing_msg).await;
+        assert_eq!(record.get("status").map(String::as_str), Some("settled"));
+        assert_eq!(record.get("verdict").map(String::as_str), Some("failed"));
+        assert!(!record.contains_key("terminalBodyJson"));
         assert!(drain_fail.shutdown().await);
         infra.teardown().await;
     }
@@ -702,7 +702,7 @@ mod it_sqs {
             infra.record_status(&retry_msg).await.as_deref(),
             Some("settled")
         );
-        let key = ContextKey::new("agent-it", "web");
+        let key = ContextKey::new("agent-it", tessera::envelope::DEFAULT_SESSION_ID);
         let loaded = context.load(&key).await.unwrap();
         assert_eq!(loaded.context.messages.len(), 2);
         assert_eq!(loaded.context.messages[1].text, "original stored reply");
