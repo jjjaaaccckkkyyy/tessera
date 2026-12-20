@@ -1,6 +1,7 @@
 #!/bin/sh
-# Fast doc guards: every backticked path/flag/config/ADR reference stays true.
+# Fast formatting and doc guards: rustfmt plus every backticked path/flag/config/ADR reference.
 set -e
+cargo fmt --check
 for guard in check-adr-ledger check-cli-commands check-config-doc check-flags-doc check-mermaid check-paths check-section-refs; do
   npx --yes tsx scripts/$guard/run.ts || exit 1
 done
