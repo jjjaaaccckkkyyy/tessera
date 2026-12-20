@@ -1,15 +1,27 @@
-//! Observability (T10): attempt traces to Langfuse and the ambient mask.
+//! Observability (T10): attempt traces to Langfuse, `.env` loading,
+//! `env_logger`/`log` initialization, and the ambient mask.
 //!
 //! The trace input and the assembled model messages are the export's only
 //! ambient surfaces; both ride through the mask before export when the
 //! operator leaves the default `LANGFUSE_MASK_AMBIENT=on` posture.
+mod dotenv;
+mod logging;
 mod mask;
 mod tracing;
 
+pub use dotenv::{
+    DotenvError, DotenvOutcome, ENV_FILE_ENV, NO_DOTENV_ENV, load_dotenv, parse_disable_flag,
+};
+pub use logging::{
+    DEFAULT_LOG_FILTER, EnvLogger, LOG_FORMAT_ENV, LogFormat, LogInitError, LogInitOutcome,
+    RUST_LOG_ENV, build_logger, format_record_json, format_record_text, init_logging,
+    init_test_logging, validate_rust_log,
+};
 pub use mask::{
     mask_ambient_block_text, mask_attribute_value, redact_data_url_attribute,
     redact_data_url_string, redact_json_data_urls,
 };
+pub use tessera_core::log_context;
 pub use tracing::{
     Attempt, AttemptSettlement, AttemptStart, COMPACTION_SPAN_NAME, CompactionOutcome,
     CompactionPromptMeta, CompactionTraceContext, CompactionWrite, DynamicProvenance,

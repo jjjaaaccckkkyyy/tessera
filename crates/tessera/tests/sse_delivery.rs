@@ -376,7 +376,7 @@ async fn streaming_outlet_enforces_attempt_timeout_and_retry_backoff() {
 }
 
 #[tokio::test]
-async fn callback_outlet_continues_working_for_local_and_simulator_paths() {
+async fn callback_outlet_continues_working_for_callback_paths() {
     let receiver = OutletReceiver::start(CALLBACK_SECRET).await;
     let outlet = Outlet::new(streaming_config(&receiver.url(), 2, 1_000, 10));
     assert!(!outlet.is_streaming());

@@ -680,6 +680,8 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
     );
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
         .arg("run")
+        .env("TESSERA_NO_DOTENV", "1")
+        .env_remove("TESSERA_ENV_FILE")
         .env("INTAKE_PORT", "0")
         .env("AUTH_CONFIG_FILE", fixture.config.path())
         .env("CONTEXT_TABLE", &fixture.context)
@@ -808,6 +810,8 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     );
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
         .arg("run")
+        .env("TESSERA_NO_DOTENV", "1")
+        .env_remove("TESSERA_ENV_FILE")
         .env("INTAKE_PORT", "0")
         .env("AUTH_CONFIG_FILE", fixture.config.path())
         .env("CONTEXT_TABLE", &fixture.context)

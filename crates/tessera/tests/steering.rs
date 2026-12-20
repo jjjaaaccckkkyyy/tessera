@@ -195,9 +195,7 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
     ];
     argv.extend_from_slice(args);
     let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
-    let Sub::Run(run) = cli.command else {
-        panic!("not run")
-    };
+    let Sub::Run(run) = cli.command;
     RunConfig::from_args(&run).map_err(|e| e.to_string())
 }
 

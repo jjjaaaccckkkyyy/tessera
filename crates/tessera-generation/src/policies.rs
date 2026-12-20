@@ -14,6 +14,11 @@
 
 use std::time::Duration;
 
+use crate::attachments::sanitize_content_for_compaction;
+use crate::inflight::{compaction_instructions, valid_summary_for_budget};
+use crate::plan::{PlanHook, PlanSource, REPORT_PLAN_TOOL_NAME, RoundCall, ToolRound, round_line};
+use crate::prompts::runtime_turn_hint;
+use crate::{BetweenTurns, LoopLimits};
 use futures::future::join_all;
 use serde_json::Value;
 use tessera_core::tools::{
@@ -24,13 +29,6 @@ use tessera_llm::{
     BeforeModelCtx, BeforeModelDecision, GenSpec, LlmClient, PendingCall, RunSession, ToolBatchCtx,
     ToolBatchDecision, ToolCallReport, Turn, TurnPolicy, Usage,
 };
-use tracing::Instrument as _;
-
-use crate::attachments::sanitize_content_for_compaction;
-use crate::inflight::{compaction_instructions, valid_summary_for_budget};
-use crate::plan::{PlanHook, PlanSource, REPORT_PLAN_TOOL_NAME, RoundCall, ToolRound, round_line};
-use crate::prompts::runtime_turn_hint;
-use crate::{BetweenTurns, LoopLimits};
 
 /// Per-attempt tool-context budget: accumulated tool output past this clamps
 /// into a budget-naming error observation.
@@ -162,13 +160,6 @@ impl InlineCompactPolicy {
             return false;
         }
         let started = std::time::Instant::now();
-        let span = tracing::info_span!(
-            "inflight-context-compaction",
-            transcriptBytes = transcript_bytes,
-            estimatedTokens = estimated_tokens,
-            eligibleMessages = eligible.len(),
-        );
-        let _guard = span.enter();
         let records = session.compaction_records_json(&eligible, sanitize_content_for_compaction);
         let timeout = Duration::from_millis(self.limits.compaction_timeout_ms);
         let target_tokens = self.limits.compaction_summary_target_tokens;
@@ -220,12 +211,15 @@ impl InlineCompactPolicy {
             })
             .unwrap_or_default();
         if !valid_summary_for_budget(&text, target_tokens) {
-            tracing::warn!(
+            log::warn!(
+                transcriptBytes = transcript_bytes,
+                estimatedTokens = estimated_tokens,
+                eligibleMessages = eligible.len(),
                 outcome = if started.elapsed() >= timeout {
                     "timeout"
                 } else {
                     "invalid_summary"
-                },
+                };
                 "context compaction produced no usable summary; continuing with uncompacted history"
             );
             return false;
@@ -311,6 +305,13 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
         });
 
         if !accepted_before && single_valid && !gate_substantive {
+            log::debug!(
+                step = ctx.steps,
+                tool_turns = ctx.tool_turns,
+                calls_count = calls.len(),
+                finish_now = !ctx.model_text.is_empty();
+                "tool batch short-circuited on registration"
+            );
             let mut answers = Vec::with_capacity(calls.len());
             let mut reports = Vec::with_capacity(calls.len());
             for call in calls {
@@ -335,6 +336,14 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
         let rejected =
             available && !accepted_before && (register_positions.len() != 1 || !single_valid);
         if rejected {
+            log::debug!(
+                step = ctx.steps,
+                tool_turns = ctx.tool_turns,
+                calls_count = calls.len(),
+                register_count = register_positions.len(),
+                single_valid;
+                "tool batch rejected by task gate"
+            );
             let reason = if register_positions.len() != 1 {
                 "initial tool work requires exactly one register_task call in the same batch"
             } else {
@@ -480,44 +489,23 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
 }
 
 async fn execute_one(executor: &impl ToolExecutor, call: &PendingCall) -> ToolOutcome {
-    let tool_span = tracing::info_span!(
-        target: "rig::tools",
-        "execute_tool",
-        gen_ai.operation.name = "execute_tool",
-        gen_ai.tool.name = call.name.as_str(),
-        gen_ai.tool.call.id = call.id.as_str(),
-        gen_ai.tool.call.outcome = tracing::field::Empty,
-        gen_ai.tool.error.type = tracing::field::Empty,
-    );
-    async {
-        let started = std::time::Instant::now();
-        let mut outcome = match &call.invalid_arguments {
-            Some(raw) => ToolOutcome::error(format!("invalid tool arguments: {raw}")),
-            None => {
-                executor
-                    .execute(&ToolCall {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: Value::Object(call.arguments.clone()),
-                    })
-                    .await
-            }
-        };
-        if call.invalid_arguments.is_none() {
-            outcome.latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let started = std::time::Instant::now();
+    let mut outcome = match &call.invalid_arguments {
+        Some(raw) => ToolOutcome::error(format!("invalid tool arguments: {raw}")),
+        None => {
+            executor
+                .execute(&ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: Value::Object(call.arguments.clone()),
+                })
+                .await
         }
-        let span = tracing::Span::current();
-        span.record(
-            "gen_ai.tool.call.outcome",
-            if outcome.is_error { "error" } else { "ok" },
-        );
-        if let Some(err) = outcome.error.as_deref() {
-            span.record("gen_ai.tool.error.type", err);
-        }
-        outcome
+    };
+    if call.invalid_arguments.is_none() {
+        outcome.latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
-    .instrument(tool_span)
-    .await
+    outcome
 }
 
 fn report_for_call(call: &PendingCall, outcome: &ToolOutcome, round_index: u64) -> ToolCallReport {
@@ -561,10 +549,10 @@ fn clamp_tool_budget(
             report.ok = false;
             report.error = Some("tool_context_budget_exceeded".into());
         }
-        tracing::warn!(
+        log::warn!(
             bytes,
             remaining,
-            max_bytes = TOOL_CONTEXT_MAX_BYTES,
+            max_bytes = TOOL_CONTEXT_MAX_BYTES;
             "tool output exceeds the per-attempt tool context budget; clamped to an error observation"
         );
     }

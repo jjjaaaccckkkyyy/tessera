@@ -1,12 +1,7 @@
 //! `tessera run`: boot validations, shared clients, the intake door, and
 //! the drain that answers queued envelopes through the outlet.
 
-use std::io::IsTerminal;
-
 use anyhow::Context;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::claim_check::ClaimCheckStore;
 use crate::config::{RunArgs, RunConfig, SqsConfig};
@@ -19,22 +14,7 @@ use crate::usage::UsageLedger;
 
 /// Logs go to stderr; `RUST_LOG` overrides the `info` default.
 pub fn init_tracing() {
-    init_tracing_with_tracer(&crate::observability::Tracer::disabled());
-}
-
-/// Initialize stderr logging plus optional OpenTelemetry span bridging so
-/// Rig's GenAI `tracing` spans (`invoke_agent`, `chat`, `execute_tool`)
-/// export through the configured `Tracer`.
-pub fn init_tracing_with_tracer(tracer: &crate::observability::Tracer) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal());
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt_layer)
-        .with(tracer.tracing_layer())
-        .try_init();
+    let _ = crate::observability::init_logging(crate::observability::DEFAULT_LOG_FILTER);
 }
 
 /// The AWS config shared by SQS and S3; `RUN_SQS_S3_ENDPOINT_URL` points both at
@@ -59,8 +39,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         auth_config.table != config.context_table,
         "auth and context require separate DynamoDB tables"
     );
+    crate::observability::init_logging(crate::observability::DEFAULT_LOG_FILTER)?;
     let tracer = crate::observability::Tracer::new(&config.langfuse);
-    init_tracing_with_tracer(&tracer);
     let mut redis = crate::redis_client::connect(&config.redis.uri)
         .await
         .context("connecting to Redis")?;
@@ -234,10 +214,10 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         }
     };
     let port = listener.local_addr()?.port();
-    tracing::info!(
+    log::info!(
         port,
         max_backlog = config.intake.max_backlog,
-        claim_check = config.sqs.claim_bucket.is_some(),
+        claim_check = config.sqs.claim_bucket.is_some();
         "intake listening"
     );
     let served = serve(listener, door, async move {
@@ -245,7 +225,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         intake_cancel.cancel();
     })
     .await;
-    tracing::info!("intake stopped");
+    log::info!("intake stopped");
     drain.shutdown().await;
     // Flush attempt traces after the daemon stops: outcomes already
     // settled, and an exporter outage never fails shutdown.
@@ -272,5 +252,5 @@ async fn shutdown_signal() {
         () = interrupt => {}
         () = terminate => {}
     }
-    tracing::info!("shutdown requested; draining intake, then the drain");
+    log::info!("shutdown requested; draining intake, then the drain");
 }

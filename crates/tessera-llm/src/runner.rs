@@ -7,6 +7,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::providers::{LlmClient, prepare_completion_request};
+use crate::session::RunSession;
+use crate::{
+    Delta, GenError, GenOutcome, GenSpec, LoopResume, RouteService, ToolCallReport, Usage, watchdog,
+};
 use rig_agent::run::{
     AgentRunStep, InvalidToolCallAction, ModelTurn, ModelTurnOutcome, PendingToolCall, RunSpec,
     ToolAnswer, TurnPolicy as RigTurnPolicy, prepare_request,
@@ -17,13 +22,6 @@ use rig_core::message::{CallId, ToolCall as RigToolCall, ToolName};
 use rig_core::tool::{ToolOutput, ToolResult as RigToolResult};
 use serde_json::{Map, Value, json};
 use tessera_core::tools::ToolSpec;
-use tracing::Instrument as _;
-
-use crate::providers::{LlmClient, prepare_completion_request};
-use crate::session::RunSession;
-use crate::{
-    Delta, GenError, GenOutcome, GenSpec, LoopResume, RouteService, ToolCallReport, Usage, watchdog,
-};
 
 /// Rig-free view of one pending tool call emitted by the model.
 #[derive(Clone, Debug)]
@@ -166,23 +164,6 @@ impl LoopState {
         served_model: Option<String>,
         request_id: Option<String>,
     ) -> GenOutcome {
-        let total_in: u64 = self
-            .usage_steps
-            .iter()
-            .filter_map(|step| step.input_tokens)
-            .sum();
-        let total_out: u64 = self
-            .usage_steps
-            .iter()
-            .filter_map(|step| step.output_tokens)
-            .sum();
-        let span = tracing::Span::current();
-        if total_in > 0 {
-            span.record("gen_ai.usage.input_tokens", total_in);
-        }
-        if total_out > 0 {
-            span.record("gen_ai.usage.output_tokens", total_out);
-        }
         GenOutcome {
             text,
             reasoning: self.reasoning_all,
@@ -224,18 +205,12 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
         RouteService::OpenRouter => "openrouter",
         RouteService::Isoquant => crate::isoquant::PROVIDER_NAME,
     };
-    let agent_span = tracing::info_span!(
-        target: "rig::agent",
-        "invoke_agent",
-        gen_ai.operation.name = "invoke_agent",
-        gen_ai.agent.name = "tessera",
-        gen_ai.provider.name = provider_name,
-        gen_ai.request.model = spec.model.as_str(),
-        gen_ai.usage.input_tokens = tracing::field::Empty,
-        gen_ai.usage.output_tokens = tracing::field::Empty,
-    );
-
-    async move {
+    tessera_core::log_context::with_fields(
+        [
+            ("provider", provider_name.to_owned()),
+            ("model", spec.model.clone()),
+        ],
+        async move {
         let mut state = LoopState::from_resume(spec, resume);
         let mut answer_only = false;
         let mut last_turn: Option<LastTurnMeta> = None;
@@ -298,6 +273,21 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                         .any(|content| matches!(content, AssistantContent::ToolCall(_)));
 
                     if terminal || !has_calls {
+                        log::debug!(
+                            step = state.steps,
+                            tool_turns = state.tool_turns,
+                            terminal,
+                            has_calls,
+                            served_model = served_model.as_deref().unwrap_or(""),
+                            provider = provider.as_deref().unwrap_or(""),
+                            request_id = request_id.as_deref().unwrap_or(""),
+                            generation_id = generation_id.as_deref().unwrap_or(""),
+                            input_tokens = usage.input_tokens,
+                            output_tokens = usage.output_tokens,
+                            text_bytes = text.len(),
+                            reasoning_bytes = reasoning.len();
+                            "llm turn finished"
+                        );
                         return Ok(state.into_outcome(
                             text,
                             usage,
@@ -321,8 +311,29 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                     let mut model_turn = ModelTurn::from_policy(&response, turn_policy);
                     model_turn.choice = assistant_blocks.clone();
                     match state.session.model_response(model_turn)? {
-                        ModelTurnOutcome::Continue { .. } => {}
-                        ModelTurnOutcome::TurnRetried => continue,
+                        ModelTurnOutcome::Continue { .. } => {
+                            log::debug!(
+                                step = state.steps,
+                                tool_turns = state.tool_turns,
+                                served_model = served_model.as_deref().unwrap_or(""),
+                                request_id = request_id.as_deref().unwrap_or(""),
+                                input_tokens = usage.input_tokens,
+                                output_tokens = usage.output_tokens,
+                                text_bytes = text.len(),
+                                reasoning_bytes = reasoning.len(),
+                                outcome = "continue_to_tools";
+                                "llm model response"
+                            );
+                        }
+                        ModelTurnOutcome::TurnRetried => {
+                            log::debug!(
+                                step = state.steps,
+                                tool_turns = state.tool_turns,
+                                outcome = "turn_retried";
+                                "llm model response"
+                            );
+                            continue;
+                        }
                         ModelTurnOutcome::NeedsResolution(_) => {
                             return Err(Box::new(GenError::Provider {
                                 message: "unexpected unresolved invalid tool call".into(),
@@ -354,8 +365,17 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                         };
                         policy.execute_tools(&pending_views, &mut ctx).await
                     };
+                    let tool_names: Vec<&str> =
+                        pending_views.iter().map(|c| c.name.as_str()).collect();
                     match decision {
                         ToolBatchDecision::DeadlineExceeded => {
+                            log::debug!(
+                                step = state.steps,
+                                tool_turns = state.tool_turns,
+                                calls_count = pending_views.len(),
+                                decision = "deadline_exceeded";
+                                "tool batch decided"
+                            );
                             return Err(Box::new(GenError::Resume {
                                 message: "generation timeout: the attempt budget expired during a tool turn"
                                     .into(),
@@ -364,6 +384,13 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                             }));
                         }
                         ToolBatchDecision::Abort(message) => {
+                            log::debug!(
+                                step = state.steps,
+                                tool_turns = state.tool_turns,
+                                calls_count = pending_views.len(),
+                                decision = "abort";
+                                "tool batch decided"
+                            );
                             return Err(Box::new(GenError::Provider {
                                 message,
                                 retryable: false,
@@ -374,6 +401,15 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                             reports,
                             finish_now,
                         } => {
+                            log::debug!(
+                                step = state.steps,
+                                tool_turns = state.tool_turns,
+                                calls_count = pending_views.len(),
+                                tool_names:% = tool_names.join(","),
+                                decision = "short_circuit",
+                                finish_now;
+                                "tool batch decided"
+                            );
                             state.tool_calls.extend(reports);
                             let (tool_results, rig_answers) = pair_answers(calls, answers);
                             state.session.commit_tool_round(
@@ -400,6 +436,16 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                             increment_step,
                             increment_tool_turn,
                         } => {
+                            log::debug!(
+                                step = state.steps,
+                                tool_turns = state.tool_turns,
+                                calls_count = pending_views.len(),
+                                tool_names:% = tool_names.join(","),
+                                decision = "continue",
+                                increment_step,
+                                increment_tool_turn;
+                                "tool batch decided"
+                            );
                             if increment_step {
                                 state.steps += 1;
                             }
@@ -445,8 +491,8 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                 }
             }
         }
-    }
-    .instrument(agent_span)
+        },
+    )
     .await
 }
 

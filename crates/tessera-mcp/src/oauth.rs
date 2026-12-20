@@ -76,9 +76,9 @@ impl ResolvedAuth {
             assertion_key = Some(
                 parse_assertion_key(&pem)
                     .map_err(|detail| {
-                        tracing::warn!(
+                        log::warn!(
                             warning = "mcp-keyenv-unsupported",
-                            client_id = auth.client_id.as_str(),
+                            client_id = auth.client_id.as_str();
                             "{detail} — connecting without OAuth (the value never logs)"
                         );
                     })

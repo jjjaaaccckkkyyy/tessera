@@ -166,7 +166,6 @@ pub struct GenerationResponder {
     tracer: crate::observability::Tracer,
     mcp: Option<std::sync::Arc<crate::generation::mcp::McpHandle>>,
     context: Option<ContextStore>,
-    memory: Option<std::sync::Arc<std::sync::Mutex<crate::context::SessionMemory>>>,
     steering: Option<crate::steering::SteeringDeps>,
     tasks: Option<crate::task::TaskRegistry>,
     search: Option<SearchState>,
@@ -223,7 +222,6 @@ impl GenerationResponder {
             tracer: crate::observability::Tracer::disabled(),
             mcp: None,
             context: None,
-            memory: None,
             steering: None,
             tasks: None,
             search: None,
@@ -259,20 +257,6 @@ impl GenerationResponder {
     /// comes from the store alone.
     pub fn with_context(mut self, context: ContextStore) -> Self {
         self.context = Some(context);
-        self
-    }
-
-    /// Replays the local session's delivered turns ahead of the incoming
-    /// human message: the memory's exchanges ride oldest first, exactly as
-    /// the store's would. The session memory bypasses the envelope door
-    /// (ADR-0001): envelopes never carry context, so the loopback inlet
-    /// injects here. A context store wins when both ride; a session without
-    /// either generates from bundled prompts alone.
-    pub fn with_memory(
-        mut self,
-        memory: std::sync::Arc<std::sync::Mutex<crate::context::SessionMemory>>,
-    ) -> Self {
-        self.memory = Some(memory);
         self
     }
 
@@ -397,7 +381,7 @@ impl Responder for GenerationResponder {
         let attempt_index = delivery_count
             .map(u64::from)
             .unwrap_or(envelope.retries() + 1);
-        tracing::debug!(
+        log::debug!(
             narrative = "attempt-start",
             message_id = envelope.message_id(),
             agent_id = envelope.agent_id(),
@@ -411,7 +395,7 @@ impl Responder for GenerationResponder {
             temperature = resolved.temperature,
             inline_compact_enabled = envelope
                 .inline_compact()
-                .unwrap_or(self.config.compaction_enabled),
+                .unwrap_or(self.config.compaction_enabled);
             "generation attempt started"
         );
 
@@ -512,8 +496,8 @@ impl Responder for GenerationResponder {
             let definition = crate::generation::search::search_tool_definition(bound.with_content);
             match tool_spec_from_definition(&definition) {
                 Some(spec) => tools.push(spec),
-                None => tracing::warn!(
-                    message_id = envelope.message_id(),
+                None => log::warn!(
+                    message_id = envelope.message_id();
                     "search tool definition unparseable — the push proceeds without web_search"
                 ),
             }
@@ -522,8 +506,8 @@ impl Responder for GenerationResponder {
             let definition = crate::generation::fetch::fetch_tool_definition();
             match tool_spec_from_definition(&definition) {
                 Some(spec) => tools.push(spec),
-                None => tracing::warn!(
-                    message_id = envelope.message_id(),
+                None => log::warn!(
+                    message_id = envelope.message_id();
                     "fetch tool definition unparseable — the push proceeds without web_fetch"
                 ),
             }
@@ -565,10 +549,6 @@ impl Responder for GenerationResponder {
             compaction_timeout_ms: self.config.compaction_timeout_ms,
             compaction_routes,
         };
-        // The assembled stack. With a store attached, the summary and
-        // exchanges hydrate from it; without one the session memory replays
-        // when wired, else they ride empty. A store failure is retryable:
-        // generating blind would fork the continuity the next push expects.
         let (summary, exchanges) = match &self.context {
             Some(store) => {
                 match store
@@ -590,16 +570,7 @@ impl Responder for GenerationResponder {
                     }
                 }
             }
-            None => match &self.memory {
-                Some(memory) => (
-                    String::new(),
-                    memory
-                        .lock()
-                        .expect("the session memory lock holds")
-                        .exchanges(),
-                ),
-                None => (String::new(), Vec::new()),
-            },
+            None => (String::new(), Vec::new()),
         };
         let exchange_refs = exchanges
             .iter()
@@ -615,6 +586,14 @@ impl Responder for GenerationResponder {
                 envelope.dynamic_prompt(),
             )
             .await;
+        log::debug!(
+            context_messages = exchanges.len(),
+            has_summary = !summary.is_empty(),
+            tool_count = tools.len(),
+            core_name:% = served.core.name,
+            core_version = served.core.version;
+            "responder context and prompts prepared"
+        );
         let header = prompts::ambient_time_header(chrono::Utc::now());
         let ambient = prompts::ambient_block(&header, envelope.ambient());
         let assembled = prompts::assemble_with_anchors(
@@ -798,13 +777,13 @@ impl Responder for GenerationResponder {
                 session_id: Some(session_id.clone()),
                 cache_anchors: Some(cache_anchors),
             };
-            tracing::debug!(
+            log::debug!(
                 narrative = "inference-leg",
                 message_id = envelope.message_id(),
                 attempt = attempt_index,
                 requested_model = route.model,
                 tool_count = tool_count,
-                tool_definition_bytes = tool_definition_bytes,
+                tool_definition_bytes = tool_definition_bytes;
                 "inference leg started"
             );
             let executor = CombinedExecutor {
@@ -854,7 +833,7 @@ impl Responder for GenerationResponder {
                     let oid = oid.to_owned();
                     let agent_id = envelope.agent_id().to_owned();
                     let message_id = envelope.message_id().to_owned();
-                    let handle = tokio::spawn(async move {
+                    let handle = tessera_core::log_context::spawn_with_context(async move {
                         while let Some((kind, chunk)) = rx.recv().await {
                             outlet
                                 .publish_delta(&oid, &agent_id, &message_id, kind, &chunk)
@@ -864,12 +843,6 @@ impl Responder for GenerationResponder {
                     (tx, handle)
                 });
             let delta_tx = delta_pipe.as_ref().map(|(tx, _)| tx.clone());
-            let run_span = tracing::info_span!(
-                "tessera.generation.leg",
-                attempt = attempt_index,
-                model = route.model.as_str(),
-            );
-            attempt.attach_to_tracing_span(&run_span);
             let outcome = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
@@ -878,41 +851,44 @@ impl Responder for GenerationResponder {
                 }
                 outcome = tokio::time::timeout_at(
                     deadline.into(),
-                    tracing::Instrument::instrument(
+                    tessera_core::log_context::with_fields(
+                        [
+                            ("attempt", attempt_index.to_string()),
+                            ("model", route.model.clone()),
+                        ],
                         self.generator.generate_with_tools_resumed(
-                        crate::generation::GenerateWithToolsParams {
-                            spec: &spec,
-                            tools: &tools,
-                            executor: &executor,
-                            task_gate: task.as_ref().map(|t| t as &dyn crate::generation::TaskGate),
-                            limits: limits.clone(),
-                            boundary: boundary.as_mut(),
-                            hook: plan_hook,
-                        },
-                        resume.take().or_else(|| {
-                            (!start_steering.is_empty()).then(|| {
-                                crate::generation::LoopResume::with_steering(&spec, &start_steering)
-                            })
-                        }),
-                        |delta| {
-                            if leg_first_chunk.is_none() {
-                                leg_first_chunk = Some(std::time::Instant::now());
-                            }
-                            attempt.mark_first_chunk();
-                            if let Some(tx) = &delta_tx {
-                                match delta {
-                                    crate::generation::Delta::Text(s) if !s.is_empty() => {
-                                        let _ = tx.try_send(("delta", s.to_owned()));
-                                    }
-                                    crate::generation::Delta::Reasoning(s) if !s.is_empty() => {
-                                        let _ = tx.try_send(("reasoning", s.to_owned()));
-                                    }
-                                    _ => {}
+                            crate::generation::GenerateWithToolsParams {
+                                spec: &spec,
+                                tools: &tools,
+                                executor: &executor,
+                                task_gate: task.as_ref().map(|t| t as &dyn crate::generation::TaskGate),
+                                limits: limits.clone(),
+                                boundary: boundary.as_mut(),
+                                hook: plan_hook,
+                            },
+                            resume.take().or_else(|| {
+                                (!start_steering.is_empty()).then(|| {
+                                    crate::generation::LoopResume::with_steering(&spec, &start_steering)
+                                })
+                            }),
+                            |delta| {
+                                if leg_first_chunk.is_none() {
+                                    leg_first_chunk = Some(std::time::Instant::now());
                                 }
-                            }
-                        },
-                    ),
-                        run_span,
+                                attempt.mark_first_chunk();
+                                if let Some(tx) = &delta_tx {
+                                    match delta {
+                                        crate::generation::Delta::Text(s) if !s.is_empty() => {
+                                            let _ = tx.try_send(("delta", s.to_owned()));
+                                        }
+                                        crate::generation::Delta::Reasoning(s) if !s.is_empty() => {
+                                            let _ = tx.try_send(("reasoning", s.to_owned()));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            },
+                        ),
                     ),
                 ) => outcome,
             };
@@ -951,11 +927,11 @@ impl Responder for GenerationResponder {
                     attempt.set_steering_applied(session.applied().to_vec(), 0);
                     attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, message));
-                    tracing::debug!(
+                    log::debug!(
                         narrative = "attempt-outcome",
                         message_id = envelope.message_id(),
                         attempt = attempt_index,
-                        outcome = "failed-retryable",
+                        outcome = "failed-retryable";
                         "generation attempt settled, retryable failure"
                     );
                     return Err(AttemptError::Retryable(message.into()));
@@ -970,7 +946,7 @@ impl Responder for GenerationResponder {
                         let steps = carried.take_usage_steps();
                         self.record_steps(envelope.message_id(), &steps).await;
                     }
-                    tracing::debug!(
+                    log::debug!(
                         narrative = "inference-leg",
                         message_id = envelope.message_id(),
                         attempt = attempt_index,
@@ -978,7 +954,7 @@ impl Responder for GenerationResponder {
                         tool_count = tool_count,
                         tool_definition_bytes = tool_definition_bytes,
                         outcome = "failed-retryable",
-                        reason = %message,
+                        reason:% = message;
                         "inference leg failed, trying the next route"
                     );
                     legs.push(InferenceLeg {
@@ -1028,11 +1004,11 @@ impl Responder for GenerationResponder {
                     attempt.set_steering_applied(session.applied().to_vec(), 0);
                     attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, &message));
-                    tracing::debug!(
+                    log::debug!(
                         narrative = "attempt-outcome",
                         message_id = envelope.message_id(),
                         attempt = attempt_index,
-                        outcome = "failed-deterministic",
+                        outcome = "failed-deterministic";
                         "generation attempt settled, deterministic failure"
                     );
                     return Err(mapped);
@@ -1070,11 +1046,11 @@ impl Responder for GenerationResponder {
                         attempt.set_steering_applied(session.applied().to_vec(), 0);
                         attempt.set_terminal_outcome(generated.generation_id.clone(), None);
                         attempt.settle(provenance.failed(&bounds_json, legs, message));
-                        tracing::debug!(
+                        log::debug!(
                             narrative = "attempt-outcome",
                             message_id = envelope.message_id(),
                             attempt = attempt_index,
-                            outcome = "failed-deterministic",
+                            outcome = "failed-deterministic";
                             "generation attempt settled, deterministic failure"
                         );
                         return Err(AttemptError::permanent(message)
@@ -1111,7 +1087,7 @@ impl Responder for GenerationResponder {
                         tool_count,
                         tool_definition_bytes,
                     });
-                    tracing::debug!(
+                    log::debug!(
                         narrative = "inference-leg",
                         message_id = envelope.message_id(),
                         attempt = attempt_index,
@@ -1121,7 +1097,7 @@ impl Responder for GenerationResponder {
                         served_model = generated.served_model.as_deref(),
                         tool_count = tool_count,
                         tool_definition_bytes = tool_definition_bytes,
-                        outcome = "completed",
+                        outcome = "completed";
                         "inference leg completed"
                     );
                     self.record_steps(envelope.message_id(), &generated.usage_steps)
@@ -1140,14 +1116,14 @@ impl Responder for GenerationResponder {
                         generated.usage.cost_usd,
                     );
                     attempt.settle(provenance.delivered(&bounds_json, legs, &reply_text));
-                    tracing::debug!(
+                    log::debug!(
                         narrative = "attempt-outcome",
                         message_id = envelope.message_id(),
                         attempt = attempt_index,
                         outcome = "delivered",
                         prompt_name = served.core.name,
                         prompt_version = served.core.version,
-                        prompt_source = served.core.source.as_str(),
+                        prompt_source = served.core.source.as_str();
                         "generation attempt settled, reply delivered"
                     );
                     return Ok(Reply {
@@ -1169,11 +1145,11 @@ impl Responder for GenerationResponder {
         attempt.set_steering_applied(session.applied().to_vec(), 0);
         attempt.set_terminal_outcome(None, None);
         attempt.settle(provenance.failed(&bounds_json, legs, &message));
-        tracing::debug!(
+        log::debug!(
             narrative = "attempt-outcome",
             message_id = envelope.message_id(),
             attempt = attempt_index,
-            outcome = "failed-retryable",
+            outcome = "failed-retryable";
             "generation attempt settled, retryable failure"
         );
         Err(error)

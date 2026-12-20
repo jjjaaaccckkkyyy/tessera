@@ -18,5 +18,5 @@ tessera-llm.workspace = true
 tessera-tools.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
+log.workspace = true
 url.workspace = true

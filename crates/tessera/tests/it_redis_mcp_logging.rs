@@ -1,13 +1,10 @@
-//! The MCP actor log lines. Kept in its own test binary: tracing caches
-//! callsite interest per process, and a thread-local subscriber set while
-//! other tests hit the same callsites concurrently can miss events.
+//! The MCP actor log lines. Kept in its own test binary because `log`
+//! installs one global logger per process.
 
 #![cfg(feature = "it-redis")]
 
 mod it_support;
-
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+mod support;
 
 use chrono::{SecondsFormat, Utc};
 use it_support::{redis_url, run_suffix};
@@ -16,19 +13,7 @@ use tessera::generation::mcp::client::ListedTool;
 use tessera::generation::mcp::{
     Catalog, CatalogKeyContext, DEFAULT_TOOL_CACHE_TTL_MS, McpConfig, McpHandle, McpServerEntry,
 };
-
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+use tessera::observability::LogFormat;
 
 const ASSERTION: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJjYWxsZXIiLCJtaW5kIjoiYWdlbnQtNyJ9.c2ln";
 
@@ -57,14 +42,7 @@ fn envelope_for(wire: &serde_json::Value) -> tessera::envelope::Envelope {
 
 #[tokio::test]
 async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
-    let captured = Captured::default();
-    let sink = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || sink.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let capture = support::log_capture::LogCapture::start_async("debug", LogFormat::Text);
 
     let redis = tessera::redis_client::connect(&redis_url())
         .await
@@ -88,7 +66,7 @@ async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
         ..McpConfig::default()
     };
     let handle = McpHandle::new(config, redis.clone(), prefix.clone());
-    let logs = || String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logs = || capture.snapshot();
 
     let bare = handle
         .bind_for(&envelope_for(&wire("msg-actor-log-skip", None)))
@@ -110,9 +88,7 @@ async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
         .await;
     assert!(garbage.definitions().is_empty());
     assert!(
-        logs()
-            .lines()
-            .all(|l| !l.contains("narrative=\"mcp-actor\"")),
+        logs().lines().all(|l| !l.contains("narrative=mcp-actor")),
         "a malformed assertion leaves no actor trail"
     );
 
@@ -160,7 +136,7 @@ async fn actor_pushes_log_the_ride_and_bare_pushes_skip_caller_token_only() {
     let log = logs();
     let line = log
         .lines()
-        .find(|l| l.contains("narrative=\"mcp-actor\""))
+        .find(|l| l.contains("narrative=mcp-actor"))
         .unwrap_or_else(|| panic!("no actor debug trail in:\n{log}"));
     assert!(line.contains("caller"), "{line}");
     let key = tessera::generation::mcp::catalog::key_for(&prefix, &ctx);

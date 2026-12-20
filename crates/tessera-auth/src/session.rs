@@ -174,28 +174,44 @@ pub(crate) async fn authenticate_bff_with_csrf(
     now: u64,
 ) -> Option<(Principal, String)> {
     if !validate_request_origin(headers, &config.origin) {
+        log::debug!(reason = "origin_mismatch"; "bff auth rejected");
         return None;
     }
-    let session_id = extract_cookie(headers, &config.session_cookie_name)?;
-    let csrf_cookie = extract_cookie(headers, &config.csrf_cookie_name)?;
-    let csrf_header = headers
+    let Some(session_id) = extract_cookie(headers, &config.session_cookie_name) else {
+        log::debug!(reason = "missing_session_cookie"; "bff auth rejected");
+        return None;
+    };
+    let Some(csrf_cookie) = extract_cookie(headers, &config.csrf_cookie_name) else {
+        log::debug!(reason = "missing_csrf_cookie"; "bff auth rejected");
+        return None;
+    };
+    let Some(csrf_header) = headers
         .get(CSRF_HEADER_NAME)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+    else {
+        log::debug!(reason = "missing_csrf_header"; "bff auth rejected");
+        return None;
+    };
 
     if !bool::from(csrf_cookie.as_bytes().ct_eq(csrf_header.as_bytes())) {
+        log::debug!(reason = "csrf_cookie_mismatch"; "bff auth rejected");
         return None;
     }
 
     let session_hash = sha256_hex(&session_id);
-    let session = store.get_session(&session_hash, now).await.ok()??;
+    let Some(session) = store.get_session(&session_hash, now).await.ok().flatten() else {
+        log::debug!(reason = "session_missing_or_expired"; "bff auth rejected");
+        return None;
+    };
     let expected_csrf_hash = csrf_binding_hash(&session_id, csrf_header, &config.cookie_secret);
     if !bool::from(
         expected_csrf_hash
             .as_bytes()
             .ct_eq(session.csrf_hash.as_bytes()),
     ) {
+        log::debug!(reason = "csrf_binding_mismatch"; "bff auth rejected");
         return None;
     }
 
@@ -219,10 +235,18 @@ pub(crate) async fn authenticate_browser_navigation(
     if let Some(origin_val) = headers.get(header::ORIGIN) {
         let raw = origin_val.to_str().ok()?;
         if normalize_origin(raw).ok().as_deref() != Some(config.origin.as_str()) {
+            log::debug!(reason = "origin_mismatch"; "browser nav auth rejected");
             return None;
         }
     }
     let session_id = extract_cookie(headers, &config.session_cookie_name)?;
     let session_hash = sha256_hex(&session_id);
-    store.get_session(&session_hash, now).await.ok()?
+    let session = store.get_session(&session_hash, now).await.ok().flatten();
+    if session.is_none() {
+        log::debug!(
+            reason = "session_missing_or_expired";
+            "browser nav auth rejected"
+        );
+    }
+    session
 }

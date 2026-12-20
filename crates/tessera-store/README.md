@@ -10,7 +10,7 @@ Use this crate for conversation history and the state shared by Intake and Drain
 | [Task registry](./src/task.rs) | Redis indexes active tasks by Agent. `TaskToolExecutor` implements the registration tool and the shared `TaskGate` contract. |
 | [Usage ledger](./src/usage.rs) | Accumulates billed steps across attempts. A missing usage frame prevents reporting a partial total as complete. |
 
-`SessionMemory` keeps local simulator exchanges in process. It is not a persistent backend. [tessera-auth](../tessera-auth/README.md) stores identities and grants in a separate table. [tessera-transport](../tessera-transport/README.md) owns replayable Outlet events.
+[tessera-auth](../tessera-auth/README.md) stores identities and grants in a separate table. [tessera-transport](../tessera-transport/README.md) owns replayable Outlet events.
 
 See [the context storage guide](CONTEXT.md) for table keys, chunking, transaction limits and idle expiry. The [Redis client](./src/redis_client.rs) checks server compatibility at startup.
 

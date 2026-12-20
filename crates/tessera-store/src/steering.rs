@@ -157,6 +157,13 @@ pub async fn append(
         knobs.settled_window_seconds,
         crate::record::now_ms(),
     ) {
+        log::debug!(
+            message_id,
+            steering_id:% = entry.steering_id,
+            bytes = entry.text.len(),
+            outcome = "settled";
+            "steering append"
+        );
         return Ok(AppendOutcome::Settled);
     }
     let members = parse_steering_array(raw.as_deref())?;
@@ -168,25 +175,50 @@ pub async fn append(
             .arg(&key)
             .arg(knobs.record_ttl_seconds);
         pipe.query_async::<()>(con).await?;
+        log::debug!(
+            message_id,
+            steering_id:% = entry.steering_id,
+            bytes = entry.text.len(),
+            members = members.len(),
+            outcome = "duplicate";
+            "steering append"
+        );
         return Ok(AppendOutcome::Duplicate);
     }
     if members.len() >= STEERING_CAP {
+        log::debug!(
+            message_id,
+            steering_id:% = entry.steering_id,
+            bytes = entry.text.len(),
+            members = members.len(),
+            outcome = "overflow";
+            "steering append"
+        );
         return Ok(AppendOutcome::Overflow);
     }
     let mut next = members;
     next.push(wire);
+    let members_after = next.len();
     let mut pipe = redis::pipe();
     pipe.atomic()
         .cmd("HSET")
         .arg(&key)
         .arg(GENERATION_RECORD_STEERING_COUNT_FIELD)
-        .arg(next.len())
+        .arg(members_after)
         .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
         .arg(serde_json::to_string(&next).expect("member wires serialize"))
         .cmd("EXPIRE")
         .arg(&key)
         .arg(knobs.record_ttl_seconds);
     pipe.query_async::<()>(con).await?;
+    log::debug!(
+        message_id,
+        steering_id:% = entry.steering_id,
+        bytes = entry.text.len(),
+        members = members_after,
+        outcome = "accepted";
+        "steering append"
+    );
     Ok(AppendOutcome::Accepted)
 }
 
@@ -275,9 +307,9 @@ pub fn parse_members(members: Vec<String>, message_id: &str) -> SteeringRead {
             Err(_) => {
                 // The serde message is fixed text: it must never quote the
                 // member, which may carry steer text.
-                tracing::warn!(
+                log::warn!(
                     message_id,
-                    err = "payload is not valid JSON",
+                    err = "payload is not valid JSON";
                     "malformed steering entry skipped"
                 );
                 continue;
@@ -292,16 +324,16 @@ pub fn parse_members(members: Vec<String>, message_id: &str) -> SteeringRead {
         if let Some(first) = parsed.issues.first() {
             let detail = first.detail();
             if steering_id.is_empty() {
-                tracing::warn!(
+                log::warn!(
                     message_id,
-                    err = %detail,
+                    err:% = detail;
                     "malformed steering entry skipped"
                 );
             } else {
-                tracing::warn!(
+                log::warn!(
                     message_id,
-                    steering_id = %steering_id,
-                    err = %detail,
+                    steering_id:% = steering_id,
+                    err:% = detail;
                     "malformed steering entry skipped"
                 );
             }

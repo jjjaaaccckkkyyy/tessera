@@ -1,8 +1,6 @@
 //! `tessera-worker`: standalone SQS drain worker, LLM generation runtime, and
 //! SSE streaming outlet publisher (zero Axum, zero OAuth signing keys).
 
-use std::io::IsTerminal;
-
 use anyhow::Context;
 use clap::Parser;
 use tessera_core::keys::Keys;
@@ -23,9 +21,6 @@ use tessera_worker::config::{WorkerArgs, WorkerConfig};
 use tessera_worker::drain::{DrainParts, GenerationResponder};
 use tessera_worker::health::serve_health_probe;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,19 +35,12 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tessera_observability::load_dotenv()?;
     let cli = Cli::parse();
     let config = WorkerConfig::from_args(&cli.args)?;
 
+    tessera_observability::init_logging(tessera_observability::DEFAULT_LOG_FILTER)?;
     let tracer = Tracer::new(&config.langfuse);
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal());
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt_layer)
-        .with(tracer.tracing_layer())
-        .try_init();
 
     let mut redis = redis_client::connect(&config.redis_uri)
         .await
@@ -166,8 +154,8 @@ async fn main() -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.health_port))
             .await
             .with_context(|| format!("binding worker health port {}", config.health_port))?;
-        tracing::info!(
-            port = config.health_port,
+        log::info!(
+            port = config.health_port;
             "tessera-worker health probe listening"
         );
         Some(tokio::spawn(serve_health_probe(
@@ -179,7 +167,7 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    tracing::info!(queue = %config.queue_url, "tessera-worker draining");
+    log::info!(queue:% = config.queue_url; "tessera-worker draining");
     shutdown_signal().await;
     health_cancel.cancel();
     if let Some(handle) = health_task {
@@ -187,7 +175,7 @@ async fn main() -> anyhow::Result<()> {
     }
     drain.shutdown().await;
     tracer.flush();
-    tracing::info!("tessera-worker stopped");
+    log::info!("tessera-worker stopped");
     Ok(())
 }
 
@@ -210,5 +198,5 @@ async fn shutdown_signal() {
         () = interrupt => {}
         () = terminate => {}
     }
-    tracing::info!("shutdown requested; draining tessera-worker");
+    log::info!("shutdown requested; draining tessera-worker");
 }

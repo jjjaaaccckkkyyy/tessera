@@ -268,9 +268,9 @@ impl McpHandle {
                     headers.retain(|(n, _)| !n.eq_ignore_ascii_case("authorization"));
                     bearer = Some(token);
                 }
-                _ => tracing::warn!(
+                _ => log::warn!(
                     warning = "mcp-tokenenv-unset",
-                    server_id = entry.id,
+                    server_id = entry.id;
                     "mcp server tokenEnv names an unset environment variable — connecting without it (the value never logs)"
                 ),
             }
@@ -324,9 +324,9 @@ impl McpHandle {
         for entry in &self.config.servers {
             let server = self.resolve_static(entry);
             if server.caller_token_only() && assertion.is_none() {
-                tracing::warn!(
+                log::warn!(
                     warning = "mcp-actor-server-skipped",
-                    server_id = server.id,
+                    server_id = server.id;
                     "caller-token-only mcp server skipped — the push carries no actor assertion, so its tools cannot be discovered"
                 );
                 continue;
@@ -409,11 +409,11 @@ impl McpHandle {
             } else {
                 "first-N in tools/list order"
             };
-            tracing::warn!(
+            log::warn!(
                 warning = "mcp-tools-trimmed-server",
                 server_id = server.id,
                 kept = self.config.tools_max_per_server,
-                dropped = dropped.join(", "),
+                dropped = dropped.join(", ");
                 "mcp per-server tool cap trims the server to {order}"
             );
         }
@@ -514,9 +514,9 @@ impl McpHandle {
             .await
             .map_err(McpError::Egress)?;
         if let Some(reason) = &server.auth_unset_reason {
-            tracing::warn!(
+            log::warn!(
                 warning = "mcp-auth-degraded",
-                server_id = server.id,
+                server_id = server.id;
                 "{reason}"
             );
         }
@@ -676,9 +676,9 @@ impl McpHandle {
                         let _ = id;
                     } else if let Some(map) = entry.as_object() {
                         if !self.config.envelope_servers {
-                            tracing::warn!(
+                            log::warn!(
                                 warning = "mcp-inline-filtered",
-                                url = map.get("url").and_then(|u| u.as_str()).unwrap_or("?"),
+                                url = map.get("url").and_then(|u| u.as_str()).unwrap_or("?");
                                 "mcp inline server filtered — the operator's envelope-servers kill-switch is off"
                             );
                             continue;
@@ -728,13 +728,13 @@ impl McpHandle {
         if let Some(assertion) = &actor_assertion
             && let Some(claims) = display_claims(assertion)
         {
-            tracing::debug!(
+            log::debug!(
                 narrative = "mcp-actor",
                 message_id = envelope.message_id(),
                 agent_id = envelope.agent_id(),
                 interface_id = envelope.interface_id(),
                 sub = claims.sub,
-                mind = claims.mind,
+                mind = claims.mind;
                 "mcp push — the on-behalf actor rode the envelope (unverified display decode: sub + mind, never verified here)"
             );
         }
@@ -755,9 +755,9 @@ impl McpHandle {
             if entries.iter().any(|e| e.as_str().is_some()) {
                 for id in &ids {
                     if !configured.contains(id.as_str()) {
-                        tracing::warn!(
+                        log::warn!(
                             warning = "mcp-unknown-server",
-                            server_id = id,
+                            server_id = id;
                             "mcp server id not in the registry — filtered from the push"
                         );
                     }
@@ -773,9 +773,9 @@ impl McpHandle {
                 .collect();
             for name in wanted {
                 if !offered.contains(name.as_str()) {
-                    tracing::warn!(
+                    log::warn!(
                         warning = "mcp-unknown-tool",
-                        tool = name,
+                        tool = name;
                         "mcp tool name no bound server offers — filtered from the push"
                     );
                 }
@@ -814,11 +814,11 @@ impl McpHandle {
                 } else {
                     "first-N in tools/list order"
                 };
-                tracing::warn!(
+                log::warn!(
                     warning = "mcp-tools-trimmed-server",
                     server_id = server.id,
                     kept = self.config.tools_max_per_server,
-                    dropped = dropped.join(", "),
+                    dropped = dropped.join(", ");
                     "mcp per-server tool cap trims the binding to {order}"
                 );
                 tools.truncate(self.config.tools_max_per_server);
@@ -831,20 +831,20 @@ impl McpHandle {
             }
             for tool in tools {
                 if RESERVED_TOOL_NAMES.contains(&tool.name.as_str()) {
-                    tracing::warn!(
+                    log::warn!(
                         warning = "mcp-reserved-tool-name",
                         tool = tool.name,
-                        server_id = server.id,
+                        server_id = server.id;
                         "mcp tool omitted because Tessera owns its reserved name"
                     );
                     continue;
                 }
                 if let Some(earlier) = kept_by.get(&tool.name) {
-                    tracing::warn!(
+                    log::warn!(
                         warning = "mcp-duplicate-tool-name",
                         tool = tool.name,
                         server_id = server.id,
-                        kept_by = earlier,
+                        kept_by = earlier;
                         "mcp tool name already bound by an earlier server — the earlier binding stands, this one filtered (a bare name dispatches to one executor)"
                     );
                     continue;
@@ -856,11 +856,11 @@ impl McpHandle {
                     + tool.description.len()
                     + tool.name.len();
                 if definition_bytes > self.config.tool_definition_max_bytes {
-                    tracing::warn!(
+                    log::warn!(
                         warning = "mcp-definition-over-cap",
                         tool = tool.name,
                         server_id = server.id,
-                        cap = self.config.tool_definition_max_bytes,
+                        cap = self.config.tool_definition_max_bytes;
                         "mcp tool definition exceeds the byte cap — filtered at registration, never reaching the model"
                     );
                     continue;
@@ -910,17 +910,17 @@ impl McpHandle {
                 .iter()
                 .map(|t| t.definition.name.clone())
                 .collect();
-            tracing::warn!(
+            log::warn!(
                 warning = "mcp-tools-trimmed-bound",
                 kept = self.config.tools_max_bound,
-                dropped = dropped.join(", "),
+                dropped = dropped.join(", ");
                 "mcp per-push bound-tool cap trims the binding to first-N in binding order"
             );
             bound.tools.truncate(self.config.tools_max_bound);
         }
         if bound.tools.is_empty() {
-            tracing::warn!(
-                warning = "mcp-soft-unbind",
+            log::warn!(
+                warning = "mcp-soft-unbind";
                 "mcp binding soft-unbound — nothing survived the filter chain, the push proceeds MCP-free"
             );
         }
@@ -1024,13 +1024,13 @@ impl McpHandle {
         );
         match decision {
             ShrinkDecision::Refuse { error } => {
-                tracing::warn!(
+                log::warn!(
                     warning = "mcp-tool-result-refused",
                     server_id = bound.server_id,
                     tool = bound.tool_name,
                     bytes,
                     max_bytes = policy.max_bytes,
-                    err = error,
+                    err = error;
                     "mcp tool result refused because it exceeded the size limit"
                 );
                 let mut outcome =
@@ -1122,13 +1122,13 @@ impl McpHandle {
             .into(),
             outcome: outcome.into(),
         };
-        tracing::debug!(
+        log::debug!(
             narrative = "tool-result-shrink",
             tool = bound.tool_name,
             server_id = bound.server_id,
-            method = ?method,
+            method:? = method,
             outcome,
-            elapsed_ms = started_at.elapsed().as_millis() as u64,
+            elapsed_ms = started_at.elapsed().as_millis() as u64;
             "mcp tool result shrunk to fit the policy budget"
         );
         let mut tool_outcome = ToolOutcome::ok(preview);
@@ -1233,24 +1233,24 @@ fn error_wording(content: &[serde_json::Value]) -> String {
 fn warn_server_unreachable(server: &StaticServer, err: &McpError) {
     let secrets = server.secrets();
     match err {
-        McpError::Egress(refusal) => tracing::warn!(
+        McpError::Egress(refusal) => log::warn!(
             warning = "mcp-egress-refused",
             rule = refusal.rule,
-            server_id = server.id,
+            server_id = server.id;
             "{}",
             scrub(&refusal.message, &secrets)
         ),
-        McpError::Auth { stage, message } => tracing::warn!(
+        McpError::Auth { stage, message } => log::warn!(
             warning = "mcp-auth-failed",
             stage = stage.as_str(),
-            server_id = server.id,
+            server_id = server.id;
             "mcp server auth failed at stage {} — its tools skip until the next refresh names them again (a generation never dies of auth): {}",
             stage.as_str(),
             scrub(message, &secrets)
         ),
-        _ => tracing::warn!(
+        _ => log::warn!(
             warning = "mcp-server-unreachable",
-            server_id = server.id,
+            server_id = server.id;
             "mcp server unreachable at resolution — its tools skip until the next refresh names them again: {}",
             scrub(&err.wording(), &secrets)
         ),

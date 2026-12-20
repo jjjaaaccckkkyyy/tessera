@@ -249,6 +249,16 @@ impl LlmClient {
                 .choice
                 .iter()
                 .any(|part| matches!(part, AssistantContent::ToolCall(_)));
+        log::debug!(
+            model:% = spec.model,
+            served_model = served_model.as_deref().unwrap_or(""),
+            request_id = request_id.as_deref().unwrap_or(""),
+            complete_text,
+            text_bytes = text.len(),
+            input_tokens = usage.input_tokens,
+            output_tokens = usage.output_tokens;
+            "llm single-shot completion finished"
+        );
         Ok((
             GenOutcome {
                 text,

@@ -13,7 +13,7 @@ pub(super) async fn drain_boundary(
     match crate::steering::drain(redis, keys, message_id).await {
         Ok(read) => read,
         Err(error) => {
-            tracing::warn!(%error, message_id, "steer read failed; generation continues unread");
+            log::warn!(error:%, message_id; "steer read failed; generation continues unread");
             crate::steering::SteeringRead::default()
         }
     }
@@ -145,6 +145,15 @@ impl crate::generation::ToolExecutor for SearchExecutor {
                 .map(str::to_owned)
                 .collect()
         });
+        log::debug!(
+            call_id:% = call.id,
+            tool = "web_search",
+            provider = outcome.provider.as_deref().unwrap_or(""),
+            tier:? = outcome.tier,
+            result_count = outcome.result_count,
+            is_error = outcome.is_error;
+            "search tool executed"
+        );
         outcome
     }
 }
@@ -256,6 +265,11 @@ pub(super) fn tool_spec_from_definition(definition: &Value) -> Option<crate::gen
 
 impl crate::generation::ToolExecutor for CombinedExecutor {
     async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        log::debug!(
+            call_id:% = call.id,
+            tool:% = call.name;
+            "dispatching tool call"
+        );
         if call.name == crate::task::REGISTER_TASK_TOOL_NAME {
             return match &self.task {
                 Some(executor) => executor.execute(call).await,

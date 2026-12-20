@@ -260,7 +260,7 @@ impl Compactor {
                         gate: Some("store-unavailable"),
                     });
             }
-            tracing::warn!(%error, "compaction store unavailable");
+            log::warn!(error:%; "compaction store unavailable");
             return outcome.map(|(compacted, _)| compacted);
         }
         let (compacted, detail) = outcome.expect("checked Err above");
@@ -345,9 +345,7 @@ impl Compactor {
                     .await?
                 {
                     crate::context::CompactRewriteOutcome::Missing => {
-                        tracing::warn!(
-                            "compaction rewrite found no stored value — nothing trimmed"
-                        );
+                        log::warn!("compaction rewrite found no stored value — nothing trimmed");
                         Ok((
                             Compacted::Skipped,
                             CompactionDetail {
@@ -361,8 +359,8 @@ impl Compactor {
                         ))
                     }
                     crate::context::CompactRewriteOutcome::StaleRevision => {
-                        tracing::warn!(
-                            expected_revision = context.revision,
+                        log::warn!(
+                            expected_revision = context.revision;
                             "compaction rewrite aborted on stale revision — concurrent compactor won"
                         );
                         Ok((
@@ -378,7 +376,7 @@ impl Compactor {
                         ))
                     }
                     crate::context::CompactRewriteOutcome::Rewritten(kept) => {
-                        tracing::info!(kept, "compacted Agent context into a fresh summary");
+                        log::info!(kept; "compacted Agent context into a fresh summary");
                         Ok((
                             Compacted::Compacted { kept },
                             CompactionDetail {
@@ -428,6 +426,7 @@ pub enum LoadedCompaction {
 }
 
 fn loaded_skip(outcome: crate::observability::CompactionOutcome, gate: &str) -> LoadedCompaction {
+    log::debug!(outcome:?, gate; "compaction skipped");
     LoadedCompaction::Skipped(LoadedSkip {
         outcome,
         model: None,
@@ -479,7 +478,7 @@ pub async fn compact_loaded(
         .as_ref()
         .or_else(|| resolved.routes.first());
     let Some(route) = route_ref else {
-        tracing::warn!("compaction skipped: no inference routes, store stays over cap");
+        log::warn!("compaction skipped: no inference routes, store stays over cap");
         return loaded_skip(CompactionOutcome::Skipped, "no-inference-routes");
     };
     let has_key = match route.service {
@@ -487,7 +486,7 @@ pub async fn compact_loaded(
         crate::generation::RouteService::Isoquant => config.has_isoquant_key,
     };
     if !has_key {
-        tracing::warn!("compaction skipped: no key for the first route, store stays over cap");
+        log::warn!("compaction skipped: no key for the first route, store stays over cap");
         return loaded_skip(CompactionOutcome::Skipped, "no-key-for-route");
     }
     let model = route.model.clone();
@@ -513,7 +512,7 @@ pub async fn compact_loaded(
     let generated =
         match tokio::time::timeout(resolved.total, generator.generate(&spec, |_| {})).await {
             Err(_) => {
-                tracing::warn!("compaction inference timed out — store stays over cap");
+                log::warn!("compaction inference timed out — store stays over cap");
                 return LoadedCompaction::Skipped(LoadedSkip {
                     outcome: CompactionOutcome::DeadlineExceeded,
                     model: Some(model),
@@ -524,7 +523,7 @@ pub async fn compact_loaded(
                 });
             }
             Ok(Err(error)) => {
-                tracing::warn!(%error, "compaction inference failed — store stays over cap");
+                log::warn!(error:%; "compaction inference failed — store stays over cap");
                 let message = error.to_string();
                 return LoadedCompaction::Skipped(LoadedSkip {
                     outcome: CompactionOutcome::InferenceFailed,
@@ -540,7 +539,7 @@ pub async fn compact_loaded(
     let usage = generated.usage.clone();
     let generation_id = generated.generation_id.clone();
     let Some(summary) = parse_summary(&generated.text) else {
-        tracing::warn!("compaction output malformed — store stays over cap");
+        log::warn!("compaction output malformed — store stays over cap");
         return LoadedCompaction::Skipped(LoadedSkip {
             outcome: CompactionOutcome::InferenceFailed,
             model: Some(model),

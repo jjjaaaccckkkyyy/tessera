@@ -750,9 +750,9 @@ impl GuardedFetch {
         stats: &mut FetchCallStats,
     ) -> Result<FetchResponse, FetchError> {
         if let Some(reason) = chain.skip_reason(&request.method) {
-            tracing::debug!(
+            log::debug!(
                 narrative = "fetch-retry",
-                reason,
+                reason;
                 "web_fetch automatic retry skipped"
             );
             stats.retry_note = Some(reason);
@@ -761,9 +761,9 @@ impl GuardedFetch {
         let allowance = fetch_retry_allowance_ms(request.timeout_ms);
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if request.timeout_ms.saturating_sub(elapsed_ms) < allowance + FETCH_RETRY_RESERVE_MS {
-            tracing::debug!(
+            log::debug!(
                 narrative = "fetch-retry",
-                reason = "insufficient-time",
+                reason = "insufficient-time";
                 "web_fetch automatic retry skipped"
             );
             stats.retry_note = Some("insufficient-time");
@@ -777,7 +777,7 @@ impl GuardedFetch {
             None => "other",
         });
         let delay_ms = production_retry_delay_ms();
-        tracing::info!(
+        log::info!(
             narrative = "fetch-retry",
             class = match chain.retry {
                 Some(FetchFailureClass::ConnectionInterrupted) => "connection-interrupted",
@@ -785,7 +785,7 @@ impl GuardedFetch {
                 Some(FetchFailureClass::TransportTimeout) => "transport-timeout",
                 None => "other",
             },
-            delay_ms,
+            delay_ms;
             "web_fetch automatic retry running"
         );
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -803,9 +803,9 @@ impl GuardedFetch {
         stats.chains += 1;
         match retry {
             Ok(Ok(response)) => {
-                tracing::info!(
+                log::info!(
                     narrative = "fetch-retry",
-                    outcome = "recovered",
+                    outcome = "recovered";
                     "web_fetch automatic retry resolved"
                 );
                 stats.ok += 1;
@@ -816,9 +816,9 @@ impl GuardedFetch {
                 Ok(response)
             }
             Ok(Err(retry_chain)) => {
-                tracing::warn!(
+                log::warn!(
                     narrative = "fetch-retry",
-                    outcome = "exhausted",
+                    outcome = "exhausted";
                     "web_fetch automatic retry resolved — the error stands"
                 );
                 stats.error += 1;
@@ -826,9 +826,9 @@ impl GuardedFetch {
                 Err(retry_chain.error)
             }
             Err(_) => {
-                tracing::warn!(
+                log::warn!(
                     narrative = "fetch-retry",
-                    outcome = "exhausted",
+                    outcome = "exhausted";
                     "web_fetch automatic retry resolved — the error stands"
                 );
                 stats.error += 1;

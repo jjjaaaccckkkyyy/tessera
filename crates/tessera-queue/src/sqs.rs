@@ -41,6 +41,13 @@ pub struct SqsFabric {
     heartbeats: HeartbeatBatcher<SqsBatchSender>,
 }
 
+/// Returns a UTF-8-safe short prefix (at most 12 bytes) of an SQS receipt handle
+/// for log correlation without exposing the opaque handle.
+pub fn receipt_prefix(receipt: &str) -> &str {
+    let end = receipt.floor_char_boundary(receipt.len().min(12));
+    &receipt[..end]
+}
+
 impl SqsFabric {
     pub fn new(sdk: &SdkConfig, queue_url: &str) -> Self {
         let client = aws_sdk_sqs::Client::new(sdk);
@@ -65,6 +72,7 @@ impl SqsFabric {
 
     /// Returns the SQS message id.
     pub async fn send(&self, body: &str) -> anyhow::Result<String> {
+        let bytes = body.len();
         let out = self
             .client
             .send_message()
@@ -72,7 +80,9 @@ impl SqsFabric {
             .message_body(body)
             .send()
             .await?;
-        Ok(out.message_id.unwrap_or_default())
+        let sqs_message_id = out.message_id.unwrap_or_default();
+        log::debug!(sqs_message_id:% = sqs_message_id, bytes; "sqs message sent");
+        Ok(sqs_message_id)
     }
 
     /// One long-poll receive of at most one message, with the delivery count
@@ -95,13 +105,23 @@ impl SqsFabric {
             .await
             .map_err(|e| anyhow::anyhow!("{}", DisplayErrorContext(&e)))?;
         let Some(message) = out.messages.unwrap_or_default().into_iter().next() else {
+            log::trace!(wait_seconds; "sqs receive poll empty");
             return Ok(None);
         };
         let (receive_count, sent_timestamp_ms) =
             parse_receive_attributes(message.attributes.as_ref());
         let (Some(body), Some(receipt_handle)) = (message.body, message.receipt_handle) else {
+            log::debug!("sqs message missing body or receipt handle");
             return Ok(None);
         };
+        log::debug!(
+            sqs_message_id = message.message_id.as_deref().unwrap_or(""),
+            delivery_attempt = receive_count,
+            bytes = body.len(),
+            receipt_prefix = receipt_prefix(&receipt_handle),
+            receipt_len = receipt_handle.len();
+            "sqs message received"
+        );
         Ok(Some(Received {
             body,
             receipt_handle,
@@ -116,6 +136,8 @@ impl SqsFabric {
         receipt_handle: &str,
         seconds: i32,
     ) -> Result<(), VisibilityError> {
+        let prefix = receipt_prefix(receipt_handle);
+        let receipt_len = receipt_handle.len();
         match self
             .client
             .change_message_visibility()
@@ -125,13 +147,29 @@ impl SqsFabric {
             .send()
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                log::debug!(
+                    seconds,
+                    receipt_prefix = prefix,
+                    receipt_len;
+                    "sqs visibility changed"
+                );
+                Ok(())
+            }
             Err(error) => {
                 let status = error.raw_response().map(|r| r.status().as_u16());
                 let throttled = error.code().is_some_and(|code| code.contains("Throttl"));
                 let sender_fault = matches!(error, SdkError::ServiceError(_))
                     && status.is_some_and(|s| (400..500).contains(&s))
                     && !throttled;
+                log::debug!(
+                    seconds,
+                    receipt_prefix = prefix,
+                    receipt_len,
+                    status,
+                    sender_fault;
+                    "sqs visibility change failed"
+                );
                 Err(VisibilityError {
                     sender_fault,
                     message: DisplayErrorContext(&error).to_string(),
@@ -141,6 +179,8 @@ impl SqsFabric {
     }
 
     pub async fn delete(&self, receipt_handle: &str) -> anyhow::Result<()> {
+        let prefix = receipt_prefix(receipt_handle);
+        let receipt_len = receipt_handle.len();
         self.client
             .delete_message()
             .queue_url(&self.queue_url)
@@ -148,6 +188,7 @@ impl SqsFabric {
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("{}", DisplayErrorContext(&e)))?;
+        log::debug!(receipt_prefix = prefix, receipt_len; "sqs message deleted");
         Ok(())
     }
 
@@ -357,7 +398,13 @@ impl<S: VisibilityBatchSender> HeartbeatBatcher<S> {
                     }
                 })
                 .collect();
+            let chunk_len = entries.len();
             let outcomes = sender.send_batch(entries).await;
+            log::trace!(
+                chunk_len,
+                ok = outcomes.is_ok();
+                "sqs heartbeat batch flushed"
+            );
             Self::resolve_chunk(chunk, &mut slots, outcomes);
         }
     }

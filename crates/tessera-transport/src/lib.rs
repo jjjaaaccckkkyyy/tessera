@@ -130,13 +130,17 @@ impl LiveSubscription {
         match &mut self.inner {
             LiveSubscriptionInner::Memory(rx) => match rx.recv().await {
                 Ok(sig) => Some(sig),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    log::trace!(skipped; "live subscription lagged; emitting catchup wake");
                     Some(LiveSignal::DurableWake {
                         id: String::new(),
                         kind: "catchup".to_owned(),
                     })
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    log::trace!("live subscription closed");
+                    None
+                }
             },
             LiveSubscriptionInner::Redis(stream) => stream.next().await,
             LiveSubscriptionInner::None => None,
@@ -422,10 +426,12 @@ impl Streams {
             }
             .into());
         }
-        match &self.backend {
-            Backend::Redis(r) => r.register(agent_id, sub, client_id, self.config).await,
-            Backend::Memory(m) => m.register(agent_id, sub, client_id, self.config),
-        }
+        let id = match &self.backend {
+            Backend::Redis(r) => r.register(agent_id, sub, client_id, self.config).await?,
+            Backend::Memory(m) => m.register(agent_id, sub, client_id, self.config)?,
+        };
+        log::debug!(outlet_id:% = id, agent_id, subject = sub, client_id; "outlet registered");
+        Ok(id)
     }
 
     /// Idempotently resolves or provisions a default SSE outlet for
@@ -447,15 +453,17 @@ impl Streams {
             .into());
         }
         let binding_hash = message_outlet_hash(agent_id, sub, client_id, message_id);
-        match &self.backend {
+        let id = match &self.backend {
             Backend::Redis(r) => {
                 r.ensure_for_message(&binding_hash, agent_id, sub, client_id, self.config)
-                    .await
+                    .await?
             }
             Backend::Memory(m) => {
-                m.ensure_for_message(&binding_hash, agent_id, sub, client_id, self.config)
+                m.ensure_for_message(&binding_hash, agent_id, sub, client_id, self.config)?
             }
-        }
+        };
+        log::debug!(outlet_id:% = id, agent_id, message_id, subject = sub, client_id; "outlet ensured for message");
+        Ok(id)
     }
 
     /// Publishes an ephemeral live agent delta (`"delta"`, `"reasoning"`, or
@@ -472,15 +480,26 @@ impl Streams {
         if id.is_empty() || agent_id.is_empty() || message_id.is_empty() || text.is_empty() {
             return Ok(());
         }
+        let bytes = text.len();
         let signal = LiveSignal::Delta {
             message_id: message_id.to_owned(),
             kind: kind.to_owned(),
             text: text.to_owned(),
         };
-        match &self.backend {
+        let res = match &self.backend {
             Backend::Redis(r) => r.publish_delta(id, agent_id, &signal, self.config).await,
             Backend::Memory(m) => m.publish_delta(id, agent_id, signal, self.config),
-        }
+        };
+        log::trace!(
+            outlet_id = id,
+            agent_id,
+            message_id,
+            kind,
+            bytes,
+            ok = res.is_ok();
+            "outlet delta published"
+        );
+        res
     }
 
     /// Subscribes to live signals (ephemeral deltas and instant durable-write
@@ -489,10 +508,12 @@ impl Streams {
         if id.is_empty() {
             return Ok(LiveSubscription::none());
         }
-        match &self.backend {
-            Backend::Redis(r) => r.subscribe(id).await,
-            Backend::Memory(m) => Ok(m.subscribe(id)),
-        }
+        let sub = match &self.backend {
+            Backend::Redis(r) => r.subscribe(id).await?,
+            Backend::Memory(m) => m.subscribe(id),
+        };
+        log::debug!(outlet_id = id, live = sub.is_live(); "outlet subscribed");
+        Ok(sub)
     }
 
     /// Returns `true` iff `id` is a live registration matching `(agent_id, sub, client_id)`.
@@ -508,13 +529,22 @@ impl Streams {
         if id.is_empty() || agent_id.is_empty() {
             return Ok(false);
         }
-        match &self.backend {
+        let allowed = match &self.backend {
             Backend::Redis(r) => {
                 r.authorized(id, agent_id, sub, client_id, self.config)
-                    .await
+                    .await?
             }
-            Backend::Memory(m) => m.authorized(id, agent_id, sub, client_id, self.config),
-        }
+            Backend::Memory(m) => m.authorized(id, agent_id, sub, client_id, self.config)?,
+        };
+        log::debug!(
+            outlet_id = id,
+            agent_id,
+            subject = sub,
+            client_id,
+            allowed;
+            "outlet authorization checked"
+        );
+        Ok(allowed)
     }
 
     /// Looks up the registered `agent_id` for `id` when `(sub, client_id)` matches.
@@ -529,10 +559,18 @@ impl Streams {
         if id.is_empty() {
             return Ok(None);
         }
-        match &self.backend {
-            Backend::Redis(r) => r.agent(id, sub, client_id, self.config).await,
-            Backend::Memory(m) => m.agent(id, sub, client_id, self.config),
-        }
+        let agent = match &self.backend {
+            Backend::Redis(r) => r.agent(id, sub, client_id, self.config).await?,
+            Backend::Memory(m) => m.agent(id, sub, client_id, self.config)?,
+        };
+        log::debug!(
+            outlet_id = id,
+            subject = sub,
+            client_id,
+            found = agent.is_some();
+            "outlet agent lookup"
+        );
+        Ok(agent)
     }
 
     /// Atomically publishes an event onto stream `id` and returns its canonical
@@ -570,14 +608,25 @@ impl Streams {
             }
             .into());
         }
-        let kind = EventKind::parse(kind)?;
-        match &self.backend {
+        let parsed_kind = EventKind::parse(kind)?;
+        let res = match &self.backend {
             Backend::Redis(r) => {
-                r.publish(id, agent_id, message_id, kind, payload, self.config)
+                r.publish(id, agent_id, message_id, parsed_kind, payload, self.config)
                     .await
             }
-            Backend::Memory(m) => m.publish(id, agent_id, message_id, kind, payload, self.config),
+            Backend::Memory(m) => {
+                m.publish(id, agent_id, message_id, parsed_kind, payload, self.config)
+            }
+        };
+        match &res {
+            Ok(event_id) => {
+                log::debug!(outlet_id = id, agent_id, message_id, kind, event_id:% = event_id; "outlet event published");
+            }
+            Err(error) => {
+                log::debug!(outlet_id = id, agent_id, message_id, kind, error:%; "outlet event publish failed");
+            }
         }
+        res
     }
 
     /// Reads one nonblocking bounded page of retained events strictly after
@@ -591,10 +640,17 @@ impl Streams {
         if id.is_empty() || after_id == StreamId::MAX {
             return Ok(Vec::new());
         }
-        match &self.backend {
-            Backend::Redis(r) => r.read(id, after_id, self.config).await,
-            Backend::Memory(m) => m.read(id, after_id, self.config),
-        }
+        let events = match &self.backend {
+            Backend::Redis(r) => r.read(id, after_id, self.config).await?,
+            Backend::Memory(m) => m.read(id, after_id, self.config)?,
+        };
+        log::trace!(
+            outlet_id = id,
+            after,
+            count = events.len();
+            "outlet stream read"
+        );
+        Ok(events)
     }
 }
 

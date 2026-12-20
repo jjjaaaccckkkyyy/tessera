@@ -165,25 +165,29 @@ pub(super) async fn settle<R: Responder>(
         .arg(shared.knobs.record_ttl_seconds)
         .ignore();
     if let Err(error) = settling.query_async::<()>(&mut shared.redis.clone()).await {
-        tracing::error!(%error, "settling MULTI failed — message left for redelivery");
+        log::error!(error:%; "settling MULTI failed — message left for redelivery");
         return;
     }
+    log::debug!(stage = "settling_marked", outcome:? = body.outcome; "settle stage completed");
     let body = match shared
         .outlet
         .deliver(&body, envelope.outlet_id(), envelope.reply_to().as_ref())
         .await
     {
-        Ok(canonical) => canonical,
+        Ok(canonical) => {
+            log::debug!(stage = "outlet_delivered", outlet_id = envelope.outlet_id().unwrap_or(""), outcome:? = canonical.outcome; "settle stage completed");
+            canonical
+        }
         Err(error) => {
             if shared.outlet.is_streaming() {
-                tracing::error!(
-                    outcome = ?body.outcome,
-                    %error,
+                log::error!(
+                    outcome:? = body.outcome,
+                    error:%;
                     "streaming outlet failed — message left for redelivery"
                 );
                 return;
             }
-            tracing::error!(outcome = ?body.outcome, %error, "outlet exhausted — reply lost");
+            log::error!(outcome:? = body.outcome, error:%; "outlet exhausted — reply lost");
             body
         }
     };
@@ -193,9 +197,10 @@ pub(super) async fn settle<R: Responder>(
     // stale, and cap-exceeded settles never touch the store.
     if let Err(error) = crate::context::append_settled_pair(&shared.context, envelope, &body).await
     {
-        tracing::error!(%error, "context append failed — message left for redelivery");
+        log::error!(error:%; "context append failed — message left for redelivery");
         return;
     }
+    log::debug!(stage = "context_appended"; "settle stage completed");
     let verdict = TaskDoneVerdict::of(&body);
     let marks = settle_marks(
         &shared.keys,
@@ -214,11 +219,17 @@ pub(super) async fn settle<R: Responder>(
         Ok((json, ..)) => {
             let dropped = crate::record::cleared_steering_count(json);
             if dropped > 0 {
-                tracing::warn!(dropped, "settle dropped steering entries");
+                log::warn!(dropped; "settle dropped steering entries");
             }
+            log::debug!(
+                stage = "marks_settled",
+                dropped,
+                verdict = verdict.as_str();
+                "settle stage completed"
+            );
         }
         Err(error) => {
-            tracing::error!(%error, "settled marks MULTI failed — message left for redelivery");
+            log::error!(error:%; "settled marks MULTI failed — message left for redelivery");
             return;
         }
     }
@@ -237,15 +248,15 @@ pub(super) async fn settle<R: Responder>(
     if let Some(compactor) = &shared.compactor {
         match compactor.compact_settled(envelope, &body, parent).await {
             Ok(crate::compaction::Compacted::Compacted { kept }) => {
-                tracing::info!(kept, "compacted Agent context after settle");
+                log::info!(kept; "compacted Agent context after settle");
             }
             Ok(crate::compaction::Compacted::Skipped) => {}
             Err(error) => {
-                tracing::warn!(%error, "compaction failed — store left for the next settle");
+                log::warn!(error:%; "compaction failed — store left for the next settle");
             }
         }
     }
-    tracing::info!(outcome = ?body.outcome, verdict = verdict.as_str(), ?disposition, "settled");
+    log::info!(outcome:? = body.outcome, verdict = verdict.as_str(), disposition:?; "settled");
 }
 
 #[cfg(test)]

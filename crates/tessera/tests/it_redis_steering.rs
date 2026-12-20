@@ -8,11 +8,11 @@ mod it_support;
 mod support;
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
+use log::kv::{Key, Value as KvValue, VisitSource};
 use opentelemetry::Value as Attr;
 use opentelemetry_sdk::{
     error::OTelSdkResult,
@@ -27,16 +27,12 @@ use tessera::generation::{GenerationConfig, Generator, OpenRouterConfig};
 use tessera::intake::{Access, Door, Inlet, InletOutcome, Push, serve};
 use tessera::keys::Keys;
 use tessera::observability::Tracer;
+use tessera::observability::log_context;
 use tessera::steering::{AppendOutcome, STEERING_CAP, SteeringDeps, SteeringKnobs, append, drain};
 use tessera::task::{TaskKnobs, TaskRegistry};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use tracing::field::{Field, Visit};
-use tracing::{Event, Subscriber};
-use tracing_subscriber::Layer;
-use tracing_subscriber::layer::{Context, SubscriberExt};
-use tracing_subscriber::util::SubscriberInitExt;
 
 use it_support::{inference, redis_url, run_suffix};
 use support::mock_openai;
@@ -80,30 +76,12 @@ impl LogLine {
     }
 }
 
-struct Visitor {
-    fields: BTreeMap<String, String>,
-}
+struct KvCollector(BTreeMap<String, String>);
 
-impl Visit for Visitor {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.fields.insert(field.name().into(), value.into());
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.fields
-            .insert(field.name().into(), format!("{value:?}"));
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields.insert(field.name().into(), value.to_string());
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields.insert(field.name().into(), value.to_string());
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields.insert(field.name().into(), value.to_string());
+impl<'kvs> VisitSource<'kvs> for KvCollector {
+    fn visit_pair(&mut self, key: Key<'kvs>, value: KvValue<'kvs>) -> Result<(), log::kv::Error> {
+        self.0.insert(key.as_str().into(), value.to_string());
+        Ok(())
     }
 }
 
@@ -117,19 +95,26 @@ struct CaptureInner {
     lines: Mutex<Vec<LogLine>>,
 }
 
-impl<S: Subscriber> Layer<S> for Capture {
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let mut visitor = Visitor {
-            fields: BTreeMap::new(),
-        };
-        event.record(&mut visitor);
-        let message = visitor.fields.remove("message").unwrap_or_default();
+impl log::Log for Capture {
+    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let mut fields = BTreeMap::new();
+        for (k, v) in log_context::current_fields() {
+            fields.insert(k.to_owned(), v);
+        }
+        let mut collector = KvCollector(fields);
+        let _ = record.key_values().visit(&mut collector);
         self.inner.lines.lock().unwrap().push(LogLine {
-            level: event.metadata().level().to_string(),
-            message,
-            fields: visitor.fields,
+            level: record.level().to_string(),
+            message: record.args().to_string(),
+            fields: collector.0,
         });
     }
+
+    fn flush(&self) {}
 }
 
 impl Capture {
@@ -147,7 +132,8 @@ impl Capture {
 
 static INSTALLED: LazyLock<Capture> = LazyLock::new(|| {
     let capture = Capture::default();
-    tracing_subscriber::registry().with(capture.clone()).init();
+    log::set_boxed_logger(Box::new(capture.clone())).expect("install test capture logger");
+    log::set_max_level(log::LevelFilter::Trace);
     capture
 });
 

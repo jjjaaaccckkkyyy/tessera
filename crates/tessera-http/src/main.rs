@@ -1,6 +1,5 @@
 //! `tessera-http`: standalone HTTP intake, OAuth 2.1, and SSE streaming server.
 
-use std::io::IsTerminal;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -15,9 +14,6 @@ use tessera_store::steering::SteeringDeps;
 use tessera_store::task::{TaskKnobs, TaskRegistry};
 use tessera_transport::Streams;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,17 +28,11 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tessera_observability::load_dotenv()?;
     let cli = Cli::parse();
     let config = HttpConfig::from_args(&cli.args)?;
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal());
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt_layer)
-        .try_init();
+    tessera_observability::init_logging(tessera_observability::DEFAULT_LOG_FILTER)?;
 
     let auth_config: tessera_auth::AuthConfig = serde_json::from_slice(
         &tokio::fs::read(&config.auth_config_file)
@@ -122,10 +112,10 @@ async fn main() -> anyhow::Result<()> {
         .listen(1024)
         .with_context(|| format!("binding HTTP intake port {}", config.intake.port))?;
     let port = listener.local_addr()?.port();
-    tracing::info!(
+    log::info!(
         port,
         max_backlog = config.intake.max_backlog,
-        claim_check = config.claim_bucket.is_some(),
+        claim_check = config.claim_bucket.is_some();
         "tessera-http listening"
     );
 
@@ -156,5 +146,5 @@ async fn shutdown_signal() {
         () = interrupt => {}
         () = terminate => {}
     }
-    tracing::info!("shutdown requested; draining tessera-http");
+    log::info!("shutdown requested; draining tessera-http");
 }

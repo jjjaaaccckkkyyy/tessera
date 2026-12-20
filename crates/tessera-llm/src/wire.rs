@@ -53,6 +53,13 @@ impl Wire for TesseraWire {
             && let Body::Bytes(bytes) = encoded.request.body_mut()
             && let Ok(mut body) = serde_json::from_slice::<Value>(bytes)
         {
+            log::trace!(
+                model:% = self.model,
+                has_prompt_parts = self.prompt_parts.is_some(),
+                needs_cache,
+                needs_session;
+                "patching llm wire request"
+            );
             if let Some(parts) = &self.prompt_parts {
                 patch_prompt_parts(&mut body, parts);
             }

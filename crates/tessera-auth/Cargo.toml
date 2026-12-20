@@ -24,7 +24,7 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
-tracing.workspace = true
+log.workspace = true
 url.workspace = true
 uuid.workspace = true
 webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"] }

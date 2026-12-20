@@ -52,6 +52,7 @@ pub struct MockServer {
 }
 
 pub async fn start() -> MockServer {
+    super::init_test_logging();
     let recorded = Recorded::default();
     let app = Router::new()
         .route("/chat/completions", post(chat))

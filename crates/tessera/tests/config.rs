@@ -16,9 +16,7 @@ fn run_config_raw(args: &[&str]) -> Result<RunConfig, String> {
     let mut argv = vec!["tessera", "run"];
     argv.extend_from_slice(args);
     let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
-    let Sub::Run(run) = cli.command else {
-        panic!("not run")
-    };
+    let Sub::Run(run) = cli.command;
     RunConfig::from_args(&run).map_err(|e| e.to_string())
 }
 
@@ -493,7 +491,11 @@ fn run_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
 
 fn tessera_run(env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tessera"));
-    command.arg("run").args(args);
+    command
+        .arg("run")
+        .args(args)
+        .env("TESSERA_NO_DOTENV", "1")
+        .env_remove("TESSERA_ENV_FILE");
     for key in [
         "AUTH_CONFIG_FILE",
         "CONTEXT_TABLE",

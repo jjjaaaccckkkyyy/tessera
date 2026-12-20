@@ -29,7 +29,7 @@ fn config_doc_flags_named() {
     let mut flags = Vec::new();
     longs(&cmd, &mut flags);
     assert!(
-        flags.len() > 100,
+        flags.len() > 90,
         "expected the full served flag set, got {}",
         flags.len()
     );

@@ -211,48 +211,93 @@ impl KeyRing {
             || claims_b64.is_empty()
             || sig_b64.is_empty()
         {
+            log::debug!(reason = "malformed_jwt"; "jwt verification rejected");
             return None;
         }
 
-        let header_bytes = URL_SAFE_NO_PAD.decode(header_b64).ok()?;
-        let header: JwtHeader = serde_json::from_slice(&header_bytes).ok()?;
+        let Some(header_bytes) = URL_SAFE_NO_PAD.decode(header_b64).ok() else {
+            log::debug!(reason = "invalid_header_b64"; "jwt verification rejected");
+            return None;
+        };
+        let Some(header) = serde_json::from_slice::<JwtHeader>(&header_bytes).ok() else {
+            log::debug!(reason = "invalid_header_json"; "jwt verification rejected");
+            return None;
+        };
         if header.alg != "EdDSA" {
+            log::debug!(reason = "invalid_alg", alg:% = header.alg; "jwt verification rejected");
             return None;
         }
         if let Some(typ) = header.typ.as_deref()
             && !typ.eq_ignore_ascii_case("at+jwt")
             && !typ.eq_ignore_ascii_case("jwt")
         {
+            log::debug!(reason = "invalid_typ", kid:% = header.kid; "jwt verification rejected");
             return None;
         }
         if header.kid.is_empty() {
+            log::debug!(reason = "empty_kid"; "jwt verification rejected");
             return None;
         }
-        let vk = self.verifying.get(&header.kid)?;
+        let Some(vk) = self.verifying.get(&header.kid) else {
+            log::debug!(reason = "unknown_kid", kid:% = header.kid; "jwt verification rejected");
+            return None;
+        };
 
-        let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
-        let sig = Signature::from_slice(&sig_bytes).ok()?;
+        let Some(sig_bytes) = URL_SAFE_NO_PAD.decode(sig_b64).ok() else {
+            log::debug!(reason = "invalid_sig_b64", kid:% = header.kid; "jwt verification rejected");
+            return None;
+        };
+        let Some(sig) = Signature::from_slice(&sig_bytes).ok() else {
+            log::debug!(reason = "invalid_sig_bytes", kid:% = header.kid; "jwt verification rejected");
+            return None;
+        };
         let signing_input_len = header_b64.len() + 1 + claims_b64.len();
         let signing_input = token.get(..signing_input_len)?;
-        vk.verify_strict(signing_input.as_bytes(), &sig).ok()?;
+        if vk.verify_strict(signing_input.as_bytes(), &sig).is_err() {
+            log::debug!(reason = "bad_signature", kid:% = header.kid; "jwt verification rejected");
+            return None;
+        }
 
-        let claims_bytes = URL_SAFE_NO_PAD.decode(claims_b64).ok()?;
-        let claims: JwtClaims = serde_json::from_slice(&claims_bytes).ok()?;
+        let Some(claims_bytes) = URL_SAFE_NO_PAD.decode(claims_b64).ok() else {
+            log::debug!(reason = "invalid_claims_b64", kid:% = header.kid; "jwt verification rejected");
+            return None;
+        };
+        let Some(claims) = serde_json::from_slice::<JwtClaims>(&claims_bytes).ok() else {
+            log::debug!(reason = "invalid_claims_json", kid:% = header.kid; "jwt verification rejected");
+            return None;
+        };
         if claims.iss != expected_issuer {
+            log::debug!(reason = "issuer_mismatch", kid:% = header.kid; "jwt verification rejected");
             return None;
         }
         if !claims.aud.matches(expected_audience) {
+            log::debug!(reason = "audience_mismatch", kid:% = header.kid; "jwt verification rejected");
             return None;
         }
         if claims.sub.trim().is_empty() || claims.client_id.trim().is_empty() {
+            log::debug!(reason = "empty_principal_claim", kid:% = header.kid; "jwt verification rejected");
             return None;
         }
         if now >= claims.exp {
+            log::debug!(
+                reason = "expired",
+                kid:% = header.kid,
+                subject:% = claims.sub,
+                client_id:% = claims.client_id;
+                "jwt verification rejected"
+            );
             return None;
         }
         if let Some(nbf) = claims.nbf
             && now < nbf
         {
+            log::debug!(
+                reason = "not_yet_valid",
+                kid:% = header.kid,
+                subject:% = claims.sub,
+                client_id:% = claims.client_id;
+                "jwt verification rejected"
+            );
             return None;
         }
 

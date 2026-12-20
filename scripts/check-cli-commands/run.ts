@@ -24,7 +24,7 @@ function registeredCommands(): Set<string> {
 }
 
 function scanFiles(): string[] {
-  const files = ['README.md', 'GLOSSARY.md', 'AGENTS.md'];
+  const files = ['README.md', 'ARCHITECTURE.md', 'GLOSSARY.md', 'AGENTS.md'];
   try {
     for (const f of readdirSync(join(ROOT, 'docs', 'agents'))) {
       files.push(`docs/agents/${f}`);

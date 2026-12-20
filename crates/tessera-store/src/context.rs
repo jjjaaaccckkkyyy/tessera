@@ -433,7 +433,7 @@ pub async fn ensure_context_table(
         .await
     {
         // Repeated enablement returns ValidationException once TTL is active.
-        tracing::debug!(table = table_name, %err, "update_time_to_live ignored");
+        log::debug!(table = table_name, err:%; "update_time_to_live ignored");
     }
 
     Ok(())
@@ -821,12 +821,15 @@ async fn load_dynamo(
     for attempt in 0..MAX_READ_ATTEMPTS {
         let now = now_epoch_secs();
         let Some(raw_meta) = get_meta_raw(client, table_name, pk).await? else {
+            log::debug!(table = table_name, outcome = "missing"; "context loaded");
             return Ok(AgentContext::empty());
         };
         let Some(meta) = parse_meta(&raw_meta) else {
+            log::debug!(table = table_name, outcome = "malformed"; "context loaded");
             return Ok(AgentContext::empty());
         };
         if meta.expires_at <= now {
+            log::debug!(table = table_name, outcome = "expired"; "context loaded");
             return Ok(AgentContext::empty());
         }
 
@@ -861,6 +864,14 @@ async fn load_dynamo(
             return Ok(AgentContext::empty());
         }
 
+        log::debug!(
+            table = table_name,
+            epoch = meta.epoch,
+            revision = meta.revision,
+            message_count = outcome.messages.len(),
+            attempt;
+            "context loaded"
+        );
         return Ok(AgentContext {
             summary: meta.summary,
             messages: outcome.messages,
@@ -1387,6 +1398,12 @@ async fn refresh_epoch_item_ttls(
             _ => break,
         }
     }
+    log::trace!(
+        table = table_name,
+        epoch,
+        stale_count = stale_sks.len();
+        "refreshing context item ttls"
+    );
 
     let mut join_set = JoinSet::new();
     for sk in stale_sks {
@@ -1452,7 +1469,7 @@ async fn delete_turn_sks(client: &DynamoClient, table_name: &str, pk: &str, sks:
                         .unwrap_or_default();
                 }
                 Err(err) => {
-                    tracing::debug!(table = table_name, %err, "best-effort turn cleanup failed");
+                    log::debug!(table = table_name, err:%; "best-effort turn cleanup failed");
                     break;
                 }
             }
@@ -1469,62 +1486,38 @@ pub async fn append_settled_pair(
     body: &CallbackBody,
 ) -> Result<Option<u64>, ContextError> {
     if body.outcome != Outcome::Delivered {
+        log::debug!(
+            message_id:% = envelope.message_id(),
+            outcome:? = body.outcome;
+            "context append skipped for non-delivered outcome"
+        );
         return Ok(None);
     }
     let Some(reply) = body.reply_text.as_deref() else {
+        log::debug!(
+            message_id:% = envelope.message_id();
+            "context append skipped: missing reply text"
+        );
         return Ok(None);
     };
-    store
+    let count = store
         .append_delivered(
             envelope.agent_id(),
             envelope.interface_id(),
             envelope.message_text(),
             reply,
         )
-        .await
-        .map(Some)
-}
-
-/// Eviction chunk size for Simulator session context so the surviving prefix
-/// stays cache-stable across turns instead of shifting every turn.
-pub const CONTEXT_EVICTION_CHUNK: usize = 40;
-
-/// In-memory conversation history for one simulator session: pairs of human
-/// message and delivered AI reply, oldest first. Used when no DynamoDB
-/// [`ContextStore`] rides (simulator).
-#[derive(Debug, Default)]
-pub struct SessionMemory {
-    exchanges: Vec<(String, String)>,
-}
-
-impl SessionMemory {
-    /// Records one delivered exchange. Drops the oldest `CONTEXT_EVICTION_CHUNK`
-    /// messages once the cap is exceeded so the surviving prefix stays stable
-    /// for provider prompt caching.
-    pub fn record(&mut self, human: String, ai: String) {
-        self.exchanges.push(("user".into(), human));
-        self.exchanges.push(("assistant".into(), ai));
-        if self.exchanges.len() > CONTEXT_MESSAGE_CAP {
-            let drain = CONTEXT_EVICTION_CHUNK.min(self.exchanges.len());
-            self.exchanges.drain(..drain);
-        }
-    }
-
-    pub fn exchanges(&self) -> Vec<(String, String)> {
-        self.exchanges.clone()
-    }
-
-    pub fn clear(&mut self) {
-        self.exchanges.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.exchanges.len() / 2
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.exchanges.is_empty()
-    }
+        .await?;
+    log::debug!(
+        message_id:% = envelope.message_id(),
+        agent_id:% = envelope.agent_id(),
+        interface_id:% = envelope.interface_id(),
+        human_bytes = envelope.message_text().len(),
+        ai_bytes = reply.len(),
+        live_messages = count;
+        "context pair appended"
+    );
+    Ok(Some(count))
 }
 
 #[cfg(test)]

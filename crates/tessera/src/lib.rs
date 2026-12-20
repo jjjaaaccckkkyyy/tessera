@@ -12,5 +12,3 @@ pub mod cli;
 pub mod config;
 pub mod daemon;
 pub mod generation;
-pub mod simulate;
-pub use tessera_sim::attachments as simulate_attachments;

@@ -134,10 +134,10 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
     if let Some(asked) = asked_effort
         && asked > config.effort_max
     {
-        tracing::warn!(
+        log::warn!(
             warning = "effort-ceiling-clamp",
             asked_effort = asked.as_str(),
-            ceiling_effort = config.effort_max.as_str(),
+            ceiling_effort = config.effort_max.as_str();
             "the push's effort ask clamped to the operator's ceiling"
         );
     }
@@ -145,10 +145,10 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
     if let Some(asked) = asked_max_tokens
         && asked > config.max_output_tokens
     {
-        tracing::warn!(
+        log::warn!(
             warning = "max-output-tokens-ceiling-clamp",
             asked = asked,
-            ceiling = config.max_output_tokens,
+            ceiling = config.max_output_tokens;
             "the push's output token ask clamped to the operator's ceiling"
         );
     }
@@ -200,11 +200,11 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
     let asked = envelope.generation_bounds();
     let total_ms = match asked.total_ms {
         Some(total) if total > config.total_ceiling_ms => {
-            tracing::warn!(
+            log::warn!(
                 warning = "generation-total-clamp",
                 asked_total_ms = total,
                 effective_total_ms = config.total_ceiling_ms,
-                ceiling_ms = config.total_ceiling_ms,
+                ceiling_ms = config.total_ceiling_ms;
                 "generation totalMs clamped to the operator total ceiling"
             );
             config.total_ceiling_ms
@@ -214,11 +214,11 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
     };
     let idle_tightened = match asked.idle_ms {
         Some(idle) if idle > config.idle_timeout_ms => {
-            tracing::warn!(
+            log::warn!(
                 warning = "generation-idle-clamp",
                 asked_idle_ms = idle,
                 effective_idle_ms = config.idle_timeout_ms,
-                operator_idle_ms = config.idle_timeout_ms,
+                operator_idle_ms = config.idle_timeout_ms;
                 "generation idleMs clamped TIGHTEN-only to the operator window"
             );
             config.idle_timeout_ms
@@ -234,21 +234,21 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
                 .is_some_and(|ceiling| asked > ceiling) =>
         {
             let ceiling = config.recursion_limit.expect("guarded by is_some_and");
-            tracing::warn!(
+            log::warn!(
                 warning = "generation-recursion-clamp",
                 asked_recursion_limit = asked,
                 effective_recursion_limit = ceiling,
-                ceiling = ceiling,
+                ceiling = ceiling;
                 "generation recursionLimit clamped to the operator recursion ceiling"
             );
             Some(ceiling)
         }
         Some(asked) if asked < RECURSION_FLOOR => {
-            tracing::warn!(
+            log::warn!(
                 warning = "generation-recursion-limit-floor",
                 asked_recursion_limit = asked,
                 effective_recursion_limit = RECURSION_FLOOR,
-                recursion_floor = RECURSION_FLOOR,
+                recursion_floor = RECURSION_FLOOR;
                 "the push recursionLimit was raised to the fixed graph recursion floor"
             );
             Some(RECURSION_FLOOR)
@@ -271,6 +271,16 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
         recursion_limit,
     });
 
+    log::debug!(
+        message_id:% = envelope.message_id(),
+        agent_id:% = envelope.agent_id(),
+        route_count = routes.len(),
+        primary_model = routes.first().map(|r| r.model.as_str()).unwrap_or(""),
+        total_ms,
+        idle_ms,
+        recursion_steps;
+        "generation policy resolved"
+    );
     Resolved {
         routes,
         recursion_steps,

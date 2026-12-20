@@ -46,6 +46,7 @@ impl Owners {
             self.reserve(format!("agent#{agent}"), binding).await?,
             "agent ID collision"
         );
+        log::debug!(subject, client_id = client, agent_id:% = agent; "owner agent created");
         Ok(agent)
     }
 
@@ -58,10 +59,18 @@ impl Owners {
         if agent.len() > tessera_core::envelope::AGENT_ID_MAX {
             return Ok(false);
         }
-        Ok(self
+        let allowed = self
             .get(format!("agent#{agent}"))
             .await?
-            .is_some_and(|b| b.subject == subject && b.client == client && b.agent == agent))
+            .is_some_and(|b| b.subject == subject && b.client == client && b.agent == agent);
+        log::debug!(
+            subject,
+            client_id = client,
+            agent_id = agent,
+            allowed;
+            "owner agent check"
+        );
+        Ok(allowed)
     }
 
     pub async fn owns_message(
@@ -70,10 +79,18 @@ impl Owners {
         client: &str,
         message: &str,
     ) -> anyhow::Result<bool> {
-        Ok(self
+        let allowed = self
             .get(Self::message_key(message))
             .await?
-            .is_some_and(|b| b.subject == subject && b.client == client))
+            .is_some_and(|b| b.subject == subject && b.client == client);
+        log::debug!(
+            subject,
+            client_id = client,
+            message_id = message,
+            allowed;
+            "owner message check"
+        );
+        Ok(allowed)
     }
 
     pub async fn bind_message(
@@ -83,15 +100,25 @@ impl Owners {
         agent: &str,
         message: &str,
     ) -> anyhow::Result<bool> {
-        self.reserve(
-            Self::message_key(message),
-            Binding {
-                subject: subject.into(),
-                client: client.into(),
-                agent: agent.into(),
-            },
-        )
-        .await
+        let bound = self
+            .reserve(
+                Self::message_key(message),
+                Binding {
+                    subject: subject.into(),
+                    client: client.into(),
+                    agent: agent.into(),
+                },
+            )
+            .await?;
+        log::debug!(
+            subject,
+            client_id = client,
+            agent_id = agent,
+            message_id = message,
+            bound;
+            "owner message bind"
+        );
+        Ok(bound)
     }
 
     async fn get(&self, key: String) -> anyhow::Result<Option<Binding>> {

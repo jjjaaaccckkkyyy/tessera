@@ -139,6 +139,14 @@ pub fn apply_prompt_cache_breakpoints(
         }
     }
 
+    if !targets.is_empty() {
+        log::trace!(
+            model,
+            messages = messages.len(),
+            breakpoint_count = targets.len();
+            "prompt cache breakpoints applied"
+        );
+    }
     for idx in targets {
         attach_cache_control_to_message(&mut messages[idx]);
     }

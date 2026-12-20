@@ -1,25 +1,10 @@
-//! The attempt-start ambient line. Kept in its own test binary: tracing
-//! caches callsite interest per process, and a thread-local subscriber set
-//! while other tests hit the same callsites concurrently can miss events.
+//! The attempt-start ambient line. Kept in its own test binary because `log`
+//! installs one global logger per process.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+mod support;
 
 use serde_json::json;
-use tessera::observability::{AttemptStart, Tracer};
-
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+use tessera::observability::{AttemptStart, LogFormat, Tracer};
 
 fn start(ambient: Option<&serde_json::Value>) -> AttemptStart<'_> {
     AttemptStart {
@@ -41,20 +26,13 @@ fn start(ambient: Option<&serde_json::Value>) -> AttemptStart<'_> {
 
 #[test]
 fn an_attempt_with_ambient_logs_the_carried_facts_at_start() {
-    let captured = Captured::default();
-    let sink = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || sink.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let capture = support::log_capture::LogCapture::start_sync("debug", LogFormat::Text);
 
     let tracer = Tracer::disabled();
     let ambient = json!({"timezone": "Europe/Paris", "locale": "fr-FR"});
     let _attempt = tracer.begin_attempt(&start(Some(&ambient)));
 
-    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let log = capture.snapshot();
     let line = log
         .lines()
         .find(|l| l.contains("ambient-facts"))
@@ -66,19 +44,12 @@ fn an_attempt_with_ambient_logs_the_carried_facts_at_start() {
 
 #[test]
 fn an_attempt_without_ambient_logs_no_facts_line() {
-    let captured = Captured::default();
-    let sink = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || sink.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let capture = support::log_capture::LogCapture::start_sync("debug", LogFormat::Text);
 
     let tracer = Tracer::disabled();
     let _attempt = tracer.begin_attempt(&start(None));
 
-    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let log = capture.snapshot();
     assert!(
         !log.contains("ambient-facts"),
         "ambient-free attempts stay silent, got:\n{log}"

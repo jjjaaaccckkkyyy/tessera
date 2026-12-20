@@ -136,6 +136,13 @@ impl PlanHook for PlanReporter {
         // The gate runs before the dedup so a held round never consumes
         // its iteration.
         if round.blocked || !round.registered {
+            log::debug!(
+                message_id:% = self.message_id,
+                iteration = round.iteration,
+                blocked = round.blocked,
+                registered = round.registered;
+                "plan line skipped by gate"
+            );
             return;
         }
         // One event per iteration: a redelivered round resubmits nothing.
@@ -161,10 +168,16 @@ impl PlanHook for PlanReporter {
         ) {
             Ok(event) => event,
             Err(error) => {
-                tracing::debug!(%error, message_id = %self.message_id, "plan line invalid — the line is lost, generation continues");
+                log::debug!(error:%, message_id:% = self.message_id; "plan line invalid — the line is lost, generation continues");
                 return;
             }
         };
+        log::debug!(
+            message_id:% = self.message_id,
+            outlet_id = self.outlet_id.as_deref().unwrap_or(""),
+            iteration = round.iteration;
+            "plan line submitted"
+        );
         self.outlet
             .submit_plan_to(&event, self.outlet_id.as_deref(), self.reply_to.as_ref());
     }

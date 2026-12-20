@@ -49,6 +49,7 @@ export function checkAdrLedger(): void {
   const ledger = new Set(numbers);
   const citationFiles = [
     join(ROOT, 'README.md'),
+    join(ROOT, 'ARCHITECTURE.md'),
     join(ROOT, 'GLOSSARY.md'),
     join(ROOT, 'AGENTS.md'),
     ...walk(join(ROOT, 'docs'), []),

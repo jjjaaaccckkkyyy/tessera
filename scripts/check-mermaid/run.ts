@@ -27,7 +27,7 @@ export function checkMermaid(): Promise<void> {
       walk(join(p, e));
     }
   };
-  for (const root of ['README.md', 'GLOSSARY.md', 'AGENTS.md', 'docs']) {
+  for (const root of ['README.md', 'ARCHITECTURE.md', 'GLOSSARY.md', 'AGENTS.md', 'docs']) {
     try {
       walk(join(ROOT, root));
     } catch { /* optional doc root */ }

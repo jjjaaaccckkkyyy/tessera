@@ -46,6 +46,7 @@ pub async fn serve_health_probe(
                 },
                 _ => ("404 Not Found", r#"{"error":"not found"}"#),
             };
+            log::trace!(path, status; "worker health probe answered");
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()

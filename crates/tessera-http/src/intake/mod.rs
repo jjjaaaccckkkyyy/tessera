@@ -153,6 +153,7 @@ impl<I: Inlet> Door<I> {
                     let draining = draining.clone();
                     async move {
                         if draining.is_cancelled() {
+                            log::debug!("intake rejected request while draining");
                             return closing(
                                 StatusCode::SERVICE_UNAVAILABLE,
                                 json!({"error":"draining"}),
@@ -162,6 +163,7 @@ impl<I: Inlet> Door<I> {
                     }
                 },
             ))
+            .layer(axum::middleware::from_fn(http_request_span))
     }
 
     pub fn start_draining(&self) {
@@ -209,6 +211,7 @@ impl<I: Inlet> Door<I> {
         }
         if request.method() != Method::POST || uri.path() != ENVELOPES_PATH || uri.query().is_some()
         {
+            log::debug!(method:% = request.method(), path:% = uri.path(); "intake route not found");
             return closing(StatusCode::NOT_FOUND, json!({"error": "not found"}));
         }
         let wants_sse = accepts_sse(request.headers());
@@ -236,13 +239,13 @@ impl<I: Inlet> Door<I> {
                 return closing(StatusCode::PAYLOAD_TOO_LARGE, self.body_cap_detail());
             }
             Err(BodyError::Broken(error)) => {
-                tracing::debug!(%error, "intake request body could not be read");
+                log::debug!(error:%; "intake request body could not be read");
                 return closing(StatusCode::BAD_REQUEST, json!({"error": "bad request"}));
             }
         };
         let threshold = self.inner.config.body_warn_bytes;
         if body.len() > threshold {
-            tracing::warn!(bytes = body.len(), threshold, caller = %caller.name, "intake body exceeds warn threshold");
+            log::warn!(bytes = body.len(), threshold, caller:% = caller.name; "intake body exceeds warn threshold");
         }
         let wire: Value = match serde_json::from_slice(&body) {
             Ok(wire) => wire,
@@ -264,7 +267,7 @@ impl<I: Inlet> Door<I> {
         match redis::cmd("PING").query_async::<String>(&mut con).await {
             Ok(_) => respond(StatusCode::OK, json!({"status": "ready"})),
             Err(error) => {
-                tracing::warn!(%error, "readiness redis ping failed");
+                log::warn!(error:%; "readiness redis ping failed");
                 respond(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"status": "unavailable"}),
@@ -309,6 +312,7 @@ impl<I: Inlet> Door<I> {
         if submission.prompt.trim().is_empty() {
             return schema_error("prompt: must be a non-empty string");
         }
+        let auto_created_agent = submission.agent_id.is_none();
         let agent_id = match submission.agent_id {
             Some(id) if !id.trim().is_empty() => id,
             Some(_) => return schema_error("agentId: must be non-empty when provided"),
@@ -335,6 +339,16 @@ impl<I: Inlet> Door<I> {
             .message_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        log::debug!(
+            message_id:% = message_id,
+            agent_id:% = agent_id,
+            interface_id:% = interface_id,
+            outlet_id = outlet_id.as_deref().unwrap_or(""),
+            auto_created_agent,
+            wants_sse,
+            prompt_bytes = submission.prompt.len();
+            "prompt submission normalized"
+        );
         let queued_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let mut wire = json!({
             "v": 1,
@@ -381,7 +395,10 @@ impl<I: Inlet> Door<I> {
     async fn admit(&self, caller: &Caller, wire: Value, wants_sse: bool) -> Response {
         let mut envelope = match validate_envelope(&wire, &self.inner.inference.default_route) {
             Ok(envelope) => envelope,
-            Err(detail) => return schema_error(&detail),
+            Err(detail) => {
+                log::debug!(reason = "schema_invalid"; "intake envelope rejected");
+                return schema_error(&detail);
+            }
         };
         if envelope.traceparent().is_none() {
             use opentelemetry::trace::TraceContextExt as _;
@@ -401,12 +418,25 @@ impl<I: Inlet> Door<I> {
         if let Some(path) = envelope.actor_path()
             && !caller.actor
         {
+            log::debug!(
+                message_id:% = envelope.message_id(),
+                agent_id:% = envelope.agent_id(),
+                client_id:% = caller.name,
+                reason = "actor_scope_missing";
+                "intake envelope rejected"
+            );
             return schema_error(&format!(
                 "{path}: caller '{}' is not actor-enabled",
                 caller.name
             ));
         }
         if queued_in_future(envelope.queued_at(), Utc::now()) {
+            log::debug!(
+                message_id:% = envelope.message_id(),
+                agent_id:% = envelope.agent_id(),
+                reason = "queued_at_future_skew";
+                "intake envelope rejected"
+            );
             return schema_error("queuedAt: queuedAt must be at most 60 seconds in the future");
         }
         let inference = &self.inner.inference;
@@ -416,6 +446,12 @@ impl<I: Inlet> Door<I> {
             inference.openrouter_enabled,
             inference.isoquant_enabled,
         ) {
+            log::debug!(
+                message_id:% = envelope.message_id(),
+                agent_id:% = envelope.agent_id(),
+                reason = "provider_disabled";
+                "intake envelope rejected"
+            );
             return schema_error(&format!("inference: {missing}"));
         }
         let asked_effort = envelope
@@ -437,6 +473,12 @@ impl<I: Inlet> Door<I> {
             )
             .effort
         }) {
+            log::debug!(
+                message_id:% = envelope.message_id(),
+                agent_id:% = envelope.agent_id(),
+                reason = "incompatible_effort";
+                "intake envelope rejected"
+            );
             return schema_error(&format!("inference: {issue}"));
         }
 
@@ -450,6 +492,13 @@ impl<I: Inlet> Door<I> {
         let envelope_json = envelope.to_json();
         let bytes = envelope_json.len();
         if self.inner.inlet.claim_check_enabled() && bytes > CLAIM_CHECK_MAX_BODY_BYTES {
+            log::debug!(
+                message_id:% = envelope.message_id(),
+                agent_id:% = envelope.agent_id(),
+                bytes,
+                cap = CLAIM_CHECK_MAX_BODY_BYTES;
+                "intake normalized envelope exceeded claim-check cap"
+            );
             return respond(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 payload_too_large(&format!(
@@ -468,69 +517,87 @@ impl<I: Inlet> Door<I> {
             push.agent_id.clone(),
             push.interface_id.clone(),
         );
-        let outcome = self.inner.inlet.push(push).await;
-        let span = tracing::info_span!("intake", %message_id, %agent_id, %interface_id, bytes);
-        let _entered = span.enter();
-        match outcome {
-            InletOutcome::Accepted { promote_failed } => {
-                if promote_failed {
-                    tracing::warn!(
-                        "intake seen-mark promote failed; retries inside the claim lease answer inflight"
-                    );
+        let outlet_id = resolved_outlet_id.as_deref().unwrap_or("").to_owned();
+        tessera_core::log_context::with_fields(
+            [
+                ("message_id", message_id.clone()),
+                ("agent_id", agent_id.clone()),
+                ("interface_id", interface_id.clone()),
+                ("outlet_id", outlet_id),
+                ("bytes", bytes.to_string()),
+            ],
+            async {
+                let outcome = self.inner.inlet.push(push).await;
+                match outcome {
+                    InletOutcome::Accepted { promote_failed } => {
+                        if promote_failed {
+                            log::warn!(
+                                "intake seen-mark promote failed; retries inside the claim lease answer inflight"
+                            );
+                        }
+                        log::info!(caller:% = caller.name; "intake accepted envelope");
+                        self.accepted_response(
+                            caller,
+                            false,
+                            &message_id,
+                            &agent_id,
+                            resolved_outlet_id,
+                            wants_sse,
+                        )
+                        .await
+                    }
+                    InletOutcome::Duplicate => {
+                        log::info!(caller:% = caller.name; "intake absorbed duplicate envelope");
+                        self.accepted_response(
+                            caller,
+                            true,
+                            &message_id,
+                            &agent_id,
+                            resolved_outlet_id,
+                            wants_sse,
+                        )
+                        .await
+                    }
+                    InletOutcome::Inflight => {
+                        log::debug!("intake push returned inflight");
+                        retry_after(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"error": "inlet unreachable"}),
+                            INFLIGHT_RETRY_AFTER,
+                        )
+                    }
+                    InletOutcome::Saturated { depth } => {
+                        log::warn!(
+                            depth,
+                            max_backlog = self.inner.config.max_backlog;
+                            "intake backlog saturated"
+                        );
+                        retry_after(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"error": "backlog saturated"}),
+                            SATURATED_RETRY_AFTER,
+                        )
+                    }
+                    InletOutcome::Oversize => {
+                        log::debug!("intake push rejected oversize inline envelope");
+                        respond(StatusCode::PAYLOAD_TOO_LARGE, inline_bound_detail())
+                    }
+                    InletOutcome::Unreachable {
+                        rollback_failed_key,
+                    } => {
+                        if let Some(key) = rollback_failed_key {
+                            log::warn!(key:%; "intake claim-check rollback failed; the object is orphaned");
+                        }
+                        log::debug!("intake push unreachable");
+                        respond(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"error": "inlet unreachable"}),
+                        )
+                    }
                 }
-                tracing::info!(caller = %caller.name, "intake accepted envelope");
-                self.accepted_response(
-                    caller,
-                    false,
-                    &message_id,
-                    &agent_id,
-                    resolved_outlet_id,
-                    wants_sse,
-                )
-                .await
-            }
-            InletOutcome::Duplicate => {
-                tracing::info!(caller = %caller.name, "intake absorbed duplicate envelope");
-                self.accepted_response(
-                    caller,
-                    true,
-                    &message_id,
-                    &agent_id,
-                    resolved_outlet_id,
-                    wants_sse,
-                )
-                .await
-            }
-            InletOutcome::Inflight => retry_after(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": "inlet unreachable"}),
-                INFLIGHT_RETRY_AFTER,
-            ),
-            InletOutcome::Saturated { depth } => {
-                tracing::warn!(
-                    depth,
-                    max_backlog = self.inner.config.max_backlog,
-                    "intake backlog saturated"
-                );
-                retry_after(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({"error": "backlog saturated"}),
-                    SATURATED_RETRY_AFTER,
-                )
-            }
-            InletOutcome::Oversize => respond(StatusCode::PAYLOAD_TOO_LARGE, inline_bound_detail()),
-            InletOutcome::Unreachable {
-                rollback_failed_key,
-            } => {
-                if let Some(key) = rollback_failed_key {
-                    tracing::warn!(%key, "intake claim-check rollback failed; the object is orphaned");
-                }
-                respond(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    json!({"error": "inlet unreachable"}),
-                )
-            }
-        }
+            },
+        )
+        .await
     }
 
     async fn accepted_response(
@@ -543,10 +610,16 @@ impl<I: Inlet> Door<I> {
         wants_sse: bool,
     ) -> Response {
         let Some(outlet_id) = outlet_id else {
+            log::debug!(
+                duplicate,
+                mode = "json_202_no_outlet";
+                "intake response mode"
+            );
             return respond(StatusCode::ACCEPTED, json!({"duplicate": duplicate}));
         };
         let events_url = format!("/v1/outlets/{outlet_id}/events");
         if wants_sse && let Some(registry) = &self.inner.access.registry {
+            log::debug!(duplicate, outlet_id:% = outlet_id, mode = "inline_sse"; "intake response mode");
             let mut headers = Vec::new();
             if let Ok(v) = HeaderValue::from_str(&outlet_id) {
                 headers.push((HeaderName::from_static("x-outlet-id"), v));
@@ -570,6 +643,7 @@ impl<I: Inlet> Door<I> {
             )
             .await;
         }
+        log::debug!(duplicate, outlet_id:% = outlet_id, mode = "json_202_sse_ref"; "intake response mode");
         respond(
             StatusCode::ACCEPTED,
             json!({
@@ -615,13 +689,14 @@ impl<I: Inlet> Door<I> {
         let Some(seam) = self.inner.tasks.lock().expect("tasks seam lock").clone() else {
             return respond(StatusCode::OK, json!({"tasks": []}));
         };
-        match seam.lister.list_live(agent_id).await {
+        match seam.lister.list_live(agent_id.clone()).await {
             Ok(mut items) => {
                 items.truncate(seam.max);
+                log::debug!(agent_id:% = agent_id, count = items.len(); "tasks listed");
                 respond(StatusCode::OK, json!({"tasks": items}))
             }
             Err(error) => {
-                tracing::warn!(%error, "task lister failed");
+                log::warn!(error:%; "task lister failed");
                 respond(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error": "inlet unreachable"}),
@@ -668,13 +743,13 @@ impl<I: Inlet> Door<I> {
                 return closing(StatusCode::PAYLOAD_TOO_LARGE, steering_too_large());
             }
             Err(BodyError::Broken(error)) => {
-                tracing::debug!(%error, "intake request body could not be read");
+                log::debug!(error:%; "intake request body could not be read");
                 return closing(StatusCode::BAD_REQUEST, json!({"error": "bad request"}));
             }
         };
         let threshold = self.inner.config.body_warn_bytes;
         if body.len() > threshold {
-            tracing::warn!(bytes = body.len(), threshold, caller = %caller.name, "intake body exceeds warn threshold");
+            log::warn!(bytes = body.len(), threshold, caller:% = caller.name; "intake body exceeds warn threshold");
         }
         let wire: Value = match serde_json::from_slice(&body) {
             Ok(wire) => wire,
@@ -687,7 +762,7 @@ impl<I: Inlet> Door<I> {
             .expect("steering seam lock")
             .clone()
         else {
-            tracing::error!("steering route has no write seam — failing closed");
+            log::error!("steering route has no write seam — failing closed");
             return respond(
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": "inlet unreachable"}),
@@ -707,22 +782,22 @@ impl<I: Inlet> Door<I> {
         .await
         {
             Ok(AppendOutcome::Accepted) | Ok(AppendOutcome::Duplicate) => {
-                tracing::info!(message_id = %message_id, steering_id = %entry.steering_id, bytes = entry.text.len(), "intake accepted steering");
+                log::info!(message_id:% = message_id, steering_id:% = entry.steering_id, bytes = entry.text.len(); "intake accepted steering");
                 respond(StatusCode::ACCEPTED, json!({"accepted": true}))
             }
             Ok(AppendOutcome::Settled) => {
-                tracing::warn!(message_id = %message_id, steering_id = %entry.steering_id, "intake refused steering: push settled");
+                log::warn!(message_id:% = message_id, steering_id:% = entry.steering_id; "intake refused steering: push settled");
                 respond(StatusCode::CONFLICT, json!({"error": "settled"}))
             }
             Ok(AppendOutcome::Overflow) => {
-                tracing::warn!(message_id = %message_id, steering_id = %entry.steering_id, cap = STEERING_CAP, "steering set cap reached — rejecting steer");
+                log::warn!(message_id:% = message_id, steering_id:% = entry.steering_id, cap = STEERING_CAP; "steering set cap reached — rejecting steer");
                 respond(
                     StatusCode::CONFLICT,
                     json!({"error": "steering cap exceeded"}),
                 )
             }
             Err(error) => {
-                tracing::error!(%error, "intake could not reach the inlet");
+                log::error!(error:%; "intake could not reach the inlet");
                 respond(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error": "inlet unreachable"}),
@@ -750,14 +825,39 @@ async fn handle<I: Inlet>(State(door): State<Door<I>>, request: Request) -> Resp
     door.answer(request).await
 }
 
+async fn http_request_span(request: Request, next: axum::middleware::Next) -> Response {
+    let request_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_owned());
+    let method = request.method().to_string();
+    let path = request.uri().path().to_owned();
+    tessera_core::log_context::with_fields(
+        [
+            ("request_id", request_id),
+            ("method", method),
+            ("path", path),
+        ],
+        next.run(request),
+    )
+    .await
+}
+
 async fn request_timeout(request: Request, next: axum::middleware::Next) -> Response {
     match tokio::time::timeout(INTAKE_REQUEST_TIMEOUT, next.run(request)).await {
         Ok(response) => response,
-        Err(_) => (
-            StatusCode::REQUEST_TIMEOUT,
-            axum::Json(json!({"error": "request timeout"})),
-        )
-            .into_response(),
+        Err(_) => {
+            log::debug!("intake request timed out");
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                axum::Json(json!({"error": "request timeout"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -856,7 +956,7 @@ pub async fn serve<I: Inlet>(
     match tokio::time::timeout(INTAKE_SHUTDOWN_TIMEOUT, server).await {
         Ok(result) => result,
         Err(_) => {
-            tracing::warn!("intake shutdown exceeded its cap; open connections are abandoned");
+            log::warn!("intake shutdown exceeded its cap; open connections are abandoned");
             Ok(())
         }
     }
