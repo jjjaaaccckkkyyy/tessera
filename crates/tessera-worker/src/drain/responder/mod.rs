@@ -674,7 +674,7 @@ impl Responder for GenerationResponder {
             }));
         }
         let stack_json = serde_json::to_string(&trace_messages).unwrap_or_else(|_| "[]".into());
-        let session_id = format!("{}:{}", envelope.agent_id(), envelope.interface_id());
+        let session_id = format!("{}:{}", envelope.agent_id(), envelope.session_id());
         // failed trace; only an asked field set produces them.
         let bounds_json = resolved.bounds.map(|bounds| {
             let mut generation = Map::new();
@@ -702,9 +702,19 @@ impl Responder for GenerationResponder {
         // so the working route pins by construction — no earlier route runs
         // twice within the attempt.
         let mut resume: Option<crate::generation::LoopResume> = None;
-        // The per-attempt plan reporter: one hook per attempt, or the noop
-        // hook when reporting resolves off in `OutletEmitter`. `attempt_id` is
-        // minted fresh per attempt so retried attempts of one push report apart.
+        struct ResponderPlanHook<'a> {
+            emitter: &'a OutletEmitter,
+            plan: Option<&'a crate::generation::plan::PlanReporter>,
+        }
+        impl crate::generation::plan::PlanHook for ResponderPlanHook<'_> {
+            fn on_tool_round(&self, round: &crate::generation::plan::ToolRound<'_>) {
+                match self.plan {
+                    Some(plan) => plan.on_tool_round(round),
+                    None => crate::generation::plan::emit_tool_round(self.emitter, round),
+                }
+            }
+        }
+        // `attempt_id` is minted fresh per attempt so retried attempts of one push report apart.
         let plan_reporter = self.report_plan_enabled.then(|| {
             crate::generation::plan::PlanReporter::new(
                 emitter.clone(),
@@ -714,10 +724,11 @@ impl Responder for GenerationResponder {
                 uuid::Uuid::new_v4().to_string(),
             )
         });
-        let plan_hook: &dyn crate::generation::plan::PlanHook = match &plan_reporter {
-            Some(reporter) if reporter.reporting() => reporter,
-            _ => &crate::generation::plan::NoopPlanHook,
+        let responder_hook = ResponderPlanHook {
+            emitter: &emitter,
+            plan: plan_reporter.as_ref().filter(|r| r.reporting()),
         };
+        let plan_hook: &dyn crate::generation::plan::PlanHook = &responder_hook;
         let (tool_count, tool_definition_bytes) = crate::generation::tool_definitions_size(&tools)
             .map(|(count, bytes)| (Some(count), Some(bytes)))
             .unwrap_or((None, None));

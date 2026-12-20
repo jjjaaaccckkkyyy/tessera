@@ -167,7 +167,7 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
         .await
         .expect("anthropic succeeds");
     let (_, anthropic_body) = server.recorded.last().await;
-    assert_eq!(anthropic_body["session_id"], "agent-cache:web");
+    assert_eq!(anthropic_body["session_id"], "agent-cache:default");
     assert!(
         anthropic_body.to_string().contains("\"cache_control\""),
         "anthropic leg should carry cache_control"
@@ -187,7 +187,7 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
         .await
         .expect("deepseek succeeds");
     let (_, deepseek_body) = server.recorded.last().await;
-    assert_eq!(deepseek_body["session_id"], "agent-cache:web");
+    assert_eq!(deepseek_body["session_id"], "agent-cache:default");
     assert!(
         !deepseek_body.to_string().contains("\"cache_control\""),
         "deepseek leg must not carry explicit cache_control"

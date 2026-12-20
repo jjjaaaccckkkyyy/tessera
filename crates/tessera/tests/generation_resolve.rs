@@ -326,7 +326,7 @@ async fn drained_envelope_generates_a_model_reply_end_to_end() {
             && ambient_part.ends_with("</system-reminder>"),
         "ambient is unconditional on the Human message: {ambient_part}"
     );
-    assert_eq!(body["session_id"], "agent-t4:web");
+    assert_eq!(body["session_id"], "agent-t4:default");
     assert_eq!(body["temperature"], 0.9);
     assert_eq!(body["max_tokens"], 3500);
     assert_eq!(body["reasoning"], json!({"effort": "high"}));

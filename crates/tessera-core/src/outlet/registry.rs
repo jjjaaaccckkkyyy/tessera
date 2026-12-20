@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
 use tessera_transport::Streams;
 use tokio::sync::mpsc::error::TrySendError;
@@ -118,6 +117,23 @@ impl Drop for OutletStream {
     }
 }
 
+async fn cancel_stream(
+    sink: Box<dyn OutletSink>,
+    reply: Option<oneshot::Sender<Result<TerminalReceipt, OutletError>>>,
+) {
+    sink.abort().await;
+    if let Some(reply) = reply {
+        let _ = reply.send(Err(OutletError::Cancelled));
+    }
+}
+
+async fn abort_with_ack(sink: Box<dyn OutletSink>, done: Option<oneshot::Sender<()>>) {
+    sink.abort().await;
+    if let Some(done) = done {
+        let _ = done.send(());
+    }
+}
+
 async fn pump_loop(
     mut sink: Box<dyn OutletSink>,
     mut event_rx: mpsc::Receiver<OutletEvent>,
@@ -132,24 +148,22 @@ async fn pump_loop(
     )> = None;
     let mut flush_deadline: Option<tokio::time::Instant> = None;
 
-    // Phase 1: stream intermediate frames in strict FIFO order until Finish, Abort, or Cancel.
     let finish_cmd = loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                sink.abort().await;
+                cancel_stream(sink, None).await;
                 return;
             }
             cmd = &mut control_rx => {
                 match cmd {
                     Ok(ControlCmd::Finish { body, reply }) => break Some((body, reply)),
                     Ok(ControlCmd::Abort { done }) => {
-                        sink.abort().await;
-                        let _ = done.send(());
+                        abort_with_ack(sink, Some(done)).await;
                         return;
                     }
                     Err(_) => {
-                        sink.abort().await;
+                        abort_with_ack(sink, None).await;
                         return;
                     }
                 }
@@ -166,7 +180,6 @@ async fn pump_loop(
                         let step = {
                             let send_fut = sink.send(ev);
                             tokio::pin!(send_fut);
-                            let mut finish_arrived = false;
                             loop {
                                 tokio::select! {
                                     biased;
@@ -174,23 +187,19 @@ async fn pump_loop(
                                     cmd = &mut control_rx, if deferred_finish.is_none() => {
                                         match cmd {
                                             Ok(ControlCmd::Finish { body, reply }) => {
+                                                // Let the active send finish rather than dropping it mid-frame.
                                                 deferred_finish = Some((body, reply));
                                                 flush_deadline = Some(tokio::time::Instant::now() + knobs.flush_timeout);
-                                                finish_arrived = true;
                                             }
                                             Ok(ControlCmd::Abort { done }) => break Step::Abort(Some(done)),
                                             Err(_) => break Step::Abort(None),
                                         }
                                     }
-                                    _ = tokio::time::sleep_until(flush_deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600))), if flush_deadline.is_some() => {
-                                        dropped.fetch_add(1, Ordering::Relaxed);
-                                        break Step::Finish;
-                                    }
                                     res = &mut send_fut => {
                                         if let Err(err) = res {
                                             log::warn!(error:% = err; "outlet intermediate frame send failed");
                                         }
-                                        break if finish_arrived { Step::Finish } else { Step::Done };
+                                        break if deferred_finish.is_some() { Step::Finish } else { Step::Done };
                                     }
                                 }
                             }
@@ -199,17 +208,12 @@ async fn pump_loop(
                             Step::Done => {}
                             Step::Finish => break deferred_finish.take(),
                             Step::Abort(done) => {
-                                sink.abort().await;
-                                if let Some(done) = done {
-                                    let _ = done.send(());
-                                }
+                                abort_with_ack(sink, done).await;
                                 return;
                             }
                             Step::Cancelled => {
-                                sink.abort().await;
-                                if let Some((_, reply)) = deferred_finish.take() {
-                                    let _ = reply.send(Err(OutletError::Cancelled));
-                                }
+                                let reply = deferred_finish.take().map(|(_, reply)| reply);
+                                cancel_stream(sink, reply).await;
                                 return;
                             }
                         }
@@ -218,18 +222,17 @@ async fn pump_loop(
                         tokio::select! {
                             biased;
                             () = cancel.cancelled() => {
-                                sink.abort().await;
+                                cancel_stream(sink, None).await;
                                 return;
                             }
                             cmd = &mut control_rx => match cmd {
                                 Ok(ControlCmd::Finish { body, reply }) => break Some((body, reply)),
                                 Ok(ControlCmd::Abort { done }) => {
-                                    sink.abort().await;
-                                    let _ = done.send(());
+                                    abort_with_ack(sink, Some(done)).await;
                                     return;
                                 }
                                 Err(_) => {
-                                    sink.abort().await;
+                                    abort_with_ack(sink, None).await;
                                     return;
                                 }
                             }
@@ -244,33 +247,23 @@ async fn pump_loop(
         return;
     };
 
-    // Phase 2: bounded flush of already-queued intermediate frames so fast sinks keep FIFO
-    // ordering while slow sinks bound finish latency without corrupting framing.
     let flush_deadline =
         flush_deadline.unwrap_or_else(|| tokio::time::Instant::now() + knobs.flush_timeout);
     while let Ok(ev) = event_rx.try_recv() {
-        let remain = flush_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remain.is_zero() {
+        // Check the deadline before starting each send so no queued write is cancelled mid-frame.
+        if tokio::time::Instant::now() >= flush_deadline {
             dropped.fetch_add(1, Ordering::Relaxed);
             break;
         }
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                sink.abort().await;
-                let _ = reply.send(Err(OutletError::Cancelled));
+                cancel_stream(sink, Some(reply)).await;
                 return;
             }
-            r = tokio::time::timeout(remain, sink.send(ev)) => {
-                match r {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        log::warn!(error:% = err; "outlet intermediate frame send failed during flush");
-                    }
-                    Err(_) => {
-                        dropped.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
+            res = sink.send(ev) => {
+                if let Err(err) = res {
+                    log::warn!(error:% = err; "outlet intermediate frame send failed during flush");
                 }
             }
         }
@@ -279,20 +272,17 @@ async fn pump_loop(
         dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    // Phase 3: centralized retry / timeout / cancellation ladder for single-attempt sink.finish.
     let attempts = knobs.attempts.max(1);
     let mut last = String::new();
     for attempt in 1..=attempts {
         if cancel.is_cancelled() {
-            sink.abort().await;
-            let _ = reply.send(Err(OutletError::Cancelled));
+            cancel_stream(sink, Some(reply)).await;
             return;
         }
         let step = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                sink.abort().await;
-                let _ = reply.send(Err(OutletError::Cancelled));
+                cancel_stream(sink, Some(reply)).await;
                 return;
             }
             r = tokio::time::timeout(knobs.attempt_timeout, sink.finish(&body)) => r,
@@ -304,11 +294,12 @@ async fn pump_loop(
                 return;
             }
             Ok(Err(OutletError::Cancelled)) => {
-                sink.abort().await;
-                let _ = reply.send(Err(OutletError::Cancelled));
+                cancel_stream(sink, Some(reply)).await;
                 return;
             }
-            Ok(Err(err)) if err.is_permanent() => {
+            Ok(Err(err))
+                if err.is_permanent() || matches!(err, OutletError::UnknownService { .. }) =>
+            {
                 let _ = reply.send(Err(err));
                 return;
             }
@@ -328,8 +319,7 @@ async fn pump_loop(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
-                    sink.abort().await;
-                    let _ = reply.send(Err(OutletError::Cancelled));
+                    cancel_stream(sink, Some(reply)).await;
                     return;
                 }
                 () = tokio::time::sleep(backoff) => {}

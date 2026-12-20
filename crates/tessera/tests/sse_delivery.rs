@@ -210,6 +210,72 @@ async fn streaming_outlet_sends_plans_and_reply_without_ever_calling_http_callba
 }
 
 #[tokio::test]
+async fn tool_round_emits_tool_events_even_when_report_plan_is_disabled() {
+    let streams = Streams::memory();
+    let outlet_id = streams
+        .register("agent-sse", "user-1", "client-1")
+        .await
+        .unwrap();
+    let mut sub = streams.subscribe(&outlet_id).await.unwrap();
+    let env = validate(&sse_wire(Some(&outlet_id))).unwrap();
+    let reg = OutletRegistry::with_sse(
+        StreamKnobs {
+            report_plan_enabled: false,
+            ..StreamKnobs::default()
+        },
+        streams.clone(),
+    );
+    let stream = open_sse(&reg, &env).await.unwrap();
+    let reporter = PlanReporter::new(
+        stream.emitter(),
+        env.agent_id(),
+        env.interface_id(),
+        env.message_id(),
+        "attempt-1",
+    );
+    let args = json!({"query": "rust"});
+    let calls = [RoundCall {
+        name: "web_search",
+        arguments: Some(&args),
+    }];
+    reporter.on_tool_round(&ToolRound {
+        iteration: 1,
+        calls: &calls,
+        blocked: false,
+        registered: true,
+        registered_now: false,
+        mcp_only: false,
+    });
+
+    let signal = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("tool event should arrive on live channel")
+        .expect("subscription should stay open");
+    match signal {
+        tessera_transport::LiveSignal::Delta {
+            message_id,
+            kind,
+            text,
+        } => {
+            assert_eq!(message_id, "attempt-1");
+            assert_eq!(kind, "tool");
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed["name"], json!("web_search"));
+            assert_eq!(parsed["status"], json!("started"));
+        }
+        other => panic!("expected live tool delta, got {other:?}"),
+    }
+
+    stream
+        .finish(CallbackBody::delivered(&env, "done".into(), Map::new()))
+        .await
+        .unwrap();
+    let replay = streams.read(&outlet_id, "0-0").await.unwrap();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].kind, "reply");
+}
+
+#[tokio::test]
 async fn streaming_outlet_requires_outlet_id_at_open() {
     let streams = Streams::memory();
     let reg = sse_registry(streams, 2, 500, 10);

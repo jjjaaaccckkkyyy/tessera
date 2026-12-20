@@ -82,6 +82,16 @@ struct TasksSeam {
     max: usize,
 }
 
+struct AcceptedEnvelope<'a> {
+    caller: &'a Caller,
+    duplicate: bool,
+    message_id: &'a str,
+    agent_id: &'a str,
+    outlet: OutletDescriptor,
+    outlet_id: Option<String>,
+    wants_sse: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct PromptSubmission {
@@ -581,21 +591,21 @@ impl<I: Inlet> Door<I> {
             push.interface_id.clone(),
         );
         let outlet_service = outlet.service.clone();
-        let outlet_id = if outlet_service == DEFAULT_OUTLET_SERVICE {
-            resolved_outlet_id.as_deref().unwrap_or("").to_owned()
-        } else {
-            String::new()
-        };
+        let mut log_fields = vec![
+            ("message_id", message_id.clone()),
+            ("agent_id", agent_id.clone()),
+            ("session_id", session_id),
+            ("interface_id", interface_id.clone()),
+            ("outlet_service", outlet_service.clone()),
+            ("bytes", bytes.to_string()),
+        ];
+        if outlet_service == DEFAULT_OUTLET_SERVICE
+            && let Some(outlet_id) = resolved_outlet_id.as_deref()
+        {
+            log_fields.push(("outlet_id", outlet_id.to_owned()));
+        }
         tessera_core::log_context::with_fields(
-            [
-                ("message_id", message_id.clone()),
-                ("agent_id", agent_id.clone()),
-                ("session_id", session_id),
-                ("interface_id", interface_id.clone()),
-                ("outlet_service", outlet_service),
-                ("outlet_id", outlet_id),
-                ("bytes", bytes.to_string()),
-            ],
+            log_fields,
             async {
                 let outcome = self.inner.inlet.push(push).await;
                 match outcome {
@@ -606,28 +616,28 @@ impl<I: Inlet> Door<I> {
                             );
                         }
                         log::info!(caller:% = caller.name; "intake accepted envelope");
-                        self.accepted_response(
+                        self.accepted_response(AcceptedEnvelope {
                             caller,
-                            false,
-                            &message_id,
-                            &agent_id,
+                            duplicate: false,
+                            message_id: &message_id,
+                            agent_id: &agent_id,
                             outlet,
-                            resolved_outlet_id,
+                            outlet_id: resolved_outlet_id,
                             wants_sse,
-                        )
+                        })
                         .await
                     }
                     InletOutcome::Duplicate => {
                         log::info!(caller:% = caller.name; "intake absorbed duplicate envelope");
-                        self.accepted_response(
+                        self.accepted_response(AcceptedEnvelope {
                             caller,
-                            true,
-                            &message_id,
-                            &agent_id,
+                            duplicate: true,
+                            message_id: &message_id,
+                            agent_id: &agent_id,
                             outlet,
-                            resolved_outlet_id,
+                            outlet_id: resolved_outlet_id,
                             wants_sse,
-                        )
+                        })
                         .await
                     }
                     InletOutcome::Inflight => {
@@ -672,17 +682,16 @@ impl<I: Inlet> Door<I> {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn accepted_response(
-        &self,
-        caller: &Caller,
-        duplicate: bool,
-        message_id: &str,
-        agent_id: &str,
-        outlet: OutletDescriptor,
-        outlet_id: Option<String>,
-        wants_sse: bool,
-    ) -> Response {
+    async fn accepted_response(&self, accepted: AcceptedEnvelope<'_>) -> Response {
+        let AcceptedEnvelope {
+            caller,
+            duplicate,
+            message_id,
+            agent_id,
+            outlet,
+            outlet_id,
+            wants_sse,
+        } = accepted;
         if wants_sse
             && outlet.service == DEFAULT_OUTLET_SERVICE
             && let Some(outlet_id) = outlet_id.clone()

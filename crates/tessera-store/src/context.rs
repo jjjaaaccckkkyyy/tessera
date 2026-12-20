@@ -7,7 +7,7 @@
 //! - Partitioning turns across sort-key items avoids DynamoDB's 400 KiB item limit
 //!   on >200-turn conversations while chunking turns at `CONTEXT_MAX_TURN_CHUNK_BYTES`
 //!   handles individual turns > 400 KiB inside one atomic `TransactWriteItems`.
-//! - `append_delivered_context` commits `META` sequence allocation and turn chunk writes in a
+//! - `append_delivered` commits `META` sequence allocation and turn chunk writes in a
 //!   single `TransactWriteItems` transaction, eliminating sequence holes and torn writes.
 //! - Embedding `epoch` in message sort keys and starting `revision` at a fresh non-zero
 //!   `u64` prevents ABA across both read-path expiry resets and background TTL reaps.
@@ -102,7 +102,7 @@ fn is_zero(value: &u64) -> bool {
 
 /// The stored conversation state: a compaction-written summary, the recent
 /// turns, and a monotonic compaction revision used for optimistic concurrency
-/// (CAS) in `compact_rewrite_context`. Empty is `{"summary":"","messages":[]}`.
+/// (CAS) in `compact_rewrite`. Empty is `{"summary":"","messages":[]}`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentContext {
     pub summary: String,

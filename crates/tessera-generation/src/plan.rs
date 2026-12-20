@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use tessera_core::envelope::{PLAN_TEXT_MAX_BYTES, PLAN_TEXT_MAX_WORDS, PlanEvent, PlanSource};
-use tessera_core::outlet::{OutletEmitter, OutletEvent};
+use tessera_core::outlet::{OutletEmitter, OutletEvent, ToolEvent};
 
 /// One model-requested call of the executed round, in execution order.
 /// `arguments` is `None` when the call's arguments were unparseable; such
@@ -102,8 +102,25 @@ impl PlanReporter {
     }
 }
 
+/// Emits one [`OutletEvent::Tool`] frame per call in `round`, in call order.
+/// Not gated by `reportPlan` so tool progress streams even when plan reporting is off.
+pub fn emit_tool_round(emitter: &OutletEmitter, round: &ToolRound<'_>) {
+    if round.iteration == 0 {
+        return;
+    }
+    let status = if round.blocked { "blocked" } else { "started" };
+    for call in round.calls {
+        emitter.emit(OutletEvent::Tool(ToolEvent {
+            name: call.name.to_owned(),
+            status: status.to_owned(),
+            detail: None,
+        }));
+    }
+}
+
 impl PlanHook for PlanReporter {
     fn on_tool_round(&self, round: &ToolRound<'_>) {
+        emit_tool_round(&self.emitter, round);
         if !self.reporting() || round.iteration == 0 {
             return;
         }

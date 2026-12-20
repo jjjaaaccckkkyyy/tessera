@@ -635,11 +635,12 @@ async fn conformance_2_slow_consumer_backpressure_and_inflight_flush_safety() {
     assert!(receipt.dropped_events >= 190);
     assert_eq!(probe.received_terminals.lock().unwrap().len(), 1);
 
-    // Part B: An in-flight send that started before finish() completes without mid-frame cancellation
-    // when flush_timeout accommodates that single frame.
-    let inflight_probe = PushProbe::new().with_frame_delay(Duration::from_millis(25));
+    // Part B: An in-flight send that started before finish() completes without mid-frame
+    // cancellation even when its write duration exceeds flush_timeout, while queued frames
+    // behind it are shed once the deadline has passed.
+    let inflight_probe = PushProbe::new().with_frame_delay(Duration::from_millis(80));
     let mut knobs_b = fast_knobs();
-    knobs_b.flush_timeout = Duration::from_millis(120);
+    knobs_b.flush_timeout = Duration::from_millis(20);
     let mut reg_b = OutletRegistry::new(knobs_b);
     reg_b.register(Arc::new(PushService::new(inflight_probe.clone())));
 
@@ -654,13 +655,16 @@ async fn conformance_2_slow_consumer_backpressure_and_inflight_flush_safety() {
     stream_b
         .emitter()
         .emit(OutletEvent::Delta("frame-1".into()));
+    stream_b
+        .emitter()
+        .emit(OutletEvent::Delta("frame-2".into()));
     notified.await;
 
     let receipt_b = stream_b
         .finish(make_body("agent-1", "msg-in", "ok"))
         .await
         .unwrap();
-    assert_eq!(receipt_b.dropped_events, 0);
+    assert_eq!(receipt_b.dropped_events, 1);
     assert_eq!(inflight_probe.in_flight_cancelled.load(Ordering::SeqCst), 0);
     assert_eq!(inflight_probe.frame_kinds(), vec!["delta"]);
 }
@@ -1151,7 +1155,8 @@ async fn conformance_9_unknown_service_rejected_before_sink_open() {
             service: "grpc-v2".into()
         }
     );
-    assert!(val_err.is_permanent());
+    assert!(!val_err.is_permanent());
+    assert!(!val_err.is_retryable());
 
     let open_err = reg
         .open_stream(open_for(target, "att-unk", None), CancellationToken::new())

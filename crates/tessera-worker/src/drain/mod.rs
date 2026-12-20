@@ -699,17 +699,20 @@ async fn settle_without_generation<R: Responder>(
         Ok(stream) => {
             settle::settle(
                 shared,
-                envelope,
+                settle::SettleContext {
+                    envelope,
+                    receipt,
+                    disposition,
+                    claim,
+                    parent: None,
+                },
                 stream,
                 body,
-                receipt,
-                disposition,
-                claim,
-                None,
             )
             .await;
         }
         Err(OutletError::UnknownService { service }) => {
+            // Stale drops and cap-exceeded receives settle poison rather than abandoning for another 8 deliveries.
             log::warn!(
                 outlet_service = service,
                 disposition:?;
@@ -983,12 +986,14 @@ async fn run_generation<R: Responder>(
             );
             settle::resume_post_finish_settle(
                 shared,
-                envelope,
+                settle::SettleContext {
+                    envelope,
+                    receipt,
+                    disposition: Disposition::Delete,
+                    claim: claim.as_ref(),
+                    parent: None,
+                },
                 canonical,
-                receipt,
-                Disposition::Delete,
-                claim.as_ref(),
-                None,
             )
             .await;
             release_tail(shared, receipt, hold).await;
@@ -1096,13 +1101,15 @@ async fn run_generation<R: Responder>(
             let body = delivered_with_usage(shared, envelope, reply).await;
             settle::settle(
                 shared,
-                envelope,
+                settle::SettleContext {
+                    envelope,
+                    receipt,
+                    disposition: Disposition::Delete,
+                    claim: claim.as_ref(),
+                    parent: parent.as_ref(),
+                },
                 stream,
                 body,
-                receipt,
-                Disposition::Delete,
-                claim.as_ref(),
-                parent.as_ref(),
             )
             .await;
         }
@@ -1114,13 +1121,15 @@ async fn run_generation<R: Responder>(
             let body = CallbackBody::failed(envelope, &error);
             settle::settle(
                 shared,
-                envelope,
+                settle::SettleContext {
+                    envelope,
+                    receipt,
+                    disposition: Disposition::Delete,
+                    claim: claim.as_ref(),
+                    parent: span_context.as_ref(),
+                },
                 stream,
                 body,
-                receipt,
-                Disposition::Delete,
-                claim.as_ref(),
-                span_context.as_ref(),
             )
             .await;
         }

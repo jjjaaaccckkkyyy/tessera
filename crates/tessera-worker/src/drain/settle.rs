@@ -182,17 +182,27 @@ pub(super) async fn mark_poison_and_cleanup<R>(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SettleContext<'a> {
+    pub envelope: &'a Envelope,
+    pub receipt: &'a str,
+    pub disposition: Disposition,
+    pub claim: Option<&'a Claim>,
+    pub parent: Option<&'a opentelemetry::trace::SpanContext>,
+}
+
 pub(super) async fn settle<R: Responder>(
     shared: &Shared<R>,
-    envelope: &Envelope,
+    ctx: SettleContext<'_>,
     stream: OutletStream,
     body: CallbackBody,
-    receipt: &str,
-    disposition: Disposition,
-    claim: Option<&Claim>,
-    parent: Option<&opentelemetry::trace::SpanContext>,
 ) {
+    let SettleContext {
+        envelope,
+        receipt,
+        disposition,
+        claim,
+        parent,
+    } = ctx;
     let record = shared.keys.generation_record(envelope.message_id());
     let mut settling = redis::pipe();
     settling
@@ -237,6 +247,7 @@ pub(super) async fn settle<R: Responder>(
                     .arg(shared.knobs.record_ttl_seconds)
                     .ignore();
                 if let Err(error) = save.query_async::<()>(&mut shared.redis.clone()).await {
+                    // Continue so settle_marks can commit without re-running the LLM; if Redis is down, settle_marks fails and leaves SQS for redelivery.
                     log::warn!(
                         error:%,
                         message_id = envelope.message_id();
@@ -304,12 +315,14 @@ pub(super) async fn settle<R: Responder>(
 
     resume_post_finish_settle(
         shared,
-        envelope,
+        SettleContext {
+            envelope,
+            receipt,
+            disposition,
+            claim,
+            parent,
+        },
         canonical,
-        receipt,
-        disposition,
-        claim,
-        parent,
     )
     .await;
 }
@@ -320,13 +333,16 @@ pub(super) async fn settle<R: Responder>(
 /// is already saved in Redis.
 pub(super) async fn resume_post_finish_settle<R: Responder>(
     shared: &Shared<R>,
-    envelope: &Envelope,
+    ctx: SettleContext<'_>,
     body: CallbackBody,
-    receipt: &str,
-    disposition: Disposition,
-    claim: Option<&Claim>,
-    parent: Option<&opentelemetry::trace::SpanContext>,
 ) {
+    let SettleContext {
+        envelope,
+        receipt,
+        disposition,
+        claim,
+        parent,
+    } = ctx;
     let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
     if let Err(error) =
         crate::context::append_settled_pair(&shared.context, &key, envelope, &body).await
@@ -879,13 +895,15 @@ mod tests {
 
         settle(
             &shared,
-            &env,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-1",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
             stream,
             body,
-            "receipt-1",
-            Disposition::Delete,
-            None,
-            None,
         )
         .await;
 
@@ -946,13 +964,15 @@ mod tests {
 
         settle(
             &shared,
-            &env,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-perm",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
             stream,
             body,
-            "receipt-perm",
-            Disposition::Delete,
-            None,
-            None,
         )
         .await;
 
@@ -1004,13 +1024,15 @@ mod tests {
 
         settle(
             &shared,
-            &env,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-cancel",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
             stream,
             body,
-            "receipt-cancel",
-            Disposition::Delete,
-            None,
-            None,
         )
         .await;
 
@@ -1059,13 +1081,15 @@ mod tests {
         let divergent = CallbackBody::failed(&env, "divergent late failure");
         settle(
             &shared,
-            &env,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-2",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
             stream,
             divergent,
-            "receipt-2",
-            Disposition::Delete,
-            None,
-            None,
         )
         .await;
 
@@ -1123,13 +1147,15 @@ mod tests {
 
         settle(
             &shared,
-            &env,
+            SettleContext {
+                envelope: &env,
+                receipt: "receipt-3",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
             stream,
             body,
-            "receipt-3",
-            Disposition::Delete,
-            None,
-            None,
         )
         .await;
 
@@ -1254,7 +1280,6 @@ mod tests {
         )
         .await;
 
-        // Case 1: status == settled -> SQS cleanup only.
         let env_settled = envelope_sse("m-already-settled", Some("s1"), Some(&outlet_id));
         store.lock().await.insert(
             "test:gen:m-already-settled".into(),
@@ -1286,7 +1311,6 @@ mod tests {
                 .is_empty()
         );
 
-        // Case 2: terminalBodyJson present & status != settled -> skips LLM & ContextLoader, appends & settles.
         let env_resume = envelope_sse("m-resume-body", Some("s2"), Some(&outlet_id));
         let saved = CallbackBody::delivered(&env_resume, "saved reply".into(), Map::new());
         store.lock().await.insert(

@@ -278,7 +278,7 @@ async fn retired_context_keys_get_pointed_400s() {
     assert_eq!(
         body,
         schema_400(
-            "context: was removed; Tessera loads Agent context from its store by agentId + interfaceId"
+            "context: was removed; Tessera loads Agent context from its store by agentId + sessionId"
         )
     );
     let mut wire = envelope();
@@ -286,7 +286,7 @@ async fn retired_context_keys_get_pointed_400s() {
     let (_, _, body) = h.post_json(&wire).await;
     assert_eq!(
         body,
-        schema_400("conversationId: was removed; Agent context is keyed by agentId + interfaceId")
+        schema_400("conversationId: was removed; Agent context is keyed by agentId + sessionId")
     );
     assert!(h.inlet.pushes().is_empty());
 }

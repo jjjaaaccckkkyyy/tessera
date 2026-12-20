@@ -144,22 +144,22 @@
     {
       "name": "context is a pointed 400",
       "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"context\":{\"summary\":\"\",\"messages\":[]}}",
-      "detail": "context: was removed; Tessera loads Agent context from its store by agentId + interfaceId"
+      "detail": "context: was removed; Tessera loads Agent context from its store by agentId + sessionId"
     },
     {
       "name": "null context is still a pointed 400",
       "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"context\":null}",
-      "detail": "context: was removed; Tessera loads Agent context from its store by agentId + interfaceId"
+      "detail": "context: was removed; Tessera loads Agent context from its store by agentId + sessionId"
     },
     {
       "name": "conversationId is a pointed 400",
       "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"conversationId\":\"17df775a-2d5b-4fb3-903b-6115b80ef526\"}",
-      "detail": "conversationId: was removed; Agent context is keyed by agentId + interfaceId"
+      "detail": "conversationId: was removed; Agent context is keyed by agentId + sessionId"
     },
     {
       "name": "context reports before conversationId",
       "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"messageText\":\"hello there\",\"messageId\":\"msg-1\",\"triage\":{\"confidence\":1,\"gate\":0.5,\"questions\":[]},\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"conversationId\":\"c\",\"context\":{}}",
-      "detail": "context: was removed; Tessera loads Agent context from its store by agentId + interfaceId"
+      "detail": "context: was removed; Tessera loads Agent context from its store by agentId + sessionId"
     },
     {
       "name": "bundle was removed",

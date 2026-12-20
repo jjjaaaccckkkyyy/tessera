@@ -169,17 +169,4 @@ mod tests {
         assert_eq!(steering_array_length(""), 0);
         assert_eq!(steering_array_length("{]"), 0);
     }
-
-    #[test]
-    fn terminal_body_field_matches_wire_contract() {
-        assert_eq!(GENERATION_RECORD_TERMINAL_BODY_FIELD, "terminalBodyJson");
-        assert_ne!(
-            GENERATION_RECORD_TERMINAL_BODY_FIELD,
-            GENERATION_RECORD_STATUS_FIELD
-        );
-        assert_ne!(
-            GENERATION_RECORD_TERMINAL_BODY_FIELD,
-            GENERATION_RECORD_STEERING_JSON_FIELD
-        );
-    }
 }

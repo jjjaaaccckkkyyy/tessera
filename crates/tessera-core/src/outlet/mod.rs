@@ -102,6 +102,21 @@ pub fn is_valid_service_slug(service: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
+fn non_empty_str_param<'a>(params: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn sse_outlet_id<'a>(service: &str, params: &'a Map<String, Value>) -> Option<&'a str> {
+    if service != DEFAULT_OUTLET_SERVICE {
+        return None;
+    }
+    non_empty_str_param(params, "outletId")
+}
+
 /// Wire descriptor carried on Envelopes and PromptSubmissions (`outlet: { service, target? }`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -135,14 +150,7 @@ impl OutletDescriptor {
     }
 
     pub fn outlet_id(&self) -> Option<&str> {
-        if self.service != DEFAULT_OUTLET_SERVICE {
-            return None;
-        }
-        self.target
-            .get("outletId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        sse_outlet_id(&self.service, &self.target)
     }
 
     pub fn to_target(&self) -> OutletTarget {
@@ -187,18 +195,11 @@ impl OutletTarget {
     }
 
     pub fn str_param(&self, key: &str) -> Option<&str> {
-        self.params
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        non_empty_str_param(&self.params, key)
     }
 
     pub fn outlet_id(&self) -> Option<&str> {
-        if self.service != DEFAULT_OUTLET_SERVICE {
-            return None;
-        }
-        self.str_param("outletId")
+        sse_outlet_id(&self.service, &self.params)
     }
 }
 
@@ -265,7 +266,7 @@ impl OutletError {
     }
 
     pub fn is_permanent(&self) -> bool {
-        matches!(self, Self::UnknownService { .. } | Self::Permanent { .. })
+        matches!(self, Self::Permanent { .. })
     }
 }
 

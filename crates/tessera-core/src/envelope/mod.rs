@@ -49,11 +49,11 @@ const REMOVED_ROOT_KEYS: [(&str, &str); 9] = [
     ("persona", "was removed; use prompt"),
     (
         "context",
-        "was removed; Tessera loads Agent context from its store by agentId + interfaceId",
+        "was removed; Tessera loads Agent context from its store by agentId + sessionId",
     ),
     (
         "conversationId",
-        "was removed; Agent context is keyed by agentId + interfaceId",
+        "was removed; Agent context is keyed by agentId + sessionId",
     ),
     (
         "outletId",
