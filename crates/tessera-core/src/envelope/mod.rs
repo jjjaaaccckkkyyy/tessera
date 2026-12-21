@@ -1,4 +1,4 @@
-//! The v1 Envelope: ids only (agent, interface, message) plus triage, retry
+//! The v1 Envelope: ids only (agent, interface, generation) plus triage, retry
 //! metadata, and optional selections. Validation mirrors the source daemon's
 //! `EnvelopeV1` field for field, with Tessera's identity changes (ADR-0001,
 //! 0002, 0006, 0007): `agentId` / `agentName?` / `interfaceId` replace the mind
@@ -6,6 +6,7 @@
 //! 400 instead of being stripped.
 
 pub mod attachments;
+pub mod prepare;
 pub mod schema;
 
 use std::sync::LazyLock;
@@ -26,6 +27,9 @@ pub use attachments::{
     decoded_base64_bytes, format_attachment_history_text, format_byte_size, is_bare_lowercase_mime,
     is_canonical_base64, is_text_mime_type, sniff_magic_mime, summarize_attachments,
 };
+pub use prepare::{
+    AgentIdentity, DEFAULT_MCP_INTERFACE_ID, PrepareEnvelopeInput, prepare_envelope,
+};
 pub const AGENT_ID_MAX: usize = 256;
 pub const DEFAULT_SESSION_ID: &str = "default";
 pub const SESSION_ID_MAX: usize = AGENT_ID_MAX;
@@ -43,10 +47,12 @@ pub const MCP_PROTOCOL_VERSIONS: &[&str] = &[
     "2024-11-05",
 ];
 
-const REMOVED_ROOT_KEYS: [(&str, &str); 9] = [
+const REMOVED_ROOT_KEYS: [(&str, &str); 11] = [
+    ("messageId", "was removed; use generationId"),
+    ("messageText", "was removed; use prompt"),
     ("bundle", "was removed; use fetch.off to opt out of fetch"),
     ("provider", "was removed; use openrouter_provider"),
-    ("persona", "was removed; use prompt"),
+    ("persona", "was removed; use systemPromptTemplate"),
     (
         "context",
         "was removed; Tessera loads Agent context from its store by agentId + sessionId",
@@ -497,8 +503,9 @@ impl Envelope {
         self.json[key].as_str().unwrap_or_default()
     }
 
-    pub fn message_id(&self) -> &str {
-        self.str_field("messageId")
+    /// Per-push generation identifier (`generationId`).
+    pub fn generation_id(&self) -> &str {
+        self.str_field("generationId")
     }
 
     pub fn agent_id(&self) -> &str {
@@ -513,8 +520,9 @@ impl Envelope {
         self.str_field("queuedAt")
     }
 
-    pub fn message_text(&self) -> &str {
-        self.str_field("messageText")
+    /// Caller prompt text (`prompt`).
+    pub fn prompt(&self) -> &str {
+        self.str_field("prompt")
     }
 
     pub fn agent_name(&self) -> Option<&str> {
@@ -735,10 +743,9 @@ impl Envelope {
         policy_routes(self.json.get("inference").unwrap_or(&Value::Null))
     }
 
-    /// The core prompt selection, when the envelope carried one. T10 resolves
-    /// it through the prompt source; the outcome echoes the served version.
-    pub fn prompt_selection(&self) -> Option<PromptSelection> {
-        let prompt = self.json.get("prompt")?;
+    /// Optional Langfuse system prompt template selector (`systemPromptTemplate`).
+    pub fn system_prompt_template(&self) -> Option<PromptSelection> {
+        let prompt = self.json.get("systemPromptTemplate")?;
         Some(PromptSelection {
             name: prompt.get("name")?.as_str()?.to_owned(),
             label: prompt
@@ -866,7 +873,7 @@ pub struct PlanEvent {
     pub ephemeral: bool,
     pub agent_id: String,
     pub interface_id: String,
-    pub message_id: String,
+    pub generation_id: String,
     pub attempt_id: String,
     pub iteration: u64,
     pub next_iteration: u64,
@@ -891,7 +898,7 @@ impl PlanEvent {
     pub fn new(
         agent_id: impl Into<String>,
         interface_id: impl Into<String>,
-        message_id: impl Into<String>,
+        generation_id: impl Into<String>,
         attempt_id: impl Into<String>,
         iteration: u64,
         emitted_at: impl Into<String>,
@@ -935,7 +942,7 @@ impl PlanEvent {
             ephemeral: true,
             agent_id: agent_id.into(),
             interface_id: interface_id.into(),
-            message_id: message_id.into(),
+            generation_id: generation_id.into(),
             attempt_id: attempt_id.into(),
             iteration,
             next_iteration: iteration + 1,
@@ -1607,7 +1614,7 @@ fn envelope_schema() -> Schema {
             opt("variant", Schema::Enum(MODEL_VARIANTS)),
         ]),
     );
-    let prompt = strict(vec![req("name", non_empty()), opt("label", non_empty())]);
+    let prompt_template = || strict(vec![req("name", non_empty()), opt("label", non_empty())]);
     let dynamic_prompt = s(vec![
         StrCheck::Min(1, Some("must be a non-empty prompt name")),
         StrCheck::Max(128, Some("must be at most 128 characters")),
@@ -1635,8 +1642,8 @@ fn envelope_schema() -> Schema {
         ),
         opt("agentName", non_empty()),
         req("interfaceId", non_empty()),
-        req("messageText", s(vec![])),
-        req("messageId", non_empty()),
+        req("prompt", s(vec![])),
+        req("generationId", non_empty()),
         req("triage", triage),
         ("retries", Presence::Default(json!(0)), int_min(0.0)),
         req(
@@ -1652,7 +1659,7 @@ fn envelope_schema() -> Schema {
         opt("openrouter_provider", openrouter_provider()),
         opt("search", search()),
         opt("fetch", fetch()),
-        opt("prompt", prompt),
+        opt("systemPromptTemplate", prompt_template()),
         opt("dynamicPrompt", dynamic_prompt),
         opt(
             "systemMessage",

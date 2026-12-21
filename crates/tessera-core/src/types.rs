@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::tools::{FetchCallStats, ToolShrinkTelemetry};
 
-/// How long a committed messageId absorbs retries, and the generation
+/// How long a committed generationId absorbs retries, and the generation
 /// record TTL: every record write refreshes it.
 pub const DEFAULT_SEEN_TTL_SECONDS: u64 = 3600;
 

@@ -24,8 +24,8 @@ fn envelope() -> Envelope {
         "agentId": "agent-1",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
-        "messageText": "hi",
-        "messageId": "m-1",
+        "prompt": "hi",
+        "generationId": "m-1",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z"
     });
@@ -77,7 +77,7 @@ fn callback_bodies_echo_the_ids_in_a_fixed_shape() {
     let body = CallbackBody::delivered(&env, "hello".into(), Map::new());
     assert_eq!(
         serde_json::to_string(&body).unwrap(),
-        r#"{"v":1,"agentId":"agent-1","interfaceId":"web","messageId":"m-1","outcome":"delivered","replyText":"hello"}"#
+        r#"{"v":1,"agentId":"agent-1","interfaceId":"web","generationId":"m-1","outcome":"delivered","replyText":"hello"}"#
     );
     let mut extra = Map::new();
     extra.insert(
@@ -92,7 +92,7 @@ fn callback_bodies_echo_the_ids_in_a_fixed_shape() {
     let failed = CallbackBody::failed(&env, "delivery-cap-exceeded");
     assert_eq!(
         serde_json::to_string(&failed).unwrap(),
-        r#"{"v":1,"agentId":"agent-1","interfaceId":"web","messageId":"m-1","outcome":"failed-deterministic","error":"delivery-cap-exceeded"}"#
+        r#"{"v":1,"agentId":"agent-1","interfaceId":"web","generationId":"m-1","outcome":"failed-deterministic","error":"delivery-cap-exceeded"}"#
     );
     let parsed: CallbackBody =
         serde_json::from_str(&serde_json::to_string(&failed).unwrap()).unwrap();
@@ -407,7 +407,7 @@ async fn plan_events_post_digest_proofed_to_the_outcome_route() {
             "ephemeral": true,
             "agentId": "agent-1",
             "interfaceId": "web",
-            "messageId": "m-1",
+            "generationId": "m-1",
             "attemptId": "attempt-1",
             "iteration": 1,
             "nextIteration": 2,

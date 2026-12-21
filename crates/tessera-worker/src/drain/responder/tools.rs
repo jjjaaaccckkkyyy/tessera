@@ -8,12 +8,12 @@ use tokio_util::sync::CancellationToken;
 pub(super) async fn drain_boundary(
     redis: &mut redis::aio::ConnectionManager,
     keys: &crate::keys::Keys,
-    message_id: &str,
+    generation_id: &str,
 ) -> crate::steering::SteeringRead {
-    match crate::steering::drain(redis, keys, message_id).await {
+    match crate::steering::drain(redis, keys, generation_id).await {
         Ok(read) => read,
         Err(error) => {
-            log::warn!(error:%, message_id; "steer read failed; generation continues unread");
+            log::warn!(error:%, generation_id; "steer read failed; generation continues unread");
             crate::steering::SteeringRead::default()
         }
     }
@@ -26,14 +26,14 @@ pub(super) async fn drain_boundary(
 pub(super) struct MidTurnSteering<'a> {
     pub(super) redis: redis::aio::ConnectionManager,
     pub(super) keys: crate::keys::Keys,
-    pub(super) message_id: String,
+    pub(super) generation_id: String,
     pub(super) session: &'a mut crate::steering::SteeringSession,
     pub(super) task: Option<crate::task::TaskToolExecutor>,
 }
 
 impl crate::generation::BetweenTurns for MidTurnSteering<'_> {
     async fn between_turns(&mut self) -> Vec<crate::generation::Turn> {
-        let read = drain_boundary(&mut self.redis, &self.keys, &self.message_id).await;
+        let read = drain_boundary(&mut self.redis, &self.keys, &self.generation_id).await;
         // The steer node revises the registered description from the first
         // steered entry at every boundary once a registration landed; a
         // failed commit only warns, generation continues.

@@ -5,7 +5,7 @@ Use this crate for conversation history and the state shared by Intake and Drain
 | State | Key and behavior |
 | --- | --- |
 | [Agent context](./src/context.rs) | `ContextStore::dynamodb` loads the summary and recent turns by `agentId` plus `interfaceId`. A delivered human and AI pair appends atomically. Compaction checks the revision before trimming. |
-| [Generation record](./src/record.rs) | A Redis hash per `messageId` holds settlement status, pending steering and usage fields. |
+| [Generation record](./src/record.rs) | A Redis hash per `generationId` holds settlement status, pending steering and usage fields. |
 | [Steering](./src/steering.rs) | Intake appends caller instructions; generation drains them at a turn boundary. |
 | [Task registry](./src/task.rs) | Redis indexes active tasks by Agent. `TaskToolExecutor` implements the registration tool and the shared `TaskGate` contract. |
 | [Usage ledger](./src/usage.rs) | Accumulates billed steps across attempts. A missing usage frame prevents reporting a partial total as complete. |

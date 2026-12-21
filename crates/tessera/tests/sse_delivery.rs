@@ -35,8 +35,8 @@ fn sse_wire(outlet_id: Option<&str>) -> Value {
         "agentId": "agent-sse",
         "interfaceId": "web",
         "outlet": outlet,
-        "messageText": "hello",
-        "messageId": "m-sse-1",
+        "prompt": "hello",
+        "generationId": "m-sse-1",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z"
     })
@@ -169,7 +169,7 @@ async fn streaming_outlet_sends_plans_and_reply_without_ever_calling_http_callba
         stream.emitter(),
         env.agent_id(),
         env.interface_id(),
-        env.message_id(),
+        env.generation_id(),
         "attempt-1",
     );
 
@@ -197,7 +197,7 @@ async fn streaming_outlet_sends_plans_and_reply_without_ever_calling_http_callba
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].kind, "plan");
     assert_eq!(events[0].payload["text"], json!("indexing workspace"));
-    assert_eq!(events[0].payload["messageId"], json!("m-sse-1"));
+    assert_eq!(events[0].payload["generationId"], json!("m-sse-1"));
     assert_eq!(events[1].kind, "reply");
     assert_eq!(events[1].payload["outcome"], json!("delivered"));
     assert_eq!(events[1].payload["replyText"], json!("final sse reply"));
@@ -230,7 +230,7 @@ async fn tool_round_emits_tool_events_even_when_report_plan_is_disabled() {
         stream.emitter(),
         env.agent_id(),
         env.interface_id(),
-        env.message_id(),
+        env.generation_id(),
         "attempt-1",
     );
     let args = json!({"query": "rust"});
@@ -253,11 +253,11 @@ async fn tool_round_emits_tool_events_even_when_report_plan_is_disabled() {
         .expect("subscription should stay open");
     match signal {
         tessera_transport::LiveSignal::Delta {
-            message_id,
+            generation_id,
             kind,
             text,
         } => {
-            assert_eq!(message_id, "attempt-1");
+            assert_eq!(generation_id, "attempt-1");
             assert_eq!(kind, "tool");
             let parsed: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed["name"], json!("web_search"));
@@ -492,8 +492,8 @@ async fn callback_outlet_continues_working_for_callback_paths() {
         "agentId": "agent-sse",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
-        "messageText": "hello",
-        "messageId": "m-cb-1",
+        "prompt": "hello",
+        "generationId": "m-cb-1",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z"
     });
@@ -520,7 +520,7 @@ async fn callback_outlet_continues_working_for_callback_paths() {
         stream.emitter(),
         env.agent_id(),
         env.interface_id(),
-        env.message_id(),
+        env.generation_id(),
         "attempt-1",
     );
 

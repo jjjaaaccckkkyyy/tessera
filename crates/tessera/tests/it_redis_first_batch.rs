@@ -89,22 +89,22 @@ fn generation_config() -> GenerationConfig {
     }
 }
 
-fn envelope(message_id: &str, model: &str) -> tessera::envelope::Envelope {
+fn envelope(generation_id: &str, model: &str) -> tessera::envelope::Envelope {
     let wire = serde_json::json!({
         "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "triage everything, then report back",
-        "messageId": message_id,
+        "prompt": "triage everything, then report back",
+        "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": model}],
     });
     validate_envelope(&wire, &inference().default_route).expect("the fixture is valid")
 }
-fn task_envelope(message_id: &str) -> tessera::envelope::Envelope {
+fn task_envelope(generation_id: &str) -> tessera::envelope::Envelope {
     let wire = serde_json::json!({
         "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "triage everything, then report back",
-        "messageId": message_id,
+        "prompt": "triage everything, then report back",
+        "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
     });
@@ -308,10 +308,10 @@ async fn a_short_generation_stays_unregistered() {
 async fn one_agents_list_never_joins_anothers_entries() {
     let keys = keys();
     let registry = TaskRegistry::new(redis().await, keys.clone(), knobs());
-    let wire = |agent: &str, message_id: &str| {
+    let wire = |agent: &str, generation_id: &str| {
         let wire = serde_json::json!({
             "v": 1, "agentId": agent, "interfaceId": "web",
-            "messageText": "hi", "messageId": message_id,
+            "prompt": "hi", "generationId": generation_id,
             "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-20T00:00:00.000Z",
         });
@@ -332,7 +332,7 @@ async fn one_agents_list_never_joins_anothers_entries() {
     assert_eq!(
         listed
             .iter()
-            .map(|item| item.message_id.as_str())
+            .map(|item| item.generation_id.as_str())
             .collect::<Vec<_>>(),
         vec!["msg-a"],
         "no cross-agent join"
@@ -361,11 +361,11 @@ fn keyless_search() -> tessera::generation::SearchConfig {
     }
 }
 
-fn search_envelope(message_id: &str, model: &str) -> tessera::envelope::Envelope {
+fn search_envelope(generation_id: &str, model: &str) -> tessera::envelope::Envelope {
     let wire = serde_json::json!({
         "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "search before registering",
-        "messageId": message_id,
+        "prompt": "search before registering",
+        "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "search": {"provider": ["brave"]},

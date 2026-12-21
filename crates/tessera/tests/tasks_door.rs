@@ -1,24 +1,30 @@
-//! `GET /v1/tasks/:agentId` over a recording fake inlet and a scripted task
-//! lister. Nothing here touches Redis or SQS.
+//! MCP `list_tasks` tool over a recording fake inlet and a scripted task lister.
+//! Nothing here touches Redis or SQS.
 
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
-use tessera::config::{InferenceConfig, IntakeConfig};
+use tessera::config::InferenceConfig;
 use tessera::envelope::InferenceRoute;
-use tessera::intake::{Access, Door, Inlet, InletOutcome, Push};
+use tessera::intake::{Inlet, InletOutcome, Owners, Push};
 use tessera::task::{EstimateSource, TaskError, TaskListItem, TaskLister};
+use tessera_auth::{JwtVerifier, test_auth, test_id_token, test_token};
+use tessera_mcp_server::server::{McpServerDeps, build_router};
+use tessera_transport::Streams;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-fn token() -> String {
-    tessera_auth::test_token(
-        "sub-producer",
-        "producer",
-        "envelopes:write tasks:read steering:write",
-    )
+const SCOPES: &str = "openid prompts:write outlets:write outlets:read tasks:read steering:write";
+
+fn access_token(sub: &str, scopes: &str) -> String {
+    test_token(sub, "producer", scopes)
+}
+
+fn id_token(sub: &str) -> String {
+    test_id_token(sub, "producer", Some("Atlas"), None)
 }
 
 #[derive(Clone)]
@@ -75,15 +81,6 @@ impl TaskLister for ScriptedLister {
     }
 }
 
-fn intake_config() -> IntakeConfig {
-    IntakeConfig {
-        port: 0,
-        body_warn_bytes: 1_048_576,
-        seen_ttl_seconds: 3600,
-        max_backlog: 16,
-    }
-}
-
 fn inference() -> InferenceConfig {
     InferenceConfig {
         openrouter_api_key: Some("sk-or-test".into()),
@@ -111,9 +108,9 @@ fn inference() -> InferenceConfig {
     }
 }
 
-fn item(message_id: &str, registered_at: &str) -> TaskListItem {
+fn item(generation_id: &str, registered_at: &str) -> TaskListItem {
     TaskListItem {
-        message_id: message_id.into(),
+        generation_id: generation_id.into(),
         interface_id: "web".into(),
         agent_name: Some("Atlas".into()),
         description: "triage inbox".into(),
@@ -126,132 +123,155 @@ fn item(message_id: &str, registered_at: &str) -> TaskListItem {
 }
 
 struct Harness {
-    door: Door<FakeInlet>,
+    app: Router,
     lister: ScriptedLister,
 }
 
 impl Harness {
     fn with(answer: ScriptedLister, max: usize) -> Self {
-        let lister = answer.clone();
-        let door = Door::new(
-            intake_config(),
-            inference(),
-            FakeInlet,
-            Access::harness(tessera_auth::test_auth()),
+        let auth = test_auth();
+        let verifier = JwtVerifier::from_jwks_value(
+            auth.issuer().to_owned(),
+            vec![auth.audience().to_owned()],
+            &auth.jwks_json(),
         )
-        .with_tasks(Arc::new(answer), max);
-        Self { door, lister }
+        .unwrap();
+        let lister = answer.clone();
+        let app = build_router(McpServerDeps {
+            public_url: auth.origin().to_owned(),
+            oauth_issuer_url: auth.issuer().to_owned(),
+            allowed_origins: vec![auth.origin().to_owned()],
+            verifier,
+            owners: Owners::memory(),
+            streams: Streams::memory(),
+            inlet: FakeInlet,
+            inference: inference().into(),
+            tasks: Some((Arc::new(answer), max)),
+            steering: None,
+            readiness: None,
+            shutdown: CancellationToken::new(),
+        });
+        Self { app, lister }
     }
 
-    fn router(&self) -> Router {
-        self.door.router()
-    }
-
-    async fn get(&self, path: &str, token: Option<&str>) -> (StatusCode, Value) {
-        let mut request = Request::get(path);
-        if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
+    async fn call_list_tasks(
+        &self,
+        bearer: Option<&str>,
+        x_id: Option<&str>,
+        arguments: Value,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::post("/mcp").header(header::CONTENT_TYPE, "application/json");
+        if let Some(t) = bearer {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
+        if let Some(id) = x_id {
+            req = req.header("x-id-token", id);
+        }
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "list_tasks",
+                "arguments": arguments
+            }
+        });
         let response = self
-            .router()
-            .oneshot(request.body(Body::empty()).unwrap())
+            .app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
             .await
             .unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, body)
+        let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, parsed)
     }
 }
 
+fn tool_payload(resp: &Value) -> Value {
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap()
+}
+
 #[tokio::test]
-async fn tasks_list_projects_entries_with_no_storage_leakage() {
+async fn list_tasks_derives_agent_id_from_id_token_and_projects_entries() {
     let listed = vec![
         item("msg-a", "2026-11-18T10:00:00.000Z"),
         item("msg-b", "2026-11-18T11:00:00.000Z"),
     ];
     let h = Harness::with(ScriptedLister::items(listed.clone()), 10);
-    let (status, body) = h.get("/v1/tasks/agent-7", Some(&token())).await;
+    let (status, body) = h
+        .call_list_tasks(
+            Some(&access_token("sub-agent-7", SCOPES)),
+            Some(&id_token("sub-agent-7")),
+            json!({}),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"tasks": listed}));
-    assert_eq!(h.lister.calls(), ["agent-7"]);
+    assert_eq!(tool_payload(&body), json!({"tasks": listed}));
+    assert_eq!(h.lister.calls(), ["sub-agent-7"]);
 }
 
 #[tokio::test]
-async fn malformed_tasks_routes_404_without_touching_the_lister() {
+async fn list_tasks_rejects_caller_supplied_agent_id() {
     let h = Harness::with(ScriptedLister::items(vec![]), 10);
-    let auth = token();
-    for path in [
-        "/v1/tasks/%ZZ",
-        "/v1/tasks/%",
-        "/v1/tasks/a/b",
-        "/v1/tasks/agent-7?since=1",
-        "/v1/tasks",
-        "/v1/tasks/",
+    let (status, body) = h
+        .call_list_tasks(
+            Some(&access_token("sub-agent-7", SCOPES)),
+            Some(&id_token("sub-agent-7")),
+            json!({"agentId": "other-agent"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], true);
+    assert!(h.lister.calls().is_empty());
+}
+
+#[tokio::test]
+async fn list_tasks_rejects_missing_tokens_and_missing_scope_before_the_lister_runs() {
+    let h = Harness::with(ScriptedLister::items(vec![]), 10);
+    let valid_access = access_token("sub-agent-7", SCOPES);
+    let valid_id = id_token("sub-agent-7");
+
+    for (bearer, x_id) in [
+        (None, Some(valid_id.as_str())),
+        (Some(valid_access.as_str()), None),
+        (Some("wrong-key"), Some(valid_id.as_str())),
+        (Some(valid_access.as_str()), Some("wrong-id-token")),
     ] {
-        let (status, body) = h.get(path, Some(&auth)).await;
-        assert_eq!((path, status), (path, StatusCode::NOT_FOUND), "{path}");
-        assert_eq!(body, json!({"error": "not found"}), "{path}");
-    }
-    assert!(h.lister.calls().is_empty());
-}
-
-#[tokio::test]
-async fn tasks_rejects_missing_or_wrong_keys_before_the_lister_runs() {
-    let h = Harness::with(ScriptedLister::items(vec![]), 10);
-    let valid = token();
-    let mut tampered = valid.clone();
-    let last = tampered.pop().unwrap();
-    tampered.push(if last == 'A' { 'B' } else { 'A' });
-    for cred in [None, Some(""), Some("wrong-key"), Some(tampered.as_str())] {
-        let (status, body) = h.get("/v1/tasks/agent-7", cred).await;
+        let (status, _) = h.call_list_tasks(bearer, x_id, json!({})).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body, json!({"error": "unauthorized"}));
     }
-    let dup = Request::get("/v1/tasks/agent-7")
-        .header("authorization", format!("Bearer {valid}"))
-        .header("authorization", format!("Bearer {valid}"))
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        h.router().oneshot(dup).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
+
+    let (status, _) = h
+        .call_list_tasks(
+            Some(&access_token("sub-agent-7", "openid prompts:write")),
+            Some(&valid_id),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(h.lister.calls().is_empty());
 }
 
 #[tokio::test]
-async fn tasks_maps_a_lister_failure_to_503() {
+async fn list_tasks_maps_a_lister_failure_to_503() {
     let h = Harness::with(ScriptedLister::failing(), 10);
-    let (status, body) = h.get("/v1/tasks/agent-7", Some(&token())).await;
+    let (status, _) = h
+        .call_list_tasks(
+            Some(&access_token("sub-agent-7", SCOPES)),
+            Some(&id_token("sub-agent-7")),
+            json!({}),
+        )
+        .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body, json!({"error": "inlet unreachable"}));
 }
 
 #[tokio::test]
-async fn tasks_answers_an_unknown_agent_with_an_empty_list() {
-    let h = Harness::with(ScriptedLister::items(vec![]), 10);
-    let (status, body) = h.get("/v1/tasks/nobody", Some(&token())).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"tasks": []}));
-}
-
-#[tokio::test]
-async fn tasks_rejects_post_with_404_before_auth() {
-    let h = Harness::with(ScriptedLister::items(vec![]), 10);
-    let request = Request::post("/v1/tasks/agent-7")
-        .header("content-type", "application/json")
-        .body(Body::from("{}"))
-        .unwrap();
-    let response = h.router().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert!(h.lister.calls().is_empty());
-}
-
-#[tokio::test]
-async fn tasks_caps_results_at_the_wired_limit_newest_first() {
+async fn list_tasks_caps_results_at_the_wired_limit_newest_first() {
     let listed: Vec<_> = (0..12)
         .map(|i| {
             item(
@@ -262,27 +282,59 @@ async fn tasks_caps_results_at_the_wired_limit_newest_first() {
         .rev()
         .collect();
     let h = Harness::with(ScriptedLister::items(listed), 10);
-    let (status, body) = h.get("/v1/tasks/agent-7", Some(&token())).await;
+    let (status, body) = h
+        .call_list_tasks(
+            Some(&access_token("sub-agent-7", SCOPES)),
+            Some(&id_token("sub-agent-7")),
+            json!({}),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
-    let tasks = body["tasks"].as_array().unwrap();
+    let payload = tool_payload(&body);
+    let tasks = payload["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 10);
     assert_eq!(tasks[0]["registeredAt"], "2026-11-18T10:11:00.000Z");
 }
 
 #[tokio::test]
-async fn tasks_answers_empty_when_no_seam_is_wired() {
-    let door = Door::new(
-        intake_config(),
-        inference(),
-        FakeInlet,
-        Access::harness(tessera_auth::test_auth()),
-    );
-    let response = door
-        .router()
+async fn list_tasks_answers_empty_when_no_seam_is_wired() {
+    let auth = test_auth();
+    let verifier = JwtVerifier::from_jwks_value(
+        auth.issuer().to_owned(),
+        vec![auth.audience().to_owned()],
+        &auth.jwks_json(),
+    )
+    .unwrap();
+    let app = build_router(McpServerDeps {
+        public_url: auth.origin().to_owned(),
+        oauth_issuer_url: auth.issuer().to_owned(),
+        allowed_origins: vec![auth.origin().to_owned()],
+        verifier,
+        owners: Owners::memory(),
+        streams: Streams::memory(),
+        inlet: FakeInlet,
+        inference: inference().into(),
+        tasks: None,
+        steering: None,
+        readiness: None,
+        shutdown: CancellationToken::new(),
+    });
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "list_tasks", "arguments": {}}
+    });
+    let response = app
         .oneshot(
-            Request::get("/v1/tasks/agent-7")
-                .header("authorization", format!("Bearer {}", token()))
-                .body(Body::empty())
+            Request::post("/mcp")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", access_token("sub-agent-7", SCOPES)),
+                )
+                .header("x-id-token", id_token("sub-agent-7"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
                 .unwrap(),
         )
         .await
@@ -291,30 +343,6 @@ async fn tasks_answers_empty_when_no_seam_is_wired() {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap(),
-        json!({"tasks": []})
-    );
-}
-
-#[tokio::test]
-async fn tasks_lists_opaque_agent_ids_and_decoded_segments() {
-    let h = Harness::with(ScriptedLister::items(vec![]), 10);
-    let auth = token();
-    // Tessera agent ids are opaque, not UUIDs: no 404 for non-UUID shapes.
-    let (status, _) = h.get("/v1/tasks/web-agent-7", Some(&auth)).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = h.get("/v1/tasks/agent%2F7", Some(&auth)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(h.lister.calls(), ["web-agent-7", "agent/7"]);
-}
-
-#[tokio::test]
-async fn tasks_answers_503_while_draining() {
-    let h = Harness::with(ScriptedLister::items(vec![]), 10);
-    h.door.start_draining();
-    let (status, body) = h.get("/v1/tasks/agent-7", Some(&token())).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body, json!({"error": "draining"}));
-    assert!(h.lister.calls().is_empty());
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(tool_payload(&parsed), json!({"tasks": []}));
 }

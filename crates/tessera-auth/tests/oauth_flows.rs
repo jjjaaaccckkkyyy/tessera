@@ -143,7 +143,7 @@ fn mint_custom_jwt(spec: CustomJwt<'_>) -> String {
 #[tokio::test]
 async fn test_support_token_verifies_in_test_auth() {
     let auth = test_auth();
-    let token = test_token("user-123", "tessera-cli", "envelopes:write tasks:read");
+    let token = test_token("user-123", "tessera-cli", "prompts:write tasks:read");
     let mut headers = HeaderMap::new();
     headers.insert(
         header::AUTHORIZATION,
@@ -152,7 +152,7 @@ async fn test_support_token_verifies_in_test_auth() {
     let principal = auth.authenticate(&headers).await.expect("valid test token");
     assert_eq!(principal.sub, "user-123");
     assert_eq!(principal.client_id, "tessera-cli");
-    assert!(principal.has_scope("envelopes:write"));
+    assert!(principal.has_scope("prompts:write"));
     assert!(principal.has_scope("tasks:read"));
     headers.append(
         header::AUTHORIZATION,
@@ -245,7 +245,7 @@ fn config_redacts_secrets_in_debug_and_validates_invariants() {
                 "clientId": "web",
                 "redirectUris": ["https://auth.tessera.example/cb"],
                 "allowedGrants": ["authorization_code", "refresh_token"],
-                "allowedScopes": ["envelopes:write", "tasks:read"]
+                "allowedScopes": ["prompts:write", "tasks:read"]
             }
         ]
     });
@@ -350,7 +350,7 @@ async fn pkce_authorization_code_flow_and_abuse_cases() {
 
     // 4. Reject actor scope for client without actor allowance.
     let actor_web_path = format!(
-        "/oauth/authorize?response_type=code&client_id=tessera-web&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&scope=envelopes:write%20actor",
+        "/oauth/authorize?response_type=code&client_id=tessera-web&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&scope=prompts:write%20actor",
         url::form_urlencoded::byte_serialize(b"https://tessera.test/callback").collect::<String>()
     );
     let (status, resp_h, _) = send(
@@ -437,7 +437,7 @@ async fn pkce_authorization_code_flow_and_abuse_cases() {
     let principal = auth.authenticate(&bearer).await.unwrap();
     assert_eq!(principal.sub, "user-alice");
     assert_eq!(principal.client_id, "tessera-cli");
-    assert!(principal.has_scope("envelopes:write"));
+    assert!(principal.has_scope("prompts:write"));
     assert!(!principal.has_scope(ACTOR_SCOPE));
 
     // 7. Auth code replay fails AND revokes the issued refresh token family.
@@ -463,7 +463,7 @@ async fn pkce_authorization_code_flow_and_abuse_cases() {
 
     // 8. Explicit actor scope works when allowed client requests it.
     let actor_cli_path = format!(
-        "/oauth/authorize?response_type=code&client_id=tessera-cli&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&scope=envelopes:write%20actor",
+        "/oauth/authorize?response_type=code&client_id=tessera-cli&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&scope=prompts:write%20actor",
         url::form_urlencoded::byte_serialize(b"http://127.0.0.1:49152/callback")
             .collect::<String>()
     );
@@ -501,7 +501,7 @@ async fn pkce_authorization_code_flow_and_abuse_cases() {
     );
     let p_actor = auth.authenticate(&bearer).await.unwrap();
     assert!(p_actor.has_scope("actor"));
-    assert!(p_actor.has_scope("envelopes:write"));
+    assert!(p_actor.has_scope("prompts:write"));
     assert!(!p_actor.has_scope("tasks:read"));
 }
 
@@ -515,7 +515,7 @@ async fn device_authorization_grant_flow_and_abuse_cases() {
     // 1. Start device authorization.
     let (h, b) = form_body(&[
         ("client_id", "tessera-cli"),
-        ("scope", "envelopes:write tasks:read"),
+        ("scope", "prompts:write tasks:read"),
     ]);
     let (status, _, bytes) = send(&app, Method::POST, "/oauth/device_authorization", h, b).await;
     assert_eq!(status, StatusCode::OK);
@@ -615,7 +615,7 @@ async fn device_authorization_grant_flow_and_abuse_cases() {
     );
     let p = auth.authenticate(&bearer).await.unwrap();
     assert_eq!(p.sub, "user-bob");
-    assert!(p.has_scope("envelopes:write"));
+    assert!(p.has_scope("prompts:write"));
     assert!(p.has_scope("tasks:read"));
 
     let (h, b) = form_body(&[
@@ -673,7 +673,7 @@ async fn refresh_rotation_scope_narrowing_and_replay_family_revocation() {
 
     let (verifier, challenge) = pkce_pair("verifier-for-refresh-rotation-test-0123456789abcdef");
     let authz = format!(
-        "/oauth/authorize?response_type=code&client_id=tessera-web&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&scope=envelopes:write%20tasks:read",
+        "/oauth/authorize?response_type=code&client_id=tessera-web&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&scope=prompts:write%20tasks:read",
         url::form_urlencoded::byte_serialize(b"https://tessera.test/callback").collect::<String>()
     );
     let (_, resp_h, _) = send(&app, Method::GET, &authz, authed, Body::empty()).await;
@@ -704,7 +704,7 @@ async fn refresh_rotation_scope_narrowing_and_replay_family_revocation() {
         ("grant_type", "refresh_token"),
         ("refresh_token", &r1),
         ("client_id", "tessera-web"),
-        ("scope", "envelopes:write actor"),
+        ("scope", "prompts:write actor"),
     ]);
     let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -777,7 +777,7 @@ async fn stateless_ed25519_jwt_verification_and_key_rotation_no_db() {
     let app = auth.router();
 
     let now = now_secs();
-    let t1 = test_token("user-jwt", "tessera-cli", "envelopes:write");
+    let t1 = test_token("user-jwt", "tessera-cli", "prompts:write");
     let mut h1 = HeaderMap::new();
     h1.insert(
         header::AUTHORIZATION,
@@ -797,7 +797,7 @@ async fn stateless_ed25519_jwt_verification_and_key_rotation_no_db() {
         client_id: "c",
         exp: now + 60,
         nbf: None,
-        scope: "envelopes:write",
+        scope: "prompts:write",
     };
     let bad_tokens = [
         mint_custom_jwt(CustomJwt {

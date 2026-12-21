@@ -127,14 +127,14 @@ impl Harness {
         let _ = self.ddb.delete_table().table_name(&self.table).send().await;
     }
 
-    fn envelope(&self, message_id: &str, text: &str, model: &str) -> Envelope {
+    fn envelope(&self, generation_id: &str, text: &str, model: &str) -> Envelope {
         let wire = json!({
             "v": 1,
             "agentId": self.agent,
             "agentName": "Atlas",
             "interfaceId": self.interface,
-            "messageText": text,
-            "messageId": message_id,
+            "prompt": text,
+            "generationId": generation_id,
             "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-18T10:00:00.000Z",
             "inference": [{"service": "openrouter", "model": model}],
@@ -328,8 +328,8 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
         interface_id: &h.interface,
         outlet_service: "sse",
         agent_name: Some("Atlas"),
-        message_id: "msg-cap",
-        message_text: "one more",
+        generation_id: "msg-cap",
+        prompt: "one more",
         ambient: None,
         system_message: None,
         attachments: None,

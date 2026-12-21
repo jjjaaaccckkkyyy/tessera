@@ -1,24 +1,21 @@
-//! The door's log lines. Kept in its own test binary because `log` installs
-//! one global logger per process.
+//! MCP gateway structured log lines. Kept in its own test binary because `log`
+//! installs one global logger per process.
 
 mod support;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use chrono::{SecondsFormat, Utc};
+use axum::http::{Request, StatusCode, header};
 use serde_json::json;
-use tessera::config::{InferenceConfig, IntakeConfig};
+use tessera::config::InferenceConfig;
 use tessera::envelope::InferenceRoute;
-use tessera::intake::{Access, Door, Inlet, InletOutcome, Push};
+use tessera::intake::{Inlet, InletOutcome, Owners, Push};
+use tessera_auth::{JwtVerifier, test_auth, test_id_token, test_token};
+use tessera_mcp_server::server::{McpServerDeps, build_router};
+use tessera_transport::Streams;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-fn token() -> String {
-    tessera_auth::test_token(
-        "sub-producer",
-        "producer",
-        "envelopes:write tasks:read steering:write",
-    )
-}
+const SCOPES: &str = "openid prompts:write outlets:write outlets:read tasks:read steering:write";
 
 #[derive(Clone)]
 struct AcceptingInlet;
@@ -32,15 +29,6 @@ impl Inlet for AcceptingInlet {
         InletOutcome::Accepted {
             promote_failed: false,
         }
-    }
-}
-
-fn intake_config() -> IntakeConfig {
-    IntakeConfig {
-        port: 0,
-        body_warn_bytes: 64,
-        seen_ttl_seconds: 3600,
-        max_backlog: 16,
     }
 }
 
@@ -72,37 +60,68 @@ fn inference() -> InferenceConfig {
 }
 
 #[tokio::test]
-async fn a_body_over_the_warn_threshold_logs_a_warn_and_is_still_processed() {
+async fn mcp_send_prompt_emits_request_span_and_acceptance_logs() {
     let capture = support::log_capture::LogCapture::start_async(
-        "info",
+        "info,tessera_mcp_server=debug",
         tessera::observability::LogFormat::Text,
     );
 
-    let door = Door::new(
-        intake_config(),
-        inference(),
-        AcceptingInlet,
-        Access::harness(tessera_auth::test_auth()),
-    );
-    let raw = serde_json::to_vec(&json!({
-        "v": 1, "agentId": "agent-7", "interfaceId": "web", "messageText": "hello there",
-        "messageId": "msg-log-1", "triage": {"confidence": 1, "gate": 0.5, "questions": []},
-        "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
-    }))
+    let auth = test_auth();
+    let verifier = JwtVerifier::from_jwks_value(
+        auth.issuer().to_owned(),
+        vec![auth.audience().to_owned()],
+        &auth.jwks_json(),
+    )
     .unwrap();
-    let request = Request::post("/v1/envelopes")
-        .header("authorization", format!("Bearer {}", token()))
-        .body(Body::from(raw.clone()))
+    let app = build_router(McpServerDeps {
+        public_url: auth.origin().to_owned(),
+        oauth_issuer_url: auth.issuer().to_owned(),
+        allowed_origins: vec![auth.origin().to_owned()],
+        verifier,
+        owners: Owners::memory(),
+        streams: Streams::memory(),
+        inlet: AcceptingInlet,
+        inference: inference().into(),
+        tasks: None,
+        steering: None,
+        readiness: None,
+        shutdown: CancellationToken::new(),
+    });
+    let access = test_token("sub-producer", "producer", SCOPES);
+    let id_token = test_id_token("sub-producer", "producer", Some("Atlas"), None);
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "send_prompt",
+            "arguments": {
+                "prompt": "hello there",
+                "generationId": "gen-log-1",
+                "waitForReply": false
+            }
+        }
+    });
+    let request = Request::post("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .header("x-id-token", &id_token)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-request-id", "req-mcp-log-1")
+        .body(Body::from(body.to_string()))
         .unwrap();
-    let response = door.router().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     let log = capture.snapshot();
-    let line = log
-        .lines()
-        .find(|l| l.contains("intake body exceeds warn threshold"))
-        .unwrap_or_else(|| panic!("no warn line in:\n{log}"));
-    assert!(line.contains("WARN"), "{line}");
-    assert!(line.contains(&format!("bytes={}", raw.len())), "{line}");
-    assert!(line.contains("threshold=64"), "{line}");
-    assert!(log.contains("intake accepted envelope"), "{log}");
+    assert!(
+        log.contains("mcp send_prompt accepted by inlet"),
+        "expected acceptance debug log in:\n{log}"
+    );
+    assert!(
+        log.contains("generation_id=gen-log-1"),
+        "expected generation_id field in:\n{log}"
+    );
+    assert!(
+        log.contains("request_id=req-mcp-log-1"),
+        "expected request_id field in:\n{log}"
+    );
 }

@@ -51,7 +51,7 @@ pub struct CallbackBody {
     pub v: u8,
     pub agent_id: String,
     pub interface_id: String,
-    pub message_id: String,
+    pub generation_id: String,
     pub outcome: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_text: Option<String>,
@@ -67,7 +67,7 @@ impl CallbackBody {
             v: 1,
             agent_id: envelope.agent_id().to_owned(),
             interface_id: envelope.interface_id().to_owned(),
-            message_id: envelope.message_id().to_owned(),
+            generation_id: envelope.generation_id().to_owned(),
             outcome: Outcome::Delivered,
             reply_text: Some(reply_text),
             error: None,
@@ -80,7 +80,7 @@ impl CallbackBody {
             v: 1,
             agent_id: envelope.agent_id().to_owned(),
             interface_id: envelope.interface_id().to_owned(),
-            message_id: envelope.message_id().to_owned(),
+            generation_id: envelope.generation_id().to_owned(),
             outcome: Outcome::FailedDeterministic,
             reply_text: None,
             error: Some(error.into()),
@@ -204,8 +204,8 @@ impl OutletTarget {
 }
 
 /// Per-attempt identity and policy passed when opening a stream.
-/// Carries `attempt_id` (not `message_id`) so intermediate deltas correlate by
-/// attempt while terminal delivery uses `CallbackBody.message_id`.
+/// Carries `attempt_id` (not `generation_id`) so intermediate deltas correlate by
+/// attempt while terminal delivery uses `CallbackBody.generation_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamOpen {
     pub agent_id: String,

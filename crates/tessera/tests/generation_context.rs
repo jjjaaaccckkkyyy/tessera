@@ -51,10 +51,10 @@ fn envelope(wire: Value) -> tessera::envelope::Envelope {
     validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap()
 }
 
-fn base(message_id: &str) -> Value {
+fn base(generation_id: &str) -> Value {
     json!({
         "v": 1, "agentId": "agent-t6", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "and then?", "messageId": message_id,
+        "prompt": "and then?", "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
     })
@@ -340,8 +340,8 @@ fn a_skipped_compaction_writes_its_outcome_span() {
             interface_id: "web",
             outlet_service: "sse",
             agent_name: Some("Atlas"),
-            message_id: "m-skip-span",
-            message_text: "and then?",
+            generation_id: "m-skip-span",
+            prompt: "and then?",
             ambient: None,
             system_message: None,
             attachments: None,

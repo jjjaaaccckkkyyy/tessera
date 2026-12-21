@@ -40,12 +40,12 @@ fn fast_knobs() -> StreamKnobs {
     }
 }
 
-fn make_body(agent_id: &str, message_id: &str, reply_text: &str) -> CallbackBody {
+fn make_body(agent_id: &str, generation_id: &str, reply_text: &str) -> CallbackBody {
     CallbackBody {
         v: 1,
         agent_id: agent_id.into(),
         interface_id: "web".into(),
-        message_id: message_id.into(),
+        generation_id: generation_id.into(),
         outcome: Outcome::Delivered,
         reply_text: Some(reply_text.into()),
         error: None,
@@ -53,12 +53,12 @@ fn make_body(agent_id: &str, message_id: &str, reply_text: &str) -> CallbackBody
     }
 }
 
-fn make_failed_body(agent_id: &str, message_id: &str, err: &str) -> CallbackBody {
+fn make_failed_body(agent_id: &str, generation_id: &str, err: &str) -> CallbackBody {
     CallbackBody {
         v: 1,
         agent_id: agent_id.into(),
         interface_id: "web".into(),
-        message_id: message_id.into(),
+        generation_id: generation_id.into(),
         outcome: Outcome::FailedDeterministic,
         reply_text: None,
         error: Some(err.into()),
@@ -66,11 +66,11 @@ fn make_failed_body(agent_id: &str, message_id: &str, err: &str) -> CallbackBody
     }
 }
 
-fn make_plan(agent_id: &str, message_id: &str, attempt_id: &str, text: &str) -> PlanEvent {
+fn make_plan(agent_id: &str, generation_id: &str, attempt_id: &str, text: &str) -> PlanEvent {
     PlanEvent::new(
         agent_id,
         "web",
-        message_id,
+        generation_id,
         attempt_id,
         1,
         "2026-12-20T00:00:00.000Z",
@@ -546,10 +546,12 @@ async fn conformance_1_strict_fifo_ordering_across_all_backends() {
                 {
                     match sig {
                         LiveSignal::Delta {
-                            message_id, kind, ..
+                            generation_id,
+                            kind,
+                            ..
                         } => {
                             live_kinds.push(kind);
-                            delta_corr.push(message_id);
+                            delta_corr.push(generation_id);
                         }
                         LiveSignal::DurableWake { kind, .. } => live_kinds.push(kind),
                     }
@@ -565,7 +567,7 @@ async fn conformance_1_strict_fifo_ordering_across_all_backends() {
                 assert_eq!(stored.len(), 2);
                 assert_eq!(stored[0].kind, "plan");
                 assert_eq!(stored[1].kind, "reply");
-                assert_eq!(stored[1].payload["messageId"], json!("msg-fifo"));
+                assert_eq!(stored[1].payload["generationId"], json!("msg-fifo"));
             }
             ConformanceBackend::Push => {
                 assert_eq!(receipt.canonical, None);
@@ -585,7 +587,7 @@ async fn conformance_1_strict_fifo_ordering_across_all_backends() {
                 assert_eq!(posts[0].body["event"], json!("working-lines"));
                 assert_eq!(posts[0].body["text"], json!("Searching web"));
                 assert_eq!(posts[1].body["replyText"], json!("final reply"));
-                assert_eq!(posts[1].body["messageId"], json!("msg-fifo"));
+                assert_eq!(posts[1].body["generationId"], json!("msg-fifo"));
             }
         }
     }
@@ -1057,7 +1059,7 @@ async fn conformance_6_permanent_errors_stop_at_attempt_1_and_never_leak_secrets
 }
 
 #[tokio::test]
-async fn conformance_7_sse_canonical_readback_converges_on_duplicate_message_id() {
+async fn conformance_7_sse_canonical_readback_converges_on_duplicate_generation_id() {
     let streams = Streams::memory();
     let oid = streams
         .register("agent-1", "sub-1", "client-1")

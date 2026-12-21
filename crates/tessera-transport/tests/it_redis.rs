@@ -326,7 +326,7 @@ async fn redis_enforces_exact_rolling_24h_retention_even_on_active_streams() {
         .arg(&expired_id)
         .arg("kind")
         .arg("plan")
-        .arg("messageId")
+        .arg("generationId")
         .arg("m-old")
         .arg("payload")
         .arg(r#"{"age":"expired"}"#)
@@ -338,7 +338,7 @@ async fn redis_enforces_exact_rolling_24h_retention_even_on_active_streams() {
         .arg(&retained_id)
         .arg("kind")
         .arg("plan")
-        .arg("messageId")
+        .arg("generationId")
         .arg("m-recent")
         .arg("payload")
         .arg(r#"{"age":"within-24h"}"#)
@@ -489,6 +489,131 @@ async fn redis_refreshes_registration_ttl_on_authorized_and_publish_and_expires_
         err.downcast_ref::<TransportError>(),
         Some(&TransportError::StreamNotFound)
     );
+
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates() {
+    let h = Harness::new().await;
+    let streams = h
+        .streams()
+        .with_ttls(Duration::from_secs(2), Duration::from_secs(60))
+        .unwrap();
+
+    // Concurrent calls for the same (agent_id, sub, client_id) converge on one outletId.
+    let mut joins = Vec::new();
+    for _ in 0..16 {
+        let s = streams.clone();
+        joins.push(tokio::spawn(async move {
+            s.ensure_for_agent("agent-1", "sub-1", "client-a")
+                .await
+                .unwrap()
+        }));
+    }
+    let mut ids = HashSet::new();
+    for j in joins {
+        ids.insert(j.await.unwrap());
+    }
+    assert_eq!(ids.len(), 1);
+    let primary = ids.into_iter().next().unwrap();
+
+    let reg_ttl = h.ttl(&h.reg_key(&primary)).await;
+    assert!(
+        reg_ttl > 0 && reg_ttl <= 2,
+        "unexpected initial reg ttl: {reg_ttl}"
+    );
+
+    // Cross-agent, cross-owner, and cross-client tuples never collide.
+    let other_agent = streams
+        .ensure_for_agent("agent-2", "sub-1", "client-a")
+        .await
+        .unwrap();
+    let other_sub = streams
+        .ensure_for_agent("agent-1", "sub-2", "client-a")
+        .await
+        .unwrap();
+    let other_client = streams
+        .ensure_for_agent("agent-1", "sub-1", "client-b")
+        .await
+        .unwrap();
+    let distinct: HashSet<_> = [&primary, &other_agent, &other_sub, &other_client]
+        .into_iter()
+        .collect();
+    assert_eq!(distinct.len(), 4);
+    assert!(
+        !streams
+            .authorized(&primary, "agent-1", "sub-2", "client-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !streams
+            .authorized(&primary, "agent-1", "sub-1", "client-b")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !streams
+            .authorized(&primary, "agent-2", "sub-1", "client-a")
+            .await
+            .unwrap()
+    );
+
+    // Calling again at 1.2s refreshes both binding and registration TTL.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(
+        streams
+            .ensure_for_agent("agent-1", "sub-1", "client-a")
+            .await
+            .unwrap(),
+        primary
+    );
+
+    // At 2.4s (past original 2s TTL), registration is still live and returns same id.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(
+        streams
+            .ensure_for_agent("agent-1", "sub-1", "client-a")
+            .await
+            .unwrap(),
+        primary
+    );
+    assert!(
+        streams
+            .authorized(&primary, "agent-1", "sub-1", "client-a")
+            .await
+            .unwrap()
+    );
+
+    // Idle past the 2s TTL -> old registration expires and next call provisions a fresh id.
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    assert!(
+        !streams
+            .authorized(&primary, "agent-1", "sub-1", "client-a")
+            .await
+            .unwrap()
+    );
+    let refreshed = streams
+        .ensure_for_agent("agent-1", "sub-1", "client-a")
+        .await
+        .unwrap();
+    assert_ne!(primary, refreshed);
+    assert!(
+        streams
+            .authorized(&refreshed, "agent-1", "sub-1", "client-a")
+            .await
+            .unwrap()
+    );
+
+    // Input validation.
+    assert!(
+        streams
+            .ensure_for_agent("", "sub-1", "client-a")
+            .await
+            .is_err()
+    );
+    assert!(streams.ensure_for_agent("agent-1", "", "").await.is_err());
 
     h.teardown().await;
 }

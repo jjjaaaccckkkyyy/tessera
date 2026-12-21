@@ -39,10 +39,10 @@ fn envelope(wire: Value) -> tessera::envelope::Envelope {
     validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap()
 }
 
-fn base(message_id: &str) -> Value {
+fn base(generation_id: &str) -> Value {
     json!({
         "v": 1, "agentId": "agent-t4", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "hello there", "messageId": message_id,
+        "prompt": "hello there", "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
     })
@@ -361,7 +361,11 @@ async fn per_envelope_overrides_reach_the_request_within_ceilings() {
         "openrouter_provider",
         json!({"order": ["openai"], "allow_fallbacks": false}),
     );
-    let wire = with(wire, "prompt", json!({"name": "tessera-core"}));
+    let wire = with(
+        wire,
+        "systemPromptTemplate",
+        json!({"name": "tessera-core"}),
+    );
     let reply = responder
         .respond(
             &envelope(wire),

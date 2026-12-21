@@ -34,16 +34,16 @@ pub enum RenderedUserContent {
 /// Render a human message plus optional native attachments into wire-ready
 /// content parts.
 pub fn render_user_content(
-    message_text: &str,
+    prompt: &str,
     attachments: Option<&[EnvelopeAttachment]>,
 ) -> Result<RenderedUserContent, InvalidAttachmentError> {
     let Some(attachments) = attachments.filter(|items| !items.is_empty()) else {
-        return Ok(RenderedUserContent::Text(message_text.to_owned()));
+        return Ok(RenderedUserContent::Text(prompt.to_owned()));
     };
 
     let mut parts = Vec::with_capacity(attachments.len() + 1);
-    if !message_text.trim().is_empty() {
-        parts.push(UserContentPart::text(message_text));
+    if !prompt.trim().is_empty() {
+        parts.push(UserContentPart::text(prompt));
     }
 
     for attachment in attachments {

@@ -15,13 +15,12 @@ use tessera::drain::{
     AttemptError, DrainHandle, DrainKnobs, DrainParts, Reply, Responder, STUB_REPLY_TEXT,
 };
 use tessera::envelope::{Envelope, validate_envelope};
-use tessera::intake::{Door, SqsInlet};
 use tessera::outlet::{CallbackService, OutletRegistry, StreamKnobs};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{Infra, inference, token};
+use super::{Infra, id_token, inference, token};
 
 pub const OUTLET_SECRET: &str = "it-outlet-secret-0123456789";
 
@@ -31,15 +30,15 @@ pub fn init_logs() {
 }
 
 /// An Envelope with a fresh `queuedAt` targeting the loopback callback service.
-pub fn envelope(message_id: &str) -> Value {
+pub fn envelope(generation_id: &str) -> Value {
     json!({
         "v": 1,
         "agentId": "agent-it",
         "agentName": "Atlas",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
-        "messageText": "hello there",
-        "messageId": message_id,
+        "prompt": "hello there",
+        "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "retries": 0,
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -171,37 +170,49 @@ where
     }
 }
 
-/// The intake door served on a loopback port.
-pub struct ServedDoor {
+/// The MCP gateway served on a loopback port.
+pub struct ServedMcp {
     pub base: String,
+    shutdown: CancellationToken,
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
 
-impl ServedDoor {
-    pub async fn start(door: Door<SqsInlet>) -> Self {
+impl ServedMcp {
+    pub async fn start(router: axum::Router, shutdown: CancellationToken) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopped) = oneshot::channel::<()>();
+        let trigger = shutdown.clone();
         let task = tokio::spawn(async move {
-            tessera::intake::serve(listener, door, async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                    trigger.cancel();
+                })
+                .await
+                .unwrap();
         });
         Self {
             base,
+            shutdown,
             stop: Some(stop),
             task,
         }
     }
 
-    pub async fn post(&self, envelope: &Value) -> (u16, Value) {
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> (u16, Value) {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
         let response = reqwest::Client::new()
-            .post(format!("{}/v1/envelopes", self.base))
+            .post(format!("{}/mcp", self.base))
             .bearer_auth(token())
-            .json(envelope)
+            .header("x-id-token", id_token())
+            .json(&body)
             .send()
             .await
             .unwrap();
@@ -210,6 +221,7 @@ impl ServedDoor {
     }
 
     pub async fn stop(mut self) {
+        self.shutdown.cancel();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }

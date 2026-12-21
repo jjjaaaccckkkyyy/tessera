@@ -1,25 +1,119 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::pkcs8::EncodePublicKey;
+use ed25519_dalek::{Signer, SigningKey};
 use futures::StreamExt;
 use serde_json::{Value, json};
-use tessera_auth::{JwtVerifier, test_auth, test_token};
+use tessera_auth::{
+    Auth, JwtVerifier, test_auth, test_expired_id_token, test_id_token, test_token,
+};
+use tessera_core::tools::EstimateSource;
 use tessera_http::config::InferenceAdmission;
 use tessera_http::intake::{Inlet, InletOutcome, Owners, Push};
-use tessera_mcp_server::server::{McpServerDeps, build_router};
+use tessera_mcp_server::server::{McpServerDeps, build_embedded_router, build_router};
+use tessera_store::task::{TaskError, TaskListItem, TaskLister};
 use tessera_transport::Streams;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-const SCOPES: &str =
-    "agents:write outlets:write outlets:read envelopes:write tasks:read steering:write";
+const SCOPES: &str = "openid prompts:write outlets:write outlets:read tasks:read steering:write";
+const ISSUER: &str = "https://tessera.test";
+const MCP_PUBLIC_URL: &str = "https://mcp.tessera.test";
+const TEST_KID: &str = "mcp-test-key";
+const TEST_SEED: [u8; 32] = [0x77; 32];
 
-/// Simulates the separated worker publishing live deltas + durable reply to Redis/memory streams.
+fn now_epoch_secs() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
+fn sign_jwt(header_json: &Value, claims_json: &Value) -> String {
+    let sk = SigningKey::from_bytes(&TEST_SEED);
+    let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header_json).unwrap());
+    let c = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims_json).unwrap());
+    let input = format!("{h}.{c}");
+    let sig = sk.sign(input.as_bytes());
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+}
+
+fn custom_verifier() -> JwtVerifier {
+    let sk = SigningKey::from_bytes(&TEST_SEED);
+    let pk_pem = sk
+        .verifying_key()
+        .to_public_key_pem(Default::default())
+        .unwrap();
+    JwtVerifier::from_public_keys(
+        ISSUER,
+        vec![ISSUER.to_owned(), MCP_PUBLIC_URL.to_owned()],
+        &[(TEST_KID.to_owned(), pk_pem)],
+    )
+    .unwrap()
+}
+
+fn mint_access(sub: &str, client_id: &str, scopes: &str, exp: u64) -> String {
+    sign_jwt(
+        &json!({"alg": "EdDSA", "typ": "at+jwt", "kid": TEST_KID}),
+        &json!({
+            "iss": ISSUER,
+            "aud": ISSUER,
+            "sub": sub,
+            "client_id": client_id,
+            "scope": scopes,
+            "exp": exp,
+        }),
+    )
+}
+
+fn mint_id(
+    iss: &str,
+    sub: &str,
+    aud: &str,
+    agent_id: &str,
+    agent_name: Option<&str>,
+    exp: u64,
+    typ: &str,
+) -> String {
+    let mut claims = json!({
+        "iss": iss,
+        "aud": aud,
+        "sub": sub,
+        "agent_id": agent_id,
+        "exp": exp,
+    });
+    if let Some(name) = agent_name {
+        claims["agent_name"] = json!(name);
+    }
+    sign_jwt(
+        &json!({"alg": "EdDSA", "typ": typ, "kid": TEST_KID}),
+        &claims,
+    )
+}
+
+/// Simulates a worker publishing live deltas, plan progress, and durable reply
+/// carrying `generationId` to the target SSE outlet.
+#[derive(Clone)]
 struct WorkerSimInlet {
     streams: Streams,
+    captured: Arc<Mutex<Vec<Value>>>,
+    emit_plan: bool,
+    delay: Duration,
+}
+
+impl WorkerSimInlet {
+    fn new(streams: Streams) -> Self {
+        Self {
+            streams,
+            captured: Arc::new(Mutex::new(Vec::new())),
+            emit_plan: true,
+            delay: Duration::from_millis(15),
+        }
+    }
 }
 
 impl Inlet for WorkerSimInlet {
@@ -35,28 +129,47 @@ impl Inlet for WorkerSimInlet {
             .as_str()
             .unwrap()
             .to_owned();
-        let agent_id = push.agent_id.clone();
-        let message_id = push.message_id.clone();
+        let agent_id = wire["agentId"].as_str().unwrap().to_owned();
+        let interface_id = wire["interfaceId"].as_str().unwrap().to_owned();
+        let generation_id = wire["generationId"].as_str().unwrap().to_owned();
+        self.captured.lock().unwrap().push(wire);
+
         let streams = self.streams.clone();
+        let emit_plan = self.emit_plan;
+        let delay = self.delay;
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::time::sleep(delay).await;
             let _ = streams
-                .publish_delta(&outlet_id, &agent_id, &message_id, "delta", "chunk-1 ")
+                .publish_delta(&outlet_id, &agent_id, &generation_id, "delta", "chunk-1 ")
                 .await;
+            if emit_plan {
+                let _ = streams
+                    .publish(
+                        &outlet_id,
+                        &agent_id,
+                        &generation_id,
+                        "plan",
+                        &json!({
+                            "generationId": generation_id,
+                            "text": "thinking step"
+                        }),
+                    )
+                    .await;
+            }
             let _ = streams
-                .publish_delta(&outlet_id, &agent_id, &message_id, "delta", "chunk-2")
+                .publish_delta(&outlet_id, &agent_id, &generation_id, "delta", "chunk-2")
                 .await;
             let _ = streams
                 .publish(
                     &outlet_id,
                     &agent_id,
-                    &message_id,
+                    &generation_id,
                     "reply",
                     &json!({
                         "v": 1,
                         "agentId": agent_id,
-                        "interfaceId": "mcp",
-                        "messageId": message_id,
+                        "interfaceId": interface_id,
+                        "generationId": generation_id,
                         "outcome": "delivered",
                         "replyText": "chunk-1 chunk-2"
                     }),
@@ -69,72 +182,374 @@ impl Inlet for WorkerSimInlet {
     }
 }
 
-fn setup() -> (Router, Streams, CancellationToken) {
-    let auth = test_auth();
-    // Resource server holds ONLY public JWKS, zero private signing keys.
-    let verifier = JwtVerifier::from_jwks_value(
+struct RecordingTaskLister {
+    seen_agent_ids: Arc<Mutex<Vec<String>>>,
+}
+
+impl TaskLister for RecordingTaskLister {
+    fn list_live(
+        &self,
+        agent_id: String,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<TaskListItem>, TaskError>> + Send + '_>,
+    > {
+        let seen = Arc::clone(&self.seen_agent_ids);
+        Box::pin(async move {
+            seen.lock().unwrap().push(agent_id.clone());
+            Ok(vec![TaskListItem {
+                generation_id: "gen-task-1".into(),
+                interface_id: "mcp".into(),
+                agent_name: Some("Ada".into()),
+                description: format!("task for {agent_id}"),
+                estimated_turns: 4,
+                estimate_source: EstimateSource::Model,
+                registered_at: "2026-12-21T00:00:00Z".into(),
+                latest_steer: None,
+                steers: 0,
+            }])
+        })
+    }
+}
+
+fn default_verifier(auth: &Auth) -> JwtVerifier {
+    JwtVerifier::from_jwks_value(
         auth.issuer().to_owned(),
-        vec![
-            auth.audience().to_owned(),
-            "https://mcp.tessera.test".into(),
-        ],
+        vec![auth.audience().to_owned(), MCP_PUBLIC_URL.into()],
         &auth.jwks_json(),
     )
-    .unwrap();
-    let streams = Streams::memory();
-    let shutdown = CancellationToken::new();
-    let router = build_router(McpServerDeps {
-        public_url: "https://mcp.tessera.test".into(),
-        oauth_issuer_url: auth.issuer().to_owned(),
-        allowed_origins: vec!["https://tessera.test".into()],
+    .unwrap()
+}
+
+fn make_deps<I: Inlet>(
+    verifier: JwtVerifier,
+    owners: Owners,
+    streams: Streams,
+    inlet: I,
+    inference: InferenceAdmission,
+    tasks: Option<(Arc<dyn TaskLister>, usize)>,
+) -> McpServerDeps<I> {
+    McpServerDeps {
+        public_url: MCP_PUBLIC_URL.into(),
+        oauth_issuer_url: ISSUER.into(),
+        allowed_origins: vec![ISSUER.into()],
         verifier,
-        owners: Owners::memory(),
-        streams: streams.clone(),
-        inlet: WorkerSimInlet {
-            streams: streams.clone(),
-        },
-        inference: InferenceAdmission::default(),
-        tasks: None,
+        owners,
+        streams,
+        inlet,
+        inference,
+        tasks,
         steering: None,
         readiness: None,
-        shutdown: shutdown.clone(),
-    });
-    (router, streams, shutdown)
+        shutdown: CancellationToken::new(),
+    }
+}
+
+fn setup() -> (Router, Streams, Owners, Arc<Mutex<Vec<Value>>>, Auth) {
+    let auth = test_auth();
+    let streams = Streams::memory();
+    let owners = Owners::memory();
+    let inlet = WorkerSimInlet::new(streams.clone());
+    let captured = Arc::clone(&inlet.captured);
+    let router = build_router(make_deps(
+        default_verifier(&auth),
+        Owners::memory(),
+        streams.clone(),
+        inlet,
+        InferenceAdmission::default(),
+        None,
+    ));
+    (router, streams, owners, captured, auth)
 }
 
 async fn body_json(resp: Response) -> Value {
-    let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let bytes = to_bytes(resp.into_body(), 128 * 1024).await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
-#[tokio::test]
-async fn mcp_oauth_discovery_origin_guard_bola_and_streaming_agent_tool() {
-    let (app, _streams, _shutdown) = setup();
-    let user_a = test_token("alice", "mcp-client", SCOPES);
-    let user_b = test_token("bob", "mcp-client", SCOPES);
+fn assert_unauthorized_with_www_auth(resp: &Response, label: &str) {
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "{label}: expected 401, got {}",
+        resp.status()
+    );
+    let www = resp
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        www.contains(
+            "resource_metadata=\"https://mcp.tessera.test/.well-known/oauth-protected-resource\""
+        ),
+        "{label}: unexpected WWW-Authenticate: {www}"
+    );
+}
 
-    // 1. Unauthenticated /mcp returns 401 with RFC 9728 WWW-Authenticate challenge.
-    let unauth = app
-        .clone()
-        .oneshot(
+#[tokio::test]
+async fn dual_token_rejection_matrix_applies_to_mcp_and_sse_routes() {
+    let auth = test_auth();
+    let streams = Streams::memory();
+    let app = build_router(make_deps(
+        custom_verifier(),
+        Owners::memory(),
+        streams.clone(),
+        WorkerSimInlet::new(streams),
+        InferenceAdmission::default(),
+        None,
+    ));
+    let exp = now_epoch_secs() + 300;
+    let valid_access = mint_access("alice", "mcp-client", SCOPES, exp);
+    let other_access_same_sub = mint_access("alice", "other-client", SCOPES, exp);
+    let bff_cookies = auth.issue_session("alice").await.unwrap();
+    let session_cookie = bff_cookies
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    struct AuthCase {
+        label: &'static str,
+        authz: Option<String>,
+        id_tok: Option<String>,
+        cookie: Option<String>,
+    }
+
+    let cases = vec![
+        AuthCase {
+            label: "missing auth",
+            authz: None,
+            id_tok: None,
+            cookie: None,
+        },
+        AuthCase {
+            label: "missing X-Id-Token",
+            authz: Some(format!("Bearer {valid_access}")),
+            id_tok: None,
+            cookie: None,
+        },
+        AuthCase {
+            label: "malformed X-Id-Token",
+            authz: Some(format!("Bearer {valid_access}")),
+            id_tok: Some("not-a-jwt".into()),
+            cookie: None,
+        },
+        AuthCase {
+            label: "expired X-Id-Token",
+            authz: Some(format!("Bearer {valid_access}")),
+            id_tok: Some(mint_id(
+                ISSUER,
+                "alice",
+                "mcp-client",
+                "alice",
+                None,
+                now_epoch_secs().saturating_sub(10),
+                "JWT",
+            )),
+            cookie: None,
+        },
+        AuthCase {
+            label: "access token typ at+jwt used as X-Id-Token",
+            authz: Some(format!("Bearer {valid_access}")),
+            id_tok: Some(valid_access.clone()),
+            cookie: None,
+        },
+        AuthCase {
+            label: "mismatched sub on X-Id-Token",
+            authz: Some(format!("Bearer {valid_access}")),
+            id_tok: Some(mint_id(
+                ISSUER,
+                "bob",
+                "mcp-client",
+                "bob",
+                None,
+                exp,
+                "JWT",
+            )),
+            cookie: None,
+        },
+        AuthCase {
+            label: "mismatched aud on X-Id-Token",
+            authz: Some(format!("Bearer {other_access_same_sub}")),
+            id_tok: Some(mint_id(
+                ISSUER,
+                "alice",
+                "mcp-client",
+                "alice",
+                None,
+                exp,
+                "JWT",
+            )),
+            cookie: None,
+        },
+        AuthCase {
+            label: "wrong issuer on X-Id-Token",
+            authz: Some(format!("Bearer {valid_access}")),
+            id_tok: Some(mint_id(
+                "https://evil.test",
+                "alice",
+                "mcp-client",
+                "alice",
+                None,
+                exp,
+                "JWT",
+            )),
+            cookie: None,
+        },
+        AuthCase {
+            label: "mismatched agent_id on X-Id-Token",
+            authz: Some(format!("Bearer {valid_access}")),
+            id_tok: Some(mint_id(
+                ISSUER,
+                "alice",
+                "mcp-client",
+                "bob",
+                None,
+                exp,
+                "JWT",
+            )),
+            cookie: None,
+        },
+        AuthCase {
+            label: "BFF cookies alone rejected",
+            authz: None,
+            id_tok: None,
+            cookie: Some(session_cookie),
+        },
+    ];
+
+    for AuthCase {
+        label,
+        authz,
+        id_tok,
+        cookie,
+    } in cases
+    {
+        let routes = [
             Request::post("/mcp")
                 .body(Body::from(
                     json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
                 ))
                 .unwrap(),
+            Request::get("/v1/events").body(Body::empty()).unwrap(),
+            Request::get("/v1/outlets/some-outlet/events")
+                .body(Body::empty())
+                .unwrap(),
+        ];
+        for mut req in routes {
+            let uri = req.uri().path().to_owned();
+            if let Some(a) = &authz {
+                req.headers_mut()
+                    .insert(header::AUTHORIZATION, a.parse().unwrap());
+            }
+            if let Some(t) = &id_tok {
+                req.headers_mut().insert("x-id-token", t.parse().unwrap());
+            }
+            if let Some(c) = &cookie {
+                req.headers_mut().insert(header::COOKIE, c.parse().unwrap());
+            }
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_unauthorized_with_www_auth(&resp, &format!("{label} on {uri}"));
+        }
+    }
+
+    // Also verify `test_expired_id_token` helper rejects against `test_auth()` verifier.
+    let (default_app, _, _, _, _) = setup();
+    let expired_resp = default_app
+        .oneshot(
+            Request::get("/v1/events")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", test_token("alice", "mcp-client", SCOPES)),
+                )
+                .header("x-id-token", test_expired_id_token("alice", "mcp-client"))
+                .body(Body::empty())
+                .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-    let www = unauth.headers()[header::WWW_AUTHENTICATE].to_str().unwrap();
-    assert!(
-        www.contains(
-            "resource_metadata=\"https://mcp.tessera.test/.well-known/oauth-protected-resource\""
-        ),
-        "unexpected WWW-Authenticate: {www}"
-    );
+    assert_unauthorized_with_www_auth(&expired_resp, "test_expired_id_token");
+}
 
-    // 2. RFC 9728 Protected Resource Metadata advertises issuer and resource.
+#[tokio::test]
+async fn create_agent_and_agent_events_route_are_removed() {
+    let (app, _streams, _owners, _captured, _auth) = setup();
+    let access = test_token("alice", "mcp-client", SCOPES);
+    let id_tok = test_id_token("alice", "mcp-client", Some("Alice"), None);
+
+    // tools/list contains exactly send_prompt, steer_generation, list_tasks.
+    let list = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_json = body_json(list).await;
+    let names: Vec<&str> = list_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["send_prompt", "steer_generation", "list_tasks"]);
+
+    // Calling create_agent fails with method/param error -32602.
+    let call_create = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": { "name": "create_agent", "arguments": {} }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(call_create.status(), StatusCode::OK);
+    let err_json = body_json(call_create).await;
+    assert_eq!(err_json["error"]["code"], -32602);
+
+    // Old GET /v1/agents/{agent_id}/events route returns 404.
+    let old_route = app
+        .oneshot(
+            Request::get("/v1/agents/alice/events")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_route.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn mcp_oauth_discovery_origin_guard_bola_and_send_prompt_streaming() {
+    let (app, _streams, _owners, captured, _auth) = setup();
+    let access_a = test_token("alice", "mcp-client", SCOPES);
+    let id_a = test_id_token("alice", "mcp-client", Some("Alice"), None);
+    let access_b = test_token("bob", "mcp-client", SCOPES);
+    let id_b = test_id_token("bob", "mcp-client", Some("Bob"), None);
+
+    // RFC 9728 Protected Resource Metadata.
     let prm = app
         .clone()
         .oneshot(
@@ -146,16 +561,17 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_streaming_agent_tool() {
         .unwrap();
     assert_eq!(prm.status(), StatusCode::OK);
     let prm_json = body_json(prm).await;
-    assert_eq!(prm_json["resource"], "https://mcp.tessera.test");
-    assert_eq!(prm_json["authorization_servers"][0], "https://tessera.test");
+    assert_eq!(prm_json["resource"], MCP_PUBLIC_URL);
+    assert_eq!(prm_json["authorization_servers"][0], ISSUER);
 
-    // 3. Untrusted Origin rejected with 403 (DNS rebinding guard).
+    // Untrusted Origin rejected with 403.
     let bad_origin = app
         .clone()
         .oneshot(
             Request::post("/mcp")
                 .header("origin", "https://evil.example")
-                .header("authorization", format!("Bearer {user_a}"))
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
                 .body(Body::from(
                     json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
                 ))
@@ -165,12 +581,13 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_streaming_agent_tool() {
         .unwrap();
     assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
 
-    // 4. Initialize session as User A.
+    // Initialize session as Alice.
     let init = app
         .clone()
         .oneshot(
             Request::post("/mcp")
-                .header("authorization", format!("Bearer {user_a}"))
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
                 .body(Body::from(
                     json!({
                         "jsonrpc": "2.0",
@@ -190,12 +607,13 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_streaming_agent_tool() {
         .unwrap()
         .to_owned();
 
-    // 5. User B cannot hijack User A's MCP session (BOLA -> 403).
+    // Bob cannot hijack Alice's MCP session.
     let hijack = app
         .clone()
         .oneshot(
             Request::get("/mcp")
-                .header("authorization", format!("Bearer {user_b}"))
+                .header(header::AUTHORIZATION, format!("Bearer {access_b}"))
+                .header("x-id-token", &id_b)
                 .header("mcp-session-id", &session_id)
                 .body(Body::empty())
                 .unwrap(),
@@ -204,50 +622,31 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_streaming_agent_tool() {
         .unwrap();
     assert_eq!(hijack.status(), StatusCode::FORBIDDEN);
 
-    // 6. Call `create_agent` then `send_message` with `Accept: text/event-stream` and verify live delta progress + terminal reply!
-    let created = app
-        .clone()
-        .oneshot(
-            Request::post("/mcp")
-                .header("authorization", format!("Bearer {user_a}"))
-                .header("mcp-session-id", &session_id)
-                .body(Body::from(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "tools/call",
-                        "params": { "name": "create_agent", "arguments": {} }
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(created.status(), StatusCode::OK);
-    let created_json = body_json(created).await;
-    let agent_id = created_json["result"]["structuredContent"]["agentId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
+    // Stream send_prompt with Accept: text/event-stream and optional knobs.
     let streamed = app
         .clone()
         .oneshot(
             Request::post("/mcp")
-                .header("authorization", format!("Bearer {user_a}"))
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
                 .header("mcp-session-id", &session_id)
                 .header("accept", "text/event-stream")
                 .body(Body::from(
                     json!({
                         "jsonrpc": "2.0",
-                        "id": 3,
+                        "id": 2,
                         "method": "tools/call",
                         "params": {
-                            "name": "send_message",
+                            "name": "send_prompt",
                             "arguments": {
-                                "agentId": agent_id,
-                                "message": "Hello agent!"
+                                "prompt": "Hello Tessera!",
+                                "generationId": "gen-stream-1",
+                                "sessionId": "thread-42",
+                                "interfaceId": "web",
+                                "reportPlan": true,
+                                "effort": "low",
+                                "maxOutputTokens": 512,
+                                "temperature": 0.0
                             }
                         }
                     })
@@ -267,20 +666,44 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_streaming_agent_tool() {
         }
     }
     assert!(
-        collected.contains("notifications/progress") && collected.contains("chunk-1 "),
-        "expected live delta progress notification in SSE stream, got: {collected}"
+        collected.contains("notifications/progress")
+            && collected.contains("\"progressToken\":\"gen-stream-1\"")
+            && collected.contains("chunk-1 "),
+        "expected progress notification with generationId, got: {collected}"
     );
     assert!(
-        collected.contains("\"replyText\":\"chunk-1 chunk-2\""),
-        "expected terminal JSON-RPC reply in SSE stream, got: {collected}"
+        collected.contains("\"generationId\":\"gen-stream-1\"")
+            && collected.contains("\"replyText\":\"chunk-1 chunk-2\""),
+        "expected terminal reply with generationId, got: {collected}"
     );
 
-    // 7. GET /mcp with Last-Event-ID replays session notifications cleanly.
+    // Verify prepared SQS envelope carries identity from X-Id-Token + new field names + knobs.
+    {
+        let cap = captured.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        let env = &cap[0];
+        assert_eq!(env["agentId"], "alice");
+        assert_eq!(env["agentName"], "Alice");
+        assert_eq!(env["generationId"], "gen-stream-1");
+        assert_eq!(env["prompt"], "Hello Tessera!");
+        assert!(env.get("messageId").is_none());
+        assert!(env.get("messageText").is_none());
+        assert_eq!(env["sessionId"], "thread-42");
+        assert_eq!(env["interfaceId"], "web");
+        assert_eq!(env["reportPlan"], true);
+        assert_eq!(env["effort"], "low");
+        assert_eq!(env["maxOutputTokens"], 512);
+        assert_eq!(env["temperature"], 0.0);
+        assert_eq!(env["outlet"]["service"], "sse");
+    }
+
+    // GET /mcp with Last-Event-ID replays session notifications cleanly.
     let get_sse = app
         .clone()
         .oneshot(
             Request::get("/mcp")
-                .header("authorization", format!("Bearer {user_a}"))
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
                 .header("mcp-session-id", &session_id)
                 .header("last-event-id", "1")
                 .body(Body::empty())
@@ -301,12 +724,12 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_streaming_agent_tool() {
         "expected replay from seq 2, got: {replayed_text}"
     );
 
-    // 8. DELETE /mcp terminates session.
+    // DELETE /mcp terminates session.
     let del = app
-        .clone()
         .oneshot(
             Request::delete("/mcp")
-                .header("authorization", format!("Bearer {user_a}"))
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
                 .header("mcp-session-id", &session_id)
                 .body(Body::empty())
                 .unwrap(),
@@ -317,121 +740,25 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_streaming_agent_tool() {
 }
 
 #[tokio::test]
-async fn mcp_send_message_stamps_outlet_descriptor_and_session_id() {
-    use std::sync::{Arc, Mutex};
+async fn send_prompt_rejects_identity_spoofing_missing_scope_and_invalid_admission() {
+    let (app, _streams, _owners, captured, _auth) = setup();
+    let access = test_token("alice", "mcp-client", SCOPES);
+    let id_tok = test_id_token("alice", "mcp-client", Some("Alice Lovelace"), None);
+    let no_prompt_scope = test_token("alice", "mcp-client", "openid outlets:read");
 
-    struct CapturingInlet {
-        streams: Streams,
-        captured: Arc<Mutex<Vec<Value>>>,
-    }
-    impl Inlet for CapturingInlet {
-        fn claim_check_enabled(&self) -> bool {
-            false
-        }
-        async fn push(&self, push: Push) -> InletOutcome {
-            let wire: Value = serde_json::from_str(&push.envelope_json).unwrap();
-            let outlet_id = wire["outlet"]["target"]["outletId"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            self.captured.lock().unwrap().push(wire);
-            let _ = self
-                .streams
-                .publish(
-                    &outlet_id,
-                    &push.agent_id,
-                    &push.message_id,
-                    "reply",
-                    &json!({
-                        "v": 1,
-                        "agentId": push.agent_id,
-                        "interfaceId": push.interface_id,
-                        "messageId": push.message_id,
-                        "outcome": "delivered",
-                        "replyText": "ok"
-                    }),
-                )
-                .await;
-            InletOutcome::Accepted {
-                promote_failed: false,
-            }
-        }
-    }
-
-    let auth = test_auth();
-    let verifier = JwtVerifier::from_jwks_value(
-        auth.issuer().to_owned(),
-        vec![
-            auth.audience().to_owned(),
-            "https://mcp.tessera.test".into(),
-        ],
-        &auth.jwks_json(),
-    )
-    .unwrap();
-    let streams = Streams::memory();
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let app = build_router(McpServerDeps {
-        public_url: "https://mcp.tessera.test".into(),
-        oauth_issuer_url: auth.issuer().to_owned(),
-        allowed_origins: vec!["https://tessera.test".into()],
-        verifier,
-        owners: Owners::memory(),
-        streams: streams.clone(),
-        inlet: CapturingInlet {
-            streams,
-            captured: Arc::clone(&captured),
-        },
-        inference: InferenceAdmission::default(),
-        tasks: None,
-        steering: None,
-        readiness: None,
-        shutdown: CancellationToken::new(),
-    });
-    let user = test_token("alice", "mcp-client", SCOPES);
-
-    // tools/list advertises optional sessionId on send_message.
-    let list = app
+    // Missing prompts:write scope -> 403.
+    let forbidden = app
         .clone()
         .oneshot(
             Request::post("/mcp")
-                .header("authorization", format!("Bearer {user}"))
-                .body(Body::from(
-                    json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let list_json = body_json(list).await;
-    let send_tool = list_json["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "send_message")
-        .unwrap();
-    assert!(
-        send_tool["inputSchema"]["properties"]["sessionId"].is_object(),
-        "expected sessionId in send_message inputSchema: {send_tool}"
-    );
-
-    // Explicit sessionId is stamped onto submitted envelope.
-    let explicit = app
-        .clone()
-        .oneshot(
-            Request::post("/mcp")
-                .header("authorization", format!("Bearer {user}"))
+                .header(header::AUTHORIZATION, format!("Bearer {no_prompt_scope}"))
+                .header("x-id-token", &id_tok)
                 .body(Body::from(
                     json!({
                         "jsonrpc": "2.0",
-                        "id": 2,
+                        "id": 1,
                         "method": "tools/call",
-                        "params": {
-                            "name": "send_message",
-                            "arguments": {
-                                "message": "hello session",
-                                "sessionId": "mcp-thread-7"
-                            }
-                        }
+                        "params": { "name": "send_prompt", "arguments": { "prompt": "hi" } }
                     })
                     .to_string(),
                 ))
@@ -439,25 +766,77 @@ async fn mcp_send_message_stamps_outlet_descriptor_and_session_id() {
         )
         .await
         .unwrap();
-    assert_eq!(explicit.status(), StatusCode::OK);
-    let explicit_json = body_json(explicit).await;
-    assert_eq!(explicit_json["result"]["isError"], false);
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
-    // Omitting sessionId defaults to "default".
-    let defaulted = app
-        .clone()
+    // Caller-supplied agentId and agentName rejected.
+    for spoof in [
+        json!({ "prompt": "hi", "agentId": "bob" }),
+        json!({ "prompt": "hi", "agentName": "Mallory" }),
+        json!({ "prompt": "   " }),
+        json!({ "prompt": "hi", "sessionId": "   " }),
+        json!({
+            "prompt": "hi",
+            "inference": [{ "service": "isoquant", "model": "glm-5.3-flash" }]
+        }),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                    .header("x-id-token", &id_tok)
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": { "name": "send_prompt", "arguments": spoof }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["result"]["isError"], true,
+            "expected error for {spoof}"
+        );
+    }
+
+    // Incompatible Isoquant effort is rejected when isoquant is enabled.
+    let auth = test_auth();
+    let streams = Streams::memory();
+    let isoquant_app = build_router(make_deps(
+        default_verifier(&auth),
+        Owners::memory(),
+        streams.clone(),
+        WorkerSimInlet::new(streams),
+        InferenceAdmission {
+            openrouter_enabled: true,
+            isoquant_enabled: true,
+            ..InferenceAdmission::default()
+        },
+        None,
+    ));
+    let bad_effort = isoquant_app
         .oneshot(
             Request::post("/mcp")
-                .header("authorization", format!("Bearer {user}"))
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
                 .body(Body::from(
                     json!({
                         "jsonrpc": "2.0",
                         "id": 3,
                         "method": "tools/call",
                         "params": {
-                            "name": "send_message",
+                            "name": "send_prompt",
                             "arguments": {
-                                "message": "hello default"
+                                "prompt": "hi",
+                                "inference": [{ "service": "isoquant", "model": "glm-5.3-flash" }],
+                                "effort": "medium"
                             }
                         }
                     })
@@ -467,26 +846,149 @@ async fn mcp_send_message_stamps_outlet_descriptor_and_session_id() {
         )
         .await
         .unwrap();
-    assert_eq!(defaulted.status(), StatusCode::OK);
-    let defaulted_json = body_json(defaulted).await;
-    assert_eq!(defaulted_json["result"]["isError"], false);
+    let bad_effort_json = body_json(bad_effort).await;
+    assert_eq!(bad_effort_json["result"]["isError"], true);
+    assert!(
+        bad_effort_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("effort"),
+        "expected effort error: {bad_effort_json}"
+    );
 
-    // Blank sessionId is rejected.
-    let blank = app
+    assert!(captured.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn steer_generation_enforces_ownership_and_list_tasks_uses_verified_agent() {
+    let auth = test_auth();
+    let streams = Streams::memory();
+    let owners = Owners::memory();
+    let seen_agents = Arc::new(Mutex::new(Vec::new()));
+    let lister = Arc::new(RecordingTaskLister {
+        seen_agent_ids: Arc::clone(&seen_agents),
+    });
+    let app = build_router(make_deps(
+        default_verifier(&auth),
+        owners,
+        streams.clone(),
+        WorkerSimInlet::new(streams),
+        InferenceAdmission::default(),
+        Some((lister, 10)),
+    ));
+    let access_a = test_token("alice", "mcp-client", SCOPES);
+    let id_a = test_id_token("alice", "mcp-client", Some("Alice"), None);
+    let access_b = test_token("bob", "mcp-client", SCOPES);
+    let id_b = test_id_token("bob", "mcp-client", Some("Bob"), None);
+
+    // Alice sends a prompt with generationId "gen-own-1" (binds generation ownership).
+    let send = app
         .clone()
         .oneshot(
             Request::post("/mcp")
-                .header("authorization", format!("Bearer {user}"))
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_prompt",
+                            "arguments": {
+                                "prompt": "hi",
+                                "generationId": "gen-own-1",
+                                "waitForReply": false
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(send.status(), StatusCode::OK);
+    let send_json = body_json(send).await;
+    assert_eq!(
+        send_json["result"]["structuredContent"]["generationId"],
+        "gen-own-1"
+    );
+
+    // Bob cannot steal Alice's generationId on send_prompt.
+    let hijack_gen = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access_b}"))
+                .header("x-id-token", &id_b)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_prompt",
+                            "arguments": {
+                                "prompt": "hijack",
+                                "generationId": "gen-own-1",
+                                "waitForReply": false
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hijack_gen.status(), StatusCode::FORBIDDEN);
+
+    // Bob cannot steer Alice's generationId -> 403.
+    let bob_steer = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access_b}"))
+                .header("x-id-token", &id_b)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "steer_generation",
+                            "arguments": {
+                                "generationId": "gen-own-1",
+                                "text": "nope"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_steer.status(), StatusCode::FORBIDDEN);
+
+    // Alice passes ownership check on her own generationId (503 because steering backend is unset in hermetic test).
+    let alice_steer = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
                 .body(Body::from(
                     json!({
                         "jsonrpc": "2.0",
                         "id": 4,
                         "method": "tools/call",
                         "params": {
-                            "name": "send_message",
+                            "name": "steer_generation",
                             "arguments": {
-                                "message": "hello blank",
-                                "sessionId": "   "
+                                "generationId": "gen-own-1",
+                                "text": "add detail"
                             }
                         }
                     })
@@ -496,18 +998,479 @@ async fn mcp_send_message_stamps_outlet_descriptor_and_session_id() {
         )
         .await
         .unwrap();
-    let blank_json = body_json(blank).await;
-    assert_eq!(blank_json["result"]["isError"], true);
+    assert_eq!(alice_steer.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    let captured = captured.lock().unwrap();
-    assert_eq!(captured.len(), 2);
-    assert_eq!(captured[0]["outlet"]["service"], "sse");
-    assert!(captured[0]["outlet"]["target"]["outletId"].is_string());
-    assert!(captured[0].get("outletId").is_none());
-    assert_eq!(captured[0]["sessionId"], "mcp-thread-7");
+    // Missing steering:write scope -> 403.
+    let no_steer_scope = test_token("alice", "mcp-client", "openid prompts:write");
+    let steer_forbidden = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {no_steer_scope}"))
+                .header("x-id-token", &id_a)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "steer_generation",
+                            "arguments": { "generationId": "gen-own-1", "text": "hi" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steer_forbidden.status(), StatusCode::FORBIDDEN);
 
-    assert_eq!(captured[1]["outlet"]["service"], "sse");
-    assert!(captured[1]["outlet"]["target"]["outletId"].is_string());
-    assert!(captured[1].get("outletId").is_none());
-    assert_eq!(captured[1]["sessionId"], "default");
+    // list_tasks rejects caller-supplied agentId.
+    let bad_tasks = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "list_tasks",
+                            "arguments": { "agentId": "bob" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bad_tasks_json = body_json(bad_tasks).await;
+    assert_eq!(bad_tasks_json["result"]["isError"], true);
+
+    // list_tasks with no arguments queries strictly for verified agent_id ("alice").
+    let tasks = app
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": { "name": "list_tasks", "arguments": {} }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tasks.status(), StatusCode::OK);
+    let tasks_json = body_json(tasks).await;
+    assert_eq!(
+        tasks_json["result"]["structuredContent"]["tasks"][0]["description"],
+        "task for alice"
+    );
+    assert_eq!(*seen_agents.lock().unwrap(), vec!["alice"]);
+}
+
+#[tokio::test]
+async fn canonical_events_receives_send_prompt_replies_and_replays_last_event_id() {
+    let (app, streams, _owners, _captured, _auth) = setup();
+    // Only outlets:read is required for GET /v1/events (not outlets:write).
+    let read_only_access = test_token("alice", "mcp-client", "openid outlets:read");
+    let full_access = test_token("alice", "mcp-client", SCOPES);
+    let id_tok = test_id_token("alice", "mcp-client", Some("Alice"), None);
+
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/events")
+                .header(header::AUTHORIZATION, format!("Bearer {read_only_access}"))
+                .header("x-id-token", &id_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let outlet_id = sse_resp.headers()["x-outlet-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        outlet_id,
+        streams
+            .ensure_for_agent("alice", "alice", "mcp-client")
+            .await
+            .unwrap()
+    );
+
+    // Trigger send_prompt WITHOUT passing outletId.
+    let send = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {full_access}"))
+                .header("x-id-token", &id_tok)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_prompt",
+                            "arguments": {
+                                "prompt": "canonical stream test",
+                                "generationId": "gen-canon-1",
+                                "waitForReply": false
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let send_json = body_json(send).await;
+    assert_eq!(
+        send_json["result"]["structuredContent"]["outletId"],
+        outlet_id
+    );
+    assert_eq!(
+        send_json["result"]["structuredContent"]["eventsUrl"],
+        "/v1/events"
+    );
+
+    let mut sse = sse_resp.into_body().into_data_stream();
+    let mut collected = String::new();
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(Duration::from_secs(2), sse.next()).await {
+        collected.push_str(std::str::from_utf8(&chunk).unwrap());
+        if collected.contains("\"replyText\":\"chunk-1 chunk-2\"") {
+            break;
+        }
+    }
+    assert!(
+        collected.contains("\"generationId\":\"gen-canon-1\"")
+            && collected.contains("chunk-1 ")
+            && collected.contains("thinking step")
+            && collected.contains("chunk-1 chunk-2"),
+        "expected delta, plan, and reply on GET /v1/events, got: {collected}"
+    );
+
+    // Publish a second generation reply, then reconnect with Last-Event-ID of the first plan event.
+    let first_events = streams.read(&outlet_id, "0-0").await.unwrap();
+    let first_plan_id = first_events[0].id.clone();
+    streams
+        .publish(
+            &outlet_id,
+            "alice",
+            "gen-canon-2",
+            "reply",
+            &json!({"generationId": "gen-canon-2", "outcome": "delivered", "replyText": "second"}),
+        )
+        .await
+        .unwrap();
+
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/events")
+                .header(header::AUTHORIZATION, format!("Bearer {read_only_access}"))
+                .header("x-id-token", &id_tok)
+                .header("last-event-id", &first_plan_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    let mut replay_stream = replay_resp.into_body().into_data_stream();
+    let mut replayed = String::new();
+    while let Ok(Some(Ok(chunk))) =
+        tokio::time::timeout(Duration::from_millis(500), replay_stream.next()).await
+    {
+        replayed.push_str(std::str::from_utf8(&chunk).unwrap());
+        if replayed.contains("gen-canon-2") {
+            break;
+        }
+    }
+    assert!(
+        !replayed.contains("thinking step"),
+        "Last-Event-ID replay must skip earlier events, got: {replayed}"
+    );
+    assert!(
+        replayed.contains("gen-canon-1") && replayed.contains("gen-canon-2"),
+        "expected replay of gen-canon-1 reply and gen-canon-2 reply, got: {replayed}"
+    );
+
+    // Explicit GET /v1/outlets/{outlet_id}/events rejects another user with 403.
+    let bob_access = test_token("bob", "mcp-client", "openid outlets:read");
+    let bob_id = test_id_token("bob", "mcp-client", Some("Bob"), None);
+    let bob_probe = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/v1/outlets/{outlet_id}/events"))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_access}"))
+                .header("x-id-token", &bob_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_probe.status(), StatusCode::FORBIDDEN);
+
+    // Explicit outletId owned by Alice works and returns /v1/outlets/{outlet_id}/events.
+    let custom_outlet = streams
+        .register("alice", "alice", "mcp-client")
+        .await
+        .unwrap();
+    let bob_outlet = streams.register("bob", "bob", "mcp-client").await.unwrap();
+    let bob_outlet_err = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {full_access}"))
+                .header("x-id-token", &id_tok)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_prompt",
+                            "arguments": {
+                                "prompt": "wrong outlet",
+                                "outletId": bob_outlet,
+                                "waitForReply": false
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_outlet_err.status(), StatusCode::FORBIDDEN);
+
+    let explicit_send = app
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {full_access}"))
+                .header("x-id-token", &id_tok)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_prompt",
+                            "arguments": {
+                                "prompt": "explicit outlet",
+                                "outletId": custom_outlet,
+                                "waitForReply": false
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_send.status(), StatusCode::OK);
+    let explicit_json = body_json(explicit_send).await;
+    assert_eq!(
+        explicit_json["result"]["structuredContent"]["outletId"],
+        custom_outlet
+    );
+    assert_eq!(
+        explicit_json["result"]["structuredContent"]["eventsUrl"],
+        format!("/v1/outlets/{custom_outlet}/events")
+    );
+}
+
+#[tokio::test]
+async fn send_prompt_omits_agent_name_when_id_token_has_none_and_outlet_checks_agent_id() {
+    let (app, streams, _owners, captured, _auth) = setup();
+    let access = test_token("alice", "mcp-client", SCOPES);
+    let id_no_name = test_id_token("alice", "mcp-client", None, None);
+
+    let send = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_no_name)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_prompt",
+                            "arguments": {
+                                "prompt": "no display name",
+                                "waitForReply": false
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(send.status(), StatusCode::OK);
+    {
+        let cap = captured.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0]["agentId"], "alice");
+        assert!(cap[0].get("agentName").is_none());
+    }
+
+    // Same (sub, client_id) but different registered agent_id must be rejected on explicit outlet route.
+    let mismatched_agent_outlet = streams
+        .register("other-agent", "alice", "mcp-client")
+        .await
+        .unwrap();
+    let read_access = test_token("alice", "mcp-client", "openid outlets:read");
+    let probe = app
+        .oneshot(
+            Request::get(format!("/v1/outlets/{mismatched_agent_outlet}/events"))
+                .header(header::AUTHORIZATION, format!("Bearer {read_access}"))
+                .header("x-id-token", &id_no_name)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn sse_streams_close_cleanly_at_effective_exp() {
+    let streams = Streams::memory();
+    let app = build_router(make_deps(
+        custom_verifier(),
+        Owners::memory(),
+        streams.clone(),
+        WorkerSimInlet::new(streams.clone()),
+        InferenceAdmission::default(),
+        None,
+    ));
+
+    // Case 1: id_token expires before access_token.
+    let now = now_epoch_secs();
+    let long_access = mint_access("alice", "mcp-client", "openid outlets:read", now + 300);
+    let short_id = mint_id(ISSUER, "alice", "mcp-client", "alice", None, now + 1, "JWT");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/events")
+                .header(header::AUTHORIZATION, format!("Bearer {long_access}"))
+                .header("x-id-token", &short_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let outlet_id = resp.headers()["x-outlet-id"].to_str().unwrap().to_owned();
+    let mut body = resp.into_body().into_data_stream();
+    let ended = tokio::time::timeout(Duration::from_secs(3), body.next()).await;
+    assert!(
+        matches!(ended, Ok(None)),
+        "expected /v1/events to close cleanly at id_token.exp, got: {ended:?}"
+    );
+
+    // Case 2: access_token expires before id_token on explicit /v1/outlets/{id}/events.
+    let now = now_epoch_secs();
+    let short_access = mint_access("alice", "mcp-client", "openid outlets:read", now + 1);
+    let long_id = mint_id(
+        ISSUER,
+        "alice",
+        "mcp-client",
+        "alice",
+        None,
+        now + 300,
+        "JWT",
+    );
+    let resp2 = app
+        .oneshot(
+            Request::get(format!("/v1/outlets/{outlet_id}/events"))
+                .header(header::AUTHORIZATION, format!("Bearer {short_access}"))
+                .header("x-id-token", &long_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let mut body2 = resp2.into_body().into_data_stream();
+    let ended2 = tokio::time::timeout(Duration::from_secs(3), body2.next()).await;
+    assert!(
+        matches!(ended2, Ok(None)),
+        "expected /v1/outlets/{{id}}/events to close cleanly at access_token.exp, got: {ended2:?}"
+    );
+}
+
+#[tokio::test]
+async fn embedded_router_omits_prm_and_health_and_merges_with_auth_router() {
+    let auth = test_auth();
+    let streams = Streams::memory();
+    let embedded = build_embedded_router(make_deps(
+        default_verifier(&auth),
+        Owners::memory(),
+        streams.clone(),
+        WorkerSimInlet::new(streams),
+        InferenceAdmission::default(),
+        None,
+    ));
+
+    // Omitted routes return 404 on embedded router alone.
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/healthz",
+        "/readyz",
+    ] {
+        let resp = embedded
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "embedded router must omit {path}"
+        );
+    }
+
+    // Merging with Auth::router() must NOT panic due to duplicate PRM route.
+    let merged = auth.router().merge(embedded);
+    let prm = merged
+        .clone()
+        .oneshot(
+            Request::get("/.well-known/oauth-protected-resource")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prm.status(), StatusCode::OK);
+
+    let unauth_events = merged
+        .oneshot(Request::get("/v1/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth_events.status(), StatusCode::UNAUTHORIZED);
 }

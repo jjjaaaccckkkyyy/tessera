@@ -1,5 +1,5 @@
 //! The inlet behind the door. [`SqsInlet`] is the production one: a Redis
-//! seen-mark makes a push idempotent per messageId, the queue depth bounds
+//! seen-mark makes a push idempotent per generationId, the queue depth bounds
 //! the backlog, and oversize envelopes ride an S3 claim-check.
 
 use std::future::Future;
@@ -22,7 +22,7 @@ const CLAIM_PREFIX: &str = "claim:";
 /// A validated envelope ready to queue; `envelope_json` is the normalized bytes.
 #[derive(Clone, Debug)]
 pub struct Push {
-    pub message_id: String,
+    pub generation_id: String,
     pub agent_id: String,
     pub interface_id: String,
     pub envelope_json: String,
@@ -35,9 +35,9 @@ pub enum InletOutcome {
     Accepted {
         promote_failed: bool,
     },
-    /// Already queued under this messageId.
+    /// Already queued under this generationId.
     Duplicate,
-    /// Another push of this messageId holds the claim.
+    /// Another push of this generationId holds the claim.
     Inflight,
     Saturated {
         depth: u64,
@@ -146,7 +146,7 @@ impl SqsInlet {
 
     async fn send(&self, push: Push) -> InletOutcome {
         let mut con = self.redis.clone();
-        let seen_key = self.keys.seen(&push.message_id);
+        let seen_key = self.keys.seen(&push.generation_id);
         let seen: Option<String> =
             match redis::cmd("GET").arg(&seen_key).query_async(&mut con).await {
                 Ok(seen) => seen,
@@ -159,11 +159,11 @@ impl SqsInlet {
             };
         match seen.as_deref() {
             Some(SEEN_COMMITTED) => {
-                log::debug!(message_id:% = push.message_id; "inlet seen-mark hit: duplicate");
+                log::debug!(generation_id:% = push.generation_id; "inlet seen-mark hit: duplicate");
                 return InletOutcome::Duplicate;
             }
             Some(_) => {
-                log::debug!(message_id:% = push.message_id; "inlet seen-mark hit: inflight");
+                log::debug!(generation_id:% = push.generation_id; "inlet seen-mark hit: inflight");
                 return InletOutcome::Inflight;
             }
             None => {}
@@ -179,7 +179,7 @@ impl SqsInlet {
         };
         if depth >= self.knobs.max_backlog {
             log::debug!(
-                message_id:% = push.message_id,
+                generation_id:% = push.generation_id,
                 depth,
                 max_backlog = self.knobs.max_backlog;
                 "inlet backlog saturated"
@@ -190,14 +190,14 @@ impl SqsInlet {
         let oversize = bytes > SQS_INLINE_BYTES;
         let store = match (&self.store, oversize) {
             (None, true) => {
-                log::debug!(message_id:% = push.message_id, bytes; "inlet rejected oversize inline envelope");
+                log::debug!(generation_id:% = push.generation_id, bytes; "inlet rejected oversize inline envelope");
                 return InletOutcome::Oversize;
             }
             (store, true) => store.as_ref(),
             (_, false) => None,
         };
         log::debug!(
-            message_id:% = push.message_id,
+            generation_id:% = push.generation_id,
             agent_id:% = push.agent_id,
             interface_id:% = push.interface_id,
             depth,
@@ -240,13 +240,13 @@ impl SqsInlet {
 
         let (body, uploaded) = match store {
             Some(store) => {
-                let key = claim_check_key(&push.message_id);
+                let key = claim_check_key(&push.generation_id);
                 let pointer = ClaimCheckPointer {
                     v: 1,
                     claim_check: true,
                     bucket: store.bucket().to_owned(),
                     key: key.clone(),
-                    message_id: push.message_id.clone(),
+                    generation_id: push.generation_id.clone(),
                     agent_id: push.agent_id.clone(),
                     interface_id: push.interface_id.clone(),
                     bytes,
@@ -287,7 +287,7 @@ impl SqsInlet {
             }
         };
         log::debug!(
-            message_id:% = push.message_id,
+            generation_id:% = push.generation_id,
             agent_id:% = push.agent_id,
             interface_id:% = push.interface_id,
             sqs_message_id:% = sqs_message_id,

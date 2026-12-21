@@ -98,7 +98,7 @@ async fn a_retryable_failure_mid_loop_resumes_history_on_the_next_route() {
     let brave_base_url = start_brave_stub(hits.clone()).await;
     let wire = json!({
         "v": 1, "agentId": "agent-l1", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "what is new on Mars", "messageId": "m-fallback",
+        "prompt": "what is new on Mars", "generationId": "m-fallback",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [

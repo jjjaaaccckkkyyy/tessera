@@ -207,7 +207,7 @@ async fn a_step_without_a_frame_omits_the_total_never_zero_never_partial() {
 }
 
 #[tokio::test]
-async fn pushes_are_isolated_by_message_id() {
+async fn pushes_are_isolated_by_generation_id() {
     let ledger = UsageLedger::memory();
     ledger
         .record_step("usage-a", Some(frame(100, 50, Some(0.0015))))

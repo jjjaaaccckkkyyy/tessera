@@ -4193,6 +4193,7 @@ dependencies = [
  "tessera-generation",
  "tessera-http",
  "tessera-mcp",
+ "tessera-mcp-server",
  "tessera-observability",
  "tessera-queue",
  "tessera-store",
@@ -4257,6 +4258,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4360,8 +4362,10 @@ dependencies = [
  "aws-config",
  "aws-sdk-dynamodb",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "clap",
+ "ed25519-dalek",
  "futures",
  "log",
  "redis",

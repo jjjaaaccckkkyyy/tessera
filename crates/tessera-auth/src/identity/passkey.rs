@@ -20,6 +20,24 @@ pub(crate) const PASSKEY_CHALLENGE_TTL_SECONDS: u64 = 300;
 pub(crate) const PASSKEY_LOGIN_WINDOW_SECONDS: u64 = 300;
 pub(crate) const PASSKEY_LOGIN_MAX_REQUESTS: u32 = 20;
 pub(crate) const MAX_PASSKEYS_PER_USER: usize = 32;
+pub(crate) const MAX_DISPLAY_NAME_CHARS: usize = 128;
+
+pub(crate) fn validate_display_name(raw: &str) -> Result<String, IdentityError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(IdentityError::BadRequest {
+            code: "invalid_display_name",
+            message: "displayName must not be empty".to_owned(),
+        });
+    }
+    if trimmed.chars().count() > MAX_DISPLAY_NAME_CHARS {
+        return Err(IdentityError::BadRequest {
+            code: "invalid_display_name",
+            message: format!("displayName must be at most {MAX_DISPLAY_NAME_CHARS} characters"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
 
 pub(crate) fn build_webauthn(origin: &str, rp_id: &str) -> anyhow::Result<Webauthn> {
     let origin_trimmed = origin.trim();
@@ -142,16 +160,14 @@ pub(crate) async fn start_register(
         Some(exclude)
     };
 
-    let clean_display = display_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .unwrap_or_else(|| {
-            user.email
-                .split('@')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&user.email)
-        });
+    let persisted_display_name = display_name.map(validate_display_name).transpose()?;
+    let clean_display = persisted_display_name.as_deref().unwrap_or_else(|| {
+        user.email
+            .split('@')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&user.email)
+    });
 
     let (options, reg_state) = webauthn
         .start_passkey_registration(user_uuid, &user.email, clean_display, exclude_opt)
@@ -168,6 +184,7 @@ pub(crate) async fn start_register(
             challenge_id: challenge_id.clone(),
             sub: user.sub,
             email: user.email,
+            display_name: persisted_display_name,
             enrollment_token_hash: token_hash,
             state_json,
             consumed: false,
@@ -239,6 +256,7 @@ pub(crate) async fn finish_register(
         .commit_passkey_registration(
             &challenge.enrollment_token_hash,
             stored,
+            challenge.display_name.as_deref(),
             MAX_PASSKEYS_PER_USER,
             now,
         )
