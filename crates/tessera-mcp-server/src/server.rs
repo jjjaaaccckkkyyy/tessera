@@ -886,8 +886,14 @@ async fn handle_tool_call<I: Inlet>(
             if !identity.principal.has_scope("steering:write") {
                 return forbidden_json("missing scope steering:write");
             }
-            if !args.is_object() {
+            let Some(obj) = args.as_object() else {
                 return tool_error(id, "arguments must be an object");
+            };
+            if let Some(unknown) = obj
+                .keys()
+                .find(|k| !matches!(k.as_str(), "generationId" | "text" | "steeringId"))
+            {
+                return tool_error(id, &format!("(root): Unrecognized key: \"{unknown}\""));
             }
             let Some(generation_id) = args
                 .get("generationId")

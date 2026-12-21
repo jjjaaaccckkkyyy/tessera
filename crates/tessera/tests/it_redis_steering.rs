@@ -1028,13 +1028,14 @@ fn generation_config() -> GenerationConfig {
 
 #[tokio::test]
 async fn start_boundary_injects_pending_steering_and_reports_applied() {
-    let harness = DoorHarness::standard().await;
-    let server = mock_openai::start().await;
     let generation_id = id("genstart");
-    let (status, _) = harness
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
+    let server = mock_openai::start().await;
+    let (status, body) = harness
         .steer(&generation_id, &steer_body("s-mid", "answer now"))
         .await;
-    assert_eq!(status, 202);
+    assert_eq!(status, 200);
+    assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     let wire = envelope_wire_for(&generation_id, "anthropic/claude-sonnet-4.5");
     let envelope = validate_envelope(&wire, &inference().default_route).unwrap();
     let responder = GenerationResponder::new(
@@ -1240,10 +1241,10 @@ async fn mid_generation_steer_revises_the_registered_description() {
     // drained at a mid-generation boundary revises the task description;
     // a failed commit only warns. The first batch registers and searches
     // in one round; a steer posted in its flight must revise the task.
-    let harness = DoorHarness::standard().await;
+    let generation_id = id("genrev");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     let server = mock_openai::start().await;
     let brave_base_url = start_brave_stub().await;
-    let generation_id = id("genrev");
     let mut wire = envelope_wire_for(&generation_id, "mock/register-search-hold-then-answer");
     wire["search"] = json!({"provider": ["brave"]});
     let envelope = validate_envelope(&wire, &inference().default_route).unwrap();
@@ -1306,13 +1307,14 @@ async fn mid_generation_steer_revises_the_registered_description() {
     })
     .await
     .expect("the first model turn starts");
-    let (status, _) = harness
+    let (status, body) = harness
         .steer(
             &generation_id,
             &steer_body("s-rev", "follow the revised scope"),
         )
         .await;
-    assert_eq!(status, 202);
+    assert_eq!(status, 200);
+    assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     let reply = tokio::time::timeout(Duration::from_secs(30), responding)
         .await
         .expect("generation finishes")
@@ -1338,13 +1340,14 @@ async fn mid_generation_steer_reaches_the_next_model_turn() {
     // tool loop. The first model turn holds its tool call in flight; a
     // steer posted in that window must ride the next model request and
     // join the outcome's `steering.applied` alongside the start drain.
-    let harness = DoorHarness::standard().await;
-    let server = mock_openai::start().await;
     let generation_id = id("genmid");
-    let (status, _) = harness
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
+    let server = mock_openai::start().await;
+    let (status, body) = harness
         .steer(&generation_id, &steer_body("s-first", "answer now"))
         .await;
-    assert_eq!(status, 202);
+    assert_eq!(status, 200);
+    assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     let envelope = validate_envelope(
         &envelope_wire_for(&generation_id, "mock/steer-then-answer"),
         &inference().default_route,
@@ -1398,8 +1401,11 @@ async fn mid_generation_steer_reaches_the_next_model_turn() {
     let (status, body) = harness
         .steer(&generation_id, &steer_body("s-mid", "steer the turn"))
         .await;
-    assert_eq!(status, 202);
-    assert_eq!(body, json!({"accepted": true}));
+    assert_eq!(status, 200);
+    assert_eq!(
+        DoorHarness::tool_ok_payload(&body),
+        json!({"accepted": true, "generationId": generation_id})
+    );
     let reply = tokio::time::timeout(Duration::from_secs(30), responding)
         .await
         .expect("generation finishes")
@@ -1493,15 +1499,16 @@ fn keyless_search() -> tessera::generation::SearchConfig {
 /// and its terminal spend on the same root span.
 #[tokio::test]
 async fn production_path_trace_carries_tools_steering_and_spend() {
-    let harness = DoorHarness::standard().await;
+    let generation_id = id("trace");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     let server = mock_openai::start().await;
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
-    let generation_id = id("trace");
-    let (status, _) = harness
+    let (status, body) = harness
         .steer(&generation_id, &steer_body("s-trace", "answer now"))
         .await;
-    assert_eq!(status, 202);
+    assert_eq!(status, 200);
+    assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     let mut wire = envelope_wire_for(&generation_id, "mock/search-then-answer");
     wire["search"] = json!({"provider": ["brave"]});
     let envelope = validate_envelope(&wire, &inference().default_route).unwrap();
