@@ -46,6 +46,10 @@ impl Default for InferenceAdmission {
 pub const DEFAULT_MCP_PORT: u16 = 8091;
 pub const DEFAULT_REDIS_URI: &str = "redis://:password@localhost:6382/24";
 
+pub fn intake_max_backlog_default(worker_concurrency: u64, stale_envelope_ms: u64) -> u64 {
+    (worker_concurrency.saturating_mul(stale_envelope_ms) / 15_000 / 2).max(1)
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub struct McpServerArgs {
     /// Listen port for the inbound MCP Streamable HTTP server.

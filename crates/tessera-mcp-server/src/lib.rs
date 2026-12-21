@@ -7,5 +7,8 @@
 
 pub mod config;
 pub mod intake;
+mod run;
 pub mod server;
 pub mod session;
+
+pub use run::run;
