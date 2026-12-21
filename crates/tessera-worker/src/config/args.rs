@@ -1,29 +1,20 @@
-//! Operator CLI and environment knob definitions (`RunArgs`).
+//! Operator CLI and environment knob definitions (`WorkerArgs`).
 
 use super::{
-    DEFAULT_CONTEXT_TABLE_NAME, DEFAULT_INTAKE_PORT, DEFAULT_ISOQUANT_BASE_URL,
-    DEFAULT_OPENROUTER_MODEL, DEV_REDIS_URI,
+    DEFAULT_CONTEXT_TABLE_NAME, DEFAULT_ISOQUANT_BASE_URL, DEFAULT_OPENROUTER_MODEL,
+    DEFAULT_WORKER_HEALTH_PORT, DEV_REDIS_URI,
 };
 use crate::keys::DEFAULT_KEY_PREFIX;
 use tessera_core::types::DEFAULT_SEEN_TTL_SECONDS;
 
 #[derive(Debug, Clone, clap::Args)]
-pub struct RunArgs {
-    /// Path to the JSON OAuth/auth configuration file.
-    #[arg(long, env = "AUTH_CONFIG_FILE")]
-    pub auth_config_file: Option<String>,
-    /// Intake listen port; 0 asks the kernel for one.
-    #[arg(long, env = "INTAKE_PORT", default_value_t = DEFAULT_INTAKE_PORT)]
-    pub port: u16,
-    /// Request bodies above this size are logged at WARN and still processed.
-    #[arg(long, env = "INTAKE_BODY_WARN_BYTES", default_value_t = 1_048_576)]
-    pub body_warn_bytes: usize,
+pub struct WorkerArgs {
+    /// Port for the minimal TCP `/healthz` and `/readyz` probe; 0 disables it.
+    #[arg(long, env = "WORKER_HEALTH_PORT", default_value_t = DEFAULT_WORKER_HEALTH_PORT)]
+    pub health_port: u16,
     /// How long a committed generationId absorbs retries.
     #[arg(long, env = "MESSAGE_STATE_TTL_SECONDS", default_value_t = DEFAULT_SEEN_TTL_SECONDS)]
     pub message_state_ttl_seconds: u64,
-    /// Queue depth at which intake answers 503; derived from the drain tier when unset.
-    #[arg(long, env = "INTAKE_QUEUE_DEPTH_LIMIT")]
-    pub intake_queue_depth_limit: Option<u64>,
     #[arg(long, env = "GENERATION_CONCURRENCY", default_value_t = 4)]
     pub generation_concurrency: u64,
     #[arg(long, env = "ENVELOPE_MAX_AGE_MS", default_value_t = 120_000)]
@@ -204,6 +195,12 @@ pub struct RunArgs {
     /// The reserved signer's key reference: accepted and inert.
     #[arg(long, env = "FETCH_SIGNER_KEY_REF", hide_env_values = true)]
     pub fetch_signer_key_ref: Option<String>,
+    /// Optional configured callback outlet URL; must be set with CALLBACK_SECRET.
+    #[arg(long, env = "CALLBACK_URL")]
+    pub callback_url: Option<String>,
+    /// Optional configured callback outlet secret; must be set with CALLBACK_URL.
+    #[arg(long, env = "CALLBACK_SECRET", hide_env_values = true)]
+    pub callback_secret: Option<String>,
     /// Outlet attempts per outcome (1..=10).
     #[arg(long, env = "CALLBACK_ATTEMPTS", default_value_t = 3)]
     pub callback_attempts: u32,
@@ -505,6 +502,7 @@ pub struct RunArgs {
     pub retired_inflight_context_compaction_summary_target_tokens: Option<String>,
     #[arg(long = "inflight-context-compaction-timeout-ms", hide = true, num_args = 0..=1, default_missing_value = "")]
     pub retired_inflight_context_compaction_timeout_ms: Option<String>,
+    /// Retired spelling of `--langfuse-core-prompt-name`; using it refuses boot
     /// with a pointer to the canonical flag.
     #[arg(long = "langfuse-prompt-name", hide = true, num_args = 0..=1, default_missing_value = "")]
     pub retired_langfuse_prompt_name: Option<String>,
@@ -515,12 +513,6 @@ pub struct RunArgs {
     /// Retired intake-key registry flag; static keys were replaced by `--auth-config-file`.
     #[arg(long = "keys-json", hide = true, num_args = 0..=1, default_missing_value = "")]
     pub retired_keys_json: Option<String>,
-    /// Retired configured-callback URL flag; outlets register over HTTP.
-    #[arg(long = "callback-url", hide = true, num_args = 0..=1, default_missing_value = "")]
-    pub retired_callback_url: Option<String>,
-    /// Retired configured-callback secret flag; outlets register over HTTP.
-    #[arg(long = "callback-secret", hide = true, num_args = 0..=1, default_missing_value = "")]
-    pub retired_callback_secret: Option<String>,
     /// Per-push bound-tool-count cap across every bound server (>= 1).
     #[arg(long, env = "MCP_TOOLS_MAX_BOUND", default_value_t = 64)]
     pub mcp_tools_max_bound: usize,

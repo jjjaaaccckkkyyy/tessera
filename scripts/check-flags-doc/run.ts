@@ -41,7 +41,9 @@ export function servedFlags(): Set<string> {
   const flags = new Set<string>();
   for (const rel of [
     'crates/tessera/src/cli.rs',
-    'crates/tessera/src/config/args.rs',
+    'crates/tessera-http/src/config.rs',
+    'crates/tessera-mcp-server/src/config.rs',
+    'crates/tessera-worker/src/config/args.rs',
     'crates/tessera/src/bin/tessera-spike.rs',
   ]) {
     const text = readFileSync(join(ROOT, rel), 'utf8');

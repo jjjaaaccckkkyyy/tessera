@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{ConfigError, RunArgs, invalid, on_off, present};
+use super::{ConfigError, WorkerArgs, invalid, on_off, present};
 use crate::envelope::{InferencePolicy, parse_inference_policy};
 use crate::generation::{IsoquantModelPricing, IsoquantPricing, default_isoquant_pricing};
 use crate::outlet::{OUTLET_ATTEMPTS_MAX, StreamKnobs};
@@ -33,7 +33,7 @@ pub fn parse_isoquant_pricing(raw: Option<&str>) -> Result<IsoquantPricing, Conf
     for (model, rates) in &map {
         let fail = || {
             invalid(format!(
-                "invalid configuration: isoquantPricing.{model} (ISOQUANT_PRICING / --isoquant-pricing):                  expected {{ inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion? }}                  with finite non-negative rates"
+                "invalid configuration: isoquantPricing.{model} (ISOQUANT_PRICING / --isoquant-pricing): expected {{ inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion? }} with finite non-negative rates"
             ))
         };
         let Value::Object(rates) = rates else {
@@ -65,7 +65,9 @@ pub fn parse_isoquant_pricing(raw: Option<&str>) -> Result<IsoquantPricing, Conf
 
 /// The MCP registry plus knobs. The registry parses strictly (stdio refused,
 /// unknown keys rejected, pins validated); the knobs carry operator floors.
-pub(super) fn parse_mcp(args: &RunArgs) -> Result<crate::generation::mcp::McpConfig, ConfigError> {
+pub(super) fn parse_mcp(
+    args: &WorkerArgs,
+) -> Result<crate::generation::mcp::McpConfig, ConfigError> {
     use crate::generation::mcp::McpConfig;
     let mut config = McpConfig::from_env(args.mcp_server_registry_json.as_deref(), &|name| {
         std::env::var(name).ok()
@@ -144,7 +146,7 @@ pub(super) fn parse_mcp(args: &RunArgs) -> Result<crate::generation::mcp::McpCon
     Ok(config)
 }
 
-pub(super) fn parse_outlet(args: &RunArgs) -> Result<StreamKnobs, ConfigError> {
+pub(super) fn parse_outlet(args: &WorkerArgs) -> Result<StreamKnobs, ConfigError> {
     if !(1..=OUTLET_ATTEMPTS_MAX).contains(&args.callback_attempts) {
         return Err(invalid(format!(
             "CALLBACK_ATTEMPTS must be between 1 and {OUTLET_ATTEMPTS_MAX}"
@@ -181,7 +183,7 @@ pub(super) fn parse_outlet(args: &RunArgs) -> Result<StreamKnobs, ConfigError> {
 /// together, the mask defaults to `on`, and the prompt names and label
 /// default while the pair is set. An explicit name or label without the pair
 /// refuses boot, like the source.
-pub(super) fn parse_langfuse(args: &RunArgs) -> Result<LangfuseConfig, ConfigError> {
+pub(super) fn parse_langfuse(args: &WorkerArgs) -> Result<LangfuseConfig, ConfigError> {
     let public_key = present(&args.langfuse_public_key).map(str::to_owned);
     let secret_key = present(&args.langfuse_secret_key).map(str::to_owned);
     if public_key.is_some() != secret_key.is_some() {
@@ -198,7 +200,7 @@ pub(super) fn parse_langfuse(args: &RunArgs) -> Result<LangfuseConfig, ConfigErr
     };
     let base_url = match present(&args.langfuse_base_url) {
         Some(url) => {
-            if url::Url::parse(url).is_err() {
+            if reqwest::Url::parse(url).is_err() {
                 return Err(invalid("LANGFUSE_BASE_URL must be a URL"));
             }
             url.to_owned()
@@ -277,6 +279,7 @@ pub(super) fn parse_langfuse(args: &RunArgs) -> Result<LangfuseConfig, ConfigErr
         fetch_budget: Duration::from_millis(args.langfuse_prompt_resolution_budget_ms),
     })
 }
+
 /// The search provider base URLs the daemon talks to unless overridden.
 pub const DEFAULT_BRAVE_BASE_URL: &str = "https://api.search.brave.com";
 pub const DEFAULT_EXA_BASE_URL: &str = "https://api.exa.ai";
@@ -342,14 +345,14 @@ fn parse_base_url(option: &str, raw: Option<&str>, default: &str) -> Result<Stri
     let Some(url) = raw.map(str::trim).filter(|entry| !entry.is_empty()) else {
         return Ok(default.to_owned());
     };
-    if url::Url::parse(url).is_err() {
+    if reqwest::Url::parse(url).is_err() {
         return Err(invalid(format!("{option} must be a URL")));
     }
     Ok(url.to_owned())
 }
 
 pub(super) fn parse_search_config(
-    args: &RunArgs,
+    args: &WorkerArgs,
 ) -> Result<crate::generation::SearchConfig, ConfigError> {
     if args.search_provider_timeout_ms < 100 {
         return Err(invalid("SEARCH_PROVIDER_TIMEOUT_MS must be at least 100"));
@@ -406,7 +409,7 @@ pub(super) fn parse_search_config(
 }
 
 pub(super) fn parse_fetch_config(
-    args: &RunArgs,
+    args: &WorkerArgs,
     search_provider_timeout_ms: u64,
 ) -> Result<crate::generation::FetchConfig, ConfigError> {
     let bundle_enabled = parse_on_off(

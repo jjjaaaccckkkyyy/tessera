@@ -1,14 +1,54 @@
 //! Narrow MCP server CLI and environment configuration.
 
 use tessera_core::effort::Effort;
-use tessera_core::envelope::openrouter_only;
+use tessera_core::envelope::{InferencePolicy, openrouter_only};
 use tessera_core::keys::DEFAULT_KEY_PREFIX;
 use tessera_core::types::{DEFAULT_OPENROUTER_MODEL, DEFAULT_SEEN_TTL_SECONDS};
-use tessera_http::config::{InferenceAdmission, IntakeConfig};
 use tessera_store::steering::SteeringKnobs;
+
+#[derive(Clone, Debug)]
+pub struct IntakeConfig {
+    pub port: u16,
+    pub body_warn_bytes: usize,
+    pub seen_ttl_seconds: u64,
+    pub max_backlog: u64,
+}
+
+/// Secret-free inference admission metadata used at intake.
+///
+/// Front-end servers never hold upstream LLM API keys; they only check which
+/// providers are enabled on the worker fleet and validate effort/token bounds.
+#[derive(Clone, Debug)]
+pub struct InferenceAdmission {
+    pub default_route: InferencePolicy,
+    pub openrouter_enabled: bool,
+    pub isoquant_enabled: bool,
+    pub effort_default: Effort,
+    pub effort_max: Effort,
+    pub max_output_tokens: u64,
+    pub temperature: f64,
+}
+
+impl Default for InferenceAdmission {
+    fn default() -> Self {
+        Self {
+            default_route: openrouter_only(DEFAULT_OPENROUTER_MODEL),
+            openrouter_enabled: true,
+            isoquant_enabled: false,
+            effort_default: Effort::Medium,
+            effort_max: Effort::High,
+            max_output_tokens: 4096,
+            temperature: 0.7,
+        }
+    }
+}
 
 pub const DEFAULT_MCP_PORT: u16 = 8091;
 pub const DEFAULT_REDIS_URI: &str = "redis://:password@localhost:6382/24";
+
+pub fn intake_max_backlog_default(worker_concurrency: u64, stale_envelope_ms: u64) -> u64 {
+    (worker_concurrency.saturating_mul(stale_envelope_ms) / 15_000 / 2).max(1)
+}
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct McpServerArgs {

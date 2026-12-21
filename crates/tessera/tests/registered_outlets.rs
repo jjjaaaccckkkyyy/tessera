@@ -12,7 +12,7 @@ use clap::Parser;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tessera::cli::{Cli, Command};
-use tessera::config::RunConfig;
+use tessera::config::{WorkerConfig, inference_admission};
 use tessera::intake::{Inlet, InletOutcome, Owners, Push};
 use tessera_auth::{JwtVerifier, test_auth, test_id_token, test_token};
 use tessera_mcp_server::server::{McpServerDeps, build_router};
@@ -44,16 +44,16 @@ impl Inlet for Queue {
 fn setup() -> (Router, Streams, CancellationToken) {
     let cli = Cli::parse_from([
         "tessera",
-        "run",
-        "--auth-config-file",
-        "unused.json",
+        "worker",
         "--envelope-queue-url",
         "http://localhost:4566/000000000000/envelopes",
         "--openrouter-api-key",
         "test",
     ]);
-    let Command::Run(args) = cli.command;
-    let config = RunConfig::from_args(&args).unwrap();
+    let Command::Worker(args) = cli.command else {
+        panic!("expected worker subcommand");
+    };
+    let config = WorkerConfig::from_args(&args).unwrap();
     let streams = Streams::memory();
     let shutdown = CancellationToken::new();
     let auth = test_auth();
@@ -71,7 +71,7 @@ fn setup() -> (Router, Streams, CancellationToken) {
         owners: Owners::memory(),
         streams: streams.clone(),
         inlet: Queue,
-        inference: config.inference.into(),
+        inference: inference_admission(config.inference),
         tasks: None,
         steering: None,
         readiness: None,

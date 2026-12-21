@@ -1,9 +1,7 @@
 //! Retired and renamed environment-variable / CLI-flag guardrails.
 
-use super::{ConfigError, RunArgs, invalid};
+use super::{ConfigError, WorkerArgs, invalid};
 
-/// Retired setting names refuse boot with a pointer to the canonical
-/// name, like the source `renamed-options.ts`: the old names are not aliases.
 /// Retired setting names refuse boot with a pointer to the canonical
 /// name, like the source `renamed-options.ts`: the old names are not aliases.
 pub(super) fn reject_renamed_environment() -> Result<(), ConfigError> {
@@ -234,7 +232,7 @@ pub(super) fn reject_renamed_environment() -> Result<(), ConfigError> {
 /// Retired flag spellings refuse boot with a pointer to the canonical flag.
 /// Each retired spelling is a hidden clap stub so the error names the
 /// replacement instead of surfacing as an unexpected argument.
-pub(super) fn reject_renamed_flags(args: &RunArgs) -> Result<(), ConfigError> {
+pub(super) fn reject_renamed_flags(args: &WorkerArgs) -> Result<(), ConfigError> {
     for (sight, old, new) in [
         (
             args.retired_intake_seen_ttl_seconds.is_some(),
@@ -501,14 +499,6 @@ pub(super) fn reject_retired_settings() -> Result<(), ConfigError> {
             "INTAKE_KEYS_JSON",
             "static intake keys were removed in favor of OAuth; use --auth-config-file / AUTH_CONFIG_FILE",
         ),
-        (
-            "CALLBACK_URL",
-            "remove CALLBACK_URL; outlets register over HTTP",
-        ),
-        (
-            "CALLBACK_SECRET",
-            "remove CALLBACK_SECRET; outlets register over HTTP",
-        ),
     ] {
         if std::env::var_os(setting).is_some() {
             return Err(invalid(format!(
@@ -521,29 +511,11 @@ pub(super) fn reject_retired_settings() -> Result<(), ConfigError> {
 
 /// Flag spellings the operator vocabulary removed outright refuse boot with
 /// the migration pointer instead of surfacing as an unexpected argument.
-pub(super) fn reject_retired_flags(args: &RunArgs) -> Result<(), ConfigError> {
-    for (sight, flag, replacement) in [
-        (
-            args.retired_keys_json.is_some(),
-            "--keys-json",
-            "static intake keys were removed in favor of OAuth; use --auth-config-file / AUTH_CONFIG_FILE",
-        ),
-        (
-            args.retired_callback_url.is_some(),
-            "--callback-url",
-            "remove --callback-url; outlets register over HTTP",
-        ),
-        (
-            args.retired_callback_secret.is_some(),
-            "--callback-secret",
-            "remove --callback-secret; outlets register over HTTP",
-        ),
-    ] {
-        if sight {
-            return Err(invalid(format!(
-                "unknown retired flag {flag}; {replacement}"
-            )));
-        }
+pub(super) fn reject_retired_flags(args: &WorkerArgs) -> Result<(), ConfigError> {
+    if args.retired_keys_json.is_some() {
+        return Err(invalid(
+            "unknown retired flag --keys-json; static intake keys were removed in favor of OAuth; use --auth-config-file / AUTH_CONFIG_FILE",
+        ));
     }
     Ok(())
 }

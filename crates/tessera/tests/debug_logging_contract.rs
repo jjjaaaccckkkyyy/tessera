@@ -19,7 +19,7 @@ use clap::Parser;
 use serde_json::{Value, json};
 use support::mock_openai;
 use tessera::cli::{Cli, Command};
-use tessera::config::RunConfig;
+use tessera::config::{WorkerConfig, inference_admission};
 use tessera::context::LoadedContext;
 use tessera::drain::{GenerationResponder, Responder};
 use tessera::envelope::{InferenceRoute, validate_envelope};
@@ -114,16 +114,16 @@ impl Inlet for PipelineInlet {
 fn inference_config() -> tessera::config::InferenceConfig {
     let cli = Cli::parse_from([
         "tessera",
-        "run",
-        "--auth-config-file",
-        "unused.json",
+        "worker",
         "--envelope-queue-url",
         "http://localhost:4566/000000000000/envelopes",
         "--openrouter-api-key",
         "sk-or-sentinel-secret-991",
     ]);
-    let Command::Run(args) = cli.command;
-    RunConfig::from_args(&args).unwrap().inference
+    let Command::Worker(args) = cli.command else {
+        panic!("expected worker subcommand");
+    };
+    WorkerConfig::from_args(&args).unwrap().inference
 }
 
 fn gen_config() -> GenerationConfig {
@@ -211,7 +211,7 @@ async fn run_one_pipeline_request(
             outlet_registry,
             default_route,
         },
-        inference: inference_config().into(),
+        inference: inference_admission(inference_config()),
         tasks: None,
         steering: None,
         readiness: None,

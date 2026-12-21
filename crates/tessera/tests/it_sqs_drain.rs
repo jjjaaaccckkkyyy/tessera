@@ -683,38 +683,64 @@ impl DaemonFixture {
     }
 }
 
-#[tokio::test]
-async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
+struct RoleProcess {
+    role: &'static str,
+    child: tokio::process::Child,
+    logs: tokio::task::JoinHandle<Vec<String>>,
+}
+
+impl RoleProcess {
+    fn send_sigterm(&self) {
+        let pid = self.child.id().expect("child pid").to_string();
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -TERM {pid} ({}) failed", self.role);
+    }
+
+    async fn wait_clean(mut self, within: Duration) -> String {
+        let exit = tokio::time::timeout(within, self.child.wait())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "tessera {} stops within {} s of SIGTERM",
+                    self.role,
+                    within.as_secs()
+                )
+            })
+            .unwrap();
+        let logs = self.logs.await.unwrap().join("\n");
+        assert!(
+            exit.success(),
+            "tessera {} exit {exit:?}\n{logs}",
+            self.role
+        );
+        logs
+    }
+}
+
+async fn spawn_role(
+    role: &'static str,
+    envs: &[(&str, &str)],
+    remove_envs: &[&str],
+    ready_marker: &str,
+    parse_port: bool,
+) -> (RoleProcess, Option<u16>) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let infra = Infra::new(false).await;
-    let fixture = DaemonFixture::new().await;
-    let mock = support::mock_openai::start().await;
-    // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
-    // https-or-loopback rule refuses; the path-style loopback form is the same queue.
-    let queue_name = infra.queue_url.rsplit('/').next().unwrap();
-    let queue_url = format!(
-        "{}/000000000000/{queue_name}",
-        sqs_endpoint().trim_end_matches('/')
-    );
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
-        .arg("run")
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"));
+    cmd.arg(role)
         .env("TESSERA_NO_DOTENV", "1")
         .env_remove("TESSERA_ENV_FILE")
-        .env("INTAKE_PORT", "0")
-        .env("AUTH_CONFIG_FILE", fixture.config.path())
-        .env("CONTEXT_TABLE", &fixture.context)
-        .env("ENVELOPE_QUEUE_URL", &queue_url)
-        .env("RUN_SQS_S3_ENDPOINT_URL", sqs_endpoint())
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_ACCESS_KEY_ID", "test")
-        .env("AWS_SECRET_ACCESS_KEY", "test")
-        .env("REDIS_URI", redis_url())
-        .env("REDIS_KEY_PREFIX", &infra.prefix)
-        .env("OPENROUTER_API_KEY", "sk-or-test")
-        .env("OPENROUTER_BASE_URL", &mock.base_url)
-        .env("RUST_LOG", "info")
-        .env_remove("S3_CLAIM_CHECK_BUCKET")
+        .env("RUST_LOG", "info");
+    for key in remove_envs {
+        cmd.env_remove(key);
+    }
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -723,21 +749,28 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
     let port = tokio::time::timeout(Duration::from_secs(30), async {
         let mut seen = Vec::new();
         while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("tessera all-in-one server listening") {
-                let at = line.find("port=").expect("port field") + 5;
-                return line[at..]
-                    .split_whitespace()
-                    .next()
-                    .unwrap()
-                    .parse::<u16>()
-                    .unwrap();
+            if line.contains(ready_marker) {
+                if parse_port {
+                    let at = line.find("port=").expect("port field") + 5;
+                    let parsed = line[at..]
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse::<u16>()
+                        .unwrap();
+                    return Some(parsed);
+                }
+                return None;
             }
             seen.push(line);
         }
-        panic!("tessera run exited before listening:\n{}", seen.join("\n"));
+        panic!(
+            "tessera {role} exited before `{ready_marker}`:\n{}",
+            seen.join("\n")
+        );
     })
     .await
-    .expect("tessera all-in-one server listening within 30 s");
+    .unwrap_or_else(|_| panic!("tessera {role} ready (`{ready_marker}`) within 30 s"));
     let logs = tokio::spawn(async move {
         let mut seen = Vec::new();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -745,12 +778,150 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
         }
         seen
     });
+    (RoleProcess { role, child, logs }, port)
+}
+
+async fn spawn_split_stack(
+    infra: &Infra,
+    fixture: &DaemonFixture,
+    mock_base_url: &str,
+    model: Option<&str>,
+) -> (RoleProcess, RoleProcess, RoleProcess, u16) {
+    // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
+    // https-or-loopback rule refuses; the path-style loopback form is the same queue.
+    let queue_name = infra.queue_url.rsplit('/').next().unwrap();
+    let queue_url = format!(
+        "{}/000000000000/{queue_name}",
+        sqs_endpoint().trim_end_matches('/')
+    );
+    let auth_config_path = fixture.config.path().to_str().unwrap().to_owned();
+    let sqs_ep = sqs_endpoint();
+    let redis_uri = redis_url();
+
+    let (http_proc, http_port) = spawn_role(
+        "http",
+        &[
+            ("INTAKE_PORT", "0"),
+            ("AUTH_CONFIG_FILE", &auth_config_path),
+            ("RUN_SQS_S3_ENDPOINT_URL", &sqs_ep),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", "test"),
+            ("AWS_SECRET_ACCESS_KEY", "test"),
+        ],
+        &[
+            "REDIS_URI",
+            "REDIS_KEY_PREFIX",
+            "ENVELOPE_QUEUE_URL",
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_BASE_URL",
+            "OPENROUTER_MODEL",
+            "ISOQUANT_API_KEY",
+            "CONTEXT_TABLE",
+            "S3_CLAIM_CHECK_BUCKET",
+            "AUTH_TABLE_NAME",
+            "CALLBACK_URL",
+            "CALLBACK_SECRET",
+        ],
+        "tessera-http listening",
+        true,
+    )
+    .await;
+    let http_port = http_port.expect("http port");
+    let jwks_url = format!("http://127.0.0.1:{http_port}/.well-known/jwks.json");
+
+    let mut mcp_envs = vec![
+        ("MCP_SERVER_PORT", "0"),
+        ("MCP_PUBLIC_URL", "http://127.0.0.1:0"),
+        ("OAUTH_ISSUER_URL", "https://example.test"),
+        ("OAUTH_AUDIENCE", "https://example.test"),
+        ("OAUTH_JWKS_URL", jwks_url.as_str()),
+        ("AUTH_TABLE_NAME", fixture.table.as_str()),
+        ("ENVELOPE_QUEUE_URL", queue_url.as_str()),
+        ("REDIS_URI", redis_uri.as_str()),
+        ("REDIS_KEY_PREFIX", infra.prefix.as_str()),
+        ("RUN_SQS_S3_ENDPOINT_URL", sqs_ep.as_str()),
+        ("AWS_REGION", "us-east-1"),
+        ("AWS_ACCESS_KEY_ID", "test"),
+        ("AWS_SECRET_ACCESS_KEY", "test"),
+    ];
+    let mut mcp_remove = vec![
+        "AUTH_CONFIG_FILE",
+        "OPENROUTER_API_KEY",
+        "OPENROUTER_BASE_URL",
+        "ISOQUANT_API_KEY",
+        "CONTEXT_TABLE",
+        "S3_CLAIM_CHECK_BUCKET",
+        "CALLBACK_URL",
+        "CALLBACK_SECRET",
+    ];
+    if let Some(model) = model {
+        mcp_envs.push(("OPENROUTER_MODEL", model));
+    } else {
+        mcp_remove.push("OPENROUTER_MODEL");
+    }
+    let (mcp_proc, mcp_port) = spawn_role(
+        "mcp",
+        &mcp_envs,
+        &mcp_remove,
+        "tessera-mcp-server listening",
+        true,
+    )
+    .await;
+    let mcp_port = mcp_port.expect("mcp port");
+
+    let mut worker_envs = vec![
+        ("WORKER_HEALTH_PORT", "0"),
+        ("CONTEXT_TABLE", fixture.context.as_str()),
+        ("ENVELOPE_QUEUE_URL", queue_url.as_str()),
+        ("REDIS_URI", redis_uri.as_str()),
+        ("REDIS_KEY_PREFIX", infra.prefix.as_str()),
+        ("RUN_SQS_S3_ENDPOINT_URL", sqs_ep.as_str()),
+        ("AWS_REGION", "us-east-1"),
+        ("AWS_ACCESS_KEY_ID", "test"),
+        ("AWS_SECRET_ACCESS_KEY", "test"),
+        ("OPENROUTER_API_KEY", "sk-or-test"),
+        ("OPENROUTER_BASE_URL", mock_base_url),
+    ];
+    if let Some(model) = model {
+        worker_envs.push(("OPENROUTER_MODEL", model));
+    }
+    let (worker_proc, _) = spawn_role(
+        "worker",
+        &worker_envs,
+        &[
+            "AUTH_CONFIG_FILE",
+            "AUTH_TABLE_NAME",
+            "MCP_SERVER_PORT",
+            "MCP_PUBLIC_URL",
+            "OAUTH_ISSUER_URL",
+            "OAUTH_AUDIENCE",
+            "OAUTH_JWKS_URL",
+            "INTAKE_PORT",
+            "S3_CLAIM_CHECK_BUCKET",
+            "CALLBACK_URL",
+            "CALLBACK_SECRET",
+        ],
+        "tessera-worker draining",
+        false,
+    )
+    .await;
+
+    (http_proc, mcp_proc, worker_proc, mcp_port)
+}
+
+#[tokio::test]
+async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
+    let infra = Infra::new(false).await;
+    let fixture = DaemonFixture::new().await;
+    let mock = support::mock_openai::start().await;
+    let (http_proc, mcp_proc, worker_proc, mcp_port) =
+        spawn_split_stack(&infra, &fixture, &mock.base_url, None).await;
 
     let generation_id = id("run");
-    let (agent, _outlet) = fixture.push(port, &generation_id).await;
+    let (agent, _outlet) = fixture.push(mcp_port, &generation_id).await;
     infra.wait_queue_empty(SETTLE_WITHIN).await;
     let mut feed = reqwest::Client::new()
-        .get(format!("http://127.0.0.1:{port}/v1/events"))
+        .get(format!("http://127.0.0.1:{mcp_port}/v1/events"))
         .bearer_auth(&fixture.token)
         .header("x-id-token", &fixture.id_token)
         .header("last-event-id", "0-0")
@@ -796,93 +967,35 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
         Some("settled")
     );
 
-    let pid = child.id().expect("child pid").to_string();
-    let status = std::process::Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let exit = tokio::time::timeout(Duration::from_secs(15), child.wait())
-        .await
-        .expect("tessera run stops within 15 s of SIGTERM")
-        .unwrap();
-    let logs = logs.await.unwrap().join("\n");
-    assert!(exit.success(), "exit {exit:?}\n{logs}");
-    assert!(logs.contains("drain stopped"), "{logs}");
+    http_proc.send_sigterm();
+    mcp_proc.send_sigterm();
+    worker_proc.send_sigterm();
+    let _http_logs = http_proc.wait_clean(Duration::from_secs(15)).await;
+    let _mcp_logs = mcp_proc.wait_clean(Duration::from_secs(15)).await;
+    let worker_logs = worker_proc.wait_clean(Duration::from_secs(15)).await;
+    assert!(worker_logs.contains("drain stopped"), "{worker_logs}");
+    assert!(
+        worker_logs.contains("tessera-worker stopped"),
+        "{worker_logs}"
+    );
     fixture.teardown().await;
     infra.teardown().await;
 }
 
 #[tokio::test]
 async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
     let infra = Infra::new(false).await;
     let fixture = DaemonFixture::new().await;
     let mock = support::mock_openai::start().await;
-    // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
-    // https-or-loopback rule refuses; the path-style loopback form is the same queue.
-    let queue_name = infra.queue_url.rsplit('/').next().unwrap();
-    let queue_url = format!(
-        "{}/000000000000/{queue_name}",
-        sqs_endpoint().trim_end_matches('/')
-    );
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_tessera"))
-        .arg("run")
-        .env("TESSERA_NO_DOTENV", "1")
-        .env_remove("TESSERA_ENV_FILE")
-        .env("INTAKE_PORT", "0")
-        .env("AUTH_CONFIG_FILE", fixture.config.path())
-        .env("CONTEXT_TABLE", &fixture.context)
-        .env("ENVELOPE_QUEUE_URL", &queue_url)
-        .env("RUN_SQS_S3_ENDPOINT_URL", sqs_endpoint())
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_ACCESS_KEY_ID", "test")
-        .env("AWS_SECRET_ACCESS_KEY", "test")
-        .env("REDIS_URI", redis_url())
-        .env("REDIS_KEY_PREFIX", &infra.prefix)
-        .env("OPENROUTER_API_KEY", "sk-or-test")
-        .env("OPENROUTER_BASE_URL", &mock.base_url)
-        // Trickle streams one chunk per ~150 ms, so generation is still in
-        // flight when SIGTERM lands instead of racing it.
-        .env("OPENROUTER_MODEL", "mock/trickle")
-        .env("RUST_LOG", "info")
-        .env_remove("S3_CLAIM_CHECK_BUCKET")
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let port = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut seen = Vec::new();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("tessera all-in-one server listening") {
-                let at = line.find("port=").expect("port field") + 5;
-                return line[at..]
-                    .split_whitespace()
-                    .next()
-                    .unwrap()
-                    .parse::<u16>()
-                    .unwrap();
-            }
-            seen.push(line);
-        }
-        panic!("tessera run exited before listening:\n{}", seen.join("\n"));
-    })
-    .await
-    .expect("tessera all-in-one server listening within 30 s");
-    let logs = tokio::spawn(async move {
-        let mut seen = Vec::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            seen.push(line);
-        }
-        seen
-    });
+    // Trickle streams one chunk per ~150 ms, so generation is still in
+    // flight when SIGTERM lands instead of racing it.
+    let (http_proc, mcp_proc, worker_proc, mcp_port) =
+        spawn_split_stack(&infra, &fixture, &mock.base_url, Some("mock/trickle")).await;
 
     let generation_id = id("run-inflight");
-    let (agent, outlet) = fixture.push(port, &generation_id).await;
+    let (agent, outlet) = fixture.push(mcp_port, &generation_id).await;
     // Wait until the model request arrives: generation is in flight, so the
-    // SIGTERM below lands mid-stream rather than on an idle daemon.
+    // SIGTERM below lands mid-stream rather than on an idle worker.
     tokio::time::timeout(Duration::from_secs(20), async {
         while mock.recorded.bodies().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -891,18 +1004,12 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     .await
     .expect("generation starts within 20 s");
 
-    let pid = child.id().expect("child pid").to_string();
-    let status = std::process::Command::new("kill")
-        .args(["-TERM", &pid])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let exit = tokio::time::timeout(Duration::from_secs(30), child.wait())
-        .await
-        .expect("tessera run stops within 30 s of SIGTERM")
-        .unwrap();
-    let logs = logs.await.unwrap().join("\n");
-    assert!(exit.success(), "exit {exit:?}\n{logs}");
+    http_proc.send_sigterm();
+    mcp_proc.send_sigterm();
+    worker_proc.send_sigterm();
+    let _http_logs = http_proc.wait_clean(Duration::from_secs(30)).await;
+    let _mcp_logs = mcp_proc.wait_clean(Duration::from_secs(30)).await;
+    let worker_logs = worker_proc.wait_clean(Duration::from_secs(30)).await;
     // No browser was connected at shutdown. The event must still be available.
     let streams = tessera_transport::Streams::redis(infra.redis.clone(), &infra.prefix);
     let events = streams.read(&outlet, "0-0").await.unwrap();
@@ -925,14 +1032,18 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         infra.record_status(&generation_id).await.as_deref(),
         Some("settled")
     );
-    assert!(logs.contains("drain stopped"), "{logs}");
+    assert!(worker_logs.contains("drain stopped"), "{worker_logs}");
+    assert!(
+        worker_logs.contains("tessera-worker stopped"),
+        "{worker_logs}"
+    );
     // The shutdown really did land mid-generation: the drain logged the
     // request before the reply was generated.
-    let shutdown_at = logs.find("shutdown requested").expect("sigterm log");
-    let reply_at = logs.find("reply generated").expect("settle log");
+    let shutdown_at = worker_logs.find("shutdown requested").expect("sigterm log");
+    let reply_at = worker_logs.find("reply generated").expect("settle log");
     assert!(
         shutdown_at < reply_at,
-        "SIGTERM landed mid-generation:\n{logs}"
+        "SIGTERM landed mid-generation:\n{worker_logs}"
     );
     fixture.teardown().await;
     infra.teardown().await;

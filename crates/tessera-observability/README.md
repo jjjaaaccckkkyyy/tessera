@@ -9,7 +9,7 @@ This crate provides shared `.env` loading, environment-controlled `log` + `env_l
 
 ## Follow a trace
 
-- [Daemon startup](../tessera/src/daemon.rs) and [worker startup](../tessera-worker/src/main.rs) construct `Tracer` directly from `LangfuseConfig`. `Tracer::disabled` supports runs without an exporter.
+- [Worker startup](../tessera-worker/src/run.rs) constructs `Tracer` directly from `LangfuseConfig`. `Tracer::disabled` supports runs without an exporter.
 - In [tracing](./src/tracing.rs), `Tracer` writes OpenTelemetry spans directly through `opentelemetry_sdk` (`tessera.generation`, `tessera.generation.inference`, `tessera.generation.tool_round`, `tessera.generation.tool`, and `tessera.compaction`) without depending on the `tracing` crate. An attempt can settle or be abandoned.
 - `Tracer::write_compaction` records compaction separately, parenting onto the attempt's OpenTelemetry `SpanContext` when present. Use the [public exports](./src/lib.rs) rather than importing the private tracing module.
 

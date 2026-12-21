@@ -1,5 +1,6 @@
-//! Operator knobs: flag > env > default, auth config path and context table,
-//! derived backlog ceiling, and boot refusals for `tessera run`.
+//! Operator knobs: flag > env > default, role-specific configuration for
+//! `tessera http`, `tessera mcp`, and `tessera worker`, derived backlog ceiling,
+//! and boot refusals.
 
 use std::process::Command;
 use std::time::Duration;
@@ -7,24 +8,47 @@ use std::time::Duration;
 use clap::Parser;
 use tessera::cli::{Cli, Command as Sub};
 use tessera::config::{
-    DEFAULT_CONTEXT_TABLE_NAME, DEV_REDIS_URI, RunConfig, heartbeat_stop_bound_ms,
+    DEFAULT_CONTEXT_TABLE_NAME, DEFAULT_INTAKE_PORT, DEFAULT_MCP_PORT, DEFAULT_WORKER_HEALTH_PORT,
+    DEV_REDIS_URI, HttpConfig, McpServerConfig, WorkerConfig, heartbeat_stop_bound_ms,
     intake_max_backlog_default,
 };
 use tessera::envelope::InferenceRoute;
 
-fn run_config_raw(args: &[&str]) -> Result<RunConfig, String> {
-    let mut argv = vec!["tessera", "run"];
+fn worker_config_raw(args: &[&str]) -> Result<WorkerConfig, String> {
+    let mut argv = vec!["tessera", "worker"];
     argv.extend_from_slice(args);
     let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
-    let Sub::Run(run) = cli.command;
-    RunConfig::from_args(&run).map_err(|e| e.to_string())
+    let Sub::Worker(worker) = cli.command else {
+        panic!("expected worker subcommand");
+    };
+    WorkerConfig::from_args(&worker).map_err(|e| e.to_string())
 }
 
 /// With an OpenRouter key so other boot refusals can be reached.
-fn run_config(args: &[&str]) -> Result<RunConfig, String> {
+fn worker_config(args: &[&str]) -> Result<WorkerConfig, String> {
     let mut argv = vec!["--openrouter-api-key", "test-openrouter-key"];
     argv.extend_from_slice(args);
-    run_config_raw(&argv)
+    worker_config_raw(&argv)
+}
+
+fn http_config(args: &[&str]) -> Result<HttpConfig, String> {
+    let mut argv = vec!["tessera", "http"];
+    argv.extend_from_slice(args);
+    let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
+    let Sub::Http(http) = cli.command else {
+        panic!("expected http subcommand");
+    };
+    HttpConfig::from_args(&http).map_err(|e| e.to_string())
+}
+
+fn mcp_config(args: &[&str]) -> Result<McpServerConfig, String> {
+    let mut argv = vec!["tessera", "mcp"];
+    argv.extend_from_slice(args);
+    let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
+    let Sub::Mcp(mcp) = cli.command else {
+        panic!("expected mcp subcommand");
+    };
+    McpServerConfig::from_args(&mcp).map_err(|e| e.to_string())
 }
 
 const AUTH_CONFIG: &str = "/tmp/tessera-auth.json";
@@ -32,17 +56,11 @@ const QUEUE: &str = "http://localhost:4566/000000000000/tessera-envelopes";
 
 #[test]
 fn outlet_and_drain_defaults_apply() {
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ])
-    .unwrap();
+    let config = worker_config(&["--envelope-queue-url", QUEUE]).unwrap();
+    assert_eq!(config.health_port, DEFAULT_WORKER_HEALTH_PORT);
     assert_eq!(config.outlet.attempts, 3);
     assert_eq!(config.outlet.attempt_timeout, Duration::from_millis(5_000));
     assert_eq!(config.outlet.backoff_base, Duration::from_millis(1_000));
-    assert_eq!(config.auth_config_file, AUTH_CONFIG);
     assert_eq!(config.context_table, DEFAULT_CONTEXT_TABLE_NAME);
     assert_eq!(config.worker.record_ttl_seconds, 3600);
     assert_eq!(config.worker.generation_total_ceiling_ms, 115_000);
@@ -58,9 +76,7 @@ fn an_isoquant_default_policy_refuses_boot_without_its_key() {
     // No other test reads the ambient variable: every other Isoquant case
     // passes an explicit flag, which wins over env.
     unsafe { std::env::remove_var("ISOQUANT_API_KEY") };
-    let err = run_config_raw(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let err = worker_config_raw(&[
         "--envelope-queue-url",
         QUEUE,
         "--generation-inference-routing",
@@ -79,9 +95,7 @@ fn an_isoquant_default_policy_refuses_boot_without_its_key() {
 
 #[test]
 fn isoquant_pricing_merges_explicit_entries_over_the_builtins() {
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let config = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--isoquant-api-key",
@@ -108,9 +122,7 @@ fn isoquant_pricing_merges_explicit_entries_over_the_builtins() {
 
 #[test]
 fn isoquant_pricing_rejects_malformed_rates() {
-    let err = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let err = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--isoquant-pricing",
@@ -122,9 +134,7 @@ fn isoquant_pricing_rejects_malformed_rates() {
 
 #[test]
 fn an_openrouter_model_variant_suffix_becomes_the_route_variant() {
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let config = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--openrouter-model",
@@ -138,14 +148,8 @@ fn an_openrouter_model_variant_suffix_becomes_the_route_variant() {
 }
 
 #[test]
-fn run_refuses_boot_without_an_inference_key() {
-    let err = run_config_raw(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ])
-    .unwrap_err();
+fn worker_refuses_boot_without_an_inference_key() {
+    let err = worker_config_raw(&["--envelope-queue-url", QUEUE]).unwrap_err();
     assert!(
         err.contains(
             "missing required configuration: openrouterApiKey (OPENROUTER_API_KEY is required by the inference policy)"
@@ -155,17 +159,39 @@ fn run_refuses_boot_without_an_inference_key() {
 }
 
 #[test]
-fn run_requires_no_callback_config_and_refuses_bad_outlet_knobs() {
-    let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ];
-    let config = run_config(&base).expect("daemon boots with no callback url or secret");
+fn worker_accepts_callback_pair_and_refuses_half_configured_or_bad_outlet_knobs() {
+    let base = ["--envelope-queue-url", QUEUE];
+    let config = worker_config(&base).expect("worker boots with no callback url or secret");
     assert_eq!(config.outlet.attempts, 3);
+    assert!(config.callback.is_none());
+
+    let mut with_cb = base.to_vec();
+    with_cb.extend([
+        "--callback-url",
+        "http://127.0.0.1:9000/cb",
+        "--callback-secret",
+        "callback-secret-0123456789",
+    ]);
+    let cb = worker_config(&with_cb)
+        .expect("callback pair is accepted")
+        .callback
+        .expect("callback config populated");
+    assert_eq!(cb.url, "http://127.0.0.1:9000/cb");
+    assert_eq!(cb.secret, "callback-secret-0123456789");
+    assert!(
+        !format!("{cb:?}").contains("callback-secret-0123456789"),
+        "callback secret never renders in Debug"
+    );
 
     let refusals = [
+        (
+            ["--callback-url", "http://127.0.0.1:9000/cb"],
+            "CALLBACK_URL and CALLBACK_SECRET must be set together",
+        ),
+        (
+            ["--callback-secret", "callback-secret-0123456789"],
+            "CALLBACK_URL and CALLBACK_SECRET must be set together",
+        ),
         (
             ["--callback-attempts", "0"],
             "CALLBACK_ATTEMPTS must be between 1 and 10",
@@ -198,9 +224,24 @@ fn run_requires_no_callback_config_and_refuses_bad_outlet_knobs() {
     for (flags, want) in refusals {
         let mut args = base.to_vec();
         args.extend(flags);
-        let err = run_config(&args).unwrap_err();
+        let err = worker_config(&args).unwrap_err();
         assert!(err.contains(want), "{flags:?}: {err}");
     }
+    let mut bad_cb_url = base.to_vec();
+    bad_cb_url.extend(["--callback-url", "not-a-url", "--callback-secret", "s"]);
+    let err = worker_config(&bad_cb_url).unwrap_err();
+    assert!(err.contains("CALLBACK_URL must be a valid URL"), "{err}");
+
+    let mut blank_cb_secret = base.to_vec();
+    blank_cb_secret.extend([
+        "--callback-url",
+        "http://127.0.0.1:9000/cb",
+        "--callback-secret",
+        "   ",
+    ]);
+    let err = worker_config(&blank_cb_secret).unwrap_err();
+    assert!(err.contains("CALLBACK_SECRET must not be empty"), "{err}");
+
     let mut args = base.to_vec();
     args.extend([
         "--generation-total-timeout-default-ms",
@@ -208,58 +249,41 @@ fn run_requires_no_callback_config_and_refuses_bad_outlet_knobs() {
         "--generation-total-timeout-ceiling-ms",
         "500",
     ]);
-    let config = run_config(&args).unwrap();
+    let config = worker_config(&args).unwrap();
     assert_eq!(config.worker.generation_total_ceiling_ms, 500);
     let mut args = base.to_vec();
     args.extend(["--shutdown-grace-ms", "200000"]);
-    let config = run_config(&args).unwrap();
+    let config = worker_config(&args).unwrap();
     assert_eq!(config.worker.shutdown_grace_ms, 200_000);
     // Ten attempts widen the ladder: 115000 + 10 × 5000 + 1000 × (2⁹ − 1) + 250 (flush timeout) + 5000.
     let mut args = base.to_vec();
     args.extend(["--callback-attempts", "10"]);
-    let config = run_config(&args).unwrap();
+    let config = worker_config(&args).unwrap();
     assert_eq!(config.worker.hold_deadline_ms, 681_250);
     assert_eq!(config.worker.shutdown_grace_ms, 681_250);
 }
 
 #[test]
 fn auth_config_file_is_mandatory_and_nonempty() {
-    let err = run_config(&["--envelope-queue-url", QUEUE]).unwrap_err();
-    assert!(
-        err.contains("missing required configuration: AUTH_CONFIG_FILE"),
-        "{err}"
-    );
+    let err = http_config(&[]).unwrap_err();
+    assert!(err.contains("--auth-config-file"), "{err}");
     for blank in ["", "   "] {
-        let err =
-            run_config(&["--auth-config-file", blank, "--envelope-queue-url", QUEUE]).unwrap_err();
+        let err = http_config(&["--auth-config-file", blank]).unwrap_err();
         assert!(
-            err.contains("missing required configuration: AUTH_CONFIG_FILE"),
+            err.contains("AUTH_CONFIG_FILE must not be empty"),
             "{blank:?}: {err}"
         );
     }
-    let config = run_config(&[
-        "--auth-config-file",
-        "/nonexistent/tessera/auth.json",
-        "--envelope-queue-url",
-        QUEUE,
-    ])
-    .expect("RunConfig validates nonempty path without reading disk");
+    let config = http_config(&["--auth-config-file", "/nonexistent/tessera/auth.json"])
+        .expect("HttpConfig validates nonempty path without reading disk");
     assert_eq!(config.auth_config_file, "/nonexistent/tessera/auth.json");
 }
 
 #[test]
 fn context_table_defaults_and_rejects_empty() {
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ])
-    .unwrap();
+    let config = worker_config(&["--envelope-queue-url", QUEUE]).unwrap();
     assert_eq!(config.context_table, "tessera-context");
-    let custom = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let custom = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--context-table",
@@ -268,15 +292,8 @@ fn context_table_defaults_and_rejects_empty() {
     .unwrap();
     assert_eq!(custom.context_table, "tessera-prod-context");
     for blank in ["", "   "] {
-        let err = run_config(&[
-            "--auth-config-file",
-            AUTH_CONFIG,
-            "--envelope-queue-url",
-            QUEUE,
-            "--context-table",
-            blank,
-        ])
-        .unwrap_err();
+        let err =
+            worker_config(&["--envelope-queue-url", QUEUE, "--context-table", blank]).unwrap_err();
         assert!(
             err.contains("CONTEXT_TABLE must not be empty"),
             "{blank:?}: {err}"
@@ -292,25 +309,28 @@ fn the_backlog_default_is_half_the_stale_budget_depth() {
 }
 
 #[test]
-fn run_defaults_apply_when_neither_flag_nor_env_is_set() {
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ])
-    .unwrap();
-    assert_eq!(config.intake.port, 8090);
-    assert_eq!(config.intake.body_warn_bytes, 1_048_576);
-    assert_eq!(config.intake.seen_ttl_seconds, 3600);
-    assert_eq!(config.intake.max_backlog, 16);
-    assert_eq!(config.context_table, "tessera-context");
-    assert_eq!(config.redis.uri, DEV_REDIS_URI);
-    assert_eq!(config.redis.key_prefix, "tessera:");
-    assert_eq!(config.sqs.queue_url, QUEUE);
-    assert_eq!(config.sqs.claim_bucket, None);
+fn role_defaults_apply_when_neither_flag_nor_env_is_set() {
+    let http = http_config(&["--auth-config-file", AUTH_CONFIG]).unwrap();
+    assert_eq!(http.port, DEFAULT_INTAKE_PORT);
+    assert_eq!(http.port, 8090);
+
+    let mcp = mcp_config(&["--envelope-queue-url", QUEUE]).unwrap();
+    assert_eq!(mcp.port, DEFAULT_MCP_PORT);
+    assert_eq!(mcp.port, 8091);
+    assert_eq!(mcp.intake.body_warn_bytes, 1_048_576);
+    assert_eq!(mcp.intake.seen_ttl_seconds, 3600);
+    assert_eq!(mcp.intake.max_backlog, 100);
+
+    let worker = worker_config(&["--envelope-queue-url", QUEUE]).unwrap();
+    assert_eq!(worker.health_port, DEFAULT_WORKER_HEALTH_PORT);
+    assert_eq!(worker.health_port, 8092);
+    assert_eq!(worker.context_table, "tessera-context");
+    assert_eq!(worker.redis.uri, DEV_REDIS_URI);
+    assert_eq!(worker.redis.key_prefix, "tessera:");
+    assert_eq!(worker.sqs.queue_url, QUEUE);
+    assert_eq!(worker.sqs.claim_bucket, None);
     assert_eq!(
-        config.inference.default_route,
+        worker.inference.default_route,
         vec![InferenceRoute::openrouter(
             "deepseek/deepseek-v4.1-flash-1017"
         )]
@@ -318,49 +338,34 @@ fn run_defaults_apply_when_neither_flag_nor_env_is_set() {
 }
 
 #[test]
-fn the_backlog_derives_from_the_drain_tier_unless_set_explicitly() {
-    let derived = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+fn mcp_backlog_limit_respects_explicit_override_and_floors_at_one() {
+    let explicit = mcp_config(&[
         "--envelope-queue-url",
         QUEUE,
-        "--generation-concurrency",
-        "128",
-    ])
-    .unwrap();
-    assert_eq!(derived.intake.max_backlog, 512);
-    let explicit = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-        "--generation-concurrency",
-        "128",
         "--intake-queue-depth-limit",
         "3",
     ])
     .unwrap();
     assert_eq!(explicit.intake.max_backlog, 3);
+    let floored = mcp_config(&[
+        "--envelope-queue-url",
+        QUEUE,
+        "--intake-queue-depth-limit",
+        "0",
+    ])
+    .unwrap();
+    assert_eq!(floored.intake.max_backlog, 1);
 }
 
 #[test]
 fn inference_routing_overrides_the_openrouter_model_default() {
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-        "--openrouter-model",
-        "a/b",
-    ])
-    .unwrap();
+    let config =
+        worker_config(&["--envelope-queue-url", QUEUE, "--openrouter-model", "a/b"]).unwrap();
     assert_eq!(
         config.inference.default_route,
         vec![InferenceRoute::openrouter("a/b")]
     );
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let config = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--generation-inference-routing",
@@ -371,9 +376,7 @@ fn inference_routing_overrides_the_openrouter_model_default() {
         config.inference.default_route,
         vec![InferenceRoute::openrouter("c/d")]
     );
-    let err = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let err = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--generation-inference-routing",
@@ -389,26 +392,18 @@ fn inference_routing_overrides_the_openrouter_model_default() {
 }
 
 #[test]
-fn run_refuses_bad_queue_and_bucket_settings() {
-    let err = run_config(&["--auth-config-file", AUTH_CONFIG]).unwrap_err();
+fn worker_refuses_bad_queue_and_bucket_settings() {
+    let err = worker_config(&[]).unwrap_err();
     assert!(
         err.contains("missing required configuration: ENVELOPE_QUEUE_URL"),
         "{err}"
     );
-    let err = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        "http://sqs.example/000/q",
-    ])
-    .unwrap_err();
+    let err = worker_config(&["--envelope-queue-url", "http://sqs.example/000/q"]).unwrap_err();
     assert!(
         err.contains("ENVELOPE_QUEUE_URL must be https (loopback http allowed)"),
         "{err}"
     );
-    let err = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let err = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--s3-claim-check-bucket",
@@ -419,9 +414,7 @@ fn run_refuses_bad_queue_and_bucket_settings() {
         err.contains("S3_CLAIM_CHECK_BUCKET must be a bucket name"),
         "{err}"
     );
-    let err = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let err = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--message-state-ttl-seconds",
@@ -432,26 +425,11 @@ fn run_refuses_bad_queue_and_bucket_settings() {
         err.contains("MESSAGE_STATE_TTL_SECONDS must be at least 1"),
         "{err}"
     );
-    let err = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-        "--intake-queue-depth-limit",
-        "0",
-    ])
-    .unwrap_err();
-    assert!(
-        err.contains("INTAKE_QUEUE_DEPTH_LIMIT must be at least 1"),
-        "{err}"
-    );
 }
 
 #[test]
-fn run_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
-    let err = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+fn worker_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
+    let err = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--generation-concurrency",
@@ -462,9 +440,7 @@ fn run_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
         err.contains("GENERATION_CONCURRENCY must be at least 1"),
         "{err}"
     );
-    let err = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let err = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--envelope-max-age-ms",
@@ -475,9 +451,7 @@ fn run_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
         err.contains("ENVELOPE_MAX_AGE_MS must be greater than 35000"),
         "{err}"
     );
-    let ok = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let ok = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--envelope-max-age-ms",
@@ -486,10 +460,10 @@ fn run_refuses_drain_tier_values_the_backlog_cannot_derive_from() {
     assert!(ok.is_ok(), "{:?}", ok.err());
 }
 
-fn tessera_run(env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
+fn tessera_sub(sub: &str, env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tessera"));
     command
-        .arg("run")
+        .arg(sub)
         .args(args)
         .env("TESSERA_NO_DOTENV", "1")
         .env_remove("TESSERA_ENV_FILE");
@@ -498,6 +472,8 @@ fn tessera_run(env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
         "CONTEXT_TABLE",
         "INTAKE_KEYS_JSON",
         "INTAKE_PORT",
+        "MCP_SERVER_PORT",
+        "WORKER_HEALTH_PORT",
         "ENVELOPE_QUEUE_URL",
         "S3_CLAIM_CHECK_BUCKET",
         "RUN_SQS_S3_ENDPOINT_URL",
@@ -514,14 +490,10 @@ fn tessera_run(env: &[(&str, &str)], args: &[&str]) -> std::process::Output {
 
 #[test]
 fn a_flag_beats_the_environment() {
-    let out = tessera_run(
-        &[("AUTH_CONFIG_FILE", ""), ("CONTEXT_TABLE", "")],
-        &[
-            "--auth-config-file",
-            AUTH_CONFIG,
-            "--context-table",
-            "flag-context",
-        ],
+    let out = tessera_sub(
+        "worker",
+        &[("CONTEXT_TABLE", "")],
+        &["--context-table", "flag-context"],
     );
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -533,42 +505,30 @@ fn a_flag_beats_the_environment() {
 
 #[test]
 fn the_environment_beats_the_default() {
-    let out = tessera_run(
-        &[("AUTH_CONFIG_FILE", AUTH_CONFIG), ("CONTEXT_TABLE", "   ")],
-        &[],
-    );
+    let out = tessera_sub("worker", &[("CONTEXT_TABLE", "   ")], &[]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("CONTEXT_TABLE must not be empty"),
         "{stderr}"
     );
-    let out = tessera_run(&[("INTAKE_PORT", "eighty")], &[]);
+    let out = tessera_sub("http", &[("INTAKE_PORT", "eighty")], &[]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--port"), "{stderr}");
 }
 
 #[test]
-fn run_without_auth_config_file_refuses_to_boot() {
-    let out = tessera_run(&[("ENVELOPE_QUEUE_URL", QUEUE)], &[]);
+fn http_without_auth_config_file_refuses_to_boot() {
+    let out = tessera_sub("http", &[], &[]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("missing required configuration: AUTH_CONFIG_FILE"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("AUTH_CONFIG_FILE"), "{stderr}");
 }
 
 #[test]
 fn context_and_task_knob_defaults_apply() {
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ])
-    .unwrap();
+    let config = worker_config(&["--envelope-queue-url", QUEUE]).unwrap();
     assert_eq!(config.worker.context_idle_ttl_seconds, 2_592_000);
     assert_eq!(config.worker.task_register_min_turns, 3);
     assert_eq!(config.worker.task_description_max_bytes, 512);
@@ -578,16 +538,11 @@ fn context_and_task_knob_defaults_apply() {
 
 #[test]
 fn task_entry_ttl_floor_clamps_to_the_generation_ceiling() {
-    let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ];
+    let base = ["--envelope-queue-url", QUEUE];
     let floor = |args: &[&str]| {
         let mut full: Vec<&str> = base.to_vec();
         full.extend_from_slice(args);
-        run_config(&full).unwrap().worker.task_entry_ttl_seconds
+        worker_config(&full).unwrap().worker.task_entry_ttl_seconds
     };
     // Default ceiling 115000 -> ceil(115) + 45 = 160.
     assert_eq!(floor(&[]), 160);
@@ -620,15 +575,8 @@ fn zero_knobs_refuse_with_the_env_name() {
         ("--task-entry-ttl-seconds", "TASK_ENTRY_TTL_SECONDS"),
         ("--task-list-max", "TASK_LIST_MAX"),
     ] {
-        let error = run_config(&[
-            "--auth-config-file",
-            AUTH_CONFIG,
-            "--envelope-queue-url",
-            QUEUE,
-            flag,
-            "0",
-        ])
-        .expect_err(&format!("{env} of 0 must refuse"));
+        let error = worker_config(&["--envelope-queue-url", QUEUE, flag, "0"])
+            .expect_err(&format!("{env} of 0 must refuse"));
         assert!(
             error.contains(&format!("{env} must be at least 1")),
             "{error}"
@@ -638,13 +586,7 @@ fn zero_knobs_refuse_with_the_env_name() {
 
 #[test]
 fn langfuse_stays_off_without_the_key_pair_and_resolves_defaults() {
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ])
-    .unwrap();
+    let config = worker_config(&["--envelope-queue-url", QUEUE]).unwrap();
     assert!(config.langfuse.credentials.is_none());
     assert!(!config.langfuse.tracing_enabled());
     assert!(config.langfuse.mask_ambient);
@@ -656,27 +598,23 @@ fn langfuse_stays_off_without_the_key_pair_and_resolves_defaults() {
 #[test]
 fn langfuse_serving_knobs_need_the_key_pair() {
     let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--langfuse-public-key",
         "pk-test",
     ];
-    let err = run_config(&base).unwrap_err();
+    let err = worker_config(&base).unwrap_err();
     assert!(
         err.contains("LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY must be set together"),
         "{err}"
     );
     let named = [
-        "--auth-config-file",
-        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--langfuse-core-prompt-name",
         "custom-core",
     ];
-    let err = run_config(&named).unwrap_err();
+    let err = worker_config(&named).unwrap_err();
     assert!(
         err.contains("LANGFUSE_CORE_PROMPT_NAME requires LANGFUSE_PUBLIC_KEY"),
         "{err}"
@@ -685,9 +623,7 @@ fn langfuse_serving_knobs_need_the_key_pair() {
 
 #[test]
 fn langfuse_resolves_names_label_mask_and_budget_with_the_pair() {
-    let config = run_config(&[
-        "--auth-config-file",
-        AUTH_CONFIG,
+    let config = worker_config(&[
         "--envelope-queue-url",
         QUEUE,
         "--langfuse-public-key",
@@ -718,8 +654,6 @@ fn langfuse_resolves_names_label_mask_and_budget_with_the_pair() {
 #[test]
 fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
     let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
         "--envelope-queue-url",
         QUEUE,
         "--langfuse-public-key",
@@ -729,11 +663,11 @@ fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
     ];
     let mut bad_url: Vec<&str> = base.to_vec();
     bad_url.extend(["--langfuse-base-url", "not a url"]);
-    let err = run_config(&bad_url).unwrap_err();
+    let err = worker_config(&bad_url).unwrap_err();
     assert!(err.contains("LANGFUSE_BASE_URL must be a URL"), "{err}");
     let mut bad_mask: Vec<&str> = base.to_vec();
     bad_mask.extend(["--langfuse-mask-ambient", "sometimes"]);
-    let err = run_config(&bad_mask).unwrap_err();
+    let err = worker_config(&bad_mask).unwrap_err();
     assert!(
         err.contains("LANGFUSE_MASK_AMBIENT must be on or off"),
         "{err}"
@@ -742,23 +676,18 @@ fn langfuse_refuses_a_bad_base_url_and_a_bad_mask() {
 
 #[test]
 fn report_plan_defaults_on_and_parses_off() {
-    let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ];
-    let config = run_config(&base).unwrap();
+    let base = ["--envelope-queue-url", QUEUE];
+    let config = worker_config(&base).unwrap();
     assert!(
         config.outlet.report_plan_enabled,
         "working lines default on"
     );
     let mut off = base.to_vec();
     off.extend(["--working-line-reporting-enabled", "off"]);
-    assert!(!run_config(&off).unwrap().outlet.report_plan_enabled);
+    assert!(!worker_config(&off).unwrap().outlet.report_plan_enabled);
     let mut bad = base.to_vec();
     bad.extend(["--working-line-reporting-enabled", "maybe"]);
-    let err = run_config(&bad).unwrap_err();
+    let err = worker_config(&bad).unwrap_err();
     assert!(
         err.contains("WORKING_LINE_REPORTING_ENABLED must be"),
         "{err}"
@@ -797,7 +726,7 @@ fn renamed_environment_variables_refuse_boot_with_a_pointer() {
             "INLINE_COMPACT_TOKEN_THRESHOLD",
         ),
     ] {
-        let out = tessera_run(&[(old, "x"), ("AUTH_CONFIG_FILE", AUTH_CONFIG)], &[]);
+        let out = tessera_sub("worker", &[(old, "x")], &[]);
         assert!(!out.status.success(), "{old} must refuse boot");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -809,12 +738,7 @@ fn renamed_environment_variables_refuse_boot_with_a_pointer() {
 
 #[test]
 fn retired_flag_spellings_refuse_boot_with_a_pointer() {
-    let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ];
+    let base = ["--envelope-queue-url", QUEUE];
     for (old_flag, new_flag) in [
         ("--sqs-queue-url", "--envelope-queue-url"),
         ("--max-backlog", "--intake-queue-depth-limit"),
@@ -841,7 +765,7 @@ fn retired_flag_spellings_refuse_boot_with_a_pointer() {
     ] {
         let mut args = base.to_vec();
         args.extend([old_flag, "1"]);
-        let err = run_config(&args).unwrap_err();
+        let err = worker_config(&args).unwrap_err();
         assert!(
             err.contains(&format!("{old_flag} was renamed; use {new_flag} instead")),
             "{old_flag}: {err}"
@@ -851,14 +775,9 @@ fn retired_flag_spellings_refuse_boot_with_a_pointer() {
 
 #[test]
 fn inline_compact_knobs_and_reply_defaults_match_contract() {
-    let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ];
+    let base = ["--envelope-queue-url", QUEUE];
     let mut args = base.to_vec();
-    let config = run_config(&args).expect("defaults boot");
+    let config = worker_config(&args).expect("defaults boot");
     assert_eq!(
         config.inference.effort_default,
         tessera::generation::Effort::Low
@@ -885,7 +804,7 @@ fn inline_compact_knobs_and_reply_defaults_match_contract() {
         "--inline-compact-inference-routing",
         r#"[{"service":"openrouter","model":"mock/compact","maxOutputTokens":6000}]"#,
     ]);
-    let config = run_config(&args).expect("explicit knobs boot");
+    let config = worker_config(&args).expect("explicit knobs boot");
     assert!(config.inference.inline_compact_enabled);
     assert_eq!(config.inference.inline_compact_token_threshold, 0);
     assert_eq!(config.inference.inline_compact_keep_messages, 10);
@@ -895,14 +814,14 @@ fn inline_compact_knobs_and_reply_defaults_match_contract() {
 
     let mut args = base.to_vec();
     args.extend(["--inline-compact-keep-messages", "0"]);
-    let err = run_config(&args).unwrap_err();
+    let err = worker_config(&args).unwrap_err();
     assert!(
         err.contains("INLINE_COMPACT_KEEP_MESSAGES must be at least 1"),
         "{err}"
     );
     let mut args = base.to_vec();
     args.extend(["--inline-compact-enabled", "yes"]);
-    let err = run_config(&args).unwrap_err();
+    let err = worker_config(&args).unwrap_err();
     assert!(
         err.contains("INLINE_COMPACT_ENABLED must be `on` or `off`"),
         "{err}"
@@ -914,7 +833,7 @@ fn inline_compact_knobs_and_reply_defaults_match_contract() {
         "--inline-compact-inference-routing",
         r#"[{"service":"openrouter","model":"mock/compact","maxOutputTokens":4000}]"#,
     ]);
-    let err = run_config(&args).unwrap_err();
+    let err = worker_config(&args).unwrap_err();
     assert!(
         err.contains("must be >= INLINE_COMPACT_SUMMARY_TARGET_TOKENS"),
         "{err}"
@@ -937,10 +856,8 @@ fn retired_settings_refuse_boot_with_a_migration_pointer() {
         ("TASK_JOIN_ENABLED", "always enabled"),
         ("MCP_BUNDLE_ENABLED", "--fetch-implicit-binding-enabled"),
         ("INTAKE_KEYS_JSON", "--auth-config-file / AUTH_CONFIG_FILE"),
-        ("CALLBACK_URL", "outlets register over HTTP"),
-        ("CALLBACK_SECRET", "outlets register over HTTP"),
     ] {
-        let out = tessera_run(&[(setting, "1")], &[]);
+        let out = tessera_sub("worker", &[(setting, "1")], &[]);
         assert!(!out.status.success(), "{setting} must refuse boot");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -953,53 +870,28 @@ fn retired_settings_refuse_boot_with_a_migration_pointer() {
 }
 
 #[test]
-fn retired_auth_and_callback_flags_refuse_boot_with_a_migration_pointer() {
-    let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ];
-    for (flag, value, pointer) in [
-        ("--keys-json", "[]", "--auth-config-file / AUTH_CONFIG_FILE"),
-        (
-            "--callback-url",
-            "http://127.0.0.1:9/cb",
-            "outlets register over HTTP",
-        ),
-        (
-            "--callback-secret",
-            "callback-secret-0123456789",
-            "outlets register over HTTP",
-        ),
-    ] {
-        let mut args = base.to_vec();
-        args.extend([flag, value]);
-        let err = run_config(&args).unwrap_err();
-        assert!(
-            err.contains("unknown retired flag") && err.contains(flag) && err.contains(pointer),
-            "{flag}: {err}"
-        );
-    }
+fn retired_auth_flag_refuses_boot_with_a_migration_pointer() {
+    let err = worker_config(&["--envelope-queue-url", QUEUE, "--keys-json", "[]"]).unwrap_err();
+    assert!(
+        err.contains("unknown retired flag")
+            && err.contains("--keys-json")
+            && err.contains("--auth-config-file / AUTH_CONFIG_FILE"),
+        "{err}"
+    );
 }
 
 #[test]
 fn generation_graph_step_ceiling_defaults_to_unset_with_a_floor() {
-    let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ];
-    let config = run_config(&base).unwrap();
+    let base = ["--envelope-queue-url", QUEUE];
+    let config = worker_config(&base).unwrap();
     assert_eq!(config.inference.recursion_limit, None);
     let mut explicit = base.to_vec();
     explicit.extend(["--generation-graph-step-ceiling", "25"]);
-    let config = run_config(&explicit).unwrap();
+    let config = worker_config(&explicit).unwrap();
     assert_eq!(config.inference.recursion_limit, Some(25));
     let mut low = base.to_vec();
     low.extend(["--generation-graph-step-ceiling", "16"]);
-    let err = run_config(&low).unwrap_err();
+    let err = worker_config(&low).unwrap_err();
     assert!(
         err.contains(
             "GENERATION_GRAPH_STEP_CEILING (16) must cover the fixed graph recursion floor (17)"
@@ -1010,12 +902,7 @@ fn generation_graph_step_ceiling_defaults_to_unset_with_a_floor() {
 
 #[test]
 fn legacy_openrouter_inputs_feed_the_canonical_knobs() {
-    let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ];
+    let base = ["--envelope-queue-url", QUEUE];
     let mut args = base.to_vec();
     args.extend([
         "--openrouter-effort-default",
@@ -1027,7 +914,7 @@ fn legacy_openrouter_inputs_feed_the_canonical_knobs() {
         "--openrouter-temperature",
         "0.2",
     ]);
-    let config = run_config(&args).unwrap();
+    let config = worker_config(&args).unwrap();
     assert_eq!(
         config.inference.effort_default,
         tessera::generation::Effort::Low
@@ -1041,12 +928,12 @@ fn legacy_openrouter_inputs_feed_the_canonical_knobs() {
     // The canonical knob wins when both are set.
     let mut both = args.clone();
     both.extend(["--generation-temperature", "0.5"]);
-    let config = run_config(&both).unwrap();
+    let config = worker_config(&both).unwrap();
     assert_eq!(config.inference.temperature, 0.5);
     // A legacy value outside the range refuses with the legacy name.
     let mut bad = base.to_vec();
     bad.extend(["--openrouter-temperature", "3"]);
-    let err = run_config(&bad).unwrap_err();
+    let err = worker_config(&bad).unwrap_err();
     assert!(
         err.contains("OPENROUTER_TEMPERATURE must be between 0 and 2"),
         "{err}"
@@ -1055,12 +942,7 @@ fn legacy_openrouter_inputs_feed_the_canonical_knobs() {
 
 #[test]
 fn sub_hundred_millisecond_generation_timeouts_refuse_boot() {
-    let base = [
-        "--auth-config-file",
-        AUTH_CONFIG,
-        "--envelope-queue-url",
-        QUEUE,
-    ];
+    let base = ["--envelope-queue-url", QUEUE];
     for (flag, env) in [
         (
             "--generation-total-timeout-default-ms",
@@ -1073,7 +955,7 @@ fn sub_hundred_millisecond_generation_timeouts_refuse_boot() {
     ] {
         let mut args = base.to_vec();
         args.extend([flag, "50"]);
-        let err = run_config(&args).unwrap_err();
+        let err = worker_config(&args).unwrap_err();
         assert!(
             err.contains(&format!("{env} must be at least 100")),
             "{err}"

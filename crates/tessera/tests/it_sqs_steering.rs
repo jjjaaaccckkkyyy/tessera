@@ -82,7 +82,7 @@ async fn mcp_with_steering(infra: &Infra, bound_id: &str) -> ServedMcp {
         owners,
         streams: Streams::memory(),
         inlet,
-        inference: inference().into(),
+        inference: tessera::config::inference_admission(inference()),
         tasks: None,
         steering: Some(SteeringDeps {
             redis: infra.redis.clone(),

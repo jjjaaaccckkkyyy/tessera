@@ -32,8 +32,8 @@ Every page quotes Mermaid labels that contain spaces, parentheses, brackets, or 
 
 Reading raw source code surfaced a few places where older comments or docs lagged behind live behavior.
 
-- `tessera` now depends directly on `tessera-mcp-server` (43 normal workspace edges) so `tessera run` mounts `build_embedded_router` alongside `Auth::router()` per [ADR-0012](../adr/0012-oidc-identity-mcp-gateway-and-generation-id.md).
-- `ARCHITECTURE.md` section 1 omits outbound MCP (`McpHandle` in `crates/tessera/src/daemon.rs`) and built-in `web_search` and `web_fetch` tools from the `tessera` (`tessera run`) row.
+- `tessera` dispatches `http`, `mcp`, and `worker` directly to `tessera_http::run`, `tessera_mcp_server::run`, and `tessera_worker::run` per [ADR-0013](../adr/0013-separate-cli-subcommands-http-mcp-worker.md), retiring the former all-in-one daemon module and embedded router.
+- `ARCHITECTURE.md` section 1 reflects the unified CLI dispatcher and standalone service binaries.
 - `crates/tessera-worker/src/compaction.rs` comments still mention atomic Lua and agent-plus-interface conversations, while code writes to DynamoDB keyed by `ContextKey { agent_id, session_id }` per [ADR-0011](../adr/0011-session-scoped-context-hydration.md).
 - `crates/tessera-core/src/keys.rs` says "Redis key layout" in its module comment, though `Keys::context` produces DynamoDB partition keys since [ADR-0008](../adr/0008-dynamodb-agent-context.md).
 - `crates/tessera-store/src/usage.rs` writes to the shared `{}gen:{generation_id}` hash.

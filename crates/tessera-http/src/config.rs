@@ -1,49 +1,6 @@
-//! Standalone OAuth 2.1 / OIDC server configuration (`HttpArgs`, `HttpConfig`)
-//! plus shared admission structs (`IntakeConfig`, `InferenceAdmission`) reused
-//! by `tessera-mcp-server` and all-in-one `tessera run`.
-
-use tessera_core::effort::Effort;
-use tessera_core::envelope::{InferencePolicy, openrouter_only};
-use tessera_core::types::DEFAULT_OPENROUTER_MODEL;
+//! Standalone OAuth 2.1 / OIDC server configuration (`HttpArgs`, `HttpConfig`).
 
 pub const DEFAULT_INTAKE_PORT: u16 = 8090;
-
-#[derive(Clone, Debug)]
-pub struct IntakeConfig {
-    pub port: u16,
-    pub body_warn_bytes: usize,
-    pub seen_ttl_seconds: u64,
-    pub max_backlog: u64,
-}
-
-/// Secret-free inference admission metadata used at intake.
-///
-/// Front-end servers never hold upstream LLM API keys; they only check which
-/// providers are enabled on the worker fleet and validate effort/token bounds.
-#[derive(Clone, Debug)]
-pub struct InferenceAdmission {
-    pub default_route: InferencePolicy,
-    pub openrouter_enabled: bool,
-    pub isoquant_enabled: bool,
-    pub effort_default: Effort,
-    pub effort_max: Effort,
-    pub max_output_tokens: u64,
-    pub temperature: f64,
-}
-
-impl Default for InferenceAdmission {
-    fn default() -> Self {
-        Self {
-            default_route: openrouter_only(DEFAULT_OPENROUTER_MODEL),
-            openrouter_enabled: true,
-            isoquant_enabled: false,
-            effort_default: Effort::Medium,
-            effort_max: Effort::High,
-            max_output_tokens: 4096,
-            temperature: 0.7,
-        }
-    }
-}
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct HttpArgs {

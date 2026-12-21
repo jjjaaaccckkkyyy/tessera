@@ -2,7 +2,7 @@
 
 use clap::{Parser, Subcommand};
 
-use crate::config::RunArgs;
+use crate::config::{HttpArgs, McpServerArgs, WorkerArgs};
 
 #[derive(Debug, Parser)]
 #[command(name = "tessera", version, about = "Tessera agent daemon")]
@@ -13,20 +13,28 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the daemon: intake door, drain workers, and outlet.
-    Run(Box<RunArgs>),
+    /// Run the standalone OAuth 2.1 / OIDC identity and authorization server.
+    Http(Box<HttpArgs>),
+    /// Run the OAuth/OIDC-protected inbound MCP server and SSE gateway.
+    Mcp(Box<McpServerArgs>),
+    /// Run the SQS drain worker.
+    Worker(Box<WorkerArgs>),
 }
 
 impl Command {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Run(_) => "run",
+            Self::Http(_) => "http",
+            Self::Mcp(_) => "mcp",
+            Self::Worker(_) => "worker",
         }
     }
 }
 
 pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
-        Command::Run(args) => crate::daemon::run(*args).await,
+        Command::Http(args) => tessera_http::run(*args).await,
+        Command::Mcp(args) => tessera_mcp_server::run(*args).await,
+        Command::Worker(args) => tessera_worker::run(*args).await,
     }
 }

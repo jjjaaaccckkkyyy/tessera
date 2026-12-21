@@ -147,12 +147,12 @@ If `clear_stale_steering` fails on a redelivery (`delivery > 1`), Drain abandons
 | `DRAIN_LOOPS` | `4` | Concurrent long-poll receiver tasks | `crates/tessera-worker/src/drain/mod.rs` |
 | `DRAIN_ERROR_BACKOFF` | `1s` | Sleep after a failed SQS receive pass | `crates/tessera-worker/src/drain/mod.rs` |
 | `CANCEL_RELEASE_BUDGET` | `3s` | Budget to release receipts at visibility `0` on grace expiry | `crates/tessera-worker/src/drain/mod.rs` |
-| `generation_concurrency` | `4` | Default `DispatchPool` capacity | `crates/tessera-worker/src/config.rs` |
-| `envelope_max_age_ms` | `120_000` | Default `stale_envelope_ms` cutoff | `crates/tessera-worker/src/config.rs` |
-| `message_state_ttl_seconds` | `3600` | Default `record_ttl_seconds` (`DEFAULT_SEEN_TTL_SECONDS`) | `crates/tessera-worker/src/config.rs` |
-| `context_idle_ttl_seconds` | `2_592_000` | Default 30-day context idle TTL | `crates/tessera-worker/src/config.rs` |
-| `generation_total_ceiling_ms` | `180_000` | Default total generation ceiling (`hold_deadline` is `210_000` ms) | `crates/tessera-worker/src/config.rs` |
-| `shutdown_grace_ms` | `15_000` | Default grace period before force-cancelling attempts | `crates/tessera-worker/src/config.rs` |
+| `generation_concurrency` | `4` | Default `DispatchPool` capacity | `crates/tessera-worker/src/config/args.rs` |
+| `envelope_max_age_ms` | `120_000` | Default `stale_envelope_ms` cutoff | `crates/tessera-worker/src/config/args.rs` |
+| `message_state_ttl_seconds` | `3600` | Default `record_ttl_seconds` (`DEFAULT_SEEN_TTL_SECONDS`) | `crates/tessera-worker/src/config/args.rs` |
+| `context_idle_ttl_seconds` | `2_592_000` | Default 30-day context idle TTL | `crates/tessera-worker/src/config/args.rs` |
+| `generation_total_ceiling_ms` | `180_000` | Default total generation ceiling (`hold_deadline` is `210_000` ms) | `crates/tessera-worker/src/config/args.rs` |
+| `shutdown_grace_ms` | `15_000` | Default grace period before force-cancelling attempts | `crates/tessera-worker/src/config/args.rs` |
 
 All Redis keys use `DEFAULT_KEY_PREFIX` (`"tessera:"`) in production.
 
@@ -180,5 +180,5 @@ All Redis keys use `DEFAULT_KEY_PREFIX` (`"tessera:"`) in production.
 | Drain loop and gates | `crates/tessera-worker/src/drain/mod.rs` | `DrainParts`, `DrainHandle`, `DrainKnobs`, `start`, `stale_bound`, `process_pointer`, `hydrate`, `mark_poison`, `settle_without_generation`, `read_redelivery_state`, `run_generation`, `DELIVERY_CAP`, `SQS_MAX_RECEIVE_COUNT`, `DRAIN_LOOPS` |
 | Dispatch pool | `crates/tessera-worker/src/drain/pool.rs` | `DispatchPool`, `acquire`, `quiesce` |
 | Visibility hold | `crates/tessera-worker/src/drain/hold.rs` | `Hold`, `HoldKnobs`, `HoldLoss`, `start`, `loss`, `release` |
-| Worker config | `crates/tessera-worker/src/config.rs` | `WorkerArgs`, `WorkerConfig`, `from_args` |
+| Worker config | `crates/tessera-worker/src/config/mod.rs` | `WorkerArgs`, `WorkerConfig`, `from_args` |
 | Redis keys and record | `crates/tessera-core/src/keys.rs`, `crates/tessera-store/src/record.rs` | `Keys`, `DEFAULT_KEY_PREFIX`, `GENERATION_RECORD_STATUS_FIELD`, `GENERATION_RECORD_SETTLING_STATUS`, `GENERATION_RECORD_SETTLED_STATUS`, `GENERATION_RECORD_VERDICT_FIELD`, `GENERATION_RECORD_SETTLED_AT_FIELD`, `GENERATION_RECORD_TERMINAL_BODY_FIELD`, `GENERATION_RECORD_USAGE_FIELDS` |

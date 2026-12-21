@@ -1,25 +1,81 @@
 # Configuration reference
 
-Every operator knob: flag wins over env wins over the built-in default (precedence in crates/tessera/src/config/args.rs). Generated from the live --help of each subcommand; the config-doc-flags-named test fails if any served --flag below goes missing.
+Every operator knob: flag wins over env wins over the built-in default. Config structs live in `crates/tessera-http/src/config.rs` (`HttpArgs`), `crates/tessera-mcp-server/src/config.rs` (`McpServerArgs`), and `crates/tessera-worker/src/config/args.rs` (`WorkerArgs`), shared between the standalone binaries (`tessera-http`, `tessera-mcp-server`, `tessera-worker`) and the `tessera` subcommands (`tessera http`, `tessera mcp`, `tessera worker`).
 
-## tessera run
+## tessera http
 
 ```text
-Run the daemon: intake door, drain workers, and outlet
-
-Usage: tessera run [OPTIONS]
+Usage: tessera http [OPTIONS]
 
 Options:
       --auth-config-file <AUTH_CONFIG_FILE>
           Path to the JSON OAuth/auth configuration file [env: AUTH_CONFIG_FILE=]
       --port <PORT>
-          Intake listen port; 0 asks the kernel for one [env: INTAKE_PORT=] [default: 8090]
-      --body-warn-bytes <BODY_WARN_BYTES>
-          Request bodies above this size are logged at WARN and still processed [env: INTAKE_BODY_WARN_BYTES=] [default: 1048576]
+          HTTP listen port; 0 asks the kernel for one [env: INTAKE_PORT=] [default: 8090]
+      --run-sqs-s3-endpoint-url <RUN_SQS_S3_ENDPOINT_URL>
+          Endpoint override for DynamoDB (LocalStack) [env: RUN_SQS_S3_ENDPOINT_URL=]
+  -h, --help
+          Print help
+```
+
+## tessera mcp
+
+```text
+Usage: tessera mcp [OPTIONS]
+
+Options:
+      --port <PORT>
+          Listen port for the inbound MCP Streamable HTTP server [env: MCP_SERVER_PORT=] [default: 8091]
+      --public-url <PUBLIC_URL>
+          Public URL of this MCP server (advertised as `resource` in RFC 9728 metadata) [env: MCP_PUBLIC_URL=] [default: http://localhost:8091]
+      --oauth-issuer-url <OAUTH_ISSUER_URL>
+          Public OAuth 2.1 issuer URL (verified in JWT `iss` and advertised in RFC 9728) [env: OAUTH_ISSUER_URL=] [default: http://localhost:8090]
+      --oauth-audience <OAUTH_AUDIENCE>
+          Expected JWT `aud` value (in addition to `public_url`) [env: OAUTH_AUDIENCE=] [default: http://localhost:8090]
+      --oauth-jwks-url <OAUTH_JWKS_URL>
+          Internal or public JWKS endpoint URL used for stateless Ed25519 verification [env: OAUTH_JWKS_URL=] [default: http://localhost:8090/.well-known/jwks.json]
+      --allowed-origins <ALLOWED_ORIGINS>
+          Comma-separated allowed Origin headers (loopback origins are allowed by default) [env: MCP_ALLOWED_ORIGINS=] [default: http://localhost:8090,http://localhost:8091,http://127.0.0.1:8090,http://127.0.0.1:8091]
+      --auth-table-name <AUTH_TABLE_NAME>
+          DynamoDB table storing owner agent/message bindings (shared with tessera-http) [env: AUTH_TABLE_NAME=] [default: tessera-auth]
+      --envelope-queue-url <ENVELOPE_QUEUE_URL>
+          [env: ENVELOPE_QUEUE_URL=]
+      --s3-claim-check-bucket <S3_CLAIM_CHECK_BUCKET>
+          [env: S3_CLAIM_CHECK_BUCKET=]
+      --run-sqs-s3-endpoint-url <RUN_SQS_S3_ENDPOINT_URL>
+          [env: RUN_SQS_S3_ENDPOINT_URL=]
+      --redis-uri <REDIS_URI>
+          [env: REDIS_URI] [default: redis://:password@localhost:6382/24]
+      --redis-key-prefix <REDIS_KEY_PREFIX>
+          [env: REDIS_KEY_PREFIX=] [default: tessera:]
+      --message-state-ttl-seconds <MESSAGE_STATE_TTL_SECONDS>
+          [env: MESSAGE_STATE_TTL_SECONDS=] [default: 3600]
+      --intake-queue-depth-limit <INTAKE_QUEUE_DEPTH_LIMIT>
+          [env: INTAKE_QUEUE_DEPTH_LIMIT=] [default: 100]
+      --openrouter-model <OPENROUTER_MODEL>
+          [env: OPENROUTER_MODEL=] [default: deepseek/deepseek-v4.1-flash-1017]
+      --enabled-providers <ENABLED_PROVIDERS>
+          [env: INTAKE_ENABLED_PROVIDERS=] [default: openrouter]
+      --task-list-max <TASK_LIST_MAX>
+          [env: TASK_LIST_MAX=] [default: 20]
+      --steering-max-text-bytes <STEERING_MAX_TEXT_BYTES>
+          [env: STEERING_MAX_TEXT_BYTES=] [default: 4096]
+      --steering-ttl-seconds <STEERING_TTL_SECONDS>
+          [env: STEERING_TTL_SECONDS=] [default: 300]
+  -h, --help
+          Print help
+```
+
+## tessera worker
+
+```text
+Usage: tessera worker [OPTIONS]
+
+Options:
+      --health-port <HEALTH_PORT>
+          Port for the minimal TCP `/healthz` and `/readyz` probe; 0 disables it [env: WORKER_HEALTH_PORT=] [default: 8092]
       --message-state-ttl-seconds <MESSAGE_STATE_TTL_SECONDS>
           How long a committed generationId absorbs retries [env: MESSAGE_STATE_TTL_SECONDS=] [default: 3600]
-      --intake-queue-depth-limit <INTAKE_QUEUE_DEPTH_LIMIT>
-          Queue depth at which intake answers 503; derived from the drain tier when unset [env: INTAKE_QUEUE_DEPTH_LIMIT=]
       --generation-concurrency <GENERATION_CONCURRENCY>
           [env: GENERATION_CONCURRENCY=] [default: 4]
       --envelope-max-age-ms <ENVELOPE_MAX_AGE_MS>
@@ -120,6 +176,10 @@ Options:
           The signer seam, reserved: only `none` boots; any other value refuses [env: FETCH_SIGNER=] [default: none]
       --fetch-signer-key-ref <FETCH_SIGNER_KEY_REF>
           The reserved signer's key reference: accepted and inert [env: FETCH_SIGNER_KEY_REF]
+      --callback-url <CALLBACK_URL>
+          Optional configured callback outlet URL; must be set with CALLBACK_SECRET [env: CALLBACK_URL=]
+      --callback-secret <CALLBACK_SECRET>
+          Optional configured callback outlet secret; must be set with CALLBACK_URL [env: CALLBACK_SECRET]
       --callback-attempts <CALLBACK_ATTEMPTS>
           Outlet attempts per outcome (1..=10) [env: CALLBACK_ATTEMPTS=] [default: 3]
       --callback-timeout-ms <CALLBACK_TIMEOUT_MS>
@@ -220,9 +280,9 @@ Options:
 
 Tessera separates identity issuance from caller gateway traffic:
 
-- **`tessera-http`** serves strictly OAuth 2.1 / OIDC identity, discovery, JWKS, BFF sessions, `PATCH /identity/profile`, `/healthz`, and `/readyz`. It holds Ed25519 signing keys (`AUTH_CONFIG_FILE`) and requires no LLM credentials, queue URLs, or outbound Outlet sink secrets.
-- **`tessera-mcp-server`** serves `/mcp` (`send_prompt`, `steer_generation`, `list_tasks`), canonical `GET /v1/events`, `GET /v1/outlets/{outlet_id}/events`, `/.well-known/oauth-protected-resource`, `/healthz`, and `/readyz`. It verifies Bearer access tokens and `X-Id-Token` JWTs statelessly via `JwtVerifier`.
-- **`tessera run`** merges `Auth::router()` with `tessera_mcp_server::server::build_embedded_router` (omitting duplicate PRM, `/healthz`, and `/readyz` routes) alongside the drain worker.
+- **`tessera http`** (and standalone `tessera-http`) serves strictly OAuth 2.1 / OIDC identity, discovery, JWKS, BFF sessions, `PATCH /identity/profile`, `/healthz`, and `/readyz` via `tessera_http::run`. It holds Ed25519 signing keys (`AUTH_CONFIG_FILE`) and requires no LLM credentials, queue URLs, or outbound Outlet sink secrets.
+- **`tessera mcp`** (and standalone `tessera-mcp-server`) serves `/mcp` (`send_prompt`, `steer_generation`, `list_tasks`), canonical `GET /v1/events`, `GET /v1/outlets/{outlet_id}/events`, `/.well-known/oauth-protected-resource`, `/healthz`, and `/readyz` via `tessera_mcp_server::run`. It verifies Bearer access tokens and `X-Id-Token` JWTs statelessly via `JwtVerifier`.
+- **`tessera worker`** (and standalone `tessera-worker`) runs the SQS Drain loop, LLM generation, outbound MCP, built-in search/fetch, compaction, `OutletRegistry`, and raw-TCP `/healthz` + `/readyz` probe via `tessera_worker::run`.
 
 Key `AuthConfig` JSON fields (`AUTH_CONFIG_FILE`) and scopes:
 
@@ -269,19 +329,19 @@ The standalone MCP + canonical SSE gateway (`crates/tessera-mcp-server/src/confi
 | `STEERING_MAX_TEXT_BYTES` | `4096` | UTF-8 byte bound for MCP `steer_generation` text. |
 | `STEERING_TTL_SECONDS` | `300` | Post-settlement steering rejection window in seconds. |
 
-`OutletCatalog` (`crates/tessera-core/src/outlet/catalog.rs`) supports `OUTLET_CATALOG_JSON` parsing for internal catalog validation (unset = `sse` only; rejects target keys `url`, `callbackUrl`, `webhookUrl`, `replyTo`), but `OUTLET_CATALOG_JSON` and `OutletCatalog` are no longer wired into `crates/tessera-http/src/config.rs` or `crates/tessera/src/daemon.rs`.
+`OutletCatalog` (`crates/tessera-core/src/outlet/catalog.rs`) supports `OUTLET_CATALOG_JSON` parsing for internal catalog validation (unset = `sse` only; rejects target keys `url`, `callbackUrl`, `webhookUrl`, `replyTo`), but `OUTLET_CATALOG_JSON` and `OutletCatalog` are not wired into `crates/tessera-http/src/config.rs` or `crates/tessera-worker/src/run.rs`.
 
 ## tessera-worker environment variables
 
-The standalone worker binary (`crates/tessera-worker/src/config.rs`) owns `OutletRegistry`, shared `StreamKnobs`, and opt-in `CallbackService` registration. The `sse` service is always enabled. All-in-one `tessera run` wires `OutletRegistry` directly and uses the `CALLBACK_*` and `OUTLET_*` flags listed under `tessera run`.
+The worker runtime (`crates/tessera-worker/src/config/mod.rs` and `crates/tessera-worker/src/config/args.rs`) owns `OutletRegistry`, shared `StreamKnobs`, and opt-in `CallbackService` registration. The `sse` service is always enabled. Both `tessera-worker` and `tessera worker` share the flags listed under `tessera worker` above:
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
-| `OUTLET_REPORT_PLAN_ENABLED` | `true` | Emit best-effort `plan` events through `OutletEmitter` when the envelope permits `reportPlan`. |
-| `OUTLET_ATTEMPTS` | `3` | Terminal `finish()` delivery attempts per outcome, bounded to `1..=10`. |
-| `OUTLET_ATTEMPT_TIMEOUT_MS` | `5000` | Per-attempt timeout in milliseconds (minimum `100`). |
-| `OUTLET_BACKOFF_BASE_MS` | `200` | Exponential retry backoff base in milliseconds (minimum `10`). Note that `tessera run` uses `CALLBACK_RETRY_BACKOFF_BASE_MS` with default `1000`. |
-| `OUTLET_FLUSH_TIMEOUT_MS` | `250` | Drain timeout in milliseconds for queued intermediate frames before terminal `finish()` (minimum `10`). |
-| `OUTLET_CHANNEL_CAPACITY` | `256` | Bounded FIFO channel capacity per open `OutletStream` (minimum `1`). |
-| `CALLBACK_URL` | unset | Opt-in worker-only loopback HTTP callback endpoint. Must be set together with `CALLBACK_SECRET` and must be a valid URL. Never accepted on `tessera-http` or `tessera run`. |
-| `CALLBACK_SECRET` | unset | Opt-in worker-only HMAC-SHA3-512 Digest proof secret for `CALLBACK_URL`. Must be non-empty and set together with `CALLBACK_URL`. Never accepted on `tessera-http` or `tessera run`. |
+| `WORKING_LINE_REPORTING_ENABLED` | `on` | Emit best-effort `plan` events through `OutletEmitter` when the envelope permits `reportPlan`. |
+| `CALLBACK_ATTEMPTS` | `3` | Terminal `finish()` delivery attempts per outcome, bounded to `1..=10`. |
+| `CALLBACK_TIMEOUT_MS` | `5000` | Per-attempt timeout in milliseconds (minimum `100`). |
+| `CALLBACK_RETRY_BACKOFF_BASE_MS` | `1000` | Exponential retry backoff base in milliseconds (minimum `10`). |
+| `OUTLET_FLUSH_TIMEOUT_MS` | `250` | Drain timeout in milliseconds for queued intermediate frames before terminal `finish()`. |
+| `OUTLET_CHANNEL_CAPACITY` | `256` | Bounded FIFO channel capacity per open `OutletStream`. |
+| `CALLBACK_URL` | unset | Opt-in worker-only HTTP callback endpoint. Must be set together with `CALLBACK_SECRET` and must be a valid URL. Accepted on `tessera worker` / `tessera-worker` only; never on `tessera http` or `tessera mcp`. |
+| `CALLBACK_SECRET` | unset | Opt-in worker-only HMAC-SHA3-512 Digest proof secret for `CALLBACK_URL`. Must be non-empty and set together with `CALLBACK_URL`. Accepted on `tessera worker` / `tessera-worker` only; never on `tessera http` or `tessera mcp`. |

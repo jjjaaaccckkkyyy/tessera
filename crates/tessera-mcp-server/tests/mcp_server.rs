@@ -15,9 +15,9 @@ use tessera_auth::{
     Auth, JwtVerifier, test_auth, test_expired_id_token, test_id_token, test_token,
 };
 use tessera_core::tools::EstimateSource;
-use tessera_http::config::InferenceAdmission;
-use tessera_http::intake::{Inlet, InletOutcome, Owners, Push};
-use tessera_mcp_server::server::{McpServerDeps, build_embedded_router, build_router};
+use tessera_mcp_server::config::InferenceAdmission;
+use tessera_mcp_server::intake::{Inlet, InletOutcome, Owners, Push};
+use tessera_mcp_server::server::{McpServerDeps, build_router};
 use tessera_store::task::{TaskError, TaskListItem, TaskLister};
 use tessera_transport::Streams;
 use tokio_util::sync::CancellationToken;
@@ -1422,55 +1422,4 @@ async fn sse_streams_close_cleanly_at_effective_exp() {
         matches!(ended2, Ok(None)),
         "expected /v1/outlets/{{id}}/events to close cleanly at access_token.exp, got: {ended2:?}"
     );
-}
-
-#[tokio::test]
-async fn embedded_router_omits_prm_and_health_and_merges_with_auth_router() {
-    let auth = test_auth();
-    let streams = Streams::memory();
-    let embedded = build_embedded_router(make_deps(
-        default_verifier(&auth),
-        Owners::memory(),
-        streams.clone(),
-        WorkerSimInlet::new(streams),
-        InferenceAdmission::default(),
-        None,
-    ));
-
-    // Omitted routes return 404 on embedded router alone.
-    for path in [
-        "/.well-known/oauth-protected-resource",
-        "/healthz",
-        "/readyz",
-    ] {
-        let resp = embedded
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "embedded router must omit {path}"
-        );
-    }
-
-    // Merging with Auth::router() must NOT panic due to duplicate PRM route.
-    let merged = auth.router().merge(embedded);
-    let prm = merged
-        .clone()
-        .oneshot(
-            Request::get("/.well-known/oauth-protected-resource")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(prm.status(), StatusCode::OK);
-
-    let unauth_events = merged
-        .oneshot(Request::get("/v1/events").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(unauth_events.status(), StatusCode::UNAUTHORIZED);
 }

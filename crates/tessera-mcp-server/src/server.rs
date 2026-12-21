@@ -4,6 +4,8 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::InferenceAdmission;
+use crate::intake::{Inlet, InletOutcome, Owners, Push};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -24,8 +26,6 @@ use tessera_core::envelope::{
     AgentIdentity, InferenceSettingsDefaults, PrepareEnvelopeInput, incompatible_effort_for,
     missing_enabled_provider, prepare_envelope, resolve_route_settings,
 };
-use tessera_http::config::InferenceAdmission;
-use tessera_http::intake::{Inlet, InletOutcome, Owners, Push};
 use tessera_store::steering::{AppendOutcome, SteeringDeps, validate_steering_body};
 use tessera_store::task::TaskLister;
 use tessera_transport::{LiveSignal, Streams};
@@ -66,18 +66,6 @@ struct JsonRpcRequest {
     params: Value,
 }
 
-fn core_routes<I: Inlet>() -> Router<Arc<AppState<I>>> {
-    Router::new()
-        .route(
-            "/mcp",
-            post(mcp_post::<I>)
-                .get(mcp_get::<I>)
-                .delete(mcp_delete::<I>),
-        )
-        .route("/v1/events", get(canonical_events::<I>))
-        .route("/v1/outlets/{outlet_id}/events", get(outlet_events::<I>))
-}
-
 /// Builds the standalone MCP + SSE gateway router including RFC 9728 protected-resource
 /// metadata (`/.well-known/oauth-protected-resource`), `/healthz`, and `/readyz`.
 pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
@@ -92,7 +80,15 @@ pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
         deps,
         sessions: SessionRegistry::default(),
     });
-    core_routes::<I>()
+    Router::new()
+        .route(
+            "/mcp",
+            post(mcp_post::<I>)
+                .get(mcp_get::<I>)
+                .delete(mcp_delete::<I>),
+        )
+        .route("/v1/events", get(canonical_events::<I>))
+        .route("/v1/outlets/{outlet_id}/events", get(outlet_events::<I>))
         .with_state(state)
         .route("/healthz", get(healthz))
         .route(
@@ -103,19 +99,6 @@ pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
             }),
         )
         .merge(prm_router)
-        .layer(axum::middleware::from_fn(http_request_span))
-}
-
-/// Builds the embedded MCP + SSE router without `/.well-known/oauth-protected-resource`,
-/// `/healthz`, or `/readyz` so all-in-one `tessera run` can merge it with `Auth::router()`
-/// without duplicate-route panics.
-pub fn build_embedded_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
-    let state = Arc::new(AppState {
-        deps,
-        sessions: SessionRegistry::default(),
-    });
-    core_routes::<I>()
-        .with_state(state)
         .layer(axum::middleware::from_fn(http_request_span))
 }
 
