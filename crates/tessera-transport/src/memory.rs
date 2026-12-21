@@ -21,7 +21,53 @@ struct MemoryState {
     registrations: HashMap<String, Registration>,
     streams: HashMap<String, StreamData>,
     message_outlets: HashMap<String, (String, u64)>,
+    agent_outlets: HashMap<String, (String, u64)>,
     channels: HashMap<String, broadcast::Sender<LiveSignal>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_bound(
+    registrations: &mut HashMap<String, Registration>,
+    bindings: &mut HashMap<String, (String, u64)>,
+    binding_hash: &str,
+    agent_id: &str,
+    sub: &str,
+    client_id: &str,
+    now: u64,
+    ttl_ms: u64,
+) -> String {
+    if let Some((existing_id, binding_exp)) = bindings.get(binding_hash).cloned()
+        && binding_exp > now
+        && let Some(reg) = registrations.get_mut(&existing_id)
+        && reg.expires_at_ms > now
+        && reg.agent_id == agent_id
+        && reg.sub == sub
+        && reg.client_id == client_id
+    {
+        let new_exp = now.saturating_add(ttl_ms);
+        reg.expires_at_ms = new_exp;
+        bindings.insert(binding_hash.to_owned(), (existing_id.clone(), new_exp));
+        return existing_id;
+    }
+
+    let id = loop {
+        let candidate = new_outlet_id();
+        if !registrations.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+    let expires_at_ms = now.saturating_add(ttl_ms);
+    registrations.insert(
+        id.clone(),
+        Registration {
+            agent_id: agent_id.to_owned(),
+            sub: sub.to_owned(),
+            client_id: client_id.to_owned(),
+            expires_at_ms,
+        },
+    );
+    bindings.insert(binding_hash.to_owned(), (id.clone(), expires_at_ms));
+    id
 }
 
 struct Registration {
@@ -89,6 +135,29 @@ impl MemoryBackend {
         Ok(id)
     }
 
+    pub(crate) fn ensure_for_agent(
+        &self,
+        binding_hash: &str,
+        agent_id: &str,
+        sub: &str,
+        client_id: &str,
+        config: Config,
+    ) -> anyhow::Result<String> {
+        let now = (self.now_ms)();
+        let mut guard = self.state.lock().expect("memory stream lock poisoned");
+        let state = &mut *guard;
+        Ok(ensure_bound(
+            &mut state.registrations,
+            &mut state.agent_outlets,
+            binding_hash,
+            agent_id,
+            sub,
+            client_id,
+            now,
+            config.registration_ttl_ms,
+        ))
+    }
+
     pub(crate) fn ensure_for_message(
         &self,
         binding_hash: &str,
@@ -99,42 +168,17 @@ impl MemoryBackend {
     ) -> anyhow::Result<String> {
         let now = (self.now_ms)();
         let mut guard = self.state.lock().expect("memory stream lock poisoned");
-        if let Some((existing_id, binding_exp)) = guard.message_outlets.get(binding_hash).cloned()
-            && binding_exp > now
-            && let Some(reg) = guard.registrations.get_mut(&existing_id)
-            && reg.expires_at_ms > now
-            && reg.agent_id == agent_id
-            && reg.sub == sub
-            && reg.client_id == client_id
-        {
-            let new_exp = now.saturating_add(config.registration_ttl_ms);
-            reg.expires_at_ms = new_exp;
-            guard
-                .message_outlets
-                .insert(binding_hash.to_owned(), (existing_id.clone(), new_exp));
-            return Ok(existing_id);
-        }
-
-        let id = loop {
-            let candidate = new_outlet_id();
-            if !guard.registrations.contains_key(&candidate) {
-                break candidate;
-            }
-        };
-        let expires_at_ms = now.saturating_add(config.registration_ttl_ms);
-        guard.registrations.insert(
-            id.clone(),
-            Registration {
-                agent_id: agent_id.to_owned(),
-                sub: sub.to_owned(),
-                client_id: client_id.to_owned(),
-                expires_at_ms,
-            },
-        );
-        guard
-            .message_outlets
-            .insert(binding_hash.to_owned(), (id.clone(), expires_at_ms));
-        Ok(id)
+        let state = &mut *guard;
+        Ok(ensure_bound(
+            &mut state.registrations,
+            &mut state.message_outlets,
+            binding_hash,
+            agent_id,
+            sub,
+            client_id,
+            now,
+            config.registration_ttl_ms,
+        ))
     }
 
     pub(crate) fn authorized(

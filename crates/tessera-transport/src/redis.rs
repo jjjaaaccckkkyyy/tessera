@@ -46,7 +46,7 @@ return false
     )
 });
 
-static ENSURE_FOR_MESSAGE_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+static ENSURE_BOUND_OUTLET_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r#"
 local ttl = tonumber(ARGV[5])
@@ -209,6 +209,10 @@ impl RedisBackend {
         format!("{}outlet:reg:{id}", self.prefix)
     }
 
+    fn agent_outlet_key(&self, binding_hash: &str) -> String {
+        format!("{}outlet:agent:{binding_hash}", self.prefix)
+    }
+
     fn msg_outlet_key(&self, binding_hash: &str) -> String {
         format!("{}outlet:msg:{binding_hash}", self.prefix)
     }
@@ -256,6 +260,25 @@ impl RedisBackend {
         Ok(id)
     }
 
+    pub(crate) async fn ensure_for_agent(
+        &self,
+        binding_hash: &str,
+        agent_id: &str,
+        sub: &str,
+        client_id: &str,
+        config: Config,
+    ) -> anyhow::Result<String> {
+        self.ensure_bound_outlet(
+            self.agent_outlet_key(binding_hash),
+            agent_id,
+            sub,
+            client_id,
+            config,
+            "ensure canonical outlet for agent in redis",
+        )
+        .await
+    }
+
     pub(crate) async fn ensure_for_message(
         &self,
         binding_hash: &str,
@@ -264,10 +287,30 @@ impl RedisBackend {
         client_id: &str,
         config: Config,
     ) -> anyhow::Result<String> {
+        self.ensure_bound_outlet(
+            self.msg_outlet_key(binding_hash),
+            agent_id,
+            sub,
+            client_id,
+            config,
+            "ensure default outlet for message in redis",
+        )
+        .await
+    }
+
+    async fn ensure_bound_outlet(
+        &self,
+        binding_key: String,
+        agent_id: &str,
+        sub: &str,
+        client_id: &str,
+        config: Config,
+        error_context: &'static str,
+    ) -> anyhow::Result<String> {
         let candidate = new_outlet_id();
         let mut con = self.redis.clone();
-        let id: String = ENSURE_FOR_MESSAGE_SCRIPT
-            .key(self.msg_outlet_key(binding_hash))
+        let id: String = ENSURE_BOUND_OUTLET_SCRIPT
+            .key(binding_key)
             .arg(candidate)
             .arg(agent_id)
             .arg(sub)
@@ -276,7 +319,7 @@ impl RedisBackend {
             .arg(self.reg_prefix())
             .invoke_async(&mut con)
             .await
-            .context("ensure default outlet for message in redis")?;
+            .context(error_context)?;
         Ok(id)
     }
 
