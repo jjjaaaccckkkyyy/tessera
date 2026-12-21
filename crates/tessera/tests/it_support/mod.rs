@@ -298,9 +298,9 @@ impl Infra {
         (router, shutdown)
     }
 
-    pub async fn seen(&self, message_id: &str) -> Option<String> {
+    pub async fn seen(&self, generation_id: &str) -> Option<String> {
         redis::cmd("GET")
-            .arg(self.keys.seen(message_id))
+            .arg(self.keys.seen(generation_id))
             .query_async(&mut self.redis.clone())
             .await
             .unwrap()
@@ -316,16 +316,16 @@ impl Infra {
 
     /// The push's generation record: usage counters, pending steering, and
     /// settle status share one hash.
-    pub async fn record(&self, message_id: &str) -> HashMap<String, String> {
+    pub async fn record(&self, generation_id: &str) -> HashMap<String, String> {
         redis::cmd("HGETALL")
-            .arg(self.keys.generation_record(message_id))
+            .arg(self.keys.generation_record(generation_id))
             .query_async(&mut self.redis.clone())
             .await
             .unwrap()
     }
 
-    pub async fn record_status(&self, message_id: &str) -> Option<String> {
-        self.record(message_id).await.remove("status")
+    pub async fn record_status(&self, generation_id: &str) -> Option<String> {
+        self.record(generation_id).await.remove("status")
     }
 
     /// Every body currently on the queue. Received messages stay invisible for

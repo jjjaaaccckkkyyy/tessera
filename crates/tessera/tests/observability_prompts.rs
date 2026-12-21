@@ -57,10 +57,10 @@ fn envelope(wire: Value) -> tessera::envelope::Envelope {
     validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap()
 }
 
-fn base(message_id: &str) -> Value {
+fn base(generation_id: &str) -> Value {
     json!({
         "v": 1, "agentId": "agent-t10", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "hello there", "messageId": message_id,
+        "prompt": "hello there", "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
     })
@@ -305,7 +305,7 @@ async fn the_outcome_echoes_the_served_version_for_an_envelope_selection() {
     .with_prompts(PromptSource::new(serving_config(langfuse.base_url.clone())));
     let wire = with(
         base("m-served"),
-        "prompt",
+        "systemPromptTemplate",
         json!({"name": "materialized-x"}),
     );
     let reply = responder

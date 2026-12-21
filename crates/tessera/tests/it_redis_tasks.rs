@@ -59,13 +59,13 @@ impl Harness {
         }
     }
 
-    fn envelope(&self, message_id: &str, agent_name: Option<&str>) -> Envelope {
+    fn envelope(&self, generation_id: &str, agent_name: Option<&str>) -> Envelope {
         let mut wire = serde_json::json!({
             "v": 1,
             "agentId": "agent-7",
             "interfaceId": "web",
-            "messageText": "hi",
-            "messageId": message_id,
+            "prompt": "hi",
+            "generationId": generation_id,
             "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-18T10:00:00.000Z"
         });
@@ -76,9 +76,9 @@ impl Harness {
             .expect("the fixture is valid")
     }
 
-    async fn hash(&self, agent: &str, message_id: &str) -> HashMap<String, String> {
+    async fn hash(&self, agent: &str, generation_id: &str) -> HashMap<String, String> {
         redis::cmd("HGETALL")
-            .arg(self.keys.task_entry(agent, message_id))
+            .arg(self.keys.task_entry(agent, generation_id))
             .query_async(&mut self.redis.clone())
             .await
             .unwrap()
@@ -204,18 +204,20 @@ async fn a_below_threshold_revision_preserves_settling_and_settled_tasks() {
     for marker in ["settling", "settled"] {
         let env = h.envelope(&format!("msg-{marker}"), Some("Atlas"));
         registry.write(&env, &registration(None)).await.unwrap();
-        let before = h.hash("agent-7", env.message_id()).await;
+        let before = h.hash("agent-7", env.generation_id()).await;
         let mut con = h.redis.clone();
         let _: () = redis::cmd("HSET")
-            .arg(h.keys.generation_record(env.message_id()))
+            .arg(h.keys.generation_record(env.generation_id()))
             .arg("status")
             .arg(marker)
             .query_async(&mut con)
             .await
             .unwrap();
         registry.update(&env, &reg("t", 2)).await.unwrap();
-        assert_eq!(h.hash("agent-7", env.message_id()).await, before);
-        let ttl = h.ttl(&h.keys.task_entry("agent-7", env.message_id())).await;
+        assert_eq!(h.hash("agent-7", env.generation_id()).await, before);
+        let ttl = h
+            .ttl(&h.keys.task_entry("agent-7", env.generation_id()))
+            .await;
         assert!(ttl > 0, "static ttl preserved");
     }
     h.teardown().await;
@@ -656,7 +658,7 @@ async fn estimate_provenance_round_trips_and_unknown_is_dropped() {
 }
 
 #[tokio::test]
-async fn provider_message_ids_round_trip() {
+async fn provider_generation_ids_round_trip() {
     let h = Harness::new().await;
     let registry = h.registry(TaskKnobs::defaults());
     let env = h.envelope("provider/a:b?c#d%", Some("Atlas"));
@@ -691,19 +693,19 @@ async fn the_settle_handshake_status_absorbs_redelivery_registers() {
     registry.write(&env, &registration(None)).await.unwrap();
     let mut con = h.redis.clone();
     let _: () = redis::cmd("HSET")
-        .arg(h.keys.generation_record(env.message_id()))
+        .arg(h.keys.generation_record(env.generation_id()))
         .arg("status")
         .arg("settling")
         .query_async(&mut con)
         .await
         .unwrap();
     let _: () = redis::cmd("EXPIRE")
-        .arg(h.keys.generation_record(env.message_id()))
+        .arg(h.keys.generation_record(env.generation_id()))
         .arg(3600)
         .query_async(&mut con)
         .await
         .unwrap();
-    let ttl = h.ttl(&h.keys.generation_record(env.message_id())).await;
+    let ttl = h.ttl(&h.keys.generation_record(env.generation_id())).await;
     assert!(
         (3590..=3600).contains(&ttl),
         "settling write carries the record ttl: {ttl}"
@@ -713,10 +715,10 @@ async fn the_settle_handshake_status_absorbs_redelivery_registers() {
         RegisterOutcome::AlreadySettling,
         "a redelivery inside the settle window is absorbed, not registered"
     );
-    let before = h.hash("agent-7", env.message_id()).await;
+    let before = h.hash("agent-7", env.generation_id()).await;
     registry.update(&env, &reg("late steer", 7)).await.unwrap();
     assert_eq!(
-        h.hash("agent-7", env.message_id()).await,
+        h.hash("agent-7", env.generation_id()).await,
         before,
         "a redelivery revision neither mutates nor bumps steers"
     );

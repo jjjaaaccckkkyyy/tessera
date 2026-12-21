@@ -17,10 +17,10 @@ use tessera::observability::LogFormat;
 
 const ASSERTION: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJjYWxsZXIiLCJtaW5kIjoiYWdlbnQtNyJ9.c2ln";
 
-fn wire(message_id: &str, assertion: Option<&str>) -> serde_json::Value {
+fn wire(generation_id: &str, assertion: Option<&str>) -> serde_json::Value {
     let mut wire = serde_json::json!({
-        "v": 1, "agentId": "agent-7", "interfaceId": "web", "messageText": "hi",
-        "messageId": message_id,
+        "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
+        "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
     });

@@ -46,17 +46,25 @@ impl Harness {
         UsageLedger::redis(self.redis.clone(), &self.prefix, 3600)
     }
 
-    async fn hash(&self, message_id: &str) -> HashMap<String, String> {
+    async fn hash(&self, generation_id: &str) -> HashMap<String, String> {
         redis::cmd("HGETALL")
-            .arg(format!("{}{}", self.prefix, usage_key_suffix(message_id)))
+            .arg(format!(
+                "{}{}",
+                self.prefix,
+                usage_key_suffix(generation_id)
+            ))
             .query_async(&mut self.redis.clone())
             .await
             .unwrap()
     }
 
-    async fn ttl(&self, message_id: &str) -> i64 {
+    async fn ttl(&self, generation_id: &str) -> i64 {
         redis::cmd("TTL")
-            .arg(format!("{}{}", self.prefix, usage_key_suffix(message_id)))
+            .arg(format!(
+                "{}{}",
+                self.prefix,
+                usage_key_suffix(generation_id)
+            ))
             .query_async(&mut self.redis.clone())
             .await
             .unwrap()
@@ -90,8 +98,8 @@ impl Harness {
     }
 }
 
-fn usage_key_suffix(message_id: &str) -> String {
-    format!("gen:{message_id}")
+fn usage_key_suffix(generation_id: &str) -> String {
+    format!("gen:{generation_id}")
 }
 
 #[tokio::test]

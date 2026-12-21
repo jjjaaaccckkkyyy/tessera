@@ -28,15 +28,15 @@ fn id(tag: &str) -> String {
     format!("{tag}-{}", run_suffix())
 }
 
-fn envelope_with_session(message_id: &str, text: &str, session_id: Option<&str>) -> Value {
+fn envelope_with_session(generation_id: &str, text: &str, session_id: Option<&str>) -> Value {
     let mut wire = json!({
         "v": 1,
         "agentId": "agent-it",
         "agentName": "Atlas",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
-        "messageText": text,
-        "messageId": message_id,
+        "prompt": text,
+        "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "retries": 0,
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -47,8 +47,8 @@ fn envelope_with_session(message_id: &str, text: &str, session_id: Option<&str>)
     wire
 }
 
-fn envelope(message_id: &str, text: &str) -> Value {
-    envelope_with_session(message_id, text, None)
+fn envelope(generation_id: &str, text: &str) -> Value {
+    envelope_with_session(generation_id, text, None)
 }
 
 fn content_text(content: &Value) -> String {
@@ -140,9 +140,9 @@ impl ContinuityHarness {
         }
     }
 
-    async fn wait_settled(&self, message_id: &str, label: &str) {
+    async fn wait_settled(&self, generation_id: &str, label: &str) {
         it_support::loopback::wait_until(SETTLE_WITHIN, label, || async {
-            self.infra.record_status(message_id).await.as_deref() == Some("settled")
+            self.infra.record_status(generation_id).await.as_deref() == Some("settled")
         })
         .await;
     }

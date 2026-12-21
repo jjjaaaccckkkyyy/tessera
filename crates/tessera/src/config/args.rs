@@ -18,7 +18,7 @@ pub struct RunArgs {
     /// Request bodies above this size are logged at WARN and still processed.
     #[arg(long, env = "INTAKE_BODY_WARN_BYTES", default_value_t = 1_048_576)]
     pub body_warn_bytes: usize,
-    /// How long a committed messageId absorbs retries.
+    /// How long a committed generationId absorbs retries.
     #[arg(long, env = "MESSAGE_STATE_TTL_SECONDS", default_value_t = DEFAULT_SEEN_TTL_SECONDS)]
     pub message_state_ttl_seconds: u64,
     /// Queue depth at which intake answers 503; derived from the drain tier when unset.

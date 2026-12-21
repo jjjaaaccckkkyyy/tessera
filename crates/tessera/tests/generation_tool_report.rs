@@ -37,10 +37,10 @@ fn envelope(wire: Value) -> tessera::envelope::Envelope {
     validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap()
 }
 
-fn base(message_id: &str, model: &str) -> Value {
+fn base(generation_id: &str, model: &str) -> Value {
     json!({
         "v": 1, "agentId": "agent-u2", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "triage everything", "messageId": message_id,
+        "prompt": "triage everything", "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": model}],

@@ -30,15 +30,15 @@ pub fn init_logs() {
 }
 
 /// An Envelope with a fresh `queuedAt` targeting the loopback callback service.
-pub fn envelope(message_id: &str) -> Value {
+pub fn envelope(generation_id: &str) -> Value {
     json!({
         "v": 1,
         "agentId": "agent-it",
         "agentName": "Atlas",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
-        "messageText": "hello there",
-        "messageId": message_id,
+        "prompt": "hello there",
+        "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "retries": 0,
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)

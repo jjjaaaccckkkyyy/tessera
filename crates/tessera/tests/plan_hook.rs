@@ -56,8 +56,8 @@ fn envelope(report_plan: Option<bool>) -> Envelope {
         "agentId": "agent-1",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
-        "messageText": "do the work",
-        "messageId": "m-plan-1",
+        "prompt": "do the work",
+        "generationId": "m-plan-1",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z"
     });
@@ -72,7 +72,7 @@ fn reporter_for(stream: &OutletStream, envelope: &Envelope) -> PlanReporter {
         stream.emitter(),
         envelope.agent_id(),
         envelope.interface_id(),
-        envelope.message_id(),
+        envelope.generation_id(),
         "attempt-1",
     )
 }
@@ -143,7 +143,7 @@ async fn report_plan_envelope_yields_plan_posts_at_the_loopback_receiver() {
             "ephemeral": true,
             "agentId": "agent-1",
             "interfaceId": "web",
-            "messageId": "m-plan-1",
+            "generationId": "m-plan-1",
             "attemptId": "attempt-1",
             "iteration": 1,
             "nextIteration": 2,

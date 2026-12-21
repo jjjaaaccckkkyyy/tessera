@@ -290,12 +290,9 @@ pub fn summarize_attachments(attachments: &[EnvelopeAttachment]) -> Vec<Attachme
         .collect()
 }
 
-pub fn format_attachment_history_text(
-    message_text: &str,
-    attachments: &[EnvelopeAttachment],
-) -> String {
+pub fn format_attachment_history_text(prompt: &str, attachments: &[EnvelopeAttachment]) -> String {
     if attachments.is_empty() {
-        return message_text.to_owned();
+        return prompt.to_owned();
     }
     let stubs: Vec<String> = attachments
         .iter()
@@ -308,7 +305,7 @@ pub fn format_attachment_history_text(
             )
         })
         .collect();
-    let trimmed = message_text.trim();
+    let trimmed = prompt.trim();
     if trimmed.is_empty() {
         stubs.join("\n")
     } else {

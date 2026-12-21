@@ -145,7 +145,7 @@ impl OutletSink for SseSink {
                         .publish(
                             &self.outlet_id,
                             &self.agent_id,
-                            &plan.message_id,
+                            &plan.generation_id,
                             "plan",
                             &payload,
                         )
@@ -184,7 +184,7 @@ async fn sse_publish_and_readback(
         .publish(
             outlet_id,
             &body.agent_id,
-            &body.message_id,
+            &body.generation_id,
             "reply",
             &payload,
         )

@@ -143,11 +143,11 @@ def spawn_http():
         {
             "INTAKE_PORT": str(HTTP_PORT),
             "AUTH_CONFIG_FILE": str(AUTH_CONFIG_FILE),
-            "INTAKE_ENABLED_PROVIDERS": "openrouter",
-            "OPENROUTER_MODEL": OPENROUTER_MODEL,
         }
     )
     assert "OPENROUTER_API_KEY" not in env
+    assert "INTAKE_ENABLED_PROVIDERS" not in env
+    assert "OPENROUTER_MODEL" not in env
     return subprocess.Popen(
         [str(ROOT / "target" / "debug" / "tessera-http")],
         env=env,
@@ -279,7 +279,7 @@ def mint_oauth_token(email, client_id="tessera-mcp-client"):
             "redirect_uri": redirect_uri,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-            "scope": "envelopes:write tasks:read steering:write outlets:write outlets:read agents:write",
+            "scope": "openid prompts:write tasks:read steering:write outlets:write outlets:read",
             "state": "smoke-state",
         }
     )
@@ -316,7 +316,9 @@ def mint_oauth_token(email, client_id="tessera-mcp-client"):
         body=token_form,
     )
     assert st == 200, f"oauth/token failed: {st} {body}"
-    return sub, json.loads(body.decode("utf-8"))["access_token"]
+    token_data = json.loads(body.decode("utf-8"))
+    assert token_data.get("id_token"), f"oauth/token missing id_token: {token_data}"
+    return sub, token_data["access_token"], token_data["id_token"]
 
 
 def read_sse_events(url, headers=None, method="GET", body=None, stop_on_event=None, max_events=50, timeout=20):
@@ -416,89 +418,16 @@ def main():
             assert st == 200, f"{url} returned {st}"
         print("   PASS: all 3 separated binaries healthy with isolated env boundaries", flush=True)
 
-        print("2. Minting real OAuth 2.1 tokens via Mailpit OTP + PKCE for Alice and Bob...", flush=True)
+        print("2. Minting real OAuth 2.1 + OIDC tokens via Mailpit OTP + PKCE for Alice and Bob...", flush=True)
         run_tag = uuid.uuid4().hex[:8]
-        alice_sub, alice_token = mint_oauth_token(f"alice-{run_tag}@example.com")
-        bob_sub, bob_token = mint_oauth_token(f"bob-{run_tag}@example.com")
+        alice_sub, alice_token, alice_id_token = mint_oauth_token(f"alice-{run_tag}@example.com")
+        bob_sub, bob_token, bob_id_token = mint_oauth_token(f"bob-{run_tag}@example.com")
         assert alice_sub != bob_sub
-        print(f"   PASS: issued JWTs (alice={alice_sub[:8]}..., bob={bob_sub[:8]}...)", flush=True)
+        alice_hdrs = {"Authorization": f"Bearer {alice_token}", "X-Id-Token": alice_id_token}
+        bob_hdrs = {"Authorization": f"Bearer {bob_token}", "X-Id-Token": bob_id_token}
+        print(f"   PASS: issued access + id JWTs (alice={alice_sub[:8]}..., bob={bob_sub[:8]}...)", flush=True)
 
-        print("3. Testing POST /v1/prompts default SSE outlet + idempotency + live deltas + replay...", flush=True)
-        st_reg, _, reg_body, _ = req_raw(
-            "POST",
-            f"{HTTP_BASE}/v1/agents",
-            headers={"Authorization": f"Bearer {alice_token}"},
-        )
-        assert st_reg in (200, 201), f"POST /v1/agents failed: {st_reg} {reg_body}"
-        agent_id = json.loads(reg_body.decode("utf-8"))["agentId"]
-        msg_id = str(uuid.uuid4())
-        prompt_body = {"agentId": agent_id, "messageId": msg_id, "prompt": "Reply with exactly: stream-proof-alpha"}
-        st1, _, b1, _ = req_raw(
-            "POST",
-            f"{HTTP_BASE}/v1/prompts",
-            headers={"Authorization": f"Bearer {alice_token}"},
-            body=prompt_body,
-        )
-        assert st1 == 202, f"POST /v1/prompts expected 202, got {st1}: {b1}"
-        r1 = json.loads(b1.decode("utf-8"))
-        assert r1["duplicate"] is False, f"expected duplicate=False, got {r1}"
-        outlet_id = r1["outletId"]
-        events_url = r1["outlet"]["events"]
-
-        st2, _, b2, _ = req_raw(
-            "POST",
-            f"{HTTP_BASE}/v1/prompts",
-            headers={"Authorization": f"Bearer {alice_token}"},
-            body=prompt_body,
-        )
-        assert st2 == 202, f"duplicate POST /v1/prompts expected 202, got {st2}: {b2}"
-        r2 = json.loads(b2.decode("utf-8"))
-        assert r2["duplicate"] is True, f"expected duplicate=True, got {r2}"
-        assert r2["outletId"] == outlet_id and r2["outlet"]["events"] == events_url
-
-        sse_status, _, events, err = read_sse_events(
-            f"{HTTP_BASE}{events_url}",
-            headers={"Authorization": f"Bearer {alice_token}"},
-            stop_on_event="reply",
-            timeout=25,
-        )
-        assert sse_status == 200, f"SSE failed: {sse_status} {err}"
-        deltas = [e for e in events if e["event"] == "delta"]
-        replies = [e for e in events if e["event"] == "reply"]
-        assert len(replies) == 1, f"expected 1 reply event, got {events}"
-        reply_ev = replies[0]
-        assert reply_ev["id"] and "-" in reply_ev["id"]
-        reply_json = json.loads(reply_ev["data"])
-        assert reply_json.get("outcome") == "delivered" and reply_json.get("replyText", "").strip(), f"unexpected reply: {reply_json}"
-        print(f"   PASS: default outlet={outlet_id}, deltas={len(deltas)}, durable reply id={reply_ev['id']}", flush=True)
-
-        st_r, _, replay_evs, _ = read_sse_events(
-            f"{HTTP_BASE}{events_url}",
-            headers={"Authorization": f"Bearer {alice_token}", "Last-Event-ID": "0-0"},
-            stop_on_event="reply",
-            timeout=10,
-        )
-        assert st_r == 200 and any(e["event"] == "reply" and e["id"] == reply_ev["id"] for e in replay_evs)
-        print("   PASS: Last-Event-ID durable replay succeeded", flush=True)
-
-        print("4. Testing direct POST /v1/prompts with Accept: text/event-stream...", flush=True)
-        d_st, d_hdrs, d_evs, d_err = read_sse_events(
-            f"{HTTP_BASE}/v1/prompts",
-            method="POST",
-            headers={"Authorization": f"Bearer {alice_token}", "Accept": "text/event-stream"},
-            body={"agentId": agent_id, "messageId": str(uuid.uuid4()), "prompt": "Reply with exactly: direct-sse-beta"},
-            stop_on_event="reply",
-            timeout=25,
-        )
-        assert d_st == 200 and "x-outlet-id" in d_hdrs, f"direct SSE failed: {d_st} {d_hdrs} {d_err}"
-        d_deltas = [e for e in d_evs if e["event"] == "delta"]
-        d_replies = [e for e in d_evs if e["event"] == "reply"]
-        assert len(d_deltas) >= 1, f"expected >=1 live delta chunk, got {d_evs}"
-        d_reply_json = json.loads(d_replies[0]["data"])
-        assert len(d_replies) == 1 and d_reply_json.get("outcome") == "delivered" and d_reply_json.get("replyText", "").strip()
-        print(f"   PASS: direct Accept: text/event-stream delivered {len(d_deltas)} live deltas + terminal reply", flush=True)
-
-        print("5. Testing OAuth-protected inbound MCP Streamable HTTP server...", flush=True)
+        print("3. Testing OAuth/OIDC-protected inbound MCP Streamable HTTP server discovery + init...", flush=True)
         st, hdrs, _, _ = req_raw("POST", f"{MCP_BASE}/mcp", body={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         assert st == 401
         www_auth = hdrs.get("WWW-Authenticate") or hdrs.get("www-authenticate") or ""
@@ -512,16 +441,19 @@ def main():
         st, _, _, _ = req_raw(
             "POST",
             f"{MCP_BASE}/mcp",
-            headers={"Authorization": f"Bearer {alice_token}", "Origin": "https://evil.example"},
+            headers={**alice_hdrs, "Origin": "https://evil.example"},
             body={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
         )
         assert st == 403
+
+        st, _, _, _ = req_raw("GET", f"{MCP_BASE}/v1/events", headers={"Authorization": f"Bearer {alice_token}"})
+        assert st == 401, f"expected 401 when X-Id-Token is missing, got {st}"
 
         st, hdrs, init_body, _ = req_raw(
             "POST",
             f"{MCP_BASE}/mcp",
             headers={
-                "Authorization": f"Bearer {alice_token}",
+                **alice_hdrs,
                 "Origin": MCP_BASE,
                 "Accept": "application/json, text/event-stream",
             },
@@ -539,18 +471,80 @@ def main():
         st, _, tl_body, _ = req_raw(
             "POST",
             f"{MCP_BASE}/mcp",
-            headers={"Authorization": f"Bearer {alice_token}", "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid},
+            headers={**alice_hdrs, "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid},
             body={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         )
         assert st == 200
         tool_names = {t["name"] for t in json.loads(tl_body.decode("utf-8"))["result"]["tools"]}
-        assert {"create_agent", "send_message", "steer_message", "list_tasks"}.issubset(tool_names)
+        assert {"send_prompt", "steer_generation", "list_tasks"}.issubset(tool_names), f"unexpected tools: {tool_names}"
+        assert "create_agent" not in tool_names and "send_message" not in tool_names and "steer_message" not in tool_names
+        print(f"   PASS: MCP 401 discovery, missing X-Id-Token 401, Origin guard, tools={sorted(tool_names)}", flush=True)
 
+        def mcp_send_prompt_async(gen_id, prompt_text):
+            return req_raw(
+                "POST",
+                f"{MCP_BASE}/mcp",
+                headers={**alice_hdrs, "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid},
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "send_prompt",
+                        "arguments": {
+                            "generationId": gen_id,
+                            "prompt": prompt_text,
+                            "waitForReply": False,
+                        },
+                    },
+                },
+            )
+
+        print("4. Testing MCP send_prompt idempotency + canonical GET /v1/events SSE + replay...", flush=True)
+        gen_id = str(uuid.uuid4())
+        st1, _, b1, _ = mcp_send_prompt_async(gen_id, "Reply with exactly: stream-proof-alpha")
+        assert st1 == 200, f"send_prompt failed: {st1} {b1}"
+        r1 = json.loads(b1.decode("utf-8"))["result"]["structuredContent"]
+        assert r1["duplicate"] is False and r1["generationId"] == gen_id, f"unexpected result: {r1}"
+
+        st2, _, b2, _ = mcp_send_prompt_async(gen_id, "Reply with exactly: stream-proof-alpha")
+        assert st2 == 200, f"duplicate send_prompt failed: {st2} {b2}"
+        r2 = json.loads(b2.decode("utf-8"))["result"]["structuredContent"]
+        assert r2["duplicate"] is True and r2["generationId"] == gen_id, f"expected duplicate=True, got {r2}"
+
+        sse_status, _, events, err = read_sse_events(
+            f"{MCP_BASE}/v1/events",
+            headers={**alice_hdrs, "Last-Event-ID": "0-0"},
+            stop_on_event="reply",
+            timeout=25,
+        )
+        assert sse_status == 200, f"GET /v1/events failed: {sse_status} {err}"
+        deltas = [e for e in events if e["event"] == "delta"]
+        replies = [e for e in events if e["event"] == "reply"]
+        assert len(replies) == 1, f"expected 1 reply event, got {events}"
+        reply_ev = replies[0]
+        assert reply_ev["id"] and "-" in reply_ev["id"]
+        reply_json = json.loads(reply_ev["data"])
+        assert reply_json.get("generationId") == gen_id
+        assert reply_json.get("outcome") == "delivered" and reply_json.get("replyText", "").strip(), f"unexpected reply: {reply_json}"
+        print(f"   PASS: canonical GET /v1/events deltas={len(deltas)}, durable reply id={reply_ev['id']}", flush=True)
+
+        st_r, _, replay_evs, _ = read_sse_events(
+            f"{MCP_BASE}/v1/events",
+            headers={**alice_hdrs, "Last-Event-ID": "0-0"},
+            stop_on_event="reply",
+            timeout=10,
+        )
+        assert st_r == 200 and any(e["event"] == "reply" and e["id"] == reply_ev["id"] for e in replay_evs)
+        print("   PASS: Last-Event-ID durable replay succeeded on GET /v1/events", flush=True)
+
+        print("5. Testing MCP streaming send_prompt + list_tasks + GET /mcp replay...", flush=True)
+        stream_gen_id = str(uuid.uuid4())
         m_st, _, m_evs, m_err = read_sse_events(
             f"{MCP_BASE}/mcp",
             method="POST",
             headers={
-                "Authorization": f"Bearer {alice_token}",
+                **alice_hdrs,
                 "Origin": MCP_BASE,
                 "Mcp-Session-Id": mcp_sid,
                 "Accept": "application/json, text/event-stream",
@@ -559,83 +553,125 @@ def main():
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "send_message", "arguments": {"agentId": agent_id, "message": "Reply with exactly: mcp-stream-gamma"}},
+                "params": {
+                    "name": "send_prompt",
+                    "arguments": {
+                        "generationId": stream_gen_id,
+                        "prompt": "Reply with exactly: mcp-stream-gamma",
+                    },
+                },
             },
             stop_on_event="__jsonrpc_result__",
             timeout=25,
         )
-        assert m_st == 200, f"MCP send_message failed: {m_st} {m_err}"
+        assert m_st == 200, f"MCP send_prompt failed: {m_st} {m_err}"
         notifications = [e for e in m_evs if "notifications/progress" in e["data"]]
         final_rpc = [e for e in m_evs if '"id":3' in e["data"] or '"id": 3' in e["data"]]
         assert len(notifications) >= 1, f"expected >=1 MCP streaming notification, got {m_evs}"
         final_rpc_json = json.loads(final_rpc[0]["data"])
         sc = final_rpc_json.get("result", {}).get("structuredContent", {})
-        assert len(final_rpc) == 1 and sc.get("outcome") == "delivered" and sc.get("replyText", "").strip()
+        assert len(final_rpc) == 1 and sc.get("generationId") == stream_gen_id
+        assert sc.get("outcome") == "delivered" and sc.get("replyText", "").strip()
+
+        lt_st, _, lt_body, _ = req_raw(
+            "POST",
+            f"{MCP_BASE}/mcp",
+            headers={**alice_hdrs, "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid},
+            body={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_tasks", "arguments": {}}},
+        )
+        assert lt_st == 200, f"list_tasks failed: {lt_st} {lt_body}"
 
         g_st, _, g_evs, _ = read_sse_events(
             f"{MCP_BASE}/mcp",
-            headers={"Authorization": f"Bearer {alice_token}", "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid, "Last-Event-ID": "0"},
+            headers={**alice_hdrs, "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid, "Last-Event-ID": "0"},
             max_events=3,
             timeout=5,
         )
         assert g_st == 200 and len(g_evs) >= 1
-        print(f"   PASS: MCP 401 discovery, Origin guard, {len(notifications)} live notifications, GET /mcp replay", flush=True)
+        print(f"   PASS: MCP {len(notifications)} live notifications, list_tasks OK, GET /mcp replay", flush=True)
 
-        print("6. Testing cross-owner BOLA rejection across HTTP and MCP...", flush=True)
-        st, _, _, _ = req_raw("GET", f"{HTTP_BASE}{events_url}", headers={"Authorization": f"Bearer {bob_token}"})
-        assert st == 403, f"BOLA HTTP outlet expected 403, got {st}"
-        st, _, _, _ = req_raw("GET", f"{MCP_BASE}/v1/agents/{agent_id}/events", headers={"Authorization": f"Bearer {bob_token}"})
-        assert st == 403, f"BOLA MCP agent SSE expected 403, got {st}"
+        print("6. Testing cross-owner BOLA and token-mismatch rejection on MCP and GET /v1/events...", flush=True)
+        st, _, _, _ = req_raw(
+            "GET",
+            f"{MCP_BASE}/v1/events",
+            headers={"Authorization": f"Bearer {bob_token}", "X-Id-Token": alice_id_token},
+        )
+        assert st in (401, 403), f"mismatched access/id token expected 401/403, got {st}"
         st, _, _, _ = req_raw(
             "POST",
             f"{MCP_BASE}/mcp",
-            headers={"Authorization": f"Bearer {bob_token}", "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid},
+            headers={**bob_hdrs, "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid},
             body={"jsonrpc": "2.0", "id": 9, "method": "tools/list"},
         )
         assert st == 403, f"BOLA MCP session expected 403, got {st}"
         st, _, _, _ = req_raw(
             "DELETE",
             f"{MCP_BASE}/mcp",
-            headers={"Authorization": f"Bearer {alice_token}", "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid},
+            headers={**alice_hdrs, "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid},
         )
         assert st == 204
-        print("   PASS: cross-owner BOLA rejected on HTTP outlet, MCP agent SSE, and MCP session; DELETE /mcp -> 204", flush=True)
+        print("   PASS: token mismatch and cross-owner BOLA rejected; DELETE /mcp -> 204", flush=True)
 
         print("7. Testing independent tessera-worker and tessera-http restarts...", flush=True)
+        st, hdrs, _, _ = req_raw(
+            "POST",
+            f"{MCP_BASE}/mcp",
+            headers={**alice_hdrs, "Origin": MCP_BASE, "Accept": "application/json, text/event-stream"},
+            body={
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}},
+            },
+        )
+        assert st == 200
+        mcp_sid2 = hdrs.get("Mcp-Session-Id") or hdrs.get("mcp-session-id")
+        assert mcp_sid2
+
         stop_proc(procs["worker"])
         finish_stderr_tee(tees["worker"])
         launch("worker", spawn_worker)
         wait_ready(f"{WORKER_HEALTH_BASE}/readyz")
         r_st, _, r_evs, r_err = read_sse_events(
-            f"{HTTP_BASE}/v1/prompts",
+            f"{MCP_BASE}/mcp",
             method="POST",
-            headers={"Authorization": f"Bearer {alice_token}", "Accept": "text/event-stream"},
-            body={"agentId": agent_id, "messageId": str(uuid.uuid4()), "prompt": "Reply with one word: ok"},
-            stop_on_event="reply",
+            headers={**alice_hdrs, "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid2, "Accept": "application/json, text/event-stream"},
+            body={
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": "send_prompt", "arguments": {"generationId": str(uuid.uuid4()), "prompt": "Reply with one word: ok"}},
+            },
+            stop_on_event="__jsonrpc_result__",
             timeout=45,
         )
-        assert r_st == 200 and any(e["event"] == "reply" and json.loads(e["data"]).get("outcome") == "delivered" for e in r_evs), f"post-worker-restart failed: {r_st} {r_evs} {r_err}"
+        assert r_st == 200 and any('"outcome":"delivered"' in e["data"].replace(" ", "") for e in r_evs), f"post-worker-restart failed: {r_st} {r_evs} {r_err}"
 
         stop_proc(procs["http"])
         finish_stderr_tee(tees["http"])
         launch("http", spawn_http)
         wait_ready(f"{HTTP_BASE}/readyz")
         st_r2, _, replay2, _ = read_sse_events(
-            f"{HTTP_BASE}{events_url}",
-            headers={"Authorization": f"Bearer {alice_token}", "Last-Event-ID": "0-0"},
+            f"{MCP_BASE}/v1/events",
+            headers={**alice_hdrs, "Last-Event-ID": "0-0"},
             stop_on_event="reply",
             timeout=10,
         )
         assert st_r2 == 200 and any(e["event"] == "reply" and e["id"] == reply_ev["id"] for e in replay2)
         r2_st, _, r2_evs, _ = read_sse_events(
-            f"{HTTP_BASE}/v1/prompts",
+            f"{MCP_BASE}/mcp",
             method="POST",
-            headers={"Authorization": f"Bearer {alice_token}", "Accept": "text/event-stream"},
-            body={"agentId": agent_id, "messageId": str(uuid.uuid4()), "prompt": "Reply with one word: ok"},
-            stop_on_event="reply",
+            headers={**alice_hdrs, "Origin": MCP_BASE, "Mcp-Session-Id": mcp_sid2, "Accept": "application/json, text/event-stream"},
+            body={
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": "send_prompt", "arguments": {"generationId": str(uuid.uuid4()), "prompt": "Reply with one word: ok"}},
+            },
+            stop_on_event="__jsonrpc_result__",
             timeout=25,
         )
-        assert r2_st == 200 and any(e["event"] == "reply" and json.loads(e["data"]).get("outcome") == "delivered" for e in r2_evs)
+        assert r2_st == 200 and any('"outcome":"delivered"' in e["data"].replace(" ", "") for e in r2_evs)
         print("   PASS: independent worker & HTTP restarts preserved keys, durable streams, and live streaming", flush=True)
 
         print(f"\nALL LOCAL STACK E2E PROOFS PASSED! Logs saved in {log_dir}", flush=True)

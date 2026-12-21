@@ -81,8 +81,8 @@ fn base_wire(attachments: Value) -> Value {
         "v": 1,
         "agentId": "agent-att",
         "interfaceId": "web",
-        "messageText": "please inspect these",
-        "messageId": "m-att-1",
+        "prompt": "please inspect these",
+        "generationId": "m-att-1",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-12-15T10:00:00.000Z",
         "attachments": attachments,
@@ -237,7 +237,7 @@ fn render_estimate_and_compaction_sanitize_match_contract() {
     let RenderedUserContent::Parts(parts) = rendered else {
         panic!("expected multimodal parts");
     };
-    // Whitespace-only messageText is omitted when attachments are present.
+    // Whitespace-only prompt is omitted when attachments are present.
     assert_eq!(parts.len(), 3);
     assert!(
         matches!(&parts[0], UserContentPart::ImageUrl { url } if url.starts_with("data:image/png;base64,"))

@@ -35,12 +35,12 @@ fn id(tag: &str) -> String {
     format!("t7-{tag}-{}", it_support::run_suffix())
 }
 
-fn delivered_body(message_id: &str, applied: &[&str]) -> Value {
+fn delivered_body(generation_id: &str, applied: &[&str]) -> Value {
     json!({
         "v": 1,
         "agentId": "agent-it",
         "interfaceId": "web",
-        "messageId": message_id,
+        "generationId": generation_id,
         "outcome": "delivered",
         "replyText": STUB_REPLY_TEXT,
         "steering": {"applied": applied},
@@ -99,14 +99,14 @@ async fn mcp_with_steering(infra: &Infra, bound_id: &str) -> ServedMcp {
     ServedMcp::start(router, shutdown).await
 }
 
-async fn enqueue_callback(infra: &Infra, message_id: &str) {
+async fn enqueue_callback(infra: &Infra, generation_id: &str) {
     let inlet = infra.inlet(InletKnobs::from(&infra.intake_config(64)));
     let outcome = inlet
         .push(Push {
-            message_id: message_id.to_owned(),
+            generation_id: generation_id.to_owned(),
             agent_id: "agent-it".into(),
             interface_id: "web".into(),
-            envelope_json: normalized(&envelope(message_id)),
+            envelope_json: normalized(&envelope(generation_id)),
         })
         .await;
     assert_eq!(
@@ -117,7 +117,7 @@ async fn enqueue_callback(infra: &Infra, message_id: &str) {
     );
 }
 
-async fn steer(base: &str, message_id: &str, steering_id: &str, text: &str) -> (u16, Value) {
+async fn steer(base: &str, generation_id: &str, steering_id: &str, text: &str) -> (u16, Value) {
     let response = reqwest::Client::new()
         .post(format!("{base}/mcp"))
         .bearer_auth(token())
@@ -129,7 +129,7 @@ async fn steer(base: &str, message_id: &str, steering_id: &str, text: &str) -> (
             "params": {
                 "name": "steer_generation",
                 "arguments": {
-                    "generationId": message_id,
+                    "generationId": generation_id,
                     "steeringId": steering_id,
                     "text": text
                 }
@@ -189,9 +189,13 @@ impl Responder for TwoBoundary {
         cancel: CancellationToken,
     ) -> Result<Reply, AttemptError> {
         let boundary = || async {
-            let read = drain(&mut self.redis.clone(), &self.keys, envelope.message_id())
-                .await
-                .map_err(|error| AttemptError::Retryable(error.to_string()))?;
+            let read = drain(
+                &mut self.redis.clone(),
+                &self.keys,
+                envelope.generation_id(),
+            )
+            .await
+            .map_err(|error| AttemptError::Retryable(error.to_string()))?;
             self.reads.lock().unwrap().push(
                 read.entries
                     .iter()
@@ -237,11 +241,11 @@ impl Responder for TwoBoundary {
 async fn mid_generation_steer_lands_on_the_next_boundary_and_rides_applied() {
     let infra = Infra::new(false).await;
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
-    let message_id = id("midgen");
-    let mcp = mcp_with_steering(&infra, &message_id).await;
+    let generation_id = id("midgen");
+    let mcp = mcp_with_steering(&infra, &generation_id).await;
     let (boundary, entered) = TwoBoundary::new(infra.redis.clone(), infra.keys.clone());
     let drain = infra.start_drain(&receiver.url(), boundary.clone(), fast_knobs());
-    enqueue_callback(&infra, &message_id).await;
+    enqueue_callback(&infra, &generation_id).await;
 
     tokio::time::timeout(Duration::from_secs(10), entered)
         .await
@@ -249,7 +253,7 @@ async fn mid_generation_steer_lands_on_the_next_boundary_and_rides_applied() {
         .expect("boundary 1 signals entry");
     // The retry posts byte-identically: accepted both times, one set member.
     for _ in 0..2 {
-        let (status, body) = steer(&mcp.base, &message_id, "s-mid", "steer the turn").await;
+        let (status, body) = steer(&mcp.base, &generation_id, "s-mid", "steer the turn").await;
         assert_eq!(status, 200);
         assert_eq!(tool_ok_payload(&body)["accepted"], true);
     }
@@ -259,7 +263,7 @@ async fn mid_generation_steer_lands_on_the_next_boundary_and_rides_applied() {
     let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
     assert_eq!(
         only(&callbacks).body,
-        delivered_body(&message_id, &["s-mid"])
+        delivered_body(&generation_id, &["s-mid"])
     );
     assert_eq!(
         *boundary.reads.lock().unwrap(),
@@ -267,22 +271,22 @@ async fn mid_generation_steer_lands_on_the_next_boundary_and_rides_applied() {
         "boundary 1 read empty; the mid-generation steer landed on boundary 2"
     );
     {
-        let record = infra.record(&message_id).await;
+        let record = infra.record(&generation_id).await;
         assert!(
             !record.contains_key("steeringCount") && !record.contains_key("steeringJson"),
             "the settle HDEL cleared the pending steering"
         );
     }
     assert_eq!(
-        infra.record_status(&message_id).await.as_deref(),
+        infra.record_status(&generation_id).await.as_deref(),
         Some("settled"),
         "every outcome settle writes the settled status"
     );
-    let (status, body) = steer(&mcp.base, &message_id, "s-late", "too late").await;
+    let (status, body) = steer(&mcp.base, &generation_id, "s-late", "too late").await;
     assert_eq!(status, 200);
     assert_eq!(body["result"]["isError"], true);
     {
-        let record = infra.record(&message_id).await;
+        let record = infra.record(&generation_id).await;
         assert!(
             !record.contains_key("steeringCount") && !record.contains_key("steeringJson"),
             "the refused post appended nothing"
@@ -298,23 +302,23 @@ async fn mid_generation_steer_lands_on_the_next_boundary_and_rides_applied() {
 async fn post_settle_steering_409s_then_accepts_after_the_mark_expires() {
     let infra = Infra::new(false).await;
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
-    let message_id = id("expire");
-    let mcp = mcp_with_steering(&infra, &message_id).await;
+    let generation_id = id("expire");
+    let mcp = mcp_with_steering(&infra, &generation_id).await;
     let knobs = DrainKnobs {
         record_ttl_seconds: 2,
         ..fast_knobs()
     };
     let drain = infra.start_drain(&receiver.url(), StubResponder::default(), knobs);
-    enqueue_callback(&infra, &message_id).await;
+    enqueue_callback(&infra, &generation_id).await;
 
     receiver.wait_for(1, SETTLE_WITHIN).await;
     // The outlet post precedes the marks MULTI, so the mark may land just
     // after the callback: wait for it while the 2 s TTL still holds.
     wait_until(Duration::from_secs(10), "the settled status", || async {
-        infra.record_status(&message_id).await.as_deref() == Some("settled")
+        infra.record_status(&generation_id).await.as_deref() == Some("settled")
     })
     .await;
-    let (status, body) = steer(&mcp.base, &message_id, "s-late", "too late").await;
+    let (status, body) = steer(&mcp.base, &generation_id, "s-late", "too late").await;
     assert_eq!(status, 200);
     assert_eq!(body["result"]["isError"], true);
     let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
@@ -322,14 +326,14 @@ async fn post_settle_steering_409s_then_accepts_after_the_mark_expires() {
     wait_until(
         Duration::from_secs(10),
         "the settled-mark to expire",
-        || async { infra.record_status(&message_id).await.is_none() },
+        || async { infra.record_status(&generation_id).await.is_none() },
     )
     .await;
-    let (status, body) = steer(&mcp.base, &message_id, "s-after", "back again").await;
+    let (status, body) = steer(&mcp.base, &generation_id, "s-after", "back again").await;
     assert_eq!(status, 200, "mark expiry returns late posts to accepted");
     assert_eq!(tool_ok_payload(&body)["accepted"], true);
     let members: Vec<Value> =
-        serde_json::from_str(infra.record(&message_id).await["steeringJson"].as_str())
+        serde_json::from_str(infra.record(&generation_id).await["steeringJson"].as_str())
             .expect("pending steering rides the record as JSON");
     assert_eq!(members.len(), 1);
     infra.wait_queue_empty(Duration::from_secs(10)).await;

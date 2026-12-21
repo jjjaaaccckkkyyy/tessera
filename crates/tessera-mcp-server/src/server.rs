@@ -300,10 +300,7 @@ fn is_expired(expires_epoch_secs: u64) -> bool {
 }
 
 fn event_generation_id(payload: &Value) -> Option<&str> {
-    payload
-        .get("generationId")
-        .or_else(|| payload.get("messageId"))
-        .and_then(Value::as_str)
+    payload.get("generationId").and_then(Value::as_str)
 }
 
 async fn mcp_post<I: Inlet>(
@@ -1142,7 +1139,7 @@ async fn handle_send_prompt<I: Inlet>(
                 });
 
             let push = Push {
-                message_id: generation_id.clone(),
+                generation_id: generation_id.clone(),
                 agent_id: agent_id.clone(),
                 interface_id: interface_id_final,
                 envelope_json: envelope.to_json(),

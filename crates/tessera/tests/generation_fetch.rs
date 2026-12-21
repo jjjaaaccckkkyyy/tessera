@@ -31,17 +31,17 @@ fn envelope(wire: Value) -> tessera::envelope::Envelope {
     validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap()
 }
 
-fn base(message_id: &str) -> Value {
+fn base(generation_id: &str) -> Value {
     json!({
         "v": 1, "agentId": "agent-t12", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "read this page", "messageId": message_id,
+        "prompt": "read this page", "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
     })
 }
 
-fn with_fetch(message_id: &str, fetch: Value) -> tessera::envelope::Envelope {
-    let mut wire = base(message_id);
+fn with_fetch(generation_id: &str, fetch: Value) -> tessera::envelope::Envelope {
+    let mut wire = base(generation_id);
     wire["fetch"] = fetch;
     envelope(wire)
 }
@@ -249,8 +249,8 @@ mod production {
         }
     }
 
-    fn fetch_push(message_id: &str) -> tessera::envelope::Envelope {
-        let mut wire = base(message_id);
+    fn fetch_push(generation_id: &str) -> tessera::envelope::Envelope {
+        let mut wire = base(generation_id);
         wire["fetch"] = json!({});
         wire["inference"] = json!([{"service": "openrouter", "model": "mock/fetch-then-answer"}]);
         envelope(wire)

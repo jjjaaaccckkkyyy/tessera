@@ -45,17 +45,17 @@ fn envelope(wire: Value) -> tessera::envelope::Envelope {
     validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap()
 }
 
-fn base(message_id: &str) -> Value {
+fn base(generation_id: &str) -> Value {
     json!({
         "v": 1, "agentId": "agent-t12", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "what is new", "messageId": message_id,
+        "prompt": "what is new", "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
     })
 }
 
-fn with_search(message_id: &str, search: Value) -> tessera::envelope::Envelope {
-    let mut wire = base(message_id);
+fn with_search(generation_id: &str, search: Value) -> tessera::envelope::Envelope {
+    let mut wire = base(generation_id);
     wire["search"] = search;
     envelope(wire)
 }
@@ -499,8 +499,8 @@ mod production {
         }
     }
 
-    fn search_push(message_id: &str) -> tessera::envelope::Envelope {
-        let mut wire = base(message_id);
+    fn search_push(generation_id: &str) -> tessera::envelope::Envelope {
+        let mut wire = base(generation_id);
         wire["search"] = json!({"provider": ["brave"]});
         wire["inference"] = json!([{"service": "openrouter", "model": "mock/search-then-answer"}]);
         envelope(wire)

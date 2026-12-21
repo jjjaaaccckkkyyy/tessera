@@ -73,7 +73,6 @@ fn prepare_envelope_stamps_identity_and_defaults_strictly() {
     assert_eq!(env.interface_id(), "mcp");
     assert_eq!(env.session_id(), "default");
     assert_eq!(env.prompt(), "  keep indentation\nline 2");
-    assert_eq!(env.message_text(), "  keep indentation\nline 2");
     assert_eq!(
         env.queued_at(),
         ts.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -97,7 +96,6 @@ fn prepare_envelope_stamps_identity_and_defaults_strictly() {
     // Generated generationId is a valid UUID v4.
     let parsed = uuid::Uuid::parse_str(env.generation_id()).expect("uuid parses");
     assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
-    assert_eq!(env.message_id(), env.generation_id());
 }
 
 #[test]
@@ -183,7 +181,6 @@ fn prepare_envelope_preserves_non_sse_outlet_and_system_prompt_template() {
             label: Some("production".into()),
         })
     );
-    assert_eq!(env.prompt_selection(), env.system_prompt_template());
     assert_eq!(
         env.json()["systemPromptTemplate"],
         json!({ "name": "tessera-ops", "label": "production" })
@@ -260,10 +257,10 @@ fn prepare_envelope_preserves_generation_knobs_and_validates_bounds() {
 }
 
 #[test]
-fn validate_envelope_dual_accepts_new_and_legacy_wire_shapes() {
+fn validate_envelope_accepts_canonical_shape_and_rejects_legacy_wire_keys() {
     let route = default_route();
 
-    // New shape: generationId, string prompt, object systemPromptTemplate.
+    // Canonical shape: generationId, string prompt, object systemPromptTemplate.
     let new_wire = json!({
         "v": 1,
         "agentId": "a-1",
@@ -276,9 +273,7 @@ fn validate_envelope_dual_accepts_new_and_legacy_wire_shapes() {
     });
     let new_env = validate_envelope(&new_wire, &route).unwrap();
     assert_eq!(new_env.generation_id(), "gen-1");
-    assert_eq!(new_env.message_id(), "gen-1");
     assert_eq!(new_env.prompt(), "hello world");
-    assert_eq!(new_env.message_text(), "hello world");
     assert_eq!(
         new_env.system_prompt_template(),
         Some(PromptSelection {
@@ -286,9 +281,8 @@ fn validate_envelope_dual_accepts_new_and_legacy_wire_shapes() {
             label: Some("staging".into()),
         })
     );
-    assert_eq!(new_env.prompt_selection(), new_env.system_prompt_template());
 
-    // Legacy shape: messageId, messageText, object prompt.
+    // Legacy shape: messageId, messageText, object prompt are rejected.
     let legacy_wire = json!({
         "v": 1,
         "agentId": "a-1",
@@ -299,24 +293,23 @@ fn validate_envelope_dual_accepts_new_and_legacy_wire_shapes() {
         "triage": { "confidence": 1, "gate": 0.5, "questions": [] },
         "queuedAt": "2026-12-21T03:45:12.000Z"
     });
-    let legacy_env = validate_envelope(&legacy_wire, &route).unwrap();
-    assert_eq!(legacy_env.generation_id(), "msg-1");
-    assert_eq!(legacy_env.message_id(), "msg-1");
-    assert_eq!(legacy_env.prompt(), "legacy hello");
-    assert_eq!(legacy_env.message_text(), "legacy hello");
-    assert_eq!(
-        legacy_env.system_prompt_template(),
-        Some(PromptSelection {
-            name: "core-v1".into(),
-            label: Some("production".into()),
-        })
-    );
-    assert_eq!(
-        legacy_env.prompt_selection(),
-        legacy_env.system_prompt_template()
-    );
-    assert!(legacy_env.json().get("generationId").is_none());
-    assert!(legacy_env.json().get("systemPromptTemplate").is_none());
+    let err = validate_envelope(&legacy_wire, &route).unwrap_err();
+    assert!(err.contains("prompt"), "unexpected error: {err}");
+
+    let mut legacy_msg_id = new_wire.clone();
+    legacy_msg_id
+        .as_object_mut()
+        .unwrap()
+        .remove("generationId");
+    legacy_msg_id["messageId"] = json!("msg-1");
+    let err = validate_envelope(&legacy_msg_id, &route).unwrap_err();
+    assert!(err.contains("generationId"), "unexpected error: {err}");
+
+    let mut legacy_msg_text = new_wire.clone();
+    legacy_msg_text.as_object_mut().unwrap().remove("prompt");
+    legacy_msg_text["messageText"] = json!("legacy hello");
+    let err = validate_envelope(&legacy_msg_text, &route).unwrap_err();
+    assert!(err.contains("prompt"), "unexpected error: {err}");
 
     // Invalid empty generationId rejected.
     let mut bad_gen = new_wire.clone();
@@ -324,7 +317,7 @@ fn validate_envelope_dual_accepts_new_and_legacy_wire_shapes() {
     let err = validate_envelope(&bad_gen, &route).unwrap_err();
     assert!(err.contains("generationId"), "unexpected error: {err}");
 
-    // Empty string prompt allowed at validate_envelope seam (matches messageText).
+    // Empty string prompt allowed at validate_envelope seam.
     let mut empty_prompt = new_wire.clone();
     empty_prompt["prompt"] = json!("");
     assert_eq!(
@@ -343,7 +336,7 @@ fn validate_envelope_dual_accepts_new_and_legacy_wire_shapes() {
 }
 
 #[test]
-fn callback_body_and_plan_event_accept_generation_id() {
+fn callback_body_and_plan_event_require_generation_id() {
     let env = prepare_envelope(
         &identity("agent-1", None),
         PrepareEnvelopeInput {
@@ -357,40 +350,42 @@ fn callback_body_and_plan_event_accept_generation_id() {
     .unwrap();
 
     let delivered = CallbackBody::delivered(&env, "ok".into(), Map::new());
-    assert_eq!(delivered.generation_id(), "gen-cb-1");
-    assert_eq!(delivered.message_id, "gen-cb-1");
+    assert_eq!(delivered.generation_id, "gen-cb-1");
+    let delivered_json = serde_json::to_value(&delivered).unwrap();
+    assert_eq!(delivered_json["generationId"], "gen-cb-1");
+    assert!(delivered_json.get("messageId").is_none());
 
     let failed = CallbackBody::failed(&env, "boom");
-    assert_eq!(failed.generation_id(), "gen-cb-1");
+    assert_eq!(failed.generation_id, "gen-cb-1");
 
     let cb_from_gen_id: CallbackBody = serde_json::from_value(json!({
         "v": 1,
         "agentId": "agent-1",
         "interfaceId": "mcp",
         "generationId": "gen-from-wire",
+        "providerGenerationId": "gen-mock-1",
         "outcome": "delivered",
         "replyText": "done"
     }))
     .unwrap();
-    assert_eq!(cb_from_gen_id.generation_id(), "gen-from-wire");
-
-    // Existing delivered callbacks carry the LLM provider's generationId inside `extra`.
-    // Keep it intact whenever legacy `messageId` is present.
-    let cb_with_provider_gen: CallbackBody = serde_json::from_value(json!({
-        "v": 1,
-        "agentId": "agent-1",
-        "interfaceId": "web",
-        "messageId": "msg-push-1",
-        "generationId": "gen-mock-1",
-        "outcome": "delivered",
-        "replyText": "done"
-    }))
-    .unwrap();
-    assert_eq!(cb_with_provider_gen.message_id, "msg-push-1");
-    assert_eq!(cb_with_provider_gen.generation_id(), "msg-push-1");
+    assert_eq!(cb_from_gen_id.generation_id, "gen-from-wire");
     assert_eq!(
-        cb_with_provider_gen.extra.get("generationId"),
+        cb_from_gen_id.extra.get("providerGenerationId"),
         Some(&json!("gen-mock-1"))
+    );
+
+    // Legacy messageId-only callback payload is rejected.
+    assert!(
+        serde_json::from_value::<CallbackBody>(json!({
+            "v": 1,
+            "agentId": "agent-1",
+            "interfaceId": "web",
+            "messageId": "msg-push-1",
+            "providerGenerationId": "gen-mock-1",
+            "outcome": "delivered",
+            "replyText": "done"
+        }))
+        .is_err()
     );
 
     let plan = PlanEvent::new(
@@ -404,7 +399,10 @@ fn callback_body_and_plan_event_accept_generation_id() {
         vec![PlanSource::ReportPlan],
     )
     .unwrap();
-    assert_eq!(plan.generation_id(), "gen-plan-1");
+    assert_eq!(plan.generation_id, "gen-plan-1");
+    let plan_json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(plan_json["generationId"], "gen-plan-1");
+    assert!(plan_json.get("messageId").is_none());
 
     let plan_from_gen_id: PlanEvent = serde_json::from_value(json!({
         "v": 1,
@@ -421,5 +419,24 @@ fn callback_body_and_plan_event_accept_generation_id() {
         "sources": ["report_plan"]
     }))
     .unwrap();
-    assert_eq!(plan_from_gen_id.generation_id(), "gen-plan-wire");
+    assert_eq!(plan_from_gen_id.generation_id, "gen-plan-wire");
+
+    // Legacy messageId-only plan event payload is rejected.
+    assert!(
+        serde_json::from_value::<PlanEvent>(json!({
+            "v": 1,
+            "event": "working-lines",
+            "ephemeral": true,
+            "agentId": "agent-1",
+            "interfaceId": "mcp",
+            "messageId": "msg-plan-wire",
+            "attemptId": "att-1",
+            "iteration": 1,
+            "nextIteration": 2,
+            "emittedAt": "2026-12-21T03:45:12.000Z",
+            "text": "Working on it",
+            "sources": ["report_plan"]
+        }))
+        .is_err()
+    );
 }

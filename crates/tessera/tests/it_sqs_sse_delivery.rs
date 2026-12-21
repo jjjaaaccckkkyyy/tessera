@@ -71,8 +71,8 @@ async fn unregistered_sse_stream_is_poisoned_without_invoking_responder() {
         "agentId": "agent-it",
         "interfaceId": "web",
         "outlet": {"service": "sse", "target": {"outletId": "unregistered-outlet"}},
-        "messageText": "hello",
-        "messageId": missing_msg,
+        "prompt": "hello",
+        "generationId": missing_msg,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
@@ -130,8 +130,8 @@ async fn retried_settlement_uses_the_original_stored_reply() {
         "agentId": "agent-it",
         "interfaceId": "web",
         "outlet": {"service": "sse", "target": {"outletId": outlet_id}},
-        "messageText": "second push",
-        "messageId": retry_msg,
+        "prompt": "second push",
+        "generationId": retry_msg,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });

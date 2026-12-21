@@ -102,7 +102,7 @@ impl Harness {
 
     fn envelope_with_session(
         &self,
-        message_id: &str,
+        generation_id: &str,
         text: &str,
         session_id: Option<&str>,
     ) -> Envelope {
@@ -110,8 +110,8 @@ impl Harness {
             "v": 1,
             "agentId": self.agent,
             "interfaceId": self.interface,
-            "messageText": text,
-            "messageId": message_id,
+            "prompt": text,
+            "generationId": generation_id,
             "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-18T10:00:00.000Z"
         });
@@ -122,8 +122,8 @@ impl Harness {
             .expect("the fixture is valid")
     }
 
-    fn envelope(&self, message_id: &str, text: &str) -> Envelope {
-        self.envelope_with_session(message_id, text, None)
+    fn envelope(&self, generation_id: &str, text: &str) -> Envelope {
+        self.envelope_with_session(generation_id, text, None)
     }
 }
 
@@ -322,7 +322,7 @@ async fn appends_preserve_a_compaction_written_summary() {
 
     let envelope = h.envelope("msg-9", "more bridge talk");
     let count = store
-        .append_delivered(&key, envelope.message_text(), "indeed")
+        .append_delivered(&key, envelope.prompt(), "indeed")
         .await
         .unwrap();
     assert_eq!(count, 2);

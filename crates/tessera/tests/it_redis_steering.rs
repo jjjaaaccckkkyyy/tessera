@@ -259,9 +259,9 @@ impl DoorHarness {
 
     /// Invokes MCP `steer_generation` and translates the outcome back into
     /// `(http_status, body)` for steering contract assertions.
-    async fn steer(&self, message_id: &str, body: &Value) -> (u16, Value) {
+    async fn steer(&self, generation_id: &str, body: &Value) -> (u16, Value) {
         let mut args = body.as_object().cloned().unwrap_or_default();
-        args.insert("generationId".into(), json!(message_id));
+        args.insert("generationId".into(), json!(generation_id));
         let rpc = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -325,9 +325,9 @@ impl DoorHarness {
         (status, serde_json::from_str(body).unwrap_or(Value::Null))
     }
 
-    async fn members(&self, message_id: &str) -> Vec<Value> {
+    async fn members(&self, generation_id: &str) -> Vec<Value> {
         let raw: Vec<Option<String>> = redis::cmd("HMGET")
-            .arg(self.keys.generation_record(message_id))
+            .arg(self.keys.generation_record(generation_id))
             .arg("steeringJson")
             .query_async(&mut self.redis.clone())
             .await
@@ -342,9 +342,9 @@ impl DoorHarness {
         parsed
     }
 
-    async fn record_status(&self, message_id: &str) -> Option<String> {
+    async fn record_status(&self, generation_id: &str) -> Option<String> {
         let status: Vec<Option<String>> = redis::cmd("HMGET")
-            .arg(self.keys.generation_record(message_id))
+            .arg(self.keys.generation_record(generation_id))
             .arg("status")
             .query_async(&mut self.redis.clone())
             .await
@@ -409,26 +409,26 @@ fn steer_body(steering_id: &str, text: &str) -> Value {
 
 #[tokio::test]
 async fn accepted_steer_stores_one_member_with_a_refreshed_ttl_and_no_seen_mark() {
-    let message_id = id("accept");
-    let harness = DoorHarness::for_generations(&[&message_id]).await;
+    let generation_id = id("accept");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     let (status, body) = harness
-        .steer(&message_id, &steer_body("steer-1", "answer now"))
+        .steer(&generation_id, &steer_body("steer-1", "answer now"))
         .await;
     assert_eq!(status, 200);
     assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     assert_eq!(
-        harness.members(&message_id).await,
+        harness.members(&generation_id).await,
         [json!({"steeringId": "steer-1", "text": "answer now"})]
     );
     let ttl = harness
-        .ttl(&harness.keys.generation_record(&message_id))
+        .ttl(&harness.keys.generation_record(&generation_id))
         .await;
     assert!(
         ttl > 0 && ttl <= 900,
         "the append carries its expiry: {ttl}"
     );
     assert!(
-        !harness.exists(&harness.keys.seen(&message_id)).await,
+        !harness.exists(&harness.keys.seen(&generation_id)).await,
         "steering writes no seen-mark"
     );
     assert!(
@@ -440,22 +440,22 @@ async fn accepted_steer_stores_one_member_with_a_refreshed_ttl_and_no_seen_mark(
 
 #[tokio::test]
 async fn identical_reposts_dedupe_byte_identically_and_refresh_the_ttl() {
-    let message_id = id("dupe");
-    let harness = DoorHarness::for_generations(&[&message_id]).await;
+    let generation_id = id("dupe");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     for _ in 0..2 {
         let (status, body) = harness
-            .steer(&message_id, &steer_body("steer-1", "first post"))
+            .steer(&generation_id, &steer_body("steer-1", "first post"))
             .await;
         assert_eq!(status, 200);
         assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     }
     assert_eq!(
-        harness.members(&message_id).await,
+        harness.members(&generation_id).await,
         [json!({"steeringId": "steer-1", "text": "first post"})]
     );
     assert!(
         harness
-            .ttl(&harness.keys.generation_record(&message_id))
+            .ttl(&harness.keys.generation_record(&generation_id))
             .await
             > 0
     );
@@ -464,24 +464,24 @@ async fn identical_reposts_dedupe_byte_identically_and_refresh_the_ttl() {
 
 #[tokio::test]
 async fn same_id_with_different_text_is_a_second_member_never_merged() {
-    let message_id = id("second");
-    let harness = DoorHarness::for_generations(&[&message_id]).await;
+    let generation_id = id("second");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     assert_eq!(
         harness
-            .steer(&message_id, &steer_body("steer-1", "first post"))
+            .steer(&generation_id, &steer_body("steer-1", "first post"))
             .await
             .0,
         200
     );
     assert_eq!(
         harness
-            .steer(&message_id, &steer_body("steer-1", "edited post"))
+            .steer(&generation_id, &steer_body("steer-1", "edited post"))
             .await
             .0,
         200
     );
     assert_eq!(
-        harness.members(&message_id).await,
+        harness.members(&generation_id).await,
         [
             json!({"steeringId": "steer-1", "text": "edited post"}),
             json!({"steeringId": "steer-1", "text": "first post"}),
@@ -492,18 +492,18 @@ async fn same_id_with_different_text_is_a_second_member_never_merged() {
 
 #[tokio::test]
 async fn drain_returns_entries_in_append_order() {
-    let message_id = id("order");
-    let harness = DoorHarness::for_generations(&[&message_id]).await;
+    let generation_id = id("order");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     for (n, text) in ["alpha", "beta", "gamma"].iter().enumerate() {
         assert_eq!(
             harness
-                .steer(&message_id, &steer_body(&format!("s-{n}"), text))
+                .steer(&generation_id, &steer_body(&format!("s-{n}"), text))
                 .await
                 .0,
             200
         );
     }
-    let read = drain(&mut harness.redis.clone(), &harness.keys, &message_id)
+    let read = drain(&mut harness.redis.clone(), &harness.keys, &generation_id)
         .await
         .unwrap();
     assert_eq!(
@@ -519,7 +519,7 @@ async fn drain_returns_entries_in_append_order() {
 #[tokio::test]
 async fn bad_key_401s_and_appends_nothing() {
     let harness = DoorHarness::standard().await;
-    let message_id = id("auth");
+    let generation_id = id("auth");
     let valid = token();
     let mut tampered = valid.clone();
     let last = tampered.pop().unwrap();
@@ -531,7 +531,7 @@ async fn bad_key_401s_and_appends_nothing() {
         "params": {
             "name": "steer_generation",
             "arguments": {
-                "generationId": message_id,
+                "generationId": generation_id,
                 "steeringId": "steer-1",
                 "text": "nope"
             }
@@ -554,14 +554,14 @@ async fn bad_key_401s_and_appends_nothing() {
         .await
         .unwrap();
     assert_eq!(dup.status().as_u16(), 401);
-    assert!(harness.members(&message_id).await.is_empty());
+    assert!(harness.members(&generation_id).await.is_empty());
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn pointed_400_table_for_malformed_steering_bodies() {
-    let message_id = id("bad");
-    let harness = DoorHarness::for_generations(&[&message_id]).await;
+    let generation_id = id("bad");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     let cases: Vec<(Value, &str)> = vec![
         (
             json!({"steeringId": "s", "text": "t", "extra": 1}),
@@ -581,32 +581,32 @@ async fn pointed_400_table_for_malformed_steering_bodies() {
         ),
     ];
     for (wire, _detail) in &cases {
-        let (status, body) = harness.steer(&message_id, wire).await;
+        let (status, body) = harness.steer(&generation_id, wire).await;
         assert_eq!(status, 200, "wire: {wire}");
         assert_eq!(body["result"]["isError"], true, "wire: {wire}: {body}");
-        assert!(harness.members(&message_id).await.is_empty());
+        assert!(harness.members(&generation_id).await.is_empty());
     }
     let (status, _) = harness
         .request("POST", "/mcp", Some("definitely not json"), Some(&token()))
         .await;
     assert_eq!(status, 400);
-    assert!(harness.members(&message_id).await.is_empty());
+    assert!(harness.members(&generation_id).await.is_empty());
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn settled_mark_409s_before_dedupe_and_appends_nothing() {
-    let message_id = id("settled");
-    let harness = DoorHarness::for_generations(&[&message_id]).await;
+    let generation_id = id("settled");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     assert_eq!(
         harness
-            .steer(&message_id, &steer_body("steer-1", "in time"))
+            .steer(&generation_id, &steer_body("steer-1", "in time"))
             .await
             .0,
         200
     );
     let _: () = redis::cmd("HSET")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .arg("status")
         .arg("settled")
         .arg("settledAtMs")
@@ -615,12 +615,12 @@ async fn settled_mark_409s_before_dedupe_and_appends_nothing() {
         .await
         .unwrap();
     let (status, body) = harness
-        .steer(&message_id, &steer_body("steer-1", "in time"))
+        .steer(&generation_id, &steer_body("steer-1", "in time"))
         .await;
     assert_eq!(status, 200, "the settled gate runs before dedupe");
     assert_eq!(body["result"]["isError"], true);
     assert_eq!(
-        harness.members(&message_id).await,
+        harness.members(&generation_id).await,
         [json!({"steeringId": "steer-1", "text": "in time"})],
         "the refused post left no second member"
     );
@@ -628,70 +628,70 @@ async fn settled_mark_409s_before_dedupe_and_appends_nothing() {
 }
 
 #[tokio::test]
-async fn unknown_message_id_accepts_silently() {
-    let message_id = id("unknown");
-    let harness = DoorHarness::for_generations(&[&message_id]).await;
+async fn unknown_generation_id_accepts_silently() {
+    let generation_id = id("unknown");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     let (status, body) = harness
-        .steer(&message_id, &steer_body("steer-1", "anyone?"))
+        .steer(&generation_id, &steer_body("steer-1", "anyone?"))
         .await;
     assert_eq!(status, 200);
     assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     assert_eq!(
-        harness.members(&message_id).await,
+        harness.members(&generation_id).await,
         [json!({"steeringId": "steer-1", "text": "anyone?"})]
     );
     assert!(
         harness
-            .ttl(&harness.keys.generation_record(&message_id))
+            .ttl(&harness.keys.generation_record(&generation_id))
             .await
             > 0
     );
-    assert!(harness.record_status(&message_id).await.is_none());
+    assert!(harness.record_status(&generation_id).await.is_none());
     assert!(harness.pushes.lock().unwrap().is_empty());
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn every_accepted_append_refreshes_the_set_ttl() {
-    let message_id = id("ttl");
-    let harness = DoorHarness::with_knobs_and_generations(2, 8192, &[&message_id]).await;
+    let generation_id = id("ttl");
+    let harness = DoorHarness::with_knobs_and_generations(2, 8192, &[&generation_id]).await;
     assert_eq!(
         harness
-            .steer(&message_id, &steer_body("steer-1", "one"))
+            .steer(&generation_id, &steer_body("steer-1", "one"))
             .await
             .0,
         200
     );
     assert_eq!(
         harness
-            .ttl(&harness.keys.generation_record(&message_id))
+            .ttl(&harness.keys.generation_record(&generation_id))
             .await,
         2
     );
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(
         harness
-            .ttl(&harness.keys.generation_record(&message_id))
+            .ttl(&harness.keys.generation_record(&generation_id))
             .await
             <= 1
     );
     assert_eq!(
         harness
-            .steer(&message_id, &steer_body("steer-2", "two"))
+            .steer(&generation_id, &steer_body("steer-2", "two"))
             .await
             .0,
         200
     );
     assert_eq!(
         harness
-            .ttl(&harness.keys.generation_record(&message_id))
+            .ttl(&harness.keys.generation_record(&generation_id))
             .await,
         2
     );
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(
         harness
-            .steer(&message_id, &steer_body("steer-2", "two"))
+            .steer(&generation_id, &steer_body("steer-2", "two"))
             .await
             .0,
         200,
@@ -699,11 +699,11 @@ async fn every_accepted_append_refreshes_the_set_ttl() {
     );
     assert_eq!(
         harness
-            .ttl(&harness.keys.generation_record(&message_id))
+            .ttl(&harness.keys.generation_record(&generation_id))
             .await,
         2
     );
-    assert_eq!(harness.members(&message_id).await.len(), 2);
+    assert_eq!(harness.members(&generation_id).await.len(), 2);
     harness.teardown().await;
 }
 
@@ -750,15 +750,15 @@ async fn freeform_segments_accept_but_queries_methods_and_bad_encoding_404() {
 
 #[tokio::test]
 async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
-    let message_id = id("cap");
-    let harness = DoorHarness::for_generations(&[&message_id]).await;
+    let generation_id = id("cap");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     let client = reqwest::Client::new();
     let auth = token();
     let id_tok = id_token();
     let posts = (0..80).map(|n| {
         let client = client.clone();
         let base = harness.base.clone();
-        let message_id = message_id.clone();
+        let generation_id = generation_id.clone();
         let auth = auth.clone();
         let id_tok = id_tok.clone();
         let body = json!({
@@ -768,7 +768,7 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
             "params": {
                 "name": "steer_generation",
                 "arguments": {
-                    "generationId": message_id,
+                    "generationId": generation_id,
                     "steeringId": format!("s-{n}"),
                     "text": format!("text-{n}")
                 }
@@ -799,7 +799,7 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
         "the rest hit the cap: {outcomes:?}"
     );
     let count: i64 = redis::cmd("HGET")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .arg("steeringCount")
         .query_async(&mut harness.redis.clone())
         .await
@@ -808,7 +808,7 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
     let accepted = outcomes.iter().position(|ok| *ok).unwrap();
     let (status, body) = harness
         .steer(
-            &message_id,
+            &generation_id,
             &steer_body(&format!("s-{accepted}"), &format!("text-{accepted}")),
         )
         .await;
@@ -823,20 +823,20 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
 
 #[tokio::test]
 async fn wrong_typed_key_fails_closed_with_503_and_stores_nothing() {
-    let message_id = id("wrongtype");
-    let harness = DoorHarness::for_generations(&[&message_id]).await;
+    let generation_id = id("wrongtype");
+    let harness = DoorHarness::for_generations(&[&generation_id]).await;
     let _: () = redis::cmd("SET")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .arg("not-a-set")
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
     let (status, _) = harness
-        .steer(&message_id, &steer_body("steer-1", "never lands"))
+        .steer(&generation_id, &steer_body("steer-1", "never lands"))
         .await;
     assert_eq!(status, 503);
     let kind: String = redis::cmd("TYPE")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
@@ -847,7 +847,7 @@ async fn wrong_typed_key_fails_closed_with_503_and_stores_nothing() {
 #[tokio::test]
 async fn append_outcomes_cover_the_lua_branches() {
     let harness = DoorHarness::standard().await;
-    let message_id = id("lua");
+    let generation_id = id("lua");
     let knobs = SteeringKnobs {
         settled_window_seconds: 300,
         record_ttl_seconds: 900,
@@ -859,19 +859,19 @@ async fn append_outcomes_cover_the_lua_branches() {
         text: "hi".into(),
     };
     assert_eq!(
-        append(&mut con, &harness.keys, &message_id, &entry, &knobs)
+        append(&mut con, &harness.keys, &generation_id, &entry, &knobs)
             .await
             .unwrap(),
         AppendOutcome::Accepted
     );
     assert_eq!(
-        append(&mut con, &harness.keys, &message_id, &entry, &knobs)
+        append(&mut con, &harness.keys, &generation_id, &entry, &knobs)
             .await
             .unwrap(),
         AppendOutcome::Duplicate
     );
     let _: () = redis::cmd("HSET")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .arg("status")
         .arg("settled")
         .arg("settledAtMs")
@@ -880,7 +880,7 @@ async fn append_outcomes_cover_the_lua_branches() {
         .await
         .unwrap();
     assert_eq!(
-        append(&mut con, &harness.keys, &message_id, &entry, &knobs)
+        append(&mut con, &harness.keys, &generation_id, &entry, &knobs)
             .await
             .unwrap(),
         AppendOutcome::Settled
@@ -891,7 +891,7 @@ async fn append_outcomes_cover_the_lua_branches() {
 #[tokio::test]
 async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malformed() {
     let harness = DoorHarness::standard().await;
-    let message_id = id("drain");
+    let generation_id = id("drain");
     let secret = "SECRET-TEXT-never-logged";
     let members = vec![
         json!({"steeringId": "good-1", "text": "keep me"}).to_string(),
@@ -900,7 +900,7 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
         json!({"steeringId": "good-2", "text": "me too", "extra": 1}).to_string(),
     ];
     let _: () = redis::cmd("HSET")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .arg("steeringCount")
         .arg(members.len())
         .arg("steeringJson")
@@ -908,7 +908,7 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
-    let read = drain(&mut harness.redis.clone(), &harness.keys, &message_id)
+    let read = drain(&mut harness.redis.clone(), &harness.keys, &generation_id)
         .await
         .unwrap();
     assert_eq!(
@@ -918,7 +918,7 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
             .collect::<Vec<_>>(),
         ["good-1", "good-2"]
     );
-    assert!(harness.members(&message_id).await.is_empty());
+    assert!(harness.members(&generation_id).await.is_empty());
     let warns = harness
         .capture
         .with_message("WARN", "malformed steering entry skipped");
@@ -926,8 +926,8 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
         .iter()
         .filter(|line| {
             line.fields
-                .get("message_id")
-                .is_some_and(|v| v == &message_id)
+                .get("generation_id")
+                .is_some_and(|v| v == &generation_id)
         })
         .collect();
     assert_eq!(relevant.len(), 2, "one WARN per malformed member");
@@ -961,15 +961,15 @@ async fn drain_skips_malformed_members_without_their_text_and_cleans_all_malform
 #[tokio::test]
 async fn drain_on_a_wrong_typed_key_errors_for_fail_open_boundaries() {
     let harness = DoorHarness::standard().await;
-    let message_id = id("drainwrong");
+    let generation_id = id("drainwrong");
     let _: () = redis::cmd("SET")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .arg("not-a-set")
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
     assert!(
-        drain(&mut harness.redis.clone(), &harness.keys, &message_id)
+        drain(&mut harness.redis.clone(), &harness.keys, &generation_id)
             .await
             .is_err(),
         "the boundary fails open on a reader error"
@@ -989,14 +989,14 @@ fn content_text(content: &Value) -> String {
     }
 }
 
-fn envelope_wire(message_id: &str) -> Value {
+fn envelope_wire(generation_id: &str) -> Value {
     json!({
         "v": 1,
         "agentId": "agent-it",
         "agentName": "Atlas",
         "interfaceId": "web",
-        "messageText": "hello there",
-        "messageId": message_id,
+        "prompt": "hello there",
+        "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "retries": 0,
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -1030,12 +1030,12 @@ fn generation_config() -> GenerationConfig {
 async fn start_boundary_injects_pending_steering_and_reports_applied() {
     let harness = DoorHarness::standard().await;
     let server = mock_openai::start().await;
-    let message_id = id("genstart");
+    let generation_id = id("genstart");
     let (status, _) = harness
-        .steer(&message_id, &steer_body("s-mid", "answer now"))
+        .steer(&generation_id, &steer_body("s-mid", "answer now"))
         .await;
     assert_eq!(status, 202);
-    let wire = envelope_wire_for(&message_id, "anthropic/claude-sonnet-4.5");
+    let wire = envelope_wire_for(&generation_id, "anthropic/claude-sonnet-4.5");
     let envelope = validate_envelope(&wire, &inference().default_route).unwrap();
     let responder = GenerationResponder::new(
         Generator::openrouter(OpenRouterConfig::new("sk-or-test").with_base_url(server.base_url)),
@@ -1080,7 +1080,7 @@ async fn start_boundary_injects_pending_steering_and_reports_applied() {
         Some(&json!({"applied": ["s-mid"]})),
         "the outcome carries steering.applied"
     );
-    assert!(harness.members(&message_id).await.is_empty());
+    assert!(harness.members(&generation_id).await.is_empty());
     harness.teardown().await;
 }
 
@@ -1088,9 +1088,9 @@ async fn start_boundary_injects_pending_steering_and_reports_applied() {
 async fn empty_start_boundary_generates_without_steering_fields() {
     let harness = DoorHarness::standard().await;
     let server = mock_openai::start().await;
-    let message_id = id("genempty");
+    let generation_id = id("genempty");
     let envelope =
-        validate_envelope(&envelope_wire(&message_id), &inference().default_route).unwrap();
+        validate_envelope(&envelope_wire(&generation_id), &inference().default_route).unwrap();
     let responder = GenerationResponder::new(
         Generator::openrouter(OpenRouterConfig::new("sk-or-test").with_base_url(server.base_url)),
         generation_config(),
@@ -1125,15 +1125,15 @@ async fn empty_start_boundary_generates_without_steering_fields() {
 #[tokio::test]
 async fn settle_marks_write_the_mark_delete_the_list_and_count_leftovers() {
     let harness = DoorHarness::standard().await;
-    let message_id = id("settle");
+    let generation_id = id("settle");
     let envelope =
-        validate_envelope(&envelope_wire(&message_id), &inference().default_route).unwrap();
+        validate_envelope(&envelope_wire(&generation_id), &inference().default_route).unwrap();
     let wires = vec![
         json!({"steeringId": "s1", "text": "one"}).to_string(),
         json!({"steeringId": "s2", "text": "two"}).to_string(),
     ];
     let _: () = redis::cmd("HSET")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .arg("steeringCount")
         .arg(wires.len())
         .arg("steeringJson")
@@ -1157,7 +1157,7 @@ async fn settle_marks_write_the_mark_delete_the_list_and_count_leftovers() {
     );
     assert_eq!(dropped, 2, "the cleared array's length counts members");
     let record: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
@@ -1182,11 +1182,11 @@ async fn settle_marks_write_the_mark_delete_the_list_and_count_leftovers() {
     );
     assert!(
         harness
-            .ttl(&harness.keys.generation_record(&message_id))
+            .ttl(&harness.keys.generation_record(&generation_id))
             .await
             > 0
     );
-    assert!(harness.members(&message_id).await.is_empty());
+    assert!(harness.members(&generation_id).await.is_empty());
     let empty_id = id("settleempty");
     let empty = validate_envelope(&envelope_wire(&empty_id), &inference().default_route).unwrap();
     let (empty_json, _, _): (Vec<Option<String>>, i64, i64) =
@@ -1206,8 +1206,8 @@ async fn settle_marks_write_the_mark_delete_the_list_and_count_leftovers() {
 
 impl DoorHarness {}
 
-fn envelope_wire_for(message_id: &str, model: &str) -> Value {
-    let mut wire = envelope_wire(message_id);
+fn envelope_wire_for(generation_id: &str, model: &str) -> Value {
+    let mut wire = envelope_wire(generation_id);
     wire["inference"] = json!([{"service": "openrouter", "model": model}]);
     wire
 }
@@ -1243,8 +1243,8 @@ async fn mid_generation_steer_revises_the_registered_description() {
     let harness = DoorHarness::standard().await;
     let server = mock_openai::start().await;
     let brave_base_url = start_brave_stub().await;
-    let message_id = id("genrev");
-    let mut wire = envelope_wire_for(&message_id, "mock/register-search-hold-then-answer");
+    let generation_id = id("genrev");
+    let mut wire = envelope_wire_for(&generation_id, "mock/register-search-hold-then-answer");
     wire["search"] = json!({"provider": ["brave"]});
     let envelope = validate_envelope(&wire, &inference().default_route).unwrap();
     let registry = TaskRegistry::new(
@@ -1308,7 +1308,7 @@ async fn mid_generation_steer_revises_the_registered_description() {
     .expect("the first model turn starts");
     let (status, _) = harness
         .steer(
-            &message_id,
+            &generation_id,
             &steer_body("s-rev", "follow the revised scope"),
         )
         .await;
@@ -1340,13 +1340,13 @@ async fn mid_generation_steer_reaches_the_next_model_turn() {
     // join the outcome's `steering.applied` alongside the start drain.
     let harness = DoorHarness::standard().await;
     let server = mock_openai::start().await;
-    let message_id = id("genmid");
+    let generation_id = id("genmid");
     let (status, _) = harness
-        .steer(&message_id, &steer_body("s-first", "answer now"))
+        .steer(&generation_id, &steer_body("s-first", "answer now"))
         .await;
     assert_eq!(status, 202);
     let envelope = validate_envelope(
-        &envelope_wire_for(&message_id, "mock/steer-then-answer"),
+        &envelope_wire_for(&generation_id, "mock/steer-then-answer"),
         &inference().default_route,
     )
     .unwrap();
@@ -1396,7 +1396,7 @@ async fn mid_generation_steer_reaches_the_next_model_turn() {
     .await
     .expect("the first model turn starts");
     let (status, body) = harness
-        .steer(&message_id, &steer_body("s-mid", "steer the turn"))
+        .steer(&generation_id, &steer_body("s-mid", "steer the turn"))
         .await;
     assert_eq!(status, 202);
     assert_eq!(body, json!({"accepted": true}));
@@ -1497,12 +1497,12 @@ async fn production_path_trace_carries_tools_steering_and_spend() {
     let server = mock_openai::start().await;
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
-    let message_id = id("trace");
+    let generation_id = id("trace");
     let (status, _) = harness
-        .steer(&message_id, &steer_body("s-trace", "answer now"))
+        .steer(&generation_id, &steer_body("s-trace", "answer now"))
         .await;
     assert_eq!(status, 202);
-    let mut wire = envelope_wire_for(&message_id, "mock/search-then-answer");
+    let mut wire = envelope_wire_for(&generation_id, "mock/search-then-answer");
     wire["search"] = json!({"provider": ["brave"]});
     let envelope = validate_envelope(&wire, &inference().default_route).unwrap();
     let responder = GenerationResponder::new(
@@ -1565,12 +1565,12 @@ async fn production_path_trace_carries_tools_steering_and_spend() {
 async fn redelivery_clear_counts_entries_not_fields() {
     use tessera::drain::clear_stale_steering_marks;
     let harness = DoorHarness::standard().await;
-    let message_id = id("redeliver");
+    let generation_id = id("redeliver");
     let wires: Vec<String> = (1..=5)
         .map(|n| json!({"steeringId": format!("s{n}"), "text": format!("t{n}")}).to_string())
         .collect();
     let _: () = redis::cmd("HSET")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .arg("steeringCount")
         .arg(wires.len())
         .arg("steeringJson")
@@ -1579,7 +1579,7 @@ async fn redelivery_clear_counts_entries_not_fields() {
         .await
         .unwrap();
     let (json, hdel): (Vec<Option<String>>, i64) =
-        clear_stale_steering_marks(&harness.keys, &message_id)
+        clear_stale_steering_marks(&harness.keys, &generation_id)
             .query_async(&mut harness.redis.clone())
             .await
             .unwrap();
@@ -1590,7 +1590,7 @@ async fn redelivery_clear_counts_entries_not_fields() {
         "the dropped total counts entries"
     );
     let record: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
-        .arg(harness.keys.generation_record(&message_id))
+        .arg(harness.keys.generation_record(&generation_id))
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
