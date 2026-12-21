@@ -1488,11 +1488,35 @@ async fn watch_generation_settlement<I: Inlet>(
                     && kind == "tool"
                     && tool_calls.len() < MAX_TOOL_SUMMARIES
                 {
-                    tool_calls.push(ToolCallSummary {
-                        name: "tool".to_owned(),
-                        status: "event".to_owned(),
-                        detail: Some(truncate_preview(&text)),
-                    });
+                    let summary = match serde_json::from_str::<Value>(&text) {
+                        Ok(parsed) => {
+                            let name = parsed
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool")
+                                .to_owned();
+                            let status = parsed
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("event")
+                                .to_owned();
+                            let detail = parsed
+                                .get("detail")
+                                .and_then(Value::as_str)
+                                .map(truncate_preview);
+                            ToolCallSummary {
+                                name,
+                                status,
+                                detail,
+                            }
+                        }
+                        Err(_) => ToolCallSummary {
+                            name: "tool".to_owned(),
+                            status: "event".to_owned(),
+                            detail: Some(truncate_preview(&text)),
+                        },
+                    };
+                    tool_calls.push(summary);
                 }
             }
             _ = tokio::time::sleep(poll) => {}
@@ -1736,6 +1760,7 @@ async fn send_thread_message<I: Inlet>(
             "botHandle": bot.handle,
             "botName": bot.name,
             "duplicate": ok.duplicate,
+            "hop": 0,
         }));
     }
 

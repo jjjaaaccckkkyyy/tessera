@@ -102,13 +102,22 @@ export interface ThreadMessagesResponse {
   generations: ThreadMessageMeta[];
 }
 
+export interface DispatchedTurn {
+  generationId: string;
+  botId: string;
+  botHandle: string;
+  botName: string;
+  duplicate?: boolean;
+  hop?: number;
+}
+
 export interface SendMessageResponse {
   generationId: string;
   rootGenerationId: string;
   threadId: string;
   outletId: string;
   eventsUrl: string;
-  dispatched?: number;
+  dispatched?: DispatchedTurn[];
 }
 
 export interface SteerResponse {

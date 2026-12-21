@@ -79,7 +79,9 @@ export function App() {
   // Layout / drawers / modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [activityOpen, setActivityOpen] = useState(true);
+  const [activityOpen, setActivityOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
+  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [botModal, setBotModal] = useState<{ open: boolean; bot: BotRecord | null }>({
@@ -196,6 +198,9 @@ export function App() {
       try {
         const res = await workspaceApi.getThreadMessages(threadId);
         if (activeThreadIdRef.current !== threadId) return;
+        for (const g of res.generations) {
+          knownGenIdsRef.current.add(g.generationId);
+        }
         setThreadState((prev) =>
           reduceThreadStream(prev, {
             type: "HYDRATE",
@@ -246,18 +251,30 @@ export function App() {
   }, [authPhase]);
 
   // Canonical SSE connection
+  const unknownGenRefreshRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const knownGenIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    knownGenIdsRef.current = new Set(Object.keys(threadState.byGeneration));
+  }, [threadState.byGeneration]);
+
   useEffect(() => {
     if (authPhase !== "signed-in") return;
 
     const handleFrame = (frame: SseFrame) => {
       const currentThread = activeThreadIdRef.current;
+      let frameGenId: string | undefined;
+      let frameThreadId: string | undefined;
 
       // Update global running bot indicator dots from frame payloads
       try {
         const parsed = JSON.parse(frame.data) as {
+          generationId?: string;
+          threadId?: string;
           botId?: string;
           outcome?: string;
         };
+        frameGenId = parsed.generationId;
+        frameThreadId = parsed.threadId;
         if (parsed.botId) {
           const botId = parsed.botId;
           if (frame.event === "reply") {
@@ -278,6 +295,32 @@ export function App() {
         }
       } catch {
         // ignore non-JSON frames
+      }
+
+      // Skip frames for generations not yet known in the active thread so
+      // background routine ticks for another thread never leak into this view;
+      // refresh active thread metadata once to pick up genuine group handoffs.
+      if (
+        frameGenId &&
+        currentThread &&
+        (!frameThreadId || frameThreadId === currentThread) &&
+        !knownGenIdsRef.current.has(frameGenId)
+      ) {
+        if (frame.id && /^\d+-\d+$/.test(frame.id)) {
+          lastCursorRef.current = frame.id;
+        }
+        if (frame.event === "reply" || frame.event === "plan" || frame.event === "delta") {
+          if (!unknownGenRefreshRef.current) {
+            unknownGenRefreshRef.current = setTimeout(() => {
+              unknownGenRefreshRef.current = null;
+              const tid = activeThreadIdRef.current;
+              if (tid) {
+                void loadThreadMessages(tid, true);
+              }
+            }, 180);
+          }
+        }
+        return;
       }
 
       setThreadState((prev) => {
@@ -321,8 +364,14 @@ export function App() {
     });
 
     client.start();
-    return () => client.stop();
-  }, [authPhase]);
+    return () => {
+      if (unknownGenRefreshRef.current) {
+        clearTimeout(unknownGenRefreshRef.current);
+        unknownGenRefreshRef.current = null;
+      }
+      client.stop();
+    };
+  }, [authPhase, loadThreadMessages]);
 
   const activeThread = useMemo(
     () => threads.find((t) => t.threadId === activeThreadId) ?? null,
@@ -515,6 +564,7 @@ export function App() {
           : undefined;
 
       setThreadError(null);
+      knownGenIdsRef.current.add(clientGenId);
       setSelectedGenerationId(clientGenId);
       setThreadState((prev) =>
         reduceThreadStream(prev, {
@@ -536,12 +586,19 @@ export function App() {
           generationId: clientGenId,
           reportPlan: true,
         });
+        if (Array.isArray(res.dispatched)) {
+          for (const entry of res.dispatched) {
+            knownGenIdsRef.current.add(entry.generationId);
+          }
+        }
         setThreadState((prev) =>
           reduceThreadStream(prev, {
             type: "RECONCILE_SEND_ACK",
             clientGenerationId: clientGenId,
             serverGenerationId: res.generationId,
             rootGenerationId: res.rootGenerationId,
+            threadId: activeThread.threadId,
+            dispatched: res.dispatched,
           }),
         );
         setSelectedGenerationId(res.generationId);

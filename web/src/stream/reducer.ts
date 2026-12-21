@@ -106,6 +106,14 @@ export type ThreadStreamAction =
       clientGenerationId: string;
       serverGenerationId: string;
       rootGenerationId: string;
+      threadId?: string;
+      dispatched?: Array<{
+        generationId: string;
+        botId: string;
+        botHandle: string;
+        botName: string;
+        hop?: number;
+      }>;
     }
   | {
       type: "MARK_SEND_FAILED";
@@ -467,28 +475,39 @@ export function reduceThreadStream(
   }
 
   if (action.type === "RECONCILE_SEND_ACK") {
-    if (action.clientGenerationId === action.serverGenerationId) {
-      return state;
-    }
     const next = cloneState(state);
-    const oldHumanKey = `human:${action.clientGenerationId}`;
-    const newHumanKey = `human:${action.serverGenerationId}`;
-    const oldAiIdx = next.byGeneration[action.clientGenerationId];
+    if (action.clientGenerationId !== action.serverGenerationId) {
+      const oldHumanKey = `human:${action.clientGenerationId}`;
+      const newHumanKey = `human:${action.serverGenerationId}`;
+      const oldAiIdx = next.byGeneration[action.clientGenerationId];
 
-    for (const msg of next.messages) {
-      if (msg.key === oldHumanKey) {
-        msg.key = newHumanKey;
-        msg.generationId = action.serverGenerationId;
-        msg.rootGenerationId = action.rootGenerationId;
+      for (const msg of next.messages) {
+        if (msg.key === oldHumanKey) {
+          msg.key = newHumanKey;
+          msg.generationId = action.serverGenerationId;
+          msg.rootGenerationId = action.rootGenerationId;
+        }
+      }
+      if (oldAiIdx !== undefined) {
+        const ai = next.messages[oldAiIdx];
+        delete next.byGeneration[action.clientGenerationId];
+        ai.key = `ai:${action.serverGenerationId}`;
+        ai.generationId = action.serverGenerationId;
+        ai.rootGenerationId = action.rootGenerationId;
+        next.byGeneration[action.serverGenerationId] = oldAiIdx;
       }
     }
-    if (oldAiIdx !== undefined) {
-      const ai = next.messages[oldAiIdx];
-      delete next.byGeneration[action.clientGenerationId];
-      ai.key = `ai:${action.serverGenerationId}`;
-      ai.generationId = action.serverGenerationId;
-      ai.rootGenerationId = action.rootGenerationId;
-      next.byGeneration[action.serverGenerationId] = oldAiIdx;
+    if (Array.isArray(action.dispatched)) {
+      for (const entry of action.dispatched) {
+        ensureAiBubble(next, entry.generationId, {
+          threadId: action.threadId ?? null,
+          botId: entry.botId,
+          botHandle: entry.botHandle,
+          botName: entry.botName,
+          hop: entry.hop ?? 0,
+          rootGenerationId: action.rootGenerationId,
+        });
+      }
     }
     return next;
   }
@@ -648,12 +667,20 @@ export function reduceThreadStream(
         bubble.reasoning += payload.text || "";
       } else if (event === "tool") {
         const rawText = payload.text || payload.name || "tool";
+        const parsedTool =
+          typeof payload.text === "string" && payload.text.startsWith("{")
+            ? parseJsonSafe<{ name?: string; status?: string; detail?: string | null }>(payload.text)
+            : null;
+        const toolName =
+          payload.name || parsedTool?.name || rawText.split("(")[0].trim() || "tool";
+        const toolStatus = payload.status || parsedTool?.status || "called";
+        const toolDetail = payload.detail ?? parsedTool?.detail ?? null;
         bubble.tools.push({
           seq: bubble.tools.length + 1,
-          name: payload.name || rawText.split("(")[0].trim() || "tool",
-          status: payload.status || "called",
-          text: rawText,
-          detail: payload.detail ?? null,
+          name: toolName,
+          status: toolStatus,
+          text: toolDetail ? `${toolName}(${toolDetail})` : toolName,
+          detail: toolDetail,
         });
       }
 

@@ -133,14 +133,16 @@ export function Composer({
     const trimmed = value.trim();
     if (!trimmed || submitting || disabled) return;
     setSubmitting(true);
+    // Clear immediately so typing into the steering composer while the send
+    // request is still in-flight is never wiped when the ack arrives.
+    onChange("");
+    setCaret(0);
     try {
       if (effectiveSteering && activeSteerTarget?.generationId) {
         await onSteer(activeSteerTarget.generationId, trimmed);
       } else {
         await onSend(trimmed);
       }
-      onChange("");
-      setCaret(0);
     } finally {
       setSubmitting(false);
     }
@@ -334,7 +336,7 @@ export function Composer({
         </button>
       </div>
       <div
-        className="mt-1.5 flex items-center justify-between px-1 font-mono text-[10.5px]"
+        className="mt-1.5 hidden items-center justify-between px-1 font-mono text-[10.5px] sm:flex"
         style={{ color: "var(--text-muted)" }}
       >
         <span>
