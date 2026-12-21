@@ -6,6 +6,7 @@
 //! 400 instead of being stripped.
 
 pub mod attachments;
+pub mod prepare;
 pub mod schema;
 
 use std::sync::LazyLock;
@@ -25,6 +26,9 @@ pub use attachments::{
     SUPPORTED_PDF_MIME_TYPE, classify_attachment, classify_attachment_mime, decode_utf8_attachment,
     decoded_base64_bytes, format_attachment_history_text, format_byte_size, is_bare_lowercase_mime,
     is_canonical_base64, is_text_mime_type, sniff_magic_mime, summarize_attachments,
+};
+pub use prepare::{
+    AgentIdentity, DEFAULT_MCP_INTERFACE_ID, PrepareEnvelopeInput, prepare_envelope,
 };
 pub const AGENT_ID_MAX: usize = 256;
 pub const DEFAULT_SESSION_ID: &str = "default";
@@ -497,8 +501,23 @@ impl Envelope {
         self.json[key].as_str().unwrap_or_default()
     }
 
+    /// Primary per-push generation identifier (`generationId`, falling back to
+    /// legacy `messageId` during the expand phase).
+    pub fn generation_id(&self) -> &str {
+        self.json
+            .get("generationId")
+            .or_else(|| self.json.get("messageId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    /// Temporary legacy accessor; delegates to `messageId` or `generationId`.
     pub fn message_id(&self) -> &str {
-        self.str_field("messageId")
+        self.json
+            .get("messageId")
+            .or_else(|| self.json.get("generationId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
     }
 
     pub fn agent_id(&self) -> &str {
@@ -513,8 +532,23 @@ impl Envelope {
         self.str_field("queuedAt")
     }
 
+    /// Primary caller prompt text (string `prompt`, falling back to legacy
+    /// `messageText` during the expand phase).
+    pub fn prompt(&self) -> &str {
+        self.json
+            .get("prompt")
+            .and_then(Value::as_str)
+            .or_else(|| self.json.get("messageText").and_then(Value::as_str))
+            .unwrap_or_default()
+    }
+
+    /// Temporary legacy accessor; delegates to `messageText` or string `prompt`.
     pub fn message_text(&self) -> &str {
-        self.str_field("messageText")
+        self.json
+            .get("messageText")
+            .and_then(Value::as_str)
+            .or_else(|| self.json.get("prompt").and_then(Value::as_str))
+            .unwrap_or_default()
     }
 
     pub fn agent_name(&self) -> Option<&str> {
@@ -735,10 +769,13 @@ impl Envelope {
         policy_routes(self.json.get("inference").unwrap_or(&Value::Null))
     }
 
-    /// The core prompt selection, when the envelope carried one. T10 resolves
-    /// it through the prompt source; the outcome echoes the served version.
-    pub fn prompt_selection(&self) -> Option<PromptSelection> {
-        let prompt = self.json.get("prompt")?;
+    /// Optional Langfuse system prompt template selector (`systemPromptTemplate`,
+    /// falling back to legacy object `prompt` during the expand phase).
+    pub fn system_prompt_template(&self) -> Option<PromptSelection> {
+        let prompt = self
+            .json
+            .get("systemPromptTemplate")
+            .or_else(|| self.json.get("prompt").filter(|v| v.is_object()))?;
         Some(PromptSelection {
             name: prompt.get("name")?.as_str()?.to_owned(),
             label: prompt
@@ -746,6 +783,11 @@ impl Envelope {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         })
+    }
+
+    /// Temporary legacy accessor; delegates to [`Self::system_prompt_template`].
+    pub fn prompt_selection(&self) -> Option<PromptSelection> {
+        self.system_prompt_template()
     }
 
     /// The inlet-selected dynamic prompt level, when the producer chose one.
@@ -866,6 +908,7 @@ pub struct PlanEvent {
     pub ephemeral: bool,
     pub agent_id: String,
     pub interface_id: String,
+    #[serde(alias = "generationId")]
     pub message_id: String,
     pub attempt_id: String,
     pub iteration: u64,
@@ -884,6 +927,11 @@ pub enum PlanEventKind {
 }
 
 impl PlanEvent {
+    /// Per-push generation identifier (temporary accessor during the expand phase).
+    pub fn generation_id(&self) -> &str {
+        &self.message_id
+    }
+
     /// Builds a plan event, checking the text and source rules. `Err` names
     /// the first violation; the caller skips the POST (best-effort: a bad
     /// line never fails generation).
@@ -952,7 +1000,29 @@ pub fn validate_envelope(
     wire: &Value,
     default_route: &[InferenceRoute],
 ) -> Result<Envelope, String> {
-    let parsed = ENVELOPE.run(Some(wire));
+    let parsed = if let Some(map) = wire.as_object() {
+        let has_gen_id = map.contains_key("generationId");
+        let has_msg_id = map.contains_key("messageId");
+        let has_str_prompt = map.get("prompt").is_some_and(Value::is_string);
+        let has_msg_text = map.contains_key("messageText");
+        let has_sys_tmpl = map.contains_key("systemPromptTemplate");
+        // Keep the exact static schema for legacy payloads so oracle fixture
+        // error details and normalized field order match byte-for-byte.
+        if has_gen_id || has_str_prompt || has_sys_tmpl {
+            envelope_schema_expanded(
+                has_gen_id,
+                has_msg_id,
+                has_str_prompt,
+                has_msg_text,
+                map.contains_key("prompt"),
+            )
+            .run(Some(wire))
+        } else {
+            ENVELOPE.run(Some(wire))
+        }
+    } else {
+        ENVELOPE.run(Some(wire))
+    };
     if let Some(issue) = parsed.issues.first() {
         return Err(issue.detail());
     }
@@ -1571,6 +1641,16 @@ fn ambient() -> Schema {
 }
 
 fn envelope_schema() -> Schema {
+    envelope_schema_expanded(false, true, false, true, true)
+}
+
+fn envelope_schema_expanded(
+    has_gen_id: bool,
+    has_msg_id: bool,
+    has_str_prompt: bool,
+    has_msg_text: bool,
+    has_any_prompt_field: bool,
+) -> Schema {
     let triage = Schema::Object(
         vec![
             req("confidence", n(vec![])),
@@ -1607,7 +1687,7 @@ fn envelope_schema() -> Schema {
             opt("variant", Schema::Enum(MODEL_VARIANTS)),
         ]),
     );
-    let prompt = strict(vec![req("name", non_empty()), opt("label", non_empty())]);
+    let prompt_template = || strict(vec![req("name", non_empty()), opt("label", non_empty())]);
     let dynamic_prompt = s(vec![
         StrCheck::Min(1, Some("must be a non-empty prompt name")),
         StrCheck::Max(128, Some("must be at most 128 characters")),
@@ -1624,7 +1704,7 @@ fn envelope_schema() -> Schema {
             format!("assertion must be at most {ACTOR_ASSERTION_CAP} bytes"),
         )]),
     )]);
-    let shape = vec![
+    let mut shape = vec![
         req("v", Schema::Literal(json!(1))),
         req(
             "agentId",
@@ -1635,8 +1715,24 @@ fn envelope_schema() -> Schema {
         ),
         opt("agentName", non_empty()),
         req("interfaceId", non_empty()),
-        req("messageText", s(vec![])),
-        req("messageId", non_empty()),
+    ];
+    if has_str_prompt {
+        if has_msg_text {
+            shape.push(opt("messageText", s(vec![])));
+        }
+        shape.push(req("prompt", s(vec![])));
+    } else {
+        shape.push(req("messageText", s(vec![])));
+    }
+    if has_gen_id {
+        if has_msg_id {
+            shape.push(opt("messageId", non_empty()));
+        }
+        shape.push(req("generationId", non_empty()));
+    } else {
+        shape.push(req("messageId", non_empty()));
+    }
+    shape.extend([
         req("triage", triage),
         ("retries", Presence::Default(json!(0)), int_min(0.0)),
         req(
@@ -1652,7 +1748,12 @@ fn envelope_schema() -> Schema {
         opt("openrouter_provider", openrouter_provider()),
         opt("search", search()),
         opt("fetch", fetch()),
-        opt("prompt", prompt),
+    ]);
+    if !has_str_prompt && has_any_prompt_field {
+        shape.push(opt("prompt", prompt_template()));
+    }
+    shape.push(opt("systemPromptTemplate", prompt_template()));
+    shape.extend([
         opt("dynamicPrompt", dynamic_prompt),
         opt(
             "systemMessage",
@@ -1710,7 +1811,7 @@ fn envelope_schema() -> Schema {
                 ),
             ]),
         ),
-    ];
+    ]);
     pre(removed_root_keys, Schema::Object(shape, Keys::Strip, None))
 }
 
