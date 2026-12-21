@@ -26,6 +26,77 @@ const OAUTH_SCOPES =
   "openid prompts:write tasks:read steering:write outlets:write outlets:read";
 const PKCE_VERIFIER_KEY = "tessera_pkce_verifier";
 const PKCE_STATE_KEY = "tessera_pkce_state";
+const SILENT_REDIRECT_KEY = "tessera_oauth_auto_redirects";
+const SILENT_REDIRECT_MAX = 2;
+const SILENT_REDIRECT_WINDOW_MS = 15_000;
+
+export type OAuthCallbackResult = { ok: true } | { ok: false; error: string };
+
+let inFlightCallback: Promise<OAuthCallbackResult> | null = null;
+let lastCallbackResult: OAuthCallbackResult | null = null;
+
+interface SilentRedirectTracker {
+  count: number;
+  startedAtMs: number;
+}
+
+function readSilentRedirectTracker(): SilentRedirectTracker | null {
+  try {
+    const raw = sessionStorage.getItem(SILENT_REDIRECT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SilentRedirectTracker>;
+    if (
+      typeof parsed.count === "number" &&
+      Number.isFinite(parsed.count) &&
+      typeof parsed.startedAtMs === "number" &&
+      Number.isFinite(parsed.startedAtMs)
+    ) {
+      return { count: parsed.count, startedAtMs: parsed.startedAtMs };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function canAttemptSilentAuthorize(nowMs = Date.now()): boolean {
+  const tracker = readSilentRedirectTracker();
+  if (!tracker) return true;
+  if (nowMs - tracker.startedAtMs > SILENT_REDIRECT_WINDOW_MS) {
+    return true;
+  }
+  return tracker.count < SILENT_REDIRECT_MAX;
+}
+
+export function recordSilentAuthorizeAttempt(nowMs = Date.now()): void {
+  const tracker = readSilentRedirectTracker();
+  const next: SilentRedirectTracker =
+    !tracker || nowMs - tracker.startedAtMs > SILENT_REDIRECT_WINDOW_MS
+      ? { count: 1, startedAtMs: nowMs }
+      : { count: tracker.count + 1, startedAtMs: tracker.startedAtMs };
+  try {
+    sessionStorage.setItem(SILENT_REDIRECT_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearSilentAuthorizeAttempts(): void {
+  try {
+    sessionStorage.removeItem(SILENT_REDIRECT_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function hasPendingOAuthCallback(): boolean {
+  return inFlightCallback !== null || lastCallbackResult !== null;
+}
+
+export function __resetOAuthFlowForTests(): void {
+  inFlightCallback = null;
+  lastCallbackResult = null;
+}
 
 function getRedirectUri(): string {
   return `${window.location.origin}/callback`;
@@ -57,7 +128,11 @@ export async function checkOAuthSession(): Promise<OAuthSessionInfo | null> {
   }
 }
 
-export async function beginAuthorizeRedirect(): Promise<void> {
+export async function beginAuthorizeRedirect(options?: { silent?: boolean }): Promise<void> {
+  lastCallbackResult = null;
+  if (!options?.silent) {
+    clearSilentAuthorizeAttempts();
+  }
   const verifier = generateRandomBase64Url(32);
   const state = generateRandomBase64Url(24);
   const challenge = await generatePkceChallenge(verifier);
@@ -82,7 +157,7 @@ export function isOAuthCallbackPath(): boolean {
   return window.location.pathname === "/callback";
 }
 
-export async function handleOAuthCallback(): Promise<{ ok: true } | { ok: false; error: string }> {
+async function runOAuthCallbackExchange(): Promise<OAuthCallbackResult> {
   const params = new URLSearchParams(window.location.search);
   const code = params.get("code");
   const returnedState = params.get("state");
@@ -136,7 +211,27 @@ export async function handleOAuthCallback(): Promise<{ ok: true } | { ok: false;
 
   const tokens = (await resp.json()) as TokenResponse;
   setTokensFromResponse(tokens);
+  clearSilentAuthorizeAttempts();
   return { ok: true };
+}
+
+export async function handleOAuthCallback(): Promise<OAuthCallbackResult> {
+  if (inFlightCallback) {
+    return inFlightCallback;
+  }
+  if (lastCallbackResult && !isOAuthCallbackPath()) {
+    return lastCallbackResult;
+  }
+  const promise = runOAuthCallbackExchange()
+    .then((result) => {
+      lastCallbackResult = result;
+      return result;
+    })
+    .finally(() => {
+      inFlightCallback = null;
+    });
+  inFlightCallback = promise;
+  return promise;
 }
 
 async function parseJsonError(resp: Response, fallback: string): Promise<string> {
@@ -385,6 +480,8 @@ export async function logoutSession(): Promise<void> {
       credentials: "same-origin",
     });
   } finally {
+    lastCallbackResult = null;
+    clearSilentAuthorizeAttempts();
     clearTokens();
   }
 }

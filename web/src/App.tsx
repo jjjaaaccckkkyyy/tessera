@@ -2,10 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { workspaceApi } from "./api/client";
 import {
   beginAuthorizeRedirect,
+  canAttemptSilentAuthorize,
   checkOAuthSession,
+  clearSilentAuthorizeAttempts,
   handleOAuthCallback,
+  hasPendingOAuthCallback,
   isOAuthCallbackPath,
   logoutSession,
+  recordSilentAuthorizeAttempt,
   updateDisplayName,
 } from "./auth/oauthFlow";
 import { getTokens, subscribeTokens } from "./auth/tokenStore";
@@ -126,7 +130,7 @@ export function App() {
     let cancelled = false;
 
     const boot = async () => {
-      if (isOAuthCallbackPath()) {
+      if (isOAuthCallbackPath() || hasPendingOAuthCallback()) {
         const res = await handleOAuthCallback();
         if (cancelled) return;
         if (res.ok) {
@@ -147,8 +151,15 @@ export function App() {
       const session = await checkOAuthSession();
       if (cancelled) return;
       if (session) {
+        if (!canAttemptSilentAuthorize()) {
+          clearSilentAuthorizeAttempts();
+          setAuthError("Sign-in redirect loop detected. Please try signing in again.");
+          setAuthPhase("signed-out");
+          return;
+        }
+        recordSilentAuthorizeAttempt();
         // Silent PKCE redirect using the active HttpOnly BFF cookie — no login prompt!
-        await beginAuthorizeRedirect();
+        await beginAuthorizeRedirect({ silent: true });
         return;
       }
       setAuthPhase("signed-out");
