@@ -328,6 +328,12 @@ The standalone MCP + canonical SSE gateway (`crates/tessera-mcp-server/src/confi
 | `TASK_LIST_MAX` | `20` | Maximum live tasks returned by MCP `list_tasks`. |
 | `STEERING_MAX_TEXT_BYTES` | `4096` | UTF-8 byte bound for MCP `steer_generation` text. |
 | `STEERING_TTL_SECONDS` | `300` | Post-settlement steering rejection window in seconds. |
+| `CONTEXT_TABLE` (`--context-table`) | `tessera-context` | DynamoDB table shared between `ContextStore` and `WorkspaceStore` (`ws:*` partitions for bots, threads, thread message metadata, and routines). |
+| `ROUTINE_POLL_INTERVAL_MS` (`--routine-poll-interval-ms`) | `15000` | Poll interval in milliseconds for the workspace routine scheduler on `tessera mcp`. |
+| `ROUTINE_MIN_INTERVAL_SECS` (`--routine-min-interval-secs`) | `60` | Minimum allowed cadence in seconds when creating or updating a workspace routine. |
+| `GENERATION_INFERENCE_ROUTING` (`--generation-inference-routing`) | unset | Optional JSON route list forwarded as the default inference policy (for example `[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]`). |
+
+Note: the four workspace/routine rows above (`--context-table`, `--routine-poll-interval-ms`, `--routine-min-interval-secs`, `--generation-inference-routing`) correspond to the `McpServerArgs` knobs added for the Grok Bot workspace ([ADR-0014](adr/0014-grokbot-workspace-and-web-frontend.md)).
 
 `OutletCatalog` (`crates/tessera-core/src/outlet/catalog.rs`) supports `OUTLET_CATALOG_JSON` parsing for internal catalog validation (unset = `sse` only; rejects target keys `url`, `callbackUrl`, `webhookUrl`, `replyTo`), but `OUTLET_CATALOG_JSON` and `OutletCatalog` are not wired into `crates/tessera-http/src/config.rs` or `crates/tessera-worker/src/run.rs`.
 
@@ -345,3 +351,5 @@ The worker runtime (`crates/tessera-worker/src/config/mod.rs` and `crates/tesser
 | `OUTLET_CHANNEL_CAPACITY` | `256` | Bounded FIFO channel capacity per open `OutletStream`. |
 | `CALLBACK_URL` | unset | Opt-in worker-only HTTP callback endpoint. Must be set together with `CALLBACK_SECRET` and must be a valid URL. Accepted on `tessera worker` / `tessera-worker` only; never on `tessera http` or `tessera mcp`. |
 | `CALLBACK_SECRET` | unset | Opt-in worker-only HMAC-SHA3-512 Digest proof secret for `CALLBACK_URL`. Must be non-empty and set together with `CALLBACK_URL`. Accepted on `tessera worker` / `tessera-worker` only; never on `tessera http` or `tessera mcp`. |
+
+On `isoquant` inference legs, `tessera-worker` sends the `Isoquant-ZDR: required` HTTP header (`crates/tessera-llm/src/wire.rs`) and serializes effort as top-level `reasoning_effort` (`crates/tessera-llm/src/providers.rs`), while `openrouter` legs omit `Isoquant-ZDR` and send `reasoning: { "effort": ... }`.

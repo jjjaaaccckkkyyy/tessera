@@ -23,6 +23,7 @@ For the agent loop, start in [the LLM runner](crates/tessera-llm/src/runner.rs).
 | [tessera-mcp](crates/tessera-mcp/README.md) | Remote tool discovery, outbound authentication and MCP calls |
 | [tessera-transport](crates/tessera-transport/README.md) | Outlet registration, event retention, deduplication and replay |
 | [tessera-observability](crates/tessera-observability/README.md) | OpenTelemetry traces, Langfuse export and masking |
+| `web/` | Grok Bot–style workspace frontend over `tessera http` and `tessera mcp` ([ADR-0014](docs/adr/0014-grokbot-workspace-and-web-frontend.md); no voice-to-voice) |
 
 [Cargo.toml](Cargo.toml) lists workspace members and shared dependency versions. Run the commands in the crate guides from the workspace root. Many integration suites live under [the daemon's tests](crates/tessera/tests), even when they exercise another crate.
 
@@ -77,6 +78,18 @@ OPENROUTER_API_KEY=... cargo run --bin tessera -- worker
 ```
 
 Give the queue a dead-letter queue and set `maxReceiveCount` to 9. The Drain settles the ninth delivery as `delivery-cap-exceeded` and leaves the message for SQS redrive. SIGTERM or Ctrl-C stops Intake, then waits up to `SHUTDOWN_GRACE_MS` for in-flight attempts.
+
+## Local 3-service workspace stack (`web/` + Isoquant default)
+
+For the Grok Bot workspace ([ADR-0014](docs/adr/0014-grokbot-workspace-and-web-frontend.md)), first bootstrap Redis/LocalStack and `.local/bootstrap/auth-config.json` (via `scripts/local/setup.sh`), then run:
+
+```sh
+# .env defaults: set ISOQUANT_API_KEY (preferred) or OPENROUTER_API_KEY
+./scripts/local/dev-stack.sh                 # starts http:18090, mcp:18091, worker:18092 + web/ (when present)
+DEV_SKIP_WEB=1 ./scripts/local/dev-stack.sh  # backend 3-service stack only
+```
+
+`scripts/local/dev-stack.sh` loads `.env` if present, calls `scripts/local/bootstrap-web-auth.py` to idempotently register the public PKCE `tessera-web` client in `.local/bootstrap/auth-config.json`, and selects **Isoquant** (`deepseek-v4.1-flash`, `effort: "low"`, `INTAKE_ENABLED_PROVIDERS=isoquant`, `GENERATION_INFERENCE_ROUTING='[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]'`) automatically whenever `ISOQUANT_API_KEY` is non-empty, falling back to **OpenRouter** when only `OPENROUTER_API_KEY` is set. Worker requests on `isoquant` legs automatically include `Isoquant-ZDR: required` (`crates/tessera-llm/src/wire.rs`) and top-level `reasoning_effort` (`crates/tessera-llm/src/providers.rs`).
 
 ## Registering an Outlet
 
