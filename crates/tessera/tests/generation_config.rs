@@ -4,32 +4,28 @@
 
 use clap::Parser;
 use tessera::cli::{Cli, Command as Sub};
-use tessera::config::RunConfig;
+use tessera::config::WorkerConfig;
 use tessera::generation::Effort;
 
-fn run_config(args: &[&str]) -> Result<RunConfig, String> {
+fn run_config(args: &[&str]) -> Result<WorkerConfig, String> {
     let mut argv = vec![
         "tessera",
-        "run",
+        "worker",
         "--openrouter-api-key",
         "test-openrouter-key",
     ];
     argv.extend_from_slice(args);
     let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
-    let Sub::Run(run) = cli.command;
-    RunConfig::from_args(&run).map_err(|e| e.to_string())
+    let Sub::Worker(worker) = cli.command else {
+        panic!("expected worker subcommand");
+    };
+    WorkerConfig::from_args(&worker).map_err(|e| e.to_string())
 }
 
-const AUTH_CONFIG: &str = "/tmp/tessera-auth.json";
 const QUEUE: &str = "http://localhost:4566/000000000000/tessera-envelopes";
 
 fn valid() -> Vec<String> {
-    vec![
-        "--auth-config-file".into(),
-        AUTH_CONFIG.into(),
-        "--envelope-queue-url".into(),
-        QUEUE.into(),
-    ]
+    vec!["--envelope-queue-url".into(), QUEUE.into()]
 }
 
 fn with(extra: &[&str]) -> Vec<String> {

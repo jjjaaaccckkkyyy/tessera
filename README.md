@@ -12,7 +12,7 @@ For the agent loop, start in [the LLM runner](crates/tessera-llm/src/runner.rs).
 
 | Crate | Where to make a change |
 | --- | --- |
-| [tessera](crates/tessera/README.md) | CLI, daemon startup, HTTP routes, authorization, Drain and settlement |
+| [tessera](crates/tessera/README.md) | Unified CLI dispatcher (`tessera http`, `tessera mcp`, `tessera worker`), `tessera-spike`, and integration tests |
 | [tessera-auth](crates/tessera-auth/README.md) | Email codes, passkeys, OAuth grants, browser sessions and token verification |
 | [tessera-core](crates/tessera-core/README.md) | Envelope validation, shared tool contracts, key names and Outlet delivery |
 | [tessera-queue](crates/tessera-queue/README.md) | SQS operations, visibility extensions and S3 claim checks |
@@ -59,11 +59,21 @@ Copy `.env.example` to `.env` to pre-populate local service variables. All five 
 Use a dedicated Redis database and provision two DynamoDB tables. The [auth table](crates/tessera-auth/README.md) uses string partition key `pk` only. The [context table](crates/tessera-store/CONTEXT.md) uses string partition key `pk` and string sort key `sk`. Enable TTL on numeric `expires_at` on both. The daemon uses the AWS credential chain. `RUN_SQS_S3_ENDPOINT_URL` overrides the endpoint for all three AWS services. Keep the [auth configuration](crates/tessera-auth/README.md) outside the repository and restrict file permissions. Configure a mail endpoint for [OTP and passkey enrollment](crates/tessera-auth/IDENTITY.md).
 
 ```sh
-AUTH_CONFIG_FILE=/path/to/auth.json CONTEXT_TABLE=tessera-context \
+AUTH_CONFIG_FILE=/path/to/auth.json \
+RUN_SQS_S3_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+cargo run --bin tessera -- http
+
 ENVELOPE_QUEUE_URL=http://localhost:4566/000000000000/tessera-envelopes \
 RUN_SQS_S3_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
-OPENROUTER_API_KEY=... cargo run --bin tessera -- run
+cargo run --bin tessera -- mcp
+
+CONTEXT_TABLE=tessera-context \
+ENVELOPE_QUEUE_URL=http://localhost:4566/000000000000/tessera-envelopes \
+RUN_SQS_S3_ENDPOINT_URL=http://localhost:4566 AWS_REGION=us-east-1 \
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+OPENROUTER_API_KEY=... cargo run --bin tessera -- worker
 ```
 
 Give the queue a dead-letter queue and set `maxReceiveCount` to 9. The Drain settles the ninth delivery as `delivery-cap-exceeded` and leaves the message for SQS redrive. SIGTERM or Ctrl-C stops Intake, then waits up to `SHUTDOWN_GRACE_MS` for in-flight attempts.
@@ -81,6 +91,6 @@ The Drain saves a terminal reply before settlement, even with no client connecte
 
 **Storage limits:** a single human text and reply together must fit within 3 MiB of UTF-8. A rolling summary can use up to 300 KiB. These limits apply to context writes, not the total conversation or attachment bytes. If the context write fails, a reply may already be available for replay, but the queue message remains unsettled.
 
-**Cutover:** drain pre-migration messages before switching. Shared Intake keys are retired, and `CALLBACK_URL` and `CALLBACK_SECRET` are retired on `tessera run` (they remain opt-in on `tessera-worker` only). Agent context now keys on `agentId` plus `sessionId` (ADR-0011). A new DynamoDB table starts with empty histories, and existing `agentId:interfaceId` partitions are not migrated automatically.
+**Cutover:** drain pre-migration messages before switching. Shared Intake keys are retired, and the all-in-one daemon subcommand is replaced by `tessera http`, `tessera mcp`, and `tessera worker` ([ADR-0013](docs/adr/0013-separate-cli-subcommands-http-mcp-worker.md)). `CALLBACK_URL` and `CALLBACK_SECRET` are opt-in as a matched pair on `tessera worker` / `tessera-worker` only (rejected if half-configured, and never accepted on `tessera http` or `tessera mcp`). Agent context now keys on `agentId` plus `sessionId` (ADR-0011). A new DynamoDB table starts with empty histories, and existing `agentId:interfaceId` partitions are not migrated automatically.
 
-`REDIS_URI` defaults to `redis://:password@localhost:6382/24`. `tessera run --help` lists every knob with its env twin. To regenerate the envelope 400 table after a schema change: `cd scripts/envelope-oracle && npm install && node run.ts` (zod 4.6.7; Node 23+ runs the `.ts` files directly).
+`REDIS_URI` defaults to `redis://:password@localhost:6382/24`. `tessera http --help`, `tessera mcp --help`, and `tessera worker --help` list every knob with its env twin. To regenerate the envelope 400 table after a schema change: `cd scripts/envelope-oracle && npm install && node run.ts` (zod 4.6.7; Node 23+ runs the `.ts` files directly).

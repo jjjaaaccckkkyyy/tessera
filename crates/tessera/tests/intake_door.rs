@@ -115,7 +115,7 @@ impl Harness {
             owners: Owners::memory(),
             streams: Streams::memory(),
             inlet: inlet.clone(),
-            inference: inference.into(),
+            inference: tessera::config::inference_admission(inference),
             tasks: None,
             steering: None,
             readiness: None,

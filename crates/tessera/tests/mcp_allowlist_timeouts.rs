@@ -11,7 +11,7 @@ use axum::routing::post;
 use clap::Parser;
 use serde_json::{Value, json};
 use tessera::cli::{Cli, Command as Sub};
-use tessera::config::RunConfig;
+use tessera::config::WorkerConfig;
 use tessera::generation::mcp::catalog::{CatalogKeyContext, key_digest};
 use tessera::generation::mcp::client::{ListedTool, McpClient, McpError};
 use tessera::generation::mcp::egress::EgressPolicy;
@@ -19,12 +19,10 @@ use tessera::generation::mcp::{
     McpToolTimeoutPolicy, McpToolTimeoutSource, cap_server_tools, resolve_mcp_tool_timeout_policy,
 };
 
-fn run_config(args: &[&str]) -> Result<RunConfig, String> {
+fn run_config(args: &[&str]) -> Result<WorkerConfig, String> {
     let mut argv = vec![
         "tessera",
-        "run",
-        "--auth-config-file",
-        "test-auth.json",
+        "worker",
         "--envelope-queue-url",
         "http://localhost:4566/000000000000/tessera-envelopes",
         "--openrouter-api-key",
@@ -32,8 +30,10 @@ fn run_config(args: &[&str]) -> Result<RunConfig, String> {
     ];
     argv.extend_from_slice(args);
     let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
-    let Sub::Run(run) = cli.command;
-    RunConfig::from_args(&run).map_err(|e| e.to_string())
+    let Sub::Worker(worker) = cli.command else {
+        panic!("expected worker subcommand");
+    };
+    WorkerConfig::from_args(&worker).map_err(|e| e.to_string())
 }
 
 fn listed(name: &str) -> ListedTool {

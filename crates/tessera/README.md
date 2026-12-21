@@ -1,6 +1,6 @@
 # `tessera`
 
-The daemon connects the workspace crates. Start at [CLI dispatch](./src/cli.rs) for `tessera run`. [Daemon startup](./src/daemon.rs) merges `Auth::router()` with `tessera_mcp_server::server::build_embedded_router` (omitting duplicate `/.well-known/oauth-protected-resource`, `/healthz`, and `/readyz`) and passes shared clients to the MCP gateway and Drain. [Configuration](./src/config/mod.rs) resolves operator settings and rejects retired names. See the [configuration reference](../../docs/configuration.md) for flags and environment variables.
+The `tessera` binary is the unified CLI dispatcher over the three separated service runtimes. Start at [CLI dispatch](./src/cli.rs) for `tessera http`, `tessera mcp`, and `tessera worker`, which call the shared `tessera_http::run` ([server](../tessera-http/src/server.rs)), `tessera_mcp_server::run` ([run](../tessera-mcp-server/src/run.rs)), and `tessera_worker::run` ([run](../tessera-worker/src/run.rs)) entry points exported from each crate's `lib.rs`. [Configuration](./src/config/mod.rs) re-exports `tessera_http::config`, `tessera_mcp_server::config`, and `tessera_worker::config`. See the [configuration reference](../../docs/configuration.md) for flags and environment variables.
 
 ## Follow one generation
 

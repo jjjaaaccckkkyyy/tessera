@@ -340,7 +340,7 @@ async fn an_unreachable_queue_is_503_without_a_claim() {
         owners: Owners::memory(),
         streams: Streams::memory(),
         inlet,
-        inference: inference().into(),
+        inference: tessera::config::inference_admission(inference()),
         tasks: None,
         steering: None,
         readiness: Some(infra.redis.clone()),

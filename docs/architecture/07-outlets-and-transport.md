@@ -4,7 +4,7 @@ This page documents Tessera's operator-owned outlet service registry, split-chan
 
 ## Registry separation and split-channel ownership
 
-Internal envelope preparation and Worker enforce different trust boundaries over outlet services. `OutletCatalog` validates `outlet.service` slugs and `outlet.target` keys from `OUTLET_CATALOG_JSON`, rejecting URL-shaped keys in `FORBIDDEN_TARGET_URL_KEYS`. Non-SSE `OutletDescriptor` values remain supported internally via `prepare_envelope`, while MCP `send_prompt` defaults to `sse`. In all-in-one `tessera run`, `OutletCatalog::from_registry` derives the catalog directly from `OutletRegistry` so the two sides cannot drift.
+Internal envelope preparation and Worker enforce different trust boundaries over outlet services. `OutletCatalog` validates `outlet.service` slugs and `outlet.target` keys from `OUTLET_CATALOG_JSON`, rejecting URL-shaped keys in `FORBIDDEN_TARGET_URL_KEYS`. Non-SSE `OutletDescriptor` values remain supported internally via `prepare_envelope`, while MCP `send_prompt` defaults to `sse`. `tessera worker` (`tessera-worker`) owns `OutletRegistry` directly; `OutletCatalog::from_registry` remains available in `tessera-core::outlet` for internal catalog validation.
 
 `OutletRegistry` runs inside `tessera-worker` and owns the concrete `OutletService` implementations and any sink credentials. When Drain calls `open_stream`, the registry wraps the sequential `OutletSink` in a concrete `OutletStream` driven by a single background `pump_loop` task.
 

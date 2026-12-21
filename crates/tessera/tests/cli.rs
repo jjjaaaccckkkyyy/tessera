@@ -13,11 +13,20 @@ fn tessera(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn help_lists_run() {
+fn help_lists_role_subcommands_and_not_run() {
     let out = tessera(&["--help"]);
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
-    assert!(help.contains("run"), "help lacks `run`:\n{help}");
+    for sub in ["http", "mcp", "worker"] {
+        assert!(help.contains(sub), "help lacks `{sub}`:\n{help}");
+    }
+    assert!(
+        !help.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed == "run" || trimmed.starts_with("run ")
+        }),
+        "help unexpectedly lists `run`:\n{help}"
+    );
     assert!(
         !help.contains("simulate"),
         "help unexpectedly lists `simulate`:\n{help}"
@@ -25,11 +34,36 @@ fn help_lists_run() {
 }
 
 #[test]
-fn run_subcommand_parses() {
-    assert!(matches!(
-        Cli::try_parse_from(["tessera", "run"]).unwrap().command,
-        Sub::Run(_)
-    ));
+fn role_subcommands_parse_with_required_flags() {
+    let http = Cli::try_parse_from([
+        "tessera",
+        "http",
+        "--auth-config-file",
+        "/tmp/tessera-auth.json",
+    ])
+    .unwrap();
+    assert!(matches!(http.command, Sub::Http(_)));
+    assert_eq!(http.command.name(), "http");
+
+    let mcp = Cli::try_parse_from([
+        "tessera",
+        "mcp",
+        "--envelope-queue-url",
+        "http://localhost:4566/000000000000/tessera-envelopes",
+    ])
+    .unwrap();
+    assert!(matches!(mcp.command, Sub::Mcp(_)));
+    assert_eq!(mcp.command.name(), "mcp");
+
+    let worker = Cli::try_parse_from([
+        "tessera",
+        "worker",
+        "--envelope-queue-url",
+        "http://localhost:4566/000000000000/tessera-envelopes",
+    ])
+    .unwrap();
+    assert!(matches!(worker.command, Sub::Worker(_)));
+    assert_eq!(worker.command.name(), "worker");
 }
 
 #[test]
@@ -41,6 +75,7 @@ fn a_bare_invocation_is_rejected() {
 
 #[test]
 fn an_unknown_subcommand_is_rejected() {
+    assert!(Cli::try_parse_from(["tessera", "run"]).is_err());
     assert!(Cli::try_parse_from(["tessera", "serve"]).is_err());
     assert!(Cli::try_parse_from(["tessera", "simulate"]).is_err());
 }

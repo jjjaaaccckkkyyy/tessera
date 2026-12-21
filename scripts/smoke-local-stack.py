@@ -165,7 +165,7 @@ def spawn_worker():
     env.update(
         {
             "WORKER_HEALTH_PORT": str(WORKER_HEALTH_PORT),
-            "CONTEXT_TABLE_NAME": "tessera-context",
+            "CONTEXT_TABLE": "tessera-context",
             "OPENROUTER_API_KEY": api_key,
             "OPENROUTER_MODEL": OPENROUTER_MODEL,
         }

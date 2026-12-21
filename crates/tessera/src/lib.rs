@@ -10,5 +10,4 @@ pub use tessera_worker::{compaction, drain};
 
 pub mod cli;
 pub mod config;
-pub mod daemon;
 pub mod generation;

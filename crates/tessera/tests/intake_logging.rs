@@ -81,7 +81,7 @@ async fn mcp_send_prompt_emits_request_span_and_acceptance_logs() {
         owners: Owners::memory(),
         streams: Streams::memory(),
         inlet: AcceptingInlet,
-        inference: inference().into(),
+        inference: tessera::config::inference_admission(inference()),
         tasks: None,
         steering: None,
         readiness: None,

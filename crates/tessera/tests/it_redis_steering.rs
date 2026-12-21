@@ -206,7 +206,7 @@ impl DoorHarness {
             owners,
             streams: Streams::memory(),
             inlet,
-            inference: inference().into(),
+            inference: tessera::config::inference_admission(inference()),
             tasks: None,
             steering: Some(SteeringDeps {
                 redis: redis.clone(),

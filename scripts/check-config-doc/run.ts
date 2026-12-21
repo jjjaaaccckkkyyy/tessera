@@ -51,7 +51,12 @@ export function checkConfigDoc(): void {
   const seenLong = new Map<string, string>();
   const seenEnv = new Map<string, string>();
   let knobs = 0;
-  for (const rel of ['crates/tessera/src/cli.rs', 'crates/tessera/src/config/args.rs']) {
+  for (const rel of [
+    'crates/tessera/src/cli.rs',
+    'crates/tessera-http/src/config.rs',
+    'crates/tessera-mcp-server/src/config.rs',
+    'crates/tessera-worker/src/config/args.rs',
+  ]) {
     const text = readFileSync(join(ROOT, rel), 'utf8');
     for (const { block, field, structName } of argBlocks(text)) {
       knobs++;

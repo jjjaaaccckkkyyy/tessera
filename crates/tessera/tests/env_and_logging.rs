@@ -169,7 +169,7 @@ async fn malformed_dotenv_fails_loudly_naming_dotenv() {
     std::fs::write(temp.path().join(".env"), "NOT A VALID = \"unterminated\n").unwrap();
 
     let out = tessera_cmd(temp.path())
-        .args(["run"])
+        .args(["http"])
         .output()
         .await
         .unwrap();
@@ -180,7 +180,7 @@ async fn malformed_dotenv_fails_loudly_naming_dotenv() {
 }
 
 #[tokio::test]
-async fn tessera_run_loads_auth_config_file_from_dotenv_and_skips_when_disabled() {
+async fn tessera_http_loads_auth_config_file_from_dotenv_and_skips_when_disabled() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(
         temp.path().join(".env"),
@@ -189,20 +189,21 @@ async fn tessera_run_loads_auth_config_file_from_dotenv_and_skips_when_disabled(
     .unwrap();
 
     let with_dotenv = tessera_cmd(temp.path())
-        .args(["run"])
+        .args(["http"])
         .output()
         .await
         .unwrap();
     assert!(!with_dotenv.status.success());
     let stderr_with = String::from_utf8_lossy(&with_dotenv.stderr);
     assert!(
-        stderr_with.contains("ENVELOPE_QUEUE_URL"),
-        "expected AUTH_CONFIG_FILE from .env to advance boot validation to ENVELOPE_QUEUE_URL: {stderr_with}"
+        stderr_with.contains("reading AUTH_CONFIG_FILE")
+            || stderr_with.contains("tessera-nonexistent-auth.json"),
+        "expected AUTH_CONFIG_FILE from .env to pass clap and fail while reading the file: {stderr_with}"
     );
 
     let without_dotenv = tessera_cmd(temp.path())
         .env("TESSERA_NO_DOTENV", "1")
-        .args(["run"])
+        .args(["http"])
         .output()
         .await
         .unwrap();

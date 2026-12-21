@@ -289,7 +289,7 @@ impl Infra {
             owners: Owners::memory(),
             streams: Streams::memory(),
             inlet,
-            inference: inference().into(),
+            inference: tessera::config::inference_admission(inference()),
             tasks: None,
             steering,
             readiness: Some(self.redis.clone()),
