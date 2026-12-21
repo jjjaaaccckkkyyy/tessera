@@ -19,14 +19,25 @@ use tessera::claim_check::ClaimCheckStore;
 use tessera::config::{InferenceConfig, IntakeConfig};
 use tessera::drain::SQS_MAX_RECEIVE_COUNT;
 use tessera::envelope::InferenceRoute;
-use tessera::intake::{Access, Door, InletKnobs, SqsInlet};
+use tessera::intake::{InletKnobs, Owners, SqsInlet};
 use tessera::keys::Keys;
 use tessera::sqs::SqsFabric;
+use tessera_auth::{JwtVerifier, test_auth, test_id_token, test_token};
+use tessera_mcp_server::server::{McpServerDeps, build_router};
+use tessera_store::steering::SteeringDeps;
+use tessera_transport::Streams;
+use tokio_util::sync::CancellationToken;
 
 pub const TESSERA_DBS: std::ops::RangeInclusive<i64> = 25..=31;
+pub const IT_SCOPES: &str =
+    "openid prompts:write outlets:write outlets:read tasks:read steering:write";
 
 pub fn token() -> String {
-    tessera_auth::test_token("sub-it", "it", "envelopes:write tasks:read steering:write")
+    test_token("agent-it", "it", IT_SCOPES)
+}
+
+pub fn id_token() -> String {
+    test_id_token("agent-it", "it", Some("Atlas"), None)
 }
 
 fn required(var: &str) -> String {
@@ -247,15 +258,44 @@ impl Infra {
         }
     }
 
-    pub fn door(&self, max_backlog: u64) -> Door<SqsInlet> {
+    pub fn mcp_router(
+        &self,
+        max_backlog: u64,
+        steering: Option<SteeringDeps>,
+    ) -> (axum::Router, CancellationToken) {
         let config = self.intake_config(max_backlog);
         let inlet = self.inlet(InletKnobs::from(&config));
-        Door::new(
-            config,
-            inference(),
-            inlet,
-            Access::harness(tessera_auth::test_auth()),
+        self.mcp_router_with_inlet(inlet, steering)
+    }
+
+    pub fn mcp_router_with_inlet(
+        &self,
+        inlet: SqsInlet,
+        steering: Option<SteeringDeps>,
+    ) -> (axum::Router, CancellationToken) {
+        let auth = test_auth();
+        let verifier = JwtVerifier::from_jwks_value(
+            auth.issuer().to_owned(),
+            vec![auth.audience().to_owned()],
+            &auth.jwks_json(),
         )
+        .expect("build test verifier");
+        let shutdown = CancellationToken::new();
+        let router = build_router(McpServerDeps {
+            public_url: auth.origin().to_owned(),
+            oauth_issuer_url: auth.issuer().to_owned(),
+            allowed_origins: vec![auth.origin().to_owned()],
+            verifier,
+            owners: Owners::memory(),
+            streams: Streams::memory(),
+            inlet,
+            inference: inference().into(),
+            tasks: None,
+            steering,
+            readiness: Some(self.redis.clone()),
+            shutdown: shutdown.clone(),
+        });
+        (router, shutdown)
     }
 
     pub async fn seen(&self, message_id: &str) -> Option<String> {

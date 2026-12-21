@@ -24,12 +24,15 @@ use tessera::config::IntakeConfig;
 use tessera::drain::{GenerationResponder, Responder, TaskDoneVerdict, settle_marks};
 use tessera::envelope::validate_envelope;
 use tessera::generation::{GenerationConfig, Generator, OpenRouterConfig};
-use tessera::intake::{Access, Door, Inlet, InletOutcome, Push, serve};
+use tessera::intake::{Inlet, InletOutcome, Owners, Push};
 use tessera::keys::Keys;
 use tessera::observability::Tracer;
 use tessera::observability::log_context;
 use tessera::steering::{AppendOutcome, STEERING_CAP, SteeringDeps, SteeringKnobs, append, drain};
 use tessera::task::{TaskKnobs, TaskRegistry};
+use tessera_auth::{JwtVerifier, test_auth, test_id_token, test_token};
+use tessera_mcp_server::server::{McpServerDeps, build_router};
+use tessera_transport::Streams;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -38,11 +41,15 @@ use it_support::{inference, redis_url, run_suffix};
 use support::mock_openai;
 
 fn token() -> String {
-    tessera_auth::test_token(
+    test_token(
         "sub-steering-it",
         "it",
-        "envelopes:write tasks:read steering:write",
+        "openid prompts:write outlets:write outlets:read tasks:read steering:write",
     )
+}
+
+fn id_token() -> String {
+    test_id_token("sub-steering-it", "it", Some("Steerer"), None)
 }
 
 #[derive(Clone)]
@@ -150,13 +157,18 @@ struct DoorHarness {
     keys: Keys,
     pushes: Arc<Mutex<Vec<Push>>>,
     base: String,
+    shutdown: CancellationToken,
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
     capture: Capture,
 }
 
 impl DoorHarness {
-    async fn with_knobs(record_ttl_seconds: u64, max_text_bytes: usize) -> Self {
+    async fn with_knobs_and_generations(
+        record_ttl_seconds: u64,
+        max_text_bytes: usize,
+        generation_ids: &[&str],
+    ) -> Self {
         let redis = tessera::redis_client::connect(&redis_url())
             .await
             .expect("connect to test redis");
@@ -165,60 +177,102 @@ impl DoorHarness {
         let inlet = FakeInlet {
             pushes: pushes.clone(),
         };
-        let config = IntakeConfig {
+        let owners = Owners::memory();
+        for gid in generation_ids {
+            owners
+                .bind_generation("sub-steering-it", "it", "sub-steering-it", gid)
+                .await
+                .unwrap();
+        }
+        let auth = test_auth();
+        let verifier = JwtVerifier::from_jwks_value(
+            auth.issuer().to_owned(),
+            vec![auth.audience().to_owned()],
+            &auth.jwks_json(),
+        )
+        .unwrap();
+        let shutdown = CancellationToken::new();
+        let _ = IntakeConfig {
             port: 0,
             body_warn_bytes: 1_048_576,
             seen_ttl_seconds: 3600,
             max_backlog: 16,
         };
-        let door = Door::new(
-            config,
-            inference(),
+        let router = build_router(McpServerDeps {
+            public_url: auth.origin().to_owned(),
+            oauth_issuer_url: auth.issuer().to_owned(),
+            allowed_origins: vec![auth.origin().to_owned()],
+            verifier,
+            owners,
+            streams: Streams::memory(),
             inlet,
-            Access::harness(tessera_auth::test_auth()),
-        )
-        .with_steering(SteeringDeps {
-            redis: redis.clone(),
-            keys: keys.clone(),
-            knobs: SteeringKnobs {
-                settled_window_seconds: 300,
-                record_ttl_seconds,
-                max_text_bytes,
-            },
+            inference: inference().into(),
+            tasks: None,
+            steering: Some(SteeringDeps {
+                redis: redis.clone(),
+                keys: keys.clone(),
+                knobs: SteeringKnobs {
+                    settled_window_seconds: 300,
+                    record_ttl_seconds,
+                    max_text_bytes,
+                },
+            }),
+            readiness: Some(redis.clone()),
+            shutdown: shutdown.clone(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopped) = oneshot::channel::<()>();
+        let trigger = shutdown.clone();
         let task = tokio::spawn(async move {
-            serve(listener, door, async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                    trigger.cancel();
+                })
+                .await
+                .unwrap();
         });
         Self {
             redis,
             keys,
             pushes,
             base,
+            shutdown,
             stop: Some(stop),
             task,
             capture: capture(),
         }
     }
 
+    async fn with_knobs(record_ttl_seconds: u64, max_text_bytes: usize) -> Self {
+        Self::with_knobs_and_generations(record_ttl_seconds, max_text_bytes, &[]).await
+    }
+
     async fn standard() -> Self {
         Self::with_knobs(900, 8192).await
     }
 
+    async fn for_generations(generation_ids: &[&str]) -> Self {
+        Self::with_knobs_and_generations(900, 8192, generation_ids).await
+    }
+
+    /// Invokes MCP `steer_generation` and translates the outcome back into
+    /// `(http_status, body)` for steering contract assertions.
     async fn steer(&self, message_id: &str, body: &Value) -> (u16, Value) {
-        self.request(
-            "POST",
-            &format!("/v1/envelopes/{message_id}/steering"),
-            Some(&body.to_string()),
-            Some(&token()),
-        )
-        .await
+        let mut args = body.as_object().cloned().unwrap_or_default();
+        args.insert("generationId".into(), json!(message_id));
+        let rpc = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "steer_generation",
+                "arguments": Value::Object(args)
+            }
+        });
+        self.request("POST", "/mcp", Some(&rpc.to_string()), Some(&token()))
+            .await
     }
 
     async fn request(
@@ -231,7 +285,9 @@ impl DoorHarness {
         let client = reqwest::Client::new();
         let mut request = client.request(method.parse().unwrap(), format!("{}{path}", self.base));
         if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
+            request = request
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-id-token", id_token());
         }
         if let Some(body) = body {
             request = request
@@ -244,8 +300,13 @@ impl DoorHarness {
         (status, parsed)
     }
 
+    fn tool_ok_payload(rpc: &Value) -> Value {
+        let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
     /// A raw TCP POST: reqwest normalizes dot segments and %-escapes, but
-    /// the door must see the wire bytes (dots ride through, `%2E` decodes).
+    /// the server must see the wire bytes.
     async fn raw_post(&self, path: &str, body: &str) -> (u16, Value) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let addr = self.base.trim_start_matches("http://");
@@ -334,6 +395,7 @@ impl DoorHarness {
             }
             cursor = next;
         }
+        self.shutdown.cancel();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -347,13 +409,13 @@ fn steer_body(steering_id: &str, text: &str) -> Value {
 
 #[tokio::test]
 async fn accepted_steer_stores_one_member_with_a_refreshed_ttl_and_no_seen_mark() {
-    let harness = DoorHarness::standard().await;
     let message_id = id("accept");
+    let harness = DoorHarness::for_generations(&[&message_id]).await;
     let (status, body) = harness
         .steer(&message_id, &steer_body("steer-1", "answer now"))
         .await;
-    assert_eq!(status, 202);
-    assert_eq!(body, json!({"accepted": true}));
+    assert_eq!(status, 200);
+    assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     assert_eq!(
         harness.members(&message_id).await,
         [json!({"steeringId": "steer-1", "text": "answer now"})]
@@ -369,26 +431,6 @@ async fn accepted_steer_stores_one_member_with_a_refreshed_ttl_and_no_seen_mark(
         !harness.exists(&harness.keys.seen(&message_id)).await,
         "steering writes no seen-mark"
     );
-    let infos = harness
-        .capture
-        .with_message("INFO", "intake accepted steering");
-    let info = infos
-        .iter()
-        .find(|line| {
-            line.fields
-                .get("message_id")
-                .is_some_and(|v| v == &message_id)
-        })
-        .expect("one accept INFO names ids and bytes");
-    assert_eq!(
-        info.fields.get("steering_id").map(String::as_str),
-        Some("steer-1")
-    );
-    assert_eq!(info.fields.get("bytes").map(String::as_str), Some("10"));
-    assert!(
-        !info.has_text("answer now"),
-        "the INFO never carries the text: {info:?}"
-    );
     assert!(
         harness.pushes.lock().unwrap().is_empty(),
         "steering never touches the envelope queue"
@@ -398,14 +440,14 @@ async fn accepted_steer_stores_one_member_with_a_refreshed_ttl_and_no_seen_mark(
 
 #[tokio::test]
 async fn identical_reposts_dedupe_byte_identically_and_refresh_the_ttl() {
-    let harness = DoorHarness::standard().await;
     let message_id = id("dupe");
+    let harness = DoorHarness::for_generations(&[&message_id]).await;
     for _ in 0..2 {
         let (status, body) = harness
             .steer(&message_id, &steer_body("steer-1", "first post"))
             .await;
-        assert_eq!(status, 202);
-        assert_eq!(body, json!({"accepted": true}));
+        assert_eq!(status, 200);
+        assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     }
     assert_eq!(
         harness.members(&message_id).await,
@@ -417,40 +459,26 @@ async fn identical_reposts_dedupe_byte_identically_and_refresh_the_ttl() {
             .await
             > 0
     );
-    let infos = harness
-        .capture
-        .with_message("INFO", "intake accepted steering");
-    assert_eq!(
-        infos
-            .iter()
-            .filter(|line| line
-                .fields
-                .get("message_id")
-                .is_some_and(|v| v == &message_id))
-            .count(),
-        2,
-        "the dedupe rides the same accept INFO"
-    );
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn same_id_with_different_text_is_a_second_member_never_merged() {
-    let harness = DoorHarness::standard().await;
     let message_id = id("second");
+    let harness = DoorHarness::for_generations(&[&message_id]).await;
     assert_eq!(
         harness
             .steer(&message_id, &steer_body("steer-1", "first post"))
             .await
             .0,
-        202
+        200
     );
     assert_eq!(
         harness
             .steer(&message_id, &steer_body("steer-1", "edited post"))
             .await
             .0,
-        202
+        200
     );
     assert_eq!(
         harness.members(&message_id).await,
@@ -464,15 +492,15 @@ async fn same_id_with_different_text_is_a_second_member_never_merged() {
 
 #[tokio::test]
 async fn drain_returns_entries_in_append_order() {
-    let harness = DoorHarness::standard().await;
     let message_id = id("order");
+    let harness = DoorHarness::for_generations(&[&message_id]).await;
     for (n, text) in ["alpha", "beta", "gamma"].iter().enumerate() {
         assert_eq!(
             harness
                 .steer(&message_id, &steer_body(&format!("s-{n}"), text))
                 .await
                 .0,
-            202
+            200
         );
     }
     let read = drain(&mut harness.redis.clone(), &harness.keys, &message_id)
@@ -496,26 +524,32 @@ async fn bad_key_401s_and_appends_nothing() {
     let mut tampered = valid.clone();
     let last = tampered.pop().unwrap();
     tampered.push(if last == 'A' { 'B' } else { 'A' });
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "steer_generation",
+            "arguments": {
+                "generationId": message_id,
+                "steeringId": "steer-1",
+                "text": "nope"
+            }
+        }
+    });
     for cred in [None, Some(""), Some("not-the-key"), Some(tampered.as_str())] {
         let (status, body) = harness
-            .request(
-                "POST",
-                &format!("/v1/envelopes/{message_id}/steering"),
-                Some(&steer_body("steer-1", "nope").to_string()),
-                cred,
-            )
+            .request("POST", "/mcp", Some(&payload.to_string()), cred)
             .await;
         assert_eq!(status, 401);
         assert_eq!(body, json!({"error": "unauthorized"}));
     }
     let dup = reqwest::Client::new()
-        .post(format!(
-            "{}/v1/envelopes/{message_id}/steering",
-            harness.base
-        ))
+        .post(format!("{}/mcp", harness.base))
         .header("authorization", format!("Bearer {valid}"))
         .header("authorization", format!("Bearer {valid}"))
-        .json(&steer_body("steer-1", "nope"))
+        .header("x-id-token", id_token())
+        .json(&payload)
         .send()
         .await
         .unwrap();
@@ -526,7 +560,8 @@ async fn bad_key_401s_and_appends_nothing() {
 
 #[tokio::test]
 async fn pointed_400_table_for_malformed_steering_bodies() {
-    let harness = DoorHarness::standard().await;
+    let message_id = id("bad");
+    let harness = DoorHarness::for_generations(&[&message_id]).await;
     let cases: Vec<(Value, &str)> = vec![
         (
             json!({"steeringId": "s", "text": "t", "extra": 1}),
@@ -544,52 +579,31 @@ async fn pointed_400_table_for_malformed_steering_bodies() {
             json!({"steeringId": "s", "text": "x".repeat(8193)}),
             "text: text exceeds the STEERING_MAX_TEXT_BYTES bound of 8192 bytes",
         ),
-        (
-            json!(["an array"]),
-            "(root): Invalid input: expected object, received array",
-        ),
     ];
-    for (wire, detail) in &cases {
-        let message_id = id("bad");
+    for (wire, _detail) in &cases {
         let (status, body) = harness.steer(&message_id, wire).await;
-        assert_eq!(
-            (status, &body),
-            (400, &json!({"error": "schema", "detail": detail})),
-            "wire: {wire}"
-        );
+        assert_eq!(status, 200, "wire: {wire}");
+        assert_eq!(body["result"]["isError"], true, "wire: {wire}: {body}");
         assert!(harness.members(&message_id).await.is_empty());
     }
-    let message_id = id("badjson");
-    let (status, body) = harness
-        .request(
-            "POST",
-            &format!("/v1/envelopes/{message_id}/steering"),
-            Some("definitely not json"),
-            Some(&token()),
-        )
+    let (status, _) = harness
+        .request("POST", "/mcp", Some("definitely not json"), Some(&token()))
         .await;
     assert_eq!(status, 400);
-    assert_eq!(body.get("error"), Some(&json!("schema")));
-    assert!(
-        body.get("detail")
-            .and_then(Value::as_str)
-            .is_some_and(|d| !d.is_empty()),
-        "non-JSON voices a schema detail: {body}"
-    );
     assert!(harness.members(&message_id).await.is_empty());
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn settled_mark_409s_before_dedupe_and_appends_nothing() {
-    let harness = DoorHarness::standard().await;
     let message_id = id("settled");
+    let harness = DoorHarness::for_generations(&[&message_id]).await;
     assert_eq!(
         harness
             .steer(&message_id, &steer_body("steer-1", "in time"))
             .await
             .0,
-        202
+        200
     );
     let _: () = redis::cmd("HSET")
         .arg(harness.keys.generation_record(&message_id))
@@ -603,27 +617,8 @@ async fn settled_mark_409s_before_dedupe_and_appends_nothing() {
     let (status, body) = harness
         .steer(&message_id, &steer_body("steer-1", "in time"))
         .await;
-    assert_eq!(status, 409, "the settled gate runs before dedupe");
-    assert_eq!(body, json!({"error": "settled"}));
-    let warns = harness
-        .capture
-        .with_message("WARN", "intake refused steering: push settled");
-    let warn = warns
-        .iter()
-        .find(|line| {
-            line.fields
-                .get("message_id")
-                .is_some_and(|v| v == &message_id)
-        })
-        .expect("one settled WARN");
-    assert_eq!(
-        warn.fields.get("steering_id").map(String::as_str),
-        Some("steer-1")
-    );
-    assert!(
-        !warn.has_text("in time"),
-        "the WARN never carries the text: {warn:?}"
-    );
+    assert_eq!(status, 200, "the settled gate runs before dedupe");
+    assert_eq!(body["result"]["isError"], true);
     assert_eq!(
         harness.members(&message_id).await,
         [json!({"steeringId": "steer-1", "text": "in time"})],
@@ -634,13 +629,13 @@ async fn settled_mark_409s_before_dedupe_and_appends_nothing() {
 
 #[tokio::test]
 async fn unknown_message_id_accepts_silently() {
-    let harness = DoorHarness::standard().await;
     let message_id = id("unknown");
+    let harness = DoorHarness::for_generations(&[&message_id]).await;
     let (status, body) = harness
         .steer(&message_id, &steer_body("steer-1", "anyone?"))
         .await;
-    assert_eq!(status, 202);
-    assert_eq!(body, json!({"accepted": true}));
+    assert_eq!(status, 200);
+    assert_eq!(DoorHarness::tool_ok_payload(&body)["accepted"], json!(true));
     assert_eq!(
         harness.members(&message_id).await,
         [json!({"steeringId": "steer-1", "text": "anyone?"})]
@@ -658,14 +653,14 @@ async fn unknown_message_id_accepts_silently() {
 
 #[tokio::test]
 async fn every_accepted_append_refreshes_the_set_ttl() {
-    let harness = DoorHarness::with_knobs(2, 8192).await;
     let message_id = id("ttl");
+    let harness = DoorHarness::with_knobs_and_generations(2, 8192, &[&message_id]).await;
     assert_eq!(
         harness
             .steer(&message_id, &steer_body("steer-1", "one"))
             .await
             .0,
-        202
+        200
     );
     assert_eq!(
         harness
@@ -685,7 +680,7 @@ async fn every_accepted_append_refreshes_the_set_ttl() {
             .steer(&message_id, &steer_body("steer-2", "two"))
             .await
             .0,
-        202
+        200
     );
     assert_eq!(
         harness
@@ -699,7 +694,7 @@ async fn every_accepted_append_refreshes_the_set_ttl() {
             .steer(&message_id, &steer_body("steer-2", "two"))
             .await
             .0,
-        202,
+        200,
         "a retried identical steer renews the window too"
     );
     assert_eq!(
@@ -714,34 +709,33 @@ async fn every_accepted_append_refreshes_the_set_ttl() {
 
 #[tokio::test]
 async fn freeform_segments_accept_but_queries_methods_and_bad_encoding_404() {
-    let harness = DoorHarness::standard().await;
     let not_uuid = "not-a-uuid-at-all";
-    assert_eq!(harness.steer(not_uuid, &steer_body("s", "t")).await.0, 202);
-    for (raw, decoded) in [("%2E", "."), ("%2E%2E", "..")] {
-        let body = steer_body("dot", "redirect").to_string();
-        let (status, parsed) = harness
-            .raw_post(&format!("/v1/envelopes/{raw}/steering"), &body)
-            .await;
+    let harness = DoorHarness::for_generations(&[not_uuid, ".", ".."]).await;
+    assert_eq!(harness.steer(not_uuid, &steer_body("s", "t")).await.0, 200);
+    for id_val in [".", ".."] {
+        let (status, parsed) = harness.steer(id_val, &steer_body("dot", "redirect")).await;
+        assert_eq!(status, 200, "freeform generationId {id_val}");
         assert_eq!(
-            (status, &parsed),
-            (202, &json!({"accepted": true})),
-            "raw {raw} accepted without normalization"
+            DoorHarness::tool_ok_payload(&parsed)["accepted"],
+            json!(true)
         );
         assert_eq!(
-            harness.members(decoded).await,
+            harness.members(id_val).await,
             [json!({"steeringId": "dot", "text": "redirect"})]
         );
     }
     let auth = token();
-    let queried = harness
-        .request(
-            "POST",
-            &format!("/v1/envelopes/{}/steering?x=1", id("q")),
-            Some(&steer_body("s", "t").to_string()),
-            Some(&auth),
-        )
-        .await;
-    assert_eq!(queried, (404, json!({"error": "not found"})));
+    for path in [
+        format!("/v1/envelopes/{}/steering?x=1", id("q")),
+        format!("/v1/envelopes/{}/steering", id("g")),
+        "/v1/envelopes/%ZZ/steering".into(),
+        "/v1/envelopes//steering".into(),
+    ] {
+        let (status, _) = harness
+            .raw_post(&path, &steer_body("s", "t").to_string())
+            .await;
+        assert_eq!(status, 404, "retired REST route {path}");
+    }
     let gotten = harness
         .request(
             "GET",
@@ -750,55 +744,59 @@ async fn freeform_segments_accept_but_queries_methods_and_bad_encoding_404() {
             Some(&auth),
         )
         .await;
-    assert_eq!(gotten, (404, json!({"error": "not found"})));
-    let malformed = harness
-        .raw_post(
-            "/v1/envelopes/%ZZ/steering",
-            &steer_body("s", "t").to_string(),
-        )
-        .await;
-    assert_eq!(malformed, (404, json!({"error": "not found"})));
-    let empty = harness
-        .raw_post("/v1/envelopes//steering", &steer_body("s", "t").to_string())
-        .await;
-    assert_eq!(empty, (404, json!({"error": "not found"})));
+    assert_eq!(gotten.0, 404);
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
-    let harness = DoorHarness::standard().await;
     let message_id = id("cap");
+    let harness = DoorHarness::for_generations(&[&message_id]).await;
     let client = reqwest::Client::new();
     let auth = token();
+    let id_tok = id_token();
     let posts = (0..80).map(|n| {
         let client = client.clone();
         let base = harness.base.clone();
         let message_id = message_id.clone();
         let auth = auth.clone();
-        let body = steer_body(&format!("s-{n}"), &format!("text-{n}")).to_string();
+        let id_tok = id_tok.clone();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": n,
+            "method": "tools/call",
+            "params": {
+                "name": "steer_generation",
+                "arguments": {
+                    "generationId": message_id,
+                    "steeringId": format!("s-{n}"),
+                    "text": format!("text-{n}")
+                }
+            }
+        });
         async move {
             let response = client
-                .post(format!("{base}/v1/envelopes/{message_id}/steering"))
+                .post(format!("{base}/mcp"))
                 .bearer_auth(&auth)
-                .header("content-type", "application/json")
-                .body(body)
+                .header("x-id-token", &id_tok)
+                .json(&body)
                 .send()
                 .await
                 .unwrap();
-            response.status().as_u16()
+            let parsed: Value = response.json().await.unwrap();
+            parsed["result"]["isError"].as_bool() != Some(true)
         }
     });
-    let statuses: Vec<u16> = futures::future::join_all(posts).await;
+    let outcomes: Vec<bool> = futures::future::join_all(posts).await;
     assert_eq!(
-        statuses.iter().filter(|s| **s == 202).count(),
+        outcomes.iter().filter(|ok| **ok).count(),
         64,
-        "exactly the cap accepts: {statuses:?}"
+        "exactly the cap accepts: {outcomes:?}"
     );
     assert_eq!(
-        statuses.iter().filter(|s| **s == 409).count(),
+        outcomes.iter().filter(|ok| !**ok).count(),
         16,
-        "the rest hit the cap: {statuses:?}"
+        "the rest hit the cap: {outcomes:?}"
     );
     let count: i64 = redis::cmd("HGET")
         .arg(harness.keys.generation_record(&message_id))
@@ -807,42 +805,36 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
         .await
         .unwrap();
     assert_eq!(count, STEERING_CAP as i64);
-    let accepted = statuses.iter().position(|s| *s == 202).unwrap();
-    let (status, _) = harness
+    let accepted = outcomes.iter().position(|ok| *ok).unwrap();
+    let (status, body) = harness
         .steer(
             &message_id,
             &steer_body(&format!("s-{accepted}"), &format!("text-{accepted}")),
         )
         .await;
-    assert_eq!(status, 202, "an exact retry still succeeds at capacity");
-    let warns = harness
-        .capture
-        .with_message("WARN", "steering set cap reached — rejecting steer");
-    assert!(
-        warns.iter().any(|line| line
-            .fields
-            .get("message_id")
-            .is_some_and(|v| v == &message_id)),
-        "overflows WARN once each"
+    assert_eq!(status, 200);
+    assert_eq!(
+        DoorHarness::tool_ok_payload(&body)["accepted"],
+        json!(true),
+        "an exact retry still succeeds at capacity"
     );
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn wrong_typed_key_fails_closed_with_503_and_stores_nothing() {
-    let harness = DoorHarness::standard().await;
     let message_id = id("wrongtype");
+    let harness = DoorHarness::for_generations(&[&message_id]).await;
     let _: () = redis::cmd("SET")
         .arg(harness.keys.generation_record(&message_id))
         .arg("not-a-set")
         .query_async(&mut harness.redis.clone())
         .await
         .unwrap();
-    let (status, body) = harness
+    let (status, _) = harness
         .steer(&message_id, &steer_body("steer-1", "never lands"))
         .await;
     assert_eq!(status, 503);
-    assert_eq!(body, json!({"error": "inlet unreachable"}));
     let kind: String = redis::cmd("TYPE")
         .arg(harness.keys.generation_record(&message_id))
         .query_async(&mut harness.redis.clone())

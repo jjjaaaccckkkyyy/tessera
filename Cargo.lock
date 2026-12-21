@@ -4193,6 +4193,7 @@ dependencies = [
  "tessera-generation",
  "tessera-http",
  "tessera-mcp",
+ "tessera-mcp-server",
  "tessera-observability",
  "tessera-queue",
  "tessera-store",

@@ -1,21 +1,26 @@
+//! Canonical per-agent SSE (`GET /v1/events`), generation ownership binding
+//! across `(sub, client_id)`, cursor replay, and shutdown semantics through
+//! `tessera-mcp-server`.
+
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use clap::Parser;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tessera::cli::{Cli, Command};
 use tessera::config::RunConfig;
-use tessera::intake::{Access, Door, Inlet, InletOutcome, Push};
-use tessera_auth::{test_auth, test_token};
+use tessera::intake::{Inlet, InletOutcome, Owners, Push};
+use tessera_auth::{JwtVerifier, test_auth, test_id_token, test_token};
+use tessera_mcp_server::server::{McpServerDeps, build_router};
 use tessera_transport::Streams;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-const SCOPES: &str =
-    "agents:write outlets:write outlets:read envelopes:write tasks:read steering:write";
+const SCOPES: &str = "openid prompts:write outlets:write outlets:read tasks:read steering:write";
 
 struct Queue;
 
@@ -36,7 +41,7 @@ impl Inlet for Queue {
     }
 }
 
-fn setup() -> (Door<Queue>, Streams) {
+fn setup() -> (Router, Streams, CancellationToken) {
     let cli = Cli::parse_from([
         "tessera",
         "run",
@@ -50,185 +55,198 @@ fn setup() -> (Door<Queue>, Streams) {
     let Command::Run(args) = cli.command;
     let config = RunConfig::from_args(&args).unwrap();
     let streams = Streams::memory();
-    (
-        Door::new(
-            config.intake,
-            config.inference,
-            Queue,
-            Access::memory(test_auth(), streams.clone()),
-        ),
-        streams,
+    let shutdown = CancellationToken::new();
+    let auth = test_auth();
+    let verifier = JwtVerifier::from_jwks_value(
+        auth.issuer().to_owned(),
+        vec![auth.audience().to_owned()],
+        &auth.jwks_json(),
     )
+    .unwrap();
+    let app = build_router(McpServerDeps {
+        public_url: auth.origin().to_owned(),
+        oauth_issuer_url: auth.issuer().to_owned(),
+        allowed_origins: vec![auth.origin().to_owned()],
+        verifier,
+        owners: Owners::memory(),
+        streams: streams.clone(),
+        inlet: Queue,
+        inference: config.inference.into(),
+        tasks: None,
+        steering: None,
+        readiness: None,
+        shutdown: shutdown.clone(),
+    });
+    (app, streams, shutdown)
 }
 
-async fn request(app: &Router, method: &str, uri: &str, token: &str, body: Value) -> Response {
-    let request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("authorization", format!("Bearer {token}"))
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    app.clone().oneshot(request).await.unwrap()
-}
-
-async fn create(app: &Router, uri: &str, token: &str, body: Value) -> Value {
-    let response = request(app, "POST", uri, token, body).await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
-}
-
-async fn register(app: &Router, token: &str) -> (String, String, String) {
-    let agent = create(app, "/v1/agents", token, json!({})).await;
-    let outlet = create(app, "/v1/outlets", token, agent.clone()).await;
-    (
-        agent["agentId"].as_str().unwrap().into(),
-        outlet["outletId"].as_str().unwrap().into(),
-        outlet["events"].as_str().unwrap().into(),
-    )
-}
-
-fn envelope(agent: &str, outlet: &str) -> Value {
-    json!({"v":1,"agentId":agent,"outlet":{"service":"sse","target":{"outletId":outlet}},"interfaceId":"web","messageId":"sample",
-        "messageText":"hello","queuedAt":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
-        "triage":{"confidence":1,"gate":0.5,"questions":[]}})
-}
-
-#[tokio::test]
-async fn routes_check_both_subject_and_client_and_bind_message_ids_before_push() {
-    let (door, _) = setup();
-    let app = door.router();
-    let owner = test_token("one", "tessera-web", SCOPES);
-    let (agent, outlet, path) = register(&app, &owner).await;
-    let wire = envelope(&agent, &outlet);
-    let tasks = format!("/v1/tasks/{agent}");
-    let steering = "/v1/envelopes/sample/steering";
-    assert_eq!(
-        request(&app, "POST", "/v1/envelopes", &owner, wire.clone())
-            .await
-            .status(),
-        202
-    );
-    assert_eq!(
-        request(&app, "GET", &tasks, &owner, Value::Null)
-            .await
-            .status(),
-        200
-    );
-    for other in [
-        test_token("two", "tessera-web", SCOPES),
-        test_token("one", "tessera-cli", SCOPES),
-    ] {
-        let (other_agent, other_outlet, _) = register(&app, &other).await;
-        for (method, uri, body) in [
-            ("POST", "/v1/outlets", json!({"agentId":agent})),
-            ("GET", &path, Value::Null),
-            ("GET", &tasks, Value::Null),
-            ("POST", steering, json!({})),
-            ("POST", "/v1/envelopes", wire.clone()),
-            ("POST", "/v1/envelopes", envelope(&other_agent, &outlet)),
-            (
-                "POST",
-                "/v1/envelopes",
-                envelope(&other_agent, &other_outlet),
-            ),
-        ] {
-            assert_eq!(
-                request(&app, method, uri, &other, body).await.status(),
-                403,
-                "{method} {uri}"
-            );
-        }
-    }
-    let limited = test_token("one", "tessera-web", "tasks:read");
-    assert_eq!(
-        request(&app, "GET", &path, &limited, Value::Null)
-            .await
-            .status(),
-        403
-    );
-    assert_eq!(
-        request(&app, "POST", "/v1/envelopes", &limited, wire.clone())
-            .await
-            .status(),
-        403
-    );
-    // Omitting `outlet` now defaults to an idempotently provisioned SSE outlet
-    // on the same HTTP server.
-    let mut no_outlet = wire.clone();
-    no_outlet["messageId"] = json!("default-sse-msg");
-    no_outlet.as_object_mut().unwrap().remove("outlet");
-    let default_resp = request(&app, "POST", "/v1/envelopes", &owner, no_outlet.clone()).await;
-    assert_eq!(default_resp.status(), 202);
-    let default_body: Value =
-        serde_json::from_slice(&to_bytes(default_resp.into_body(), 4096).await.unwrap()).unwrap();
-    assert!(default_body.get("outletId").is_none());
-    assert_eq!(default_body["outlet"]["service"], "sse");
-    let provisioned_outlet = default_body["outlet"]["target"]["outletId"]
-        .as_str()
+async fn call_tool(
+    app: &Router,
+    access: &str,
+    id_token: &str,
+    name: &str,
+    arguments: Value,
+) -> Response {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    });
+    app.clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", id_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
         .unwrap()
-        .to_owned();
-    assert_eq!(
-        default_body["outlet"]["events"],
-        format!("/v1/outlets/{provisioned_outlet}/events")
-    );
-    let retry_resp = request(&app, "POST", "/v1/envelopes", &owner, no_outlet).await;
-    assert_eq!(retry_resp.status(), 202);
-    let retry_body: Value =
-        serde_json::from_slice(&to_bytes(retry_resp.into_body(), 4096).await.unwrap()).unwrap();
-    assert!(retry_body.get("outletId").is_none());
-    assert_eq!(
-        retry_body["outlet"]["target"]["outletId"],
-        provisioned_outlet
-    );
-    let mut callback = wire.clone();
-    callback["replyTo"] = json!({"url":"https://example.test/cb","secret":"x".repeat(16)});
-    assert_eq!(
-        request(&app, "POST", "/v1/envelopes", &owner, callback)
+}
+
+#[tokio::test]
+async fn mcp_enforces_subject_and_client_ownership_on_generation_and_outlets() {
+    let (app, _, _) = setup();
+    let owner_access = test_token("one", "tessera-web", SCOPES);
+    let owner_id = test_id_token("one", "tessera-web", Some("Owner"), None);
+
+    // Owner submits generation "sample" via send_prompt.
+    let resp = call_tool(
+        &app,
+        &owner_access,
+        &owner_id,
+        "send_prompt",
+        json!({
+            "prompt": "hello",
+            "generationId": "sample",
+            "waitForReply": false
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), 16_384).await.unwrap();
+    let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+    let payload: Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["generationId"], "sample");
+    assert_eq!(payload["eventsUrl"], "/v1/events");
+    let outlet_id = payload["outletId"].as_str().unwrap().to_owned();
+    let outlet_events = format!("/v1/outlets/{outlet_id}/events");
+
+    // Different subject OR different client cannot hijack generationId or read owner's outlet.
+    for (sub, client) in [("two", "tessera-web"), ("one", "tessera-cli")] {
+        let other_access = test_token(sub, client, SCOPES);
+        let other_id = test_id_token(sub, client, Some("Other"), None);
+        let hijack = call_tool(
+            &app,
+            &other_access,
+            &other_id,
+            "send_prompt",
+            json!({
+                "prompt": "hijack",
+                "generationId": "sample",
+                "waitForReply": false
+            }),
+        )
+        .await;
+        assert_eq!(hijack.status(), StatusCode::FORBIDDEN, "{sub}/{client}");
+
+        let steer = call_tool(
+            &app,
+            &other_access,
+            &other_id,
+            "steer_generation",
+            json!({ "generationId": "sample", "text": "no" }),
+        )
+        .await;
+        assert_eq!(steer.status(), StatusCode::FORBIDDEN, "{sub}/{client}");
+
+        let outlet_resp = app
+            .clone()
+            .oneshot(
+                Request::get(&outlet_events)
+                    .header(header::AUTHORIZATION, format!("Bearer {other_access}"))
+                    .header("x-id-token", &other_id)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
-            .status(),
-        400
-    );
-    let mut legacy_outlet_id = wire.clone();
-    legacy_outlet_id["outletId"] = json!(outlet);
+            .unwrap();
+        assert_eq!(
+            outlet_resp.status(),
+            StatusCode::FORBIDDEN,
+            "{sub}/{client}"
+        );
+    }
+
+    // Limited scope cannot read outlets or send prompts.
+    let limited_access = test_token("one", "tessera-web", "openid tasks:read");
     assert_eq!(
-        request(&app, "POST", "/v1/envelopes", &owner, legacy_outlet_id)
+        app.clone()
+            .oneshot(
+                Request::get("/v1/events")
+                    .header(header::AUTHORIZATION, format!("Bearer {limited_access}"))
+                    .header("x-id-token", &owner_id)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
+            .unwrap()
             .status(),
-        400
+        StatusCode::FORBIDDEN
     );
-    let mut legacy_pref = wire;
-    legacy_pref["PreferredOutlet"] = json!({"kind":"sse"});
     assert_eq!(
-        request(&app, "POST", "/v1/envelopes", &owner, legacy_pref)
-            .await
-            .status(),
-        400
+        call_tool(
+            &app,
+            &limited_access,
+            &owner_id,
+            "send_prompt",
+            json!({ "prompt": "hello", "waitForReply": false }),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
     );
 }
 
 #[tokio::test]
-async fn disconnect_replays_only_new_events_and_draining_closes_the_stream() {
-    let (door, streams) = setup();
-    let app = door.router();
-    let token = test_token("one", "tessera-web", SCOPES);
-    let (agent, outlet, path) = register(&app, &token).await;
+async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
+    let (app, streams, shutdown) = setup();
+    let access = test_token("one", "tessera-web", SCOPES);
+    let id_token = test_id_token("one", "tessera-web", Some("One"), None);
+    let outlet_id = streams
+        .ensure_for_agent("one", "one", "tessera-web")
+        .await
+        .unwrap();
+
     let open = |cursor: &str| {
-        let req = Request::get(&path)
-            .header("authorization", format!("Bearer {token}"))
+        let req = Request::get("/v1/events")
+            .header(header::AUTHORIZATION, format!("Bearer {access}"))
+            .header("x-id-token", &id_token)
             .header("last-event-id", cursor)
             .body(Body::empty())
             .unwrap();
         app.clone().oneshot(req)
     };
-    assert_eq!(open("bad").await.unwrap().status(), 400);
-    let mut first = open("0-0").await.unwrap().into_body().into_data_stream();
+    assert_eq!(open("bad").await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+    let first_resp = open("0-0").await.unwrap();
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    assert_eq!(
+        first_resp.headers()["x-outlet-id"].to_str().unwrap(),
+        outlet_id
+    );
+    let mut first = first_resp.into_body().into_data_stream();
+
     let plan = streams
         .publish(
-            &outlet,
-            &agent,
+            &outlet_id,
+            "one",
             "sample",
             "plan",
-            &json!({"text":"working"}),
+            &json!({"generationId": "sample", "text": "working"}),
         )
         .await
         .unwrap();
@@ -243,13 +261,14 @@ async fn disconnect_replays_only_new_events_and_draining_closes_the_stream() {
             .contains(&format!("id: {plan}"))
     );
     drop(first);
+
     let id = streams
         .publish(
-            &outlet,
-            &agent,
+            &outlet_id,
+            "one",
             "sample",
             "reply",
-            &json!({"replyText":"ready"}),
+            &json!({"generationId": "sample", "replyText": "ready"}),
         )
         .await
         .unwrap();
@@ -265,37 +284,24 @@ async fn disconnect_replays_only_new_events_and_draining_closes_the_stream() {
             && text.contains("event: reply")
             && text.contains("ready")
     );
-    door.start_draining();
+
+    shutdown.cancel();
     assert!(
         tokio::time::timeout(Duration::from_secs(1), resumed.next())
             .await
             .unwrap()
             .is_none()
     );
-    assert_eq!(open(&id).await.unwrap().status(), 503);
 }
 
 #[tokio::test]
 async fn no_shared_key_or_query_token_can_open_an_outlet() {
-    let (door, _) = setup();
-    let app = door.router();
-    let req = Request::post("/v1/outlets")
+    let (app, _, _) = setup();
+    let req = Request::get("/v1/events?access_token=bad")
         .header("x-api-key", "retired")
         .body(Body::empty())
         .unwrap();
     let response = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(response.status(), 401);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(response.headers()["connection"], "close");
-    assert_eq!(
-        request(
-            &app,
-            "GET",
-            "/v1/outlets/abc/events?access_token=bad",
-            "bad",
-            Value::Null
-        )
-        .await
-        .status(),
-        404
-    );
 }

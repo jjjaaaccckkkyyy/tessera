@@ -1,6 +1,6 @@
 # `tessera-auth`
 
-This crate authenticates users and first-party clients. It issues OAuth tokens and browser sessions and verifies them for Intake. The [HTTP server](../tessera-http/src/intake/access.rs) checks the required scope and [resource ownership](../tessera-http/src/intake/ownership.rs) before allowing access to an Agent, message or Outlet.
+This crate authenticates users and first-party clients. It issues OAuth tokens, OIDC `id_token` JWTs, and browser sessions. The [MCP gateway](../tessera-mcp-server/src/server.rs) verifies Bearer + `X-Id-Token` credentials, checks the required scope, and enforces [generation ownership](../tessera-http/src/intake/ownership.rs).
 
 ## Where to start
 

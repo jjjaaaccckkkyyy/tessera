@@ -1,6 +1,6 @@
 # `tessera-transport`
 
-This crate stores registered Outlet streams and the events clients can replay. It does **not** serve HTTP or send model requests. [Intake](../tessera-http/src/intake/outlets.rs) serves the SSE connection. [tessera-llm](../tessera-llm/README.md) handles model providers.
+This crate stores registered Outlet streams and the events clients can replay. It does **not** serve HTTP or send model requests. The [MCP gateway](../tessera-mcp-server/src/server.rs) serves the SSE connection. [tessera-llm](../tessera-llm/README.md) handles model providers.
 
 ## From registration to replay
 

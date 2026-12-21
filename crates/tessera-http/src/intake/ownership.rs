@@ -1,3 +1,6 @@
+//! Shared generation ownership bindings (`generation#<sha256>`) used by the
+//! MCP caller gateway and all-in-one daemon.
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -26,58 +29,12 @@ impl Owners {
         Self::Memory(Mutex::new(HashMap::new()))
     }
 
+    // Opaque generation IDs can exceed DynamoDB's partition key limit.
     fn generation_key(generation_id: &str) -> String {
         format!(
             "generation#{}",
             hex::encode(Sha256::digest(generation_id.as_bytes()))
         )
-    }
-
-    // Agent, generation, and legacy message IDs have separate namespaces.
-    // Opaque IDs can exceed DynamoDB's partition key limit.
-    fn message_key(message: &str) -> String {
-        format!(
-            "message#{}",
-            hex::encode(Sha256::digest(message.as_bytes()))
-        )
-    }
-
-    pub async fn create_agent(&self, subject: &str, client: &str) -> anyhow::Result<String> {
-        let agent = uuid::Uuid::new_v4().to_string();
-        let binding = Binding {
-            subject: subject.into(),
-            client: client.into(),
-            agent: agent.clone(),
-        };
-        anyhow::ensure!(
-            self.reserve(format!("agent#{agent}"), binding).await?,
-            "agent ID collision"
-        );
-        log::debug!(subject, client_id = client, agent_id:% = agent; "owner agent created");
-        Ok(agent)
-    }
-
-    pub async fn owns_agent(
-        &self,
-        subject: &str,
-        client: &str,
-        agent: &str,
-    ) -> anyhow::Result<bool> {
-        if agent.len() > tessera_core::envelope::AGENT_ID_MAX {
-            return Ok(false);
-        }
-        let allowed = self
-            .get(format!("agent#{agent}"))
-            .await?
-            .is_some_and(|b| b.subject == subject && b.client == client && b.agent == agent);
-        log::debug!(
-            subject,
-            client_id = client,
-            agent_id = agent,
-            allowed;
-            "owner agent check"
-        );
-        Ok(allowed)
     }
 
     pub async fn owns_generation(
@@ -128,54 +85,6 @@ impl Owners {
         Ok(bound)
     }
 
-    pub async fn owns_message(
-        &self,
-        subject: &str,
-        client: &str,
-        message: &str,
-    ) -> anyhow::Result<bool> {
-        let allowed = self
-            .get(Self::message_key(message))
-            .await?
-            .is_some_and(|b| b.subject == subject && b.client == client);
-        log::debug!(
-            subject,
-            client_id = client,
-            message_id = message,
-            allowed;
-            "owner message check"
-        );
-        Ok(allowed)
-    }
-
-    pub async fn bind_message(
-        &self,
-        subject: &str,
-        client: &str,
-        agent: &str,
-        message: &str,
-    ) -> anyhow::Result<bool> {
-        let bound = self
-            .reserve(
-                Self::message_key(message),
-                Binding {
-                    subject: subject.into(),
-                    client: client.into(),
-                    agent: agent.into(),
-                },
-            )
-            .await?;
-        log::debug!(
-            subject,
-            client_id = client,
-            agent_id = agent,
-            message_id = message,
-            bound;
-            "owner message bind"
-        );
-        Ok(bound)
-    }
-
     async fn get(&self, key: String) -> anyhow::Result<Option<Binding>> {
         let value = match self {
             Self::Memory(entries) => entries.lock().expect("owner map").get(&key).cloned(),
@@ -196,7 +105,7 @@ impl Owners {
     }
 
     // Reserve before the queue write. If the producer times out after SQS
-    // accepts, only the same owner and agent may retry the message ID.
+    // accepts, only the same owner and agent may retry the generation ID.
     async fn reserve(&self, key: String, binding: Binding) -> anyhow::Result<bool> {
         let value = serde_json::to_string(&binding)?;
         match self {
@@ -235,7 +144,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn bind_and_owns_generation_enforces_owner_and_is_distinct_from_message_namespace() {
+    async fn bind_and_owns_generation_enforces_subject_and_client_with_hashed_key() {
         let owners = Owners::memory();
 
         assert!(
@@ -251,7 +160,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        // Different subject or client cannot claim or own the generation.
+        // Different subject, client, or agent cannot claim the generation.
         assert!(
             !owners
                 .bind_generation("sub-2", "client-a", "agent-2", "gen-1")
@@ -261,6 +170,12 @@ mod tests {
         assert!(
             !owners
                 .bind_generation("sub-1", "client-b", "agent-1", "gen-1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !owners
+                .bind_generation("sub-1", "client-a", "agent-2", "gen-1")
                 .await
                 .unwrap()
         );
@@ -283,30 +198,16 @@ mod tests {
                 .await
                 .unwrap()
         );
-        // Legacy message namespace stays isolated during expand phase.
+
+        let Owners::Memory(map) = &owners else {
+            unreachable!()
+        };
+        let keys: Vec<String> = map.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys.len(), 1);
         assert!(
-            !owners
-                .owns_message("sub-1", "client-a", "gen-1")
-                .await
-                .unwrap()
-        );
-        assert!(
-            owners
-                .bind_message("sub-1", "client-a", "agent-1", "msg-1")
-                .await
-                .unwrap()
-        );
-        assert!(
-            owners
-                .owns_message("sub-1", "client-a", "msg-1")
-                .await
-                .unwrap()
-        );
-        assert!(
-            !owners
-                .owns_generation("sub-1", "client-a", "msg-1")
-                .await
-                .unwrap()
+            keys[0].starts_with("generation#") && keys[0].len() == "generation#".len() + 64,
+            "unexpected key format: {}",
+            keys[0]
         );
     }
 }

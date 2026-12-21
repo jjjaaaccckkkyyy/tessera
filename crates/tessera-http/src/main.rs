@@ -1,25 +1,16 @@
-//! `tessera-http`: standalone HTTP intake, OAuth 2.1, and SSE streaming server.
-
-use std::sync::Arc;
+//! `tessera-http`: standalone OAuth 2.1 / OIDC identity and authorization server
+//! plus `/healthz` and `/readyz`.
 
 use anyhow::Context;
 use clap::Parser;
-use tessera_core::keys::Keys;
 use tessera_http::config::{HttpArgs, HttpConfig};
-use tessera_http::intake::{Access, Door, InletKnobs, SqsInlet, serve};
-use tessera_queue::claim_check::ClaimCheckStore;
-use tessera_queue::sqs::SqsFabric;
-use tessera_store::redis_client;
-use tessera_store::steering::SteeringDeps;
-use tessera_store::task::{TaskKnobs, TaskRegistry};
-use tessera_transport::Streams;
-use tokio_util::sync::CancellationToken;
+use tessera_http::server::serve;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "tessera-http",
     version,
-    about = "Tessera HTTP intake, OAuth 2.1, and SSE streaming server"
+    about = "Tessera OAuth 2.1 / OIDC identity and authorization server"
 )]
 struct Cli {
     #[command(flatten)]
@@ -41,13 +32,6 @@ async fn main() -> anyhow::Result<()> {
     )
     .map_err(|_| anyhow::anyhow!("invalid AUTH_CONFIG_FILE"))?;
 
-    let mut redis = redis_client::connect(&config.redis_uri)
-        .await
-        .context("connecting to Redis")?;
-    redis_client::check_floor(&mut redis).await?;
-    let redis_client =
-        redis::Client::open(config.redis_uri.as_str()).context("building Redis pubsub client")?;
-
     let mut aws_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
     if let Some(endpoint) = &config.endpoint_url {
         aws_loader = aws_loader.endpoint_url(endpoint);
@@ -55,77 +39,21 @@ async fn main() -> anyhow::Result<()> {
     let sdk = aws_loader.load().await;
     let db = aws_sdk_dynamodb::Client::new(&sdk);
 
-    let auth_table = auth_config.table.clone();
-    let auth = tessera_auth::Auth::new(auth_config, db.clone())?;
-    let streams = Streams::redis_with_pubsub(
-        redis.clone(),
-        redis_client.clone(),
-        &config.redis_key_prefix,
-    );
-    let access = Access::dynamodb(auth, db, auth_table, streams);
-    let fabric = SqsFabric::new(&sdk, &config.queue_url);
-    let store = match config.claim_bucket.as_deref() {
-        Some(bucket) => {
-            Some(ClaimCheckStore::resolve(&sdk, bucket, config.endpoint_url.is_some()).await)
-        }
-        None => None,
-    };
-
-    let keys = Keys::with_prefix(&config.redis_key_prefix);
-    let steering = SteeringDeps {
-        redis: redis.clone(),
-        keys: keys.clone(),
-        knobs: config.steering,
-    };
-    let tasks = TaskRegistry::new(
-        redis.clone(),
-        keys.clone(),
-        TaskKnobs {
-            register_min_turns: 1,
-            entry_ttl_seconds: config.intake.seen_ttl_seconds,
-            list_max: config.task_list_max,
-            description_max_bytes: 512,
-        },
-    );
-
-    let intake_cancel = CancellationToken::new();
-    let inlet = SqsInlet::new(
-        redis.clone(),
-        redis_client,
-        keys,
-        fabric,
-        store,
-        InletKnobs::from(&config.intake),
-    )
-    .with_cancel(intake_cancel.clone());
-
-    let door = Door::new(config.intake.clone(), config.inference, inlet, access)
-        .with_outlet_catalog(config.outlet_catalog)
-        .with_tasks(Arc::new(tasks), config.task_list_max)
-        .with_steering(steering)
-        .with_readiness(redis);
+    let auth = tessera_auth::Auth::new(auth_config, db)?;
 
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
     socket.set_keepalive(true)?;
-    socket.bind(format!("0.0.0.0:{}", config.intake.port).parse()?)?;
+    socket.bind(format!("0.0.0.0:{}", config.port).parse()?)?;
     let listener = socket
         .listen(1024)
-        .with_context(|| format!("binding HTTP intake port {}", config.intake.port))?;
+        .with_context(|| format!("binding tessera-http port {}", config.port))?;
     let port = listener.local_addr()?.port();
-    log::info!(
-        port,
-        max_backlog = config.intake.max_backlog,
-        claim_check = config.claim_bucket.is_some();
-        "tessera-http listening"
-    );
+    log::info!(port; "tessera-http listening");
 
-    serve(listener, door, async move {
-        shutdown_signal().await;
-        intake_cancel.cancel();
-    })
-    .await
-    .context("serving tessera-http")
+    serve(listener, auth, shutdown_signal())
+        .await
+        .context("serving tessera-http")
 }
 
 async fn shutdown_signal() {
