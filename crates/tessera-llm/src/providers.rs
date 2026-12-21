@@ -295,7 +295,14 @@ pub(crate) fn build_run_spec(spec: &GenSpec) -> RunSpec {
     run_spec.max_tokens = spec.max_output_tokens;
     let mut additional = serde_json::Map::new();
     if let Some(effort) = spec.effort {
-        additional.insert("reasoning".into(), json!({ "effort": effort.as_str() }));
+        match spec.service {
+            RouteService::Isoquant => {
+                additional.insert("reasoning_effort".into(), json!(effort.as_str()));
+            }
+            RouteService::OpenRouter => {
+                additional.insert("reasoning".into(), json!({ "effort": effort.as_str() }));
+            }
+        }
     }
     if !spec.routing.is_empty() {
         let mut provider = serde_json::Map::with_capacity(spec.routing.extra.len() + 2);
@@ -396,5 +403,44 @@ impl From<ProviderError> for GenError {
                 message: other.to_string(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Effort, ProviderRouting};
+
+    fn spec(service: RouteService, effort: Option<Effort>) -> GenSpec {
+        GenSpec {
+            service,
+            model: "deepseek-v4.1-flash".into(),
+            messages: Vec::new(),
+            prompt: "hi".into(),
+            prompt_parts: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
+            effort,
+            routing: ProviderRouting::default(),
+            idle: Duration::from_secs(5),
+            session_id: None,
+            cache_anchors: None,
+        }
+    }
+
+    #[test]
+    fn build_run_spec_uses_reasoning_effort_for_isoquant_and_reasoning_object_for_openrouter() {
+        let iq = build_run_spec(&spec(RouteService::Isoquant, Some(Effort::Low)));
+        let iq_params = iq.additional_params.expect("isoquant sets params");
+        assert_eq!(iq_params["reasoning_effort"], "low");
+        assert!(iq_params.get("reasoning").is_none(), "{iq_params}");
+
+        let or = build_run_spec(&spec(RouteService::OpenRouter, Some(Effort::Low)));
+        let or_params = or.additional_params.expect("openrouter sets params");
+        assert_eq!(or_params["reasoning"], json!({ "effort": "low" }));
+        assert!(or_params.get("reasoning_effort").is_none(), "{or_params}");
+
+        let none = build_run_spec(&spec(RouteService::Isoquant, None));
+        assert!(none.additional_params.is_none());
     }
 }
