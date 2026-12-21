@@ -273,7 +273,7 @@ The standalone MCP + canonical SSE gateway (`crates/tessera-mcp-server/src/confi
 
 ## tessera-worker environment variables
 
-The standalone worker binary (`crates/tessera-worker/src/config.rs`) owns `OutletRegistry`, shared `StreamKnobs`, and opt-in `CallbackService` registration. The `sse` service is always enabled. All-in-one `tessera run` wires `OutletRegistry` directly and uses the `CALLBACK_*` and `OUTLET_*` flags listed under `tessera run`.
+The standalone worker binary (`crates/tessera-worker/src/config/mod.rs`) owns `OutletRegistry`, shared `StreamKnobs`, and opt-in `CallbackService` registration. The `sse` service is always enabled. All-in-one `tessera run` wires `OutletRegistry` directly and uses the `CALLBACK_*` and `OUTLET_*` flags listed under `tessera run`.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |

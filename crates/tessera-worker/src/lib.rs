@@ -15,3 +15,6 @@ pub mod config;
 pub mod drain;
 pub mod generation;
 pub mod health;
+pub mod run;
+
+pub use run::run;
