@@ -17,7 +17,7 @@ pub use config::{
     ACTOR_SCOPE, AuthConfig, DEFAULT_AUTH_TABLE, DEFAULT_SCOPES, GrantType, OAuthClientConfig,
     OPENID_SCOPE, PUBLIC_SCOPES, SigningKeyConfig, is_public_scope,
 };
-pub use store::ensure_auth_table;
+pub use store::{AUTH_SUB_GSI_NAME, ensure_auth_table};
 pub use verifier::{
     ID_TOKEN_HEADER, JwtVerifier, VerifiedIdentity, protected_resource_metadata_router,
     www_authenticate_header,
@@ -180,7 +180,10 @@ impl Auth {
     }
 }
 
-async fn authenticate_request(core: &AuthCore, headers: &HeaderMap) -> Option<Principal> {
+pub(crate) async fn authenticate_request(
+    core: &AuthCore,
+    headers: &HeaderMap,
+) -> Option<Principal> {
     let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
     if let Some(authz) = credentials.next() {
         if credentials.next().is_some() {

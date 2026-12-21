@@ -12,6 +12,8 @@ use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "it-dynamodb")]
+use tessera_auth::AUTH_SUB_GSI_NAME;
 use tessera_auth::{
     ACTOR_SCOPE, Auth, AuthConfig, DEFAULT_SCOPES, PUBLIC_SCOPES, ensure_auth_table, test_auth,
     test_auth_config, test_token,
@@ -1155,6 +1157,640 @@ async fn session_info_post_authorize_revoke_and_concurrent_races() {
     let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(json_body(&bytes).await["error"], "invalid_grant");
+}
+
+async fn issue_refresh_family_via_pkce(
+    app: &Router,
+    session_headers: &HeaderMap,
+    client_id: &str,
+    redirect_uri: &str,
+    verifier: &str,
+) -> (String, String) {
+    let cookies = extract_cookies_from_set_cookie(session_headers);
+    let mut authed = HeaderMap::new();
+    authed.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("tessera_session={}", cookies["tessera_session"])).unwrap(),
+    );
+    let (_, challenge) = pkce_pair(verifier);
+    let authz = format!(
+        "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256",
+        url::form_urlencoded::byte_serialize(redirect_uri.as_bytes()).collect::<String>()
+    );
+    let (status, resp_h, _) = send(app, Method::GET, &authz, authed, Body::empty()).await;
+    assert_eq!(status, StatusCode::FOUND);
+    let code = url::Url::parse(resp_h.get(header::LOCATION).unwrap().to_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let (h, b) = form_body(&[
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier),
+    ]);
+    let (status, _, bytes) = send(app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::OK);
+    let tok = json_body(&bytes).await;
+    (
+        tok["access_token"].as_str().unwrap().to_owned(),
+        tok["refresh_token"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn per_user_sessions_list_revoke_and_revoke_all_hermetic() {
+    let auth = test_auth();
+    let app = auth.router();
+
+    // Unauthenticated GET /oauth/sessions returns 401.
+    let (status, _, _) = send(
+        &app,
+        Method::GET,
+        "/oauth/sessions",
+        HeaderMap::new(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Alice & Bob each get 2 BFF sessions and 2 refresh families.
+    let alice_s1 = auth.issue_session("user-alice").await.unwrap();
+    let alice_s2 = auth.issue_session("user-alice").await.unwrap();
+    let bob_s1 = auth.issue_session("user-bob").await.unwrap();
+    let bob_s2 = auth.issue_session("user-bob").await.unwrap();
+
+    let (alice_access1, alice_r1) = issue_refresh_family_via_pkce(
+        &app,
+        &alice_s1,
+        "tessera-web",
+        "https://tessera.test/callback",
+        "alice-verifier-one-0123456789abcdefghijklmnopqrstuvwxyz",
+    )
+    .await;
+    let (_alice_access2, alice_r2) = issue_refresh_family_via_pkce(
+        &app,
+        &alice_s2,
+        "tessera-cli",
+        "http://127.0.0.1:49152/callback",
+        "alice-verifier-two-0123456789abcdefghijklmnopqrstuvwxyz",
+    )
+    .await;
+    let (bob_access1, bob_r1) = issue_refresh_family_via_pkce(
+        &app,
+        &bob_s1,
+        "tessera-web",
+        "https://tessera.test/callback",
+        "bob-verifier-one-0123456789abcdefghijklmnopqrstuvwxyz",
+    )
+    .await;
+    let (_bob_access2, bob_r2) = issue_refresh_family_via_pkce(
+        &app,
+        &bob_s2,
+        "tessera-cli",
+        "http://127.0.0.1:49153/callback",
+        "bob-verifier-two-0123456789abcdefghijklmnopqrstuvwxyz",
+    )
+    .await;
+
+    // GET /oauth/sessions works with BFF cookie (no CSRF needed for GET).
+    let alice_cookies = extract_cookies_from_set_cookie(&alice_s1);
+    let mut alice_get = HeaderMap::new();
+    alice_get.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!(
+            "tessera_session={}",
+            alice_cookies["tessera_session"]
+        ))
+        .unwrap(),
+    );
+    let (status, resp_h, bytes) = send(
+        &app,
+        Method::GET,
+        "/oauth/sessions",
+        alice_get.clone(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        resp_h
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("no-store")
+    );
+    let raw_text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(!raw_text.contains("active_token_hash"));
+    assert!(!raw_text.contains("activeTokenHash"));
+    assert!(!raw_text.contains("csrf_hash"));
+    assert!(!raw_text.contains("csrfHash"));
+    assert!(!raw_text.contains("session_hash"));
+    assert!(!raw_text.contains(&alice_r1));
+    assert!(!raw_text.contains(&alice_r2));
+
+    let alice_listing = json_body(&bytes).await;
+    assert_eq!(alice_listing["sub"], "user-alice");
+    assert_eq!(alice_listing["activeBrowserSessions"], 2);
+    let alice_fams = alice_listing["refreshFamilies"].as_array().unwrap();
+    assert_eq!(alice_fams.len(), 2);
+    for fam in alice_fams {
+        assert!(fam["createdAt"].as_u64().unwrap() > 0);
+        assert!(fam["expiresAt"].as_u64().unwrap() >= fam["createdAt"].as_u64().unwrap());
+        assert_eq!(fam["generation"], 1);
+    }
+
+    // Invalid Bearer alongside valid BFF cookie fails closed (no fallback).
+    let mut bad_bearer_with_cookie = alice_get.clone();
+    bad_bearer_with_cookie.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer not-a-real-jwt"),
+    );
+    let (status, _, _) = send(
+        &app,
+        Method::GET,
+        "/oauth/sessions",
+        bad_bearer_with_cookie,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // GET /oauth/sessions works with Bearer JWT for both Alice and Bob.
+    let mut alice_bearer = HeaderMap::new();
+    alice_bearer.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {alice_access1}")).unwrap(),
+    );
+    let (status, _, bytes) = send(
+        &app,
+        Method::GET,
+        "/oauth/sessions",
+        alice_bearer.clone(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes).await, alice_listing);
+
+    let mut bob_bearer = HeaderMap::new();
+    bob_bearer.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {bob_access1}")).unwrap(),
+    );
+    let (status, _, bytes) = send(
+        &app,
+        Method::GET,
+        "/oauth/sessions",
+        bob_bearer.clone(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bob_listing = json_body(&bytes).await;
+    assert_eq!(bob_listing["sub"], "user-bob");
+    assert_eq!(bob_listing["activeBrowserSessions"], 2);
+    assert_eq!(bob_listing["refreshFamilies"].as_array().unwrap().len(), 2);
+
+    let alice_web_fam = alice_fams
+        .iter()
+        .find(|f| f["clientId"] == "tessera-web")
+        .unwrap()["familyId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alice_cli_fam = alice_fams
+        .iter()
+        .find(|f| f["clientId"] == "tessera-cli")
+        .unwrap()["familyId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // DELETE requires CSRF with BFF cookie.
+    let (status, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/oauth/sessions/{alice_web_fam}"),
+        alice_get.clone(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Bob attempting to delete Alice's family gets 404.
+    let (status, _, bytes) = send(
+        &app,
+        Method::DELETE,
+        &format!("/oauth/sessions/{alice_web_fam}"),
+        bff_headers(&bob_s1, "https://tessera.test"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json_body(&bytes).await["error"], "not_found");
+
+    // Alice revokes her web family -> 200, idempotent on repeat delete.
+    let alice_bff = bff_headers(&alice_s1, "https://tessera.test");
+    let (status, _, bytes) = send(
+        &app,
+        Method::DELETE,
+        &format!("/oauth/sessions/{alice_web_fam}"),
+        alice_bff.clone(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let del_body = json_body(&bytes).await;
+    assert_eq!(del_body["revoked"], true);
+    assert_eq!(del_body["familyId"], alice_web_fam);
+
+    let (status, _, bytes) = send(
+        &app,
+        Method::DELETE,
+        &format!("/oauth/sessions/{alice_web_fam}"),
+        alice_bff.clone(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes).await["revoked"], true);
+
+    // Alice's revoked web refresh token fails with invalid_grant.
+    let (h, b) = form_body(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &alice_r1),
+        ("client_id", "tessera-web"),
+    ]);
+    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&bytes).await["error"], "invalid_grant");
+
+    // Alice's other (cli) family still rotates.
+    let (h, b) = form_body(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &alice_r2),
+        ("client_id", "tessera-cli"),
+    ]);
+    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::OK);
+    let alice_r2_next = json_body(&bytes).await["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Alice listing now shows only her CLI family.
+    let (status, _, bytes) = send(
+        &app,
+        Method::GET,
+        "/oauth/sessions",
+        alice_get.clone(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let alice_after_del = json_body(&bytes).await;
+    let remaining = alice_after_del["refreshFamilies"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["familyId"], alice_cli_fam);
+    assert_eq!(remaining[0]["generation"], 2);
+
+    // POST /oauth/sessions/revoke-all requires CSRF with BFF cookie.
+    let (status, _, _) = send(
+        &app,
+        Method::POST,
+        "/oauth/sessions/revoke-all",
+        alice_get.clone(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Alice calls revoke-all with BFF headers -> revokes remaining family & both sessions, clears cookies.
+    let (status, clear_h, bytes) = send(
+        &app,
+        Method::POST,
+        "/oauth/sessions/revoke-all",
+        alice_bff,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let revoked_all = json_body(&bytes).await;
+    assert_eq!(revoked_all["revokedFamilies"], 1);
+    assert_eq!(revoked_all["revokedBrowserSessions"], 2);
+    let cleared = extract_cookies_from_set_cookie(&clear_h);
+    assert_eq!(cleared.get("tessera_session").map(String::as_str), Some(""));
+    assert_eq!(cleared.get("tessera_csrf").map(String::as_str), Some(""));
+
+    // Both of Alice's BFF sessions and her remaining refresh token are dead.
+    let (status, _, _) = send(
+        &app,
+        Method::GET,
+        "/oauth/session",
+        alice_get,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let alice2_cookies = extract_cookies_from_set_cookie(&alice_s2);
+    let mut alice2_get = HeaderMap::new();
+    alice2_get.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!(
+            "tessera_session={}",
+            alice2_cookies["tessera_session"]
+        ))
+        .unwrap(),
+    );
+    let (status, _, _) = send(
+        &app,
+        Method::GET,
+        "/oauth/session",
+        alice2_get,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (h, b) = form_body(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &alice_r2_next),
+        ("client_id", "tessera-cli"),
+    ]);
+    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&bytes).await["error"], "invalid_grant");
+
+    // Bob's BFF sessions and both refresh tokens remain valid.
+    let bob_cookies = extract_cookies_from_set_cookie(&bob_s1);
+    let mut bob_get = HeaderMap::new();
+    bob_get.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!(
+            "tessera_session={}",
+            bob_cookies["tessera_session"]
+        ))
+        .unwrap(),
+    );
+    let (status, _, _) = send(&app, Method::GET, "/oauth/session", bob_get, Body::empty()).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (h, b) = form_body(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &bob_r1),
+        ("client_id", "tessera-web"),
+    ]);
+    let (status, _, _) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (h, b) = form_body(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &bob_r2),
+        ("client_id", "tessera-cli"),
+    ]);
+    let (status, _, _) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Bearer revoke-all works without emitting clearing cookies.
+    let (status, resp_h, bytes) = send(
+        &app,
+        Method::POST,
+        "/oauth/sessions/revoke-all",
+        bob_bearer,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(resp_h.get(header::SET_COOKIE).is_none());
+    let bob_revoked = json_body(&bytes).await;
+    assert_eq!(bob_revoked["revokedFamilies"], 2);
+    assert_eq!(bob_revoked["revokedBrowserSessions"], 2);
+}
+
+#[tokio::test]
+#[cfg(feature = "it-dynamodb")]
+async fn live_dynamodb_sub_pk_index_upgrade_list_and_revoke() {
+    use aws_sdk_dynamodb::types::{
+        AttributeDefinition, AttributeValue, BillingMode, IndexStatus, KeySchemaElement, KeyType,
+        ScalarAttributeType,
+    };
+
+    let endpoint = std::env::var("TEST_DYNAMODB_ENDPOINT_URL")
+        .or_else(|_| std::env::var("TEST_SQS_ENDPOINT_URL"))
+        .expect("TEST_DYNAMODB_ENDPOINT_URL or TEST_SQS_ENDPOINT_URL");
+    let sdk_cfg = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-east-1"))
+        .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+            "test", "test", None, None, "it",
+        ))
+        .endpoint_url(endpoint)
+        .load()
+        .await;
+    let client = aws_sdk_dynamodb::Client::new(&sdk_cfg);
+    let table = format!("tessera-auth-gsi-it-{}", uuid::Uuid::new_v4().simple());
+
+    // Create a legacy table WITHOUT sub-pk-index and seed a legacy refresh family missing created_at.
+    client
+        .create_table()
+        .table_name(&table)
+        .billing_mode(BillingMode::PayPerRequest)
+        .attribute_definitions(
+            AttributeDefinition::builder()
+                .attribute_name("pk")
+                .attribute_type(ScalarAttributeType::S)
+                .build()
+                .unwrap(),
+        )
+        .key_schema(
+            KeySchemaElement::builder()
+                .attribute_name("pk")
+                .key_type(KeyType::Hash)
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+
+    let future_exp = now_secs() + 3600;
+    client
+        .put_item()
+        .table_name(&table)
+        .item(
+            "pk",
+            AttributeValue::S("refresh_family#legacy-alice".to_owned()),
+        )
+        .item("family_id", AttributeValue::S("legacy-alice".to_owned()))
+        .item("sub", AttributeValue::S("user-alice".to_owned()))
+        .item("client_id", AttributeValue::S("tessera-web".to_owned()))
+        .item("scopes", AttributeValue::S("tasks:read".to_owned()))
+        .item(
+            "active_token_hash",
+            AttributeValue::S("legacy-hash".to_owned()),
+        )
+        .item("generation", AttributeValue::N("1".to_owned()))
+        .item("revoked", AttributeValue::Bool(false))
+        .item("expires_at", AttributeValue::N(future_exp.to_string()))
+        .send()
+        .await
+        .unwrap();
+
+    // ensure_auth_table must upgrade the existing table and wait until sub-pk-index is ACTIVE.
+    ensure_auth_table(&client, &table).await.unwrap();
+    // Calling a second time is idempotent.
+    ensure_auth_table(&client, &table).await.unwrap();
+
+    let desc = client
+        .describe_table()
+        .table_name(&table)
+        .send()
+        .await
+        .unwrap();
+    let gsi = desc
+        .table()
+        .unwrap()
+        .global_secondary_indexes()
+        .iter()
+        .find(|g| g.index_name() == Some(AUTH_SUB_GSI_NAME))
+        .expect("sub-pk-index should exist after upgrade");
+    assert_eq!(gsi.index_status(), Some(&IndexStatus::Active));
+
+    // Verify direct Query on sub-pk-index sees the legacy item.
+    let q = client
+        .query()
+        .table_name(&table)
+        .index_name(AUTH_SUB_GSI_NAME)
+        .key_condition_expression("#sub = :sub AND begins_with(pk, :prefix)")
+        .expression_attribute_names("#sub", "sub")
+        .expression_attribute_values(":sub", AttributeValue::S("user-alice".to_owned()))
+        .expression_attribute_values(":prefix", AttributeValue::S("refresh_family#".to_owned()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q.items().len(), 1);
+
+    let mut cfg = test_auth_config();
+    cfg.table = table.clone();
+    let auth = Auth::new(cfg, client.clone()).unwrap();
+    let app = auth.router();
+
+    let alice_s1 = auth.issue_session("user-alice").await.unwrap();
+    let bob_s1 = auth.issue_session("user-bob").await.unwrap();
+
+    let (alice_access, alice_r1) = issue_refresh_family_via_pkce(
+        &app,
+        &alice_s1,
+        "tessera-web",
+        "https://tessera.test/callback",
+        "ddb-alice-verifier-0123456789abcdefghijklmnopqrstuvwxyz",
+    )
+    .await;
+    let (_bob_access, bob_r1) = issue_refresh_family_via_pkce(
+        &app,
+        &bob_s1,
+        "tessera-web",
+        "https://tessera.test/callback",
+        "ddb-bob-verifier-0123456789abcdefghijklmnopqrstuvwxyz",
+    )
+    .await;
+
+    let mut alice_bearer = HeaderMap::new();
+    alice_bearer.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {alice_access}")).unwrap(),
+    );
+    let (status, _, bytes) = send(
+        &app,
+        Method::GET,
+        "/oauth/sessions",
+        alice_bearer,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listing = json_body(&bytes).await;
+    let fams = listing["refreshFamilies"].as_array().unwrap();
+    assert_eq!(fams.len(), 2);
+    assert_eq!(listing["activeBrowserSessions"], 1);
+    let legacy = fams
+        .iter()
+        .find(|f| f["familyId"] == "legacy-alice")
+        .unwrap();
+    assert_eq!(legacy["createdAt"], 0);
+    let fresh_fam_id = fams
+        .iter()
+        .find(|f| f["familyId"] != "legacy-alice")
+        .unwrap()["familyId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        fams.iter().find(|f| f["familyId"] == fresh_fam_id).unwrap()["createdAt"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // Cross-user revoke returns 404.
+    let (status, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/oauth/sessions/{fresh_fam_id}"),
+        bff_headers(&bob_s1, "https://tessera.test"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Owner revoke returns 200 and invalidates refresh token.
+    let alice_bff = bff_headers(&alice_s1, "https://tessera.test");
+    let (status, _, _) = send(
+        &app,
+        Method::DELETE,
+        &format!("/oauth/sessions/{fresh_fam_id}"),
+        alice_bff.clone(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (h, b) = form_body(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &alice_r1),
+        ("client_id", "tessera-web"),
+    ]);
+    let (status, _, _) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // revoke-all revokes legacy family + Alice's BFF session while Bob stays valid.
+    let (status, _, bytes) = send(
+        &app,
+        Method::POST,
+        "/oauth/sessions/revoke-all",
+        alice_bff,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let out = json_body(&bytes).await;
+    assert_eq!(out["revokedFamilies"], 1);
+    assert_eq!(out["revokedBrowserSessions"], 1);
+
+    let (h, b) = form_body(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &bob_r1),
+        ("client_id", "tessera-web"),
+    ]);
+    let (status, _, _) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let _ = client.delete_table().table_name(&table).send().await;
 }
 
 #[tokio::test]

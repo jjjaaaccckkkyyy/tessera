@@ -153,8 +153,20 @@ function createAwsResources(lsContainer) {
     "PAY_PER_REQUEST",
     "--attribute-definitions",
     "AttributeName=pk,AttributeType=S",
+    "AttributeName=sub,AttributeType=S",
     "--key-schema",
     "AttributeName=pk,KeyType=HASH",
+    "--global-secondary-indexes",
+    JSON.stringify([
+      {
+        IndexName: "sub-pk-index",
+        KeySchema: [
+          { AttributeName: "sub", KeyType: "HASH" },
+          { AttributeName: "pk", KeyType: "RANGE" },
+        ],
+        Projection: { ProjectionType: "ALL" },
+      },
+    ]),
   ]);
   runDocker([
     "exec",

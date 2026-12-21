@@ -20,7 +20,8 @@ Run `cargo test -p tessera-auth --features test-support` for local identity and 
 - `JwtVerifier::authenticate_identity(&self, headers: &axum::http::HeaderMap) -> Option<VerifiedIdentity>`: Verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>`, rejecting `typ: "at+jwt"` on `X-Id-Token` and enforcing `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, and `id_token.agent_id == access_token.sub`.
 - `Auth::rotate_signing_key(&self, kid, private_key_pem)` and `Auth::retire_verifying_key(&self, kid)`: Live Ed25519 signing key rotation and verification key retirement.
 - `Principal`: `{ sub: String, client_id: String, exp: u64, scopes: Vec<String> }` with `Principal::has_scope(&self, scope: &str) -> bool`.
-- `ensure_auth_table(client, table_name)`: Test/setup helper provisioning the single-key DynamoDB table.
+- `AUTH_SUB_GSI_NAME`: Constant `"sub-pk-index"` naming the GSI used for per-user listing and revocation.
+- `ensure_auth_table(client, table_name)`: Test/setup helper provisioning the DynamoDB table with `sub-pk-index` (and idempotently upgrading legacy tables missing the GSI).
 - Feature `test-support`: Exports `test_auth() -> Auth`, `test_auth_config() -> AuthConfig`, and `test_token(sub: &str, client_id: &str, scope: &str) -> String`.
 
 ## DynamoDB table schema
@@ -28,6 +29,7 @@ Run `cargo test -p tessera-auth --features test-support` for local identity and 
 `Auth::new` expects `config.table` to be preprovisioned with:
 
 - Primary key: `pk` (`S`, String) hash key only (no sort key).
+- Global secondary index `sub-pk-index` (`AUTH_SUB_GSI_NAME`): `sub` (`S`, HASH), `pk` (`S`, RANGE), `ProjectionType::All`, `PAY_PER_REQUEST`. Used via `Query` (`sub = :sub AND begins_with(pk, :prefix)`) for per-user refresh-family and BFF session listing and revocation (no table `Scan`).
 - TTL attribute: `expires_at` (`N`, Unix epoch seconds). All read paths also enforce `expires_at > now` in code.
 
 Key namespaces in `config.table`:
@@ -37,7 +39,7 @@ Key namespaces in `config.table`:
 - `auth_code#<sha256>`: Single-use PKCE S256 authorization code record (tracks `used` and `family_id` for replay detection).
 - `device_code#<sha256>`: Device authorization state machine (`pending`, `approved`, `denied`, `consumed`).
 - `user_code#<normalized>`: Single-use normalized user code lookup pointing to `device_code_hash`.
-- `refresh_family#<family_id>`: Refresh token family tracking `active_token_hash`, `generation`, and `revoked`.
+- `refresh_family#<family_id>`: Refresh token family tracking `active_token_hash`, `generation`, `created_at` (defaults to `0` for legacy items), and `revoked`.
 - `refresh#<sha256>`: Refresh token lookup pointing to `family_id` and `generation`.
 - `session#<sha256>`: Server-side BFF session storing `sub`, `csrf_hash`, and `expires_at`.
 
@@ -171,6 +173,9 @@ Omitting `scope` in authorization requests grants the client's `allowedScopes` e
 - Verified users receive two `Set-Cookie` headers from the `SessionIssuer`: an `HttpOnly; SameSite=Lax; Path=/` session cookie (`Secure` on `https://` origins) and a readable `SameSite=Lax; Path=/` CSRF cookie bound to the server-side session's `csrf_hash`.
 - `Auth::authenticate` verifies `Origin` (or `Referer` origin when `Origin` is absent, rejecting `Sec-Fetch-Site: cross-site` or `same-site`), constant-time equality between the CSRF cookie and `X-CSRF-Token`, and constant-time equality against the server-side session binding.
 - `GET /oauth/session` returns current session state (`401` when unauthenticated).
+- `GET /oauth/sessions` (`Cache-Control: no-store`) accepts either a Bearer JWT or a BFF session cookie and returns `{ sub, refreshFamilies: [{ familyId, clientId, scopes, generation, createdAt, expiresAt }], activeBrowserSessions }`. Token hashes and CSRF bindings are never exposed.
+- `DELETE /oauth/sessions/{family_id}` requires either a Bearer JWT or a BFF session cookie with valid `Origin` + `X-CSRF-Token`. Revokes the caller's refresh token family idempotently (`200 { revoked: true, familyId }`), or returns `404 not_found` when missing or owned by another user.
+- `POST /oauth/sessions/revoke-all` requires either a Bearer JWT or a BFF session cookie with valid `Origin` + `X-CSRF-Token`. Revokes all active refresh token families and deletes all active browser sessions for the caller (`200 { revokedFamilies, revokedBrowserSessions }`). When authenticated via BFF cookie, the current session is also explicitly deleted and both cookies are cleared.
 - `POST /oauth/logout` requires valid BFF Origin + CSRF headers, deletes the server-side session, and expires both cookies.
 
 ### Stateless JWT verification

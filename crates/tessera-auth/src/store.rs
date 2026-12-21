@@ -1,15 +1,22 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use aws_sdk_dynamodb::Client as DynamoClient;
 use aws_sdk_dynamodb::error::SdkError;
+use aws_sdk_dynamodb::operation::delete_item::DeleteItemError;
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::{
-    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType, ReturnValue,
-    ScalarAttributeType, TimeToLiveSpecification,
+    AttributeDefinition, AttributeValue, BillingMode, CreateGlobalSecondaryIndexAction,
+    GlobalSecondaryIndex, GlobalSecondaryIndexUpdate, IndexStatus, KeySchemaElement, KeyType,
+    Projection, ProjectionType, ReturnValue, ScalarAttributeType, TimeToLiveSpecification,
 };
 use sha2::{Digest, Sha256};
+
+/// Global secondary index mapping `(sub: S, pk: S)` for per-user listing and revocation.
+pub const AUTH_SUB_GSI_NAME: &str = "sub-pk-index";
 
 #[derive(Clone)]
 pub(crate) enum AuthStore {
@@ -103,8 +110,31 @@ pub(crate) struct RefreshFamilyRecord {
     pub scopes: Vec<String>,
     pub active_token_hash: String,
     pub generation: u64,
+    pub created_at: u64,
     pub revoked: bool,
     pub expires_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveRefreshFamily {
+    pub family_id: String,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+    pub generation: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevokeFamilyOutcome {
+    Revoked,
+    NotFound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevokeAllOutcome {
+    pub revoked_families: usize,
+    pub revoked_browser_sessions: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +162,7 @@ async fn replay_between_code_consumption_and_issuance_blocks_the_family() {
         scopes: vec!["tasks:read".into()],
         active_token_hash: "first".into(),
         generation: 1,
+        created_at: crate::keys::now_epoch_secs(),
         revoked: false,
         expires_at: crate::keys::now_epoch_secs() + 300,
     };
@@ -214,6 +245,14 @@ fn is_conditional_check_failed(err: &SdkError<UpdateItemError>) -> bool {
     )
 }
 
+fn is_delete_conditional_check_failed(err: &SdkError<DeleteItemError>) -> bool {
+    matches!(
+        err,
+        SdkError::ServiceError(service_err)
+            if matches!(service_err.err(), DeleteItemError::ConditionalCheckFailedException(_))
+    )
+}
+
 fn parse_scopes_field(raw: &str) -> Vec<String> {
     raw.split_whitespace()
         .filter(|s| !s.is_empty())
@@ -221,9 +260,55 @@ fn parse_scopes_field(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Ensures the single-partition-key DynamoDB auth table `(pk: S)` exists with
-/// TTL enabled on `expires_at`. Idempotent: ignores `ResourceInUseException`.
+fn sub_pk_key_schema() -> anyhow::Result<Vec<KeySchemaElement>> {
+    Ok(vec![
+        KeySchemaElement::builder()
+            .attribute_name("sub")
+            .key_type(KeyType::Hash)
+            .build()?,
+        KeySchemaElement::builder()
+            .attribute_name("pk")
+            .key_type(KeyType::Range)
+            .build()?,
+    ])
+}
+
+async fn wait_for_sub_gsi_active(client: &DynamoClient, table_name: &str) -> anyhow::Result<()> {
+    for _ in 0..120 {
+        let desc = client
+            .describe_table()
+            .table_name(table_name)
+            .send()
+            .await
+            .context("dynamodb describe_table while waiting for sub-pk-index")?;
+        if let Some(table) = desc.table()
+            && let Some(gsi) = table
+                .global_secondary_indexes()
+                .iter()
+                .find(|g| g.index_name() == Some(AUTH_SUB_GSI_NAME))
+            && gsi.index_status() == Some(&IndexStatus::Active)
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    bail!("timed out waiting for GSI {AUTH_SUB_GSI_NAME} on {table_name} to become ACTIVE");
+}
+
+/// Ensures the DynamoDB auth table `(pk: S)` exists with the `sub-pk-index`
+/// GSI `(sub: S, pk: S)` and TTL enabled on `expires_at`. Idempotent: ignores
+/// `ResourceInUseException` and adds `sub-pk-index` if missing on legacy tables.
 pub async fn ensure_auth_table(client: &DynamoClient, table_name: &str) -> anyhow::Result<()> {
+    let sub_gsi = GlobalSecondaryIndex::builder()
+        .index_name(AUTH_SUB_GSI_NAME)
+        .set_key_schema(Some(sub_pk_key_schema()?))
+        .projection(
+            Projection::builder()
+                .projection_type(ProjectionType::All)
+                .build(),
+        )
+        .build()?;
+
     let create = client
         .create_table()
         .table_name(table_name)
@@ -234,18 +319,88 @@ pub async fn ensure_auth_table(client: &DynamoClient, table_name: &str) -> anyho
                 .attribute_type(ScalarAttributeType::S)
                 .build()?,
         )
+        .attribute_definitions(
+            AttributeDefinition::builder()
+                .attribute_name("sub")
+                .attribute_type(ScalarAttributeType::S)
+                .build()?,
+        )
         .key_schema(
             KeySchemaElement::builder()
                 .attribute_name("pk")
                 .key_type(KeyType::Hash)
                 .build()?,
         )
+        .global_secondary_indexes(sub_gsi)
         .send()
         .await;
 
     match create {
-        Ok(_) => {}
-        Err(SdkError::ServiceError(err)) if err.err().is_resource_in_use_exception() => {}
+        Ok(_) => {
+            wait_for_sub_gsi_active(client, table_name).await?;
+        }
+        Err(SdkError::ServiceError(err)) if err.err().is_resource_in_use_exception() => {
+            let desc = client
+                .describe_table()
+                .table_name(table_name)
+                .send()
+                .await
+                .with_context(|| format!("failed to describe auth table {table_name}"))?;
+            let existing_gsi = desc.table().and_then(|t| {
+                t.global_secondary_indexes()
+                    .iter()
+                    .find(|g| g.index_name() == Some(AUTH_SUB_GSI_NAME))
+            });
+            match existing_gsi {
+                Some(g) if g.index_status() == Some(&IndexStatus::Active) => {}
+                Some(_) => {
+                    wait_for_sub_gsi_active(client, table_name).await?;
+                }
+                None => {
+                    let action = CreateGlobalSecondaryIndexAction::builder()
+                        .index_name(AUTH_SUB_GSI_NAME)
+                        .set_key_schema(Some(sub_pk_key_schema()?))
+                        .projection(
+                            Projection::builder()
+                                .projection_type(ProjectionType::All)
+                                .build(),
+                        )
+                        .build()?;
+                    let update = client
+                        .update_table()
+                        .table_name(table_name)
+                        .attribute_definitions(
+                            AttributeDefinition::builder()
+                                .attribute_name("pk")
+                                .attribute_type(ScalarAttributeType::S)
+                                .build()?,
+                        )
+                        .attribute_definitions(
+                            AttributeDefinition::builder()
+                                .attribute_name("sub")
+                                .attribute_type(ScalarAttributeType::S)
+                                .build()?,
+                        )
+                        .global_secondary_index_updates(
+                            GlobalSecondaryIndexUpdate::builder().create(action).build(),
+                        )
+                        .send()
+                        .await;
+                    match update {
+                        Ok(_) => {}
+                        Err(SdkError::ServiceError(uerr))
+                            if uerr.err().is_resource_in_use_exception() => {}
+                        Err(uerr) => {
+                            bail!(
+                                "failed to add GSI {AUTH_SUB_GSI_NAME} to auth table {table_name}: {}",
+                                aws_sdk_dynamodb::error::DisplayErrorContext(&uerr)
+                            );
+                        }
+                    }
+                    wait_for_sub_gsi_active(client, table_name).await?;
+                }
+            }
+        }
         Err(err) => bail!("failed to create auth table {table_name}: {err}"),
     }
 
@@ -739,6 +894,10 @@ impl AuthStore {
                         "generation",
                         AttributeValue::N(family.generation.to_string()),
                     )
+                    .item(
+                        "created_at",
+                        AttributeValue::N(family.created_at.to_string()),
+                    )
                     .item("revoked", AttributeValue::Bool(family.revoked))
                     .item(
                         "expires_at",
@@ -1106,6 +1265,294 @@ impl AuthStore {
             }
         }
     }
+
+    pub async fn list_active_refresh_families(
+        &self,
+        sub: &str,
+        now: u64,
+    ) -> anyhow::Result<Vec<ActiveRefreshFamily>> {
+        let mut families = match self {
+            Self::Memory(mem) => {
+                let guard = mem.lock().expect("auth memory store lock");
+                guard
+                    .refresh_families
+                    .values()
+                    .filter(|f| f.sub == sub && !f.revoked && f.expires_at > now)
+                    .map(|f| ActiveRefreshFamily {
+                        family_id: f.family_id.clone(),
+                        client_id: f.client_id.clone(),
+                        scopes: f.scopes.clone(),
+                        generation: f.generation,
+                        created_at: f.created_at,
+                        expires_at: f.expires_at,
+                    })
+                    .collect::<Vec<_>>()
+            }
+            Self::Dynamo { client, table } => {
+                let items = query_sub_prefix(client, table, sub, "refresh_family#").await?;
+                let mut out = Vec::new();
+                for item in &items {
+                    let family = parse_refresh_family(item)?;
+                    if !family.revoked && family.expires_at > now {
+                        out.push(ActiveRefreshFamily {
+                            family_id: family.family_id,
+                            client_id: family.client_id,
+                            scopes: family.scopes,
+                            generation: family.generation,
+                            created_at: family.created_at,
+                            expires_at: family.expires_at,
+                        });
+                    }
+                }
+                out
+            }
+        };
+        families.sort_by(|a, b| {
+            (Reverse(a.expires_at), a.family_id.as_str())
+                .cmp(&(Reverse(b.expires_at), b.family_id.as_str()))
+        });
+        Ok(families)
+    }
+
+    pub async fn list_active_session_pks(
+        &self,
+        sub: &str,
+        now: u64,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut pks = match self {
+            Self::Memory(mem) => {
+                let guard = mem.lock().expect("auth memory store lock");
+                guard
+                    .sessions
+                    .iter()
+                    .filter(|(_, rec)| rec.sub == sub && rec.expires_at > now)
+                    .map(|(hash, _)| session_pk(hash))
+                    .collect::<Vec<_>>()
+            }
+            Self::Dynamo { client, table } => {
+                let items = query_sub_prefix(client, table, sub, "session#").await?;
+                items
+                    .iter()
+                    .filter(|item| attr_u64(item, "expires_at").is_some_and(|exp| exp > now))
+                    .filter_map(|item| attr_s(item, "pk").map(str::to_owned))
+                    .collect::<Vec<_>>()
+            }
+        };
+        pks.sort();
+        Ok(pks)
+    }
+
+    pub async fn revoke_family_for_sub(
+        &self,
+        family_id: &str,
+        sub: &str,
+    ) -> anyhow::Result<RevokeFamilyOutcome> {
+        match self {
+            Self::Memory(mem) => {
+                let mut guard = mem.lock().expect("auth memory store lock");
+                let Some(family) = guard.refresh_families.get_mut(family_id) else {
+                    return Ok(RevokeFamilyOutcome::NotFound);
+                };
+                if family.sub != sub {
+                    return Ok(RevokeFamilyOutcome::NotFound);
+                }
+                family.revoked = true;
+                Ok(RevokeFamilyOutcome::Revoked)
+            }
+            Self::Dynamo { client, table } => {
+                let res = client
+                    .update_item()
+                    .table_name(table)
+                    .key("pk", AttributeValue::S(refresh_family_pk(family_id)))
+                    .update_expression("SET revoked = :true")
+                    .condition_expression("attribute_exists(pk) AND #sub = :sub")
+                    .expression_attribute_names("#sub", "sub")
+                    .expression_attribute_values(":true", AttributeValue::Bool(true))
+                    .expression_attribute_values(":sub", AttributeValue::S(sub.to_owned()))
+                    .send()
+                    .await;
+                match res {
+                    Ok(_) => Ok(RevokeFamilyOutcome::Revoked),
+                    Err(err) if is_conditional_check_failed(&err) => {
+                        Ok(RevokeFamilyOutcome::NotFound)
+                    }
+                    Err(err) => bail!("dynamodb revoke_family_for_sub: {err}"),
+                }
+            }
+        }
+    }
+
+    pub async fn revoke_all_for_sub(
+        &self,
+        sub: &str,
+        current_session_hash: Option<&str>,
+        now: u64,
+    ) -> anyhow::Result<RevokeAllOutcome> {
+        match self {
+            Self::Memory(mem) => {
+                let mut guard = mem.lock().expect("auth memory store lock");
+                let mut revoked_families = 0usize;
+                for family in guard.refresh_families.values_mut() {
+                    if family.sub == sub && !family.revoked && family.expires_at > now {
+                        family.revoked = true;
+                        revoked_families += 1;
+                    }
+                }
+
+                let mut to_remove: HashSet<String> = guard
+                    .sessions
+                    .iter()
+                    .filter(|(_, rec)| rec.sub == sub && rec.expires_at > now)
+                    .map(|(hash, _)| hash.clone())
+                    .collect();
+                if let Some(current_hash) = current_session_hash
+                    && guard
+                        .sessions
+                        .get(current_hash)
+                        .is_some_and(|rec| rec.sub == sub)
+                {
+                    to_remove.insert(current_hash.to_owned());
+                }
+
+                let mut revoked_browser_sessions = 0usize;
+                for hash in to_remove {
+                    if let Some(rec) = guard.sessions.remove(&hash)
+                        && rec.expires_at > now
+                    {
+                        revoked_browser_sessions += 1;
+                    }
+                }
+
+                Ok(RevokeAllOutcome {
+                    revoked_families,
+                    revoked_browser_sessions,
+                })
+            }
+            Self::Dynamo { client, table } => {
+                let families = self.list_active_refresh_families(sub, now).await?;
+                let mut revoked_families = 0usize;
+                for family in families {
+                    let res = client
+                        .update_item()
+                        .table_name(table)
+                        .key(
+                            "pk",
+                            AttributeValue::S(refresh_family_pk(&family.family_id)),
+                        )
+                        .update_expression("SET revoked = :true")
+                        .condition_expression(
+                            "attribute_exists(pk) AND #sub = :sub AND revoked = :false",
+                        )
+                        .expression_attribute_names("#sub", "sub")
+                        .expression_attribute_values(":true", AttributeValue::Bool(true))
+                        .expression_attribute_values(":false", AttributeValue::Bool(false))
+                        .expression_attribute_values(":sub", AttributeValue::S(sub.to_owned()))
+                        .send()
+                        .await;
+                    match res {
+                        Ok(_) => revoked_families += 1,
+                        Err(err) if is_conditional_check_failed(&err) => {}
+                        Err(err) => bail!("dynamodb revoke_all_for_sub family: {err}"),
+                    }
+                }
+
+                let session_pks = self.list_active_session_pks(sub, now).await?;
+                let mut deleted_active_pks = HashSet::new();
+                for pk in session_pks {
+                    let del = client
+                        .delete_item()
+                        .table_name(table)
+                        .key("pk", AttributeValue::S(pk.clone()))
+                        .condition_expression("#sub = :sub")
+                        .expression_attribute_names("#sub", "sub")
+                        .expression_attribute_values(":sub", AttributeValue::S(sub.to_owned()))
+                        .return_values(ReturnValue::AllOld)
+                        .send()
+                        .await;
+                    match del {
+                        Ok(out) => {
+                            if let Some(old) = out.attributes()
+                                && attr_u64(old, "expires_at").is_some_and(|exp| exp > now)
+                            {
+                                deleted_active_pks.insert(pk);
+                            }
+                        }
+                        Err(err) if is_delete_conditional_check_failed(&err) => {}
+                        Err(err) => bail!("dynamodb revoke_all_for_sub session: {err}"),
+                    }
+                }
+
+                if let Some(current_hash) = current_session_hash {
+                    let current_pk = session_pk(current_hash);
+                    if !deleted_active_pks.contains(&current_pk) {
+                        let del = client
+                            .delete_item()
+                            .table_name(table)
+                            .key("pk", AttributeValue::S(current_pk.clone()))
+                            .condition_expression("#sub = :sub")
+                            .expression_attribute_names("#sub", "sub")
+                            .expression_attribute_values(":sub", AttributeValue::S(sub.to_owned()))
+                            .return_values(ReturnValue::AllOld)
+                            .send()
+                            .await;
+                        match del {
+                            Ok(out) => {
+                                if let Some(old) = out.attributes()
+                                    && attr_u64(old, "expires_at").is_some_and(|exp| exp > now)
+                                {
+                                    deleted_active_pks.insert(current_pk);
+                                }
+                            }
+                            Err(err) if is_delete_conditional_check_failed(&err) => {}
+                            Err(err) => {
+                                bail!("dynamodb revoke_all_for_sub current session: {err}")
+                            }
+                        }
+                    }
+                }
+
+                Ok(RevokeAllOutcome {
+                    revoked_families,
+                    revoked_browser_sessions: deleted_active_pks.len(),
+                })
+            }
+        }
+    }
+}
+
+async fn query_sub_prefix(
+    client: &DynamoClient,
+    table: &str,
+    sub: &str,
+    pk_prefix: &str,
+) -> anyhow::Result<Vec<HashMap<String, AttributeValue>>> {
+    let mut items = Vec::new();
+    let mut last_key: Option<HashMap<String, AttributeValue>> = None;
+
+    loop {
+        let mut req = client
+            .query()
+            .table_name(table)
+            .index_name(AUTH_SUB_GSI_NAME)
+            .key_condition_expression("#sub = :sub AND begins_with(pk, :prefix)")
+            .expression_attribute_names("#sub", "sub")
+            .expression_attribute_values(":sub", AttributeValue::S(sub.to_owned()))
+            .expression_attribute_values(":prefix", AttributeValue::S(pk_prefix.to_owned()));
+        if let Some(lek) = last_key.take() {
+            req = req.set_exclusive_start_key(Some(lek));
+        }
+        let out = req
+            .send()
+            .await
+            .with_context(|| format!("dynamodb query {AUTH_SUB_GSI_NAME} prefix={pk_prefix}"))?;
+        items.extend(out.items().iter().cloned());
+        match out.last_evaluated_key() {
+            Some(lek) if !lek.is_empty() => last_key = Some(lek.clone()),
+            _ => break,
+        }
+    }
+
+    Ok(items)
 }
 
 fn narrow_refresh_scopes(granted: &[String], requested: Option<&str>) -> Option<Vec<String>> {
@@ -1201,6 +1648,7 @@ fn parse_refresh_family(
             .context("missing active_token_hash")?
             .to_owned(),
         generation: attr_u64(item, "generation").context("missing generation")?,
+        created_at: attr_u64(item, "created_at").unwrap_or(0),
         revoked: attr_bool(item, "revoked").context("missing revoked")?,
         expires_at: attr_u64(item, "expires_at").context("missing expires_at")?,
     })

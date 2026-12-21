@@ -3,10 +3,10 @@ use std::sync::{Arc, RwLock};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
@@ -23,11 +23,12 @@ use crate::identity::IdentityStore;
 use crate::keys::{IdTokenSpec, KeyRing, TokenSpec, now_epoch_secs};
 use crate::session::{
     authenticate_bff_with_csrf, authenticate_browser_navigation, clear_bff_session_headers,
-    random_token_b64,
+    extract_cookie, random_token_b64,
 };
 use crate::store::{
     ApproveDeviceOutcome, AuthCodeRecord, AuthStore, ConsumeAuthCodeOutcome, DeviceCodeRecord,
-    DeviceStatus, PollDeviceOutcome, RefreshFamilyRecord, RotateRefreshOutcome, sha256_hex,
+    DeviceStatus, PollDeviceOutcome, RefreshFamilyRecord, RevokeFamilyOutcome,
+    RotateRefreshOutcome, sha256_hex,
 };
 
 pub(crate) struct AuthCore {
@@ -59,6 +60,9 @@ pub(crate) fn oauth_router(core: Arc<AuthCore>) -> Router {
         .route("/oauth/device/verify", post(device_verify))
         .route("/oauth/revoke", post(revoke))
         .route("/oauth/session", get(session_info))
+        .route("/oauth/sessions", get(list_sessions))
+        .route("/oauth/sessions/revoke-all", post(revoke_all_sessions))
+        .route("/oauth/sessions/{family_id}", delete(revoke_session_family))
         .route("/oauth/logout", post(logout))
         .with_state(core)
 }
@@ -1188,6 +1192,7 @@ async fn issue_token_pair(
             scopes: scopes.to_vec(),
             active_token_hash: token_hash.clone(),
             generation: 1,
+            created_at: now,
             revoked: false,
             expires_at: now.saturating_add(core.config.refresh_token_ttl_secs),
         };
@@ -1259,6 +1264,165 @@ async fn session_info(State(core): State<Arc<AuthCore>>, headers: HeaderMap) -> 
             "scopes": crate::config::DEFAULT_SCOPES,
         }),
     )
+}
+
+async fn list_sessions(State(core): State<Arc<AuthCore>>, headers: HeaderMap) -> Response {
+    let now = now_epoch_secs();
+    let sub = if headers.contains_key(header::AUTHORIZATION) {
+        let Some(principal) = crate::authenticate_request(&core, &headers).await else {
+            return oauth_error(
+                StatusCode::UNAUTHORIZED,
+                "login_required",
+                "authenticated BFF session or Bearer token required",
+            );
+        };
+        principal.sub
+    } else {
+        let Some(session) =
+            authenticate_browser_navigation(&core.config, &core.store, &headers, now).await
+        else {
+            return oauth_error(
+                StatusCode::UNAUTHORIZED,
+                "login_required",
+                "authenticated BFF session or Bearer token required",
+            );
+        };
+        session.sub
+    };
+
+    let families = match core.store.list_active_refresh_families(&sub, now).await {
+        Ok(f) => f,
+        Err(err) => {
+            log::warn!(error:% = err; "failed to list active refresh families");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to list sessions",
+            );
+        }
+    };
+    let sessions = match core.store.list_active_session_pks(&sub, now).await {
+        Ok(s) => s,
+        Err(err) => {
+            log::warn!(error:% = err; "failed to list active browser sessions");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to list sessions",
+            );
+        }
+    };
+
+    let refresh_families: Vec<Value> = families
+        .into_iter()
+        .map(|f| {
+            json!({
+                "familyId": f.family_id,
+                "clientId": f.client_id,
+                "scopes": f.scopes,
+                "generation": f.generation,
+                "createdAt": f.created_at,
+                "expiresAt": f.expires_at,
+            })
+        })
+        .collect();
+
+    no_store_json(
+        StatusCode::OK,
+        json!({
+            "sub": sub,
+            "refreshFamilies": refresh_families,
+            "activeBrowserSessions": sessions.len(),
+        }),
+    )
+}
+
+async fn revoke_session_family(
+    State(core): State<Arc<AuthCore>>,
+    Path(family_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(principal) = crate::authenticate_request(&core, &headers).await else {
+        return oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "login_required",
+            "authenticated BFF session with valid Origin and CSRF token or Bearer token required",
+        );
+    };
+
+    match core
+        .store
+        .revoke_family_for_sub(&family_id, &principal.sub)
+        .await
+    {
+        Ok(RevokeFamilyOutcome::Revoked) => no_store_json(
+            StatusCode::OK,
+            json!({
+                "revoked": true,
+                "familyId": family_id,
+            }),
+        ),
+        Ok(RevokeFamilyOutcome::NotFound) => oauth_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "refresh token family not found",
+        ),
+        Err(err) => {
+            log::warn!(error:% = err; "failed to revoke refresh token family");
+            oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to revoke refresh token family",
+            )
+        }
+    }
+}
+
+async fn revoke_all_sessions(State(core): State<Arc<AuthCore>>, headers: HeaderMap) -> Response {
+    let Some(principal) = crate::authenticate_request(&core, &headers).await else {
+        return oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "login_required",
+            "authenticated BFF session with valid Origin and CSRF token or Bearer token required",
+        );
+    };
+    let now = now_epoch_secs();
+    let current_session_hash = if !headers.contains_key(header::AUTHORIZATION) {
+        extract_cookie(&headers, &core.config.session_cookie_name).map(|sid| sha256_hex(&sid))
+    } else {
+        None
+    };
+
+    let outcome = match core
+        .store
+        .revoke_all_for_sub(&principal.sub, current_session_hash.as_deref(), now)
+        .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            log::warn!(error:% = err; "failed to revoke all sessions");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to revoke sessions",
+            );
+        }
+    };
+
+    let mut resp = no_store_json(
+        StatusCode::OK,
+        json!({
+            "revokedFamilies": outcome.revoked_families,
+            "revokedBrowserSessions": outcome.revoked_browser_sessions,
+        }),
+    );
+    if current_session_hash.is_some() {
+        let clear_headers = clear_bff_session_headers(&core.config);
+        for val in clear_headers.get_all(header::SET_COOKIE) {
+            resp.headers_mut().append(header::SET_COOKIE, val.clone());
+        }
+    }
+    resp
 }
 
 async fn logout(State(core): State<Arc<AuthCore>>, headers: HeaderMap) -> Response {
