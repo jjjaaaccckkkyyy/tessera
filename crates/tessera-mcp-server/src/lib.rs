@@ -10,5 +10,6 @@ pub mod intake;
 mod run;
 pub mod server;
 pub mod session;
+pub mod workspace;
 
 pub use run::run;

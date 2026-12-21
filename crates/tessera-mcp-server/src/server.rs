@@ -9,7 +9,7 @@ use crate::intake::{Inlet, InletOutcome, Owners, Push};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -32,9 +32,13 @@ use tessera_transport::{LiveSignal, Streams};
 use tokio_util::sync::CancellationToken;
 
 use crate::session::{McpSession, SessionRegistry};
+use crate::workspace::{WorkspaceDeps, spawn_routine_scheduler, workspace_routes};
 
 pub const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str = "authorization, x-id-token, content-type, last-event-id, mcp-session-id, mcp-protocol-version, x-request-id";
+const CORS_EXPOSE_HEADERS: &str = "x-outlet-id, mcp-session-id";
 
 pub struct McpServerDeps<I> {
     pub public_url: String,
@@ -51,8 +55,9 @@ pub struct McpServerDeps<I> {
     pub shutdown: CancellationToken,
 }
 
-struct AppState<I> {
-    deps: McpServerDeps<I>,
+pub(crate) struct AppState<I> {
+    pub(crate) deps: McpServerDeps<I>,
+    pub(crate) workspace: Option<WorkspaceDeps>,
     sessions: SessionRegistry,
 }
 
@@ -69,6 +74,33 @@ struct JsonRpcRequest {
 /// Builds the standalone MCP + SSE gateway router including RFC 9728 protected-resource
 /// metadata (`/.well-known/oauth-protected-resource`), `/healthz`, and `/readyz`.
 pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
+    build_router_inner(deps, None, false)
+}
+
+/// Builds the MCP + SSE + Workspace (`/v1/workspace/*`) gateway router.
+/// Does not spawn the background routine ticker (use
+/// [`build_router_with_workspace_and_scheduler`] in production servers).
+pub fn build_router_with_workspace<I: Inlet>(
+    deps: McpServerDeps<I>,
+    workspace: WorkspaceDeps,
+) -> Router {
+    build_router_inner(deps, Some(workspace), false)
+}
+
+/// Builds the MCP + SSE + Workspace gateway router and starts the background
+/// routine tick scheduler cancelled on `deps.shutdown`.
+pub fn build_router_with_workspace_and_scheduler<I: Inlet>(
+    deps: McpServerDeps<I>,
+    workspace: WorkspaceDeps,
+) -> Router {
+    build_router_inner(deps, Some(workspace), true)
+}
+
+fn build_router_inner<I: Inlet>(
+    deps: McpServerDeps<I>,
+    workspace: Option<WorkspaceDeps>,
+    start_scheduler: bool,
+) -> Router {
     let scopes = PUBLIC_SCOPES.iter().map(|s| (*s).to_owned()).collect();
     let prm_router = protected_resource_metadata_router(
         deps.public_url.clone(),
@@ -76,11 +108,17 @@ pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
         scopes,
     );
     let readiness = deps.readiness.clone();
+    let allowed_origins = Arc::new(deps.allowed_origins.clone());
+    let shutdown = deps.shutdown.clone();
     let state = Arc::new(AppState {
         deps,
+        workspace: workspace.clone(),
         sessions: SessionRegistry::default(),
     });
-    Router::new()
+    if start_scheduler && let Some(ws) = workspace {
+        spawn_routine_scheduler(Arc::clone(&state), ws, shutdown);
+    }
+    let router = Router::new()
         .route(
             "/mcp",
             post(mcp_post::<I>)
@@ -88,7 +126,13 @@ pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
                 .delete(mcp_delete::<I>),
         )
         .route("/v1/events", get(canonical_events::<I>))
-        .route("/v1/outlets/{outlet_id}/events", get(outlet_events::<I>))
+        .route("/v1/outlets/{outlet_id}/events", get(outlet_events::<I>));
+    let router = if state.workspace.is_some() {
+        router.merge(workspace_routes::<I>())
+    } else {
+        router
+    };
+    router
         .with_state(state)
         .route("/healthz", get(healthz))
         .route(
@@ -99,7 +143,97 @@ pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
             }),
         )
         .merge(prm_router)
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let allowed_origins = Arc::clone(&allowed_origins);
+                async move { cors_layer(request, next, &allowed_origins).await }
+            },
+        ))
         .layer(axum::middleware::from_fn(http_request_span))
+}
+
+fn origin_allowed(allowed_origins: &[String], origin_str: &str) -> Option<String> {
+    let normalized = origin_str.trim().trim_end_matches('/');
+    if normalized.is_empty() || normalized == "*" {
+        return None;
+    }
+    if allowed_origins.iter().any(|o| o == normalized) {
+        return Some(normalized.to_owned());
+    }
+    if let Ok(parsed) = url::Url::parse(normalized)
+        && matches!(parsed.scheme(), "http" | "https")
+        && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"))
+    {
+        return Some(normalized.to_owned());
+    }
+    None
+}
+
+async fn cors_layer(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+    allowed_origins: &[String],
+) -> Response {
+    let origin_header = request.headers().get(header::ORIGIN).cloned();
+    let allowed = match &origin_header {
+        None => None,
+        Some(raw) => raw
+            .to_str()
+            .ok()
+            .and_then(|s| origin_allowed(allowed_origins, s)),
+    };
+
+    if request.method() == Method::OPTIONS {
+        return match (origin_header, allowed) {
+            (Some(_), Some(origin)) => {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                let headers = resp.headers_mut();
+                if let Ok(hv) = HeaderValue::from_str(&origin) {
+                    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+                }
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static(CORS_ALLOW_METHODS),
+                );
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static(CORS_ALLOW_HEADERS),
+                );
+                headers.insert(
+                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                    HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+                );
+                headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+                resp
+            }
+            (None, _) => {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                resp.headers_mut()
+                    .insert(header::VARY, HeaderValue::from_static("Origin"));
+                resp
+            }
+            (Some(_), None) => {
+                let mut resp = forbidden_json("origin not allowed");
+                resp.headers_mut()
+                    .insert(header::VARY, HeaderValue::from_static("Origin"));
+                resp
+            }
+        };
+    }
+
+    let mut resp = next.run(request).await;
+    let headers = resp.headers_mut();
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = allowed
+        && let Ok(hv) = HeaderValue::from_str(&origin)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+        );
+    }
+    resp
 }
 
 async fn http_request_span(
@@ -145,22 +279,20 @@ async fn readyz_with(readiness: Option<ConnectionManager>) -> Response {
     }
 }
 
-fn check_origin<I>(state: &AppState<I>, headers: &HeaderMap) -> Result<(), Box<Response>> {
+pub(crate) fn check_origin<I>(
+    state: &AppState<I>,
+    headers: &HeaderMap,
+) -> Result<(), Box<Response>> {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return Ok(());
     };
     let Ok(origin_str) = origin.to_str() else {
         return Err(Box::new(forbidden_json("invalid origin")));
     };
+    if origin_allowed(&state.deps.allowed_origins, origin_str).is_some() {
+        return Ok(());
+    }
     let normalized = origin_str.trim().trim_end_matches('/');
-    if state.deps.allowed_origins.iter().any(|o| o == normalized) {
-        return Ok(());
-    }
-    if let Ok(parsed) = url::Url::parse(normalized)
-        && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1"))
-    {
-        return Ok(());
-    }
     log::debug!(origin = normalized; "mcp origin rejected");
     Err(Box::new(forbidden_json("origin not allowed")))
 }
@@ -184,7 +316,7 @@ fn check_protocol_version(headers: &HeaderMap) -> Result<&'static str, Box<Respo
         })
 }
 
-async fn authenticate<I>(
+pub(crate) async fn authenticate<I>(
     state: &AppState<I>,
     headers: &HeaderMap,
 ) -> Result<VerifiedIdentity, Box<Response>> {
@@ -282,7 +414,7 @@ fn is_expired(expires_epoch_secs: u64) -> bool {
     Utc::now().timestamp() as u64 >= expires_epoch_secs
 }
 
-fn event_generation_id(payload: &Value) -> Option<&str> {
+pub(crate) fn event_generation_id(payload: &Value) -> Option<&str> {
     payload.get("generationId").and_then(Value::as_str)
 }
 
@@ -646,7 +778,7 @@ async fn outlet_events<I: Inlet>(
     .await
 }
 
-async fn subscribe_or_fallback(
+pub(crate) async fn subscribe_or_fallback(
     streams: &Streams,
     outlet_id: &str,
 ) -> tessera_transport::LiveSubscription {
@@ -1599,15 +1731,15 @@ fn tool_error(id: Value, message: &str) -> Response {
         .into_response()
 }
 
-fn bad_request_json(message: &str) -> Response {
+pub(crate) fn bad_request_json(message: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response()
 }
 
-fn forbidden_json(message: &str) -> Response {
+pub(crate) fn forbidden_json(message: &str) -> Response {
     (StatusCode::FORBIDDEN, Json(json!({"error": message}))).into_response()
 }
 
-fn service_unavailable() -> Response {
+pub(crate) fn service_unavailable() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({"error": "service unavailable"})),

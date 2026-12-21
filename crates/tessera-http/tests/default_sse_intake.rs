@@ -10,7 +10,7 @@ use clap::Parser;
 use serde_json::{Value, json};
 use tessera_auth::{test_auth, test_id_token, test_token};
 use tessera_http::config::{HttpArgs, HttpConfig};
-use tessera_http::server::build_router;
+use tessera_http::server::{build_router, build_router_with_origin};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
@@ -171,4 +171,153 @@ fn http_config_requires_auth_config_file_and_keeps_endpoint_override() {
     ]);
     let cfg = HttpConfig::from_args(&blank_endpoint.args).unwrap();
     assert_eq!(cfg.endpoint_url, None);
+}
+
+#[tokio::test]
+async fn cors_allows_loopback_and_configured_origin_and_never_emits_wildcard() {
+    let app = build_router_with_origin(
+        test_auth(),
+        CancellationToken::new(),
+        Some("https://app.tessera.example/".to_owned()),
+    );
+
+    // Loopback preflight allowed with credentials and exact echoed origin.
+    for origin in [
+        "http://localhost:5173",
+        "https://127.0.0.1:8443",
+        "https://app.tessera.example",
+    ] {
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/oauth/token")
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT, "origin {origin}");
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(origin)
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET, POST, PATCH, DELETE, OPTIONS")
+        );
+        let allow_headers = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        for needed in [
+            "content-type",
+            "authorization",
+            "x-csrf-token",
+            "x-id-token",
+            "x-request-id",
+        ] {
+            assert!(
+                allow_headers.contains(needed),
+                "missing {needed} in {allow_headers}"
+            );
+        }
+        assert_eq!(
+            resp.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+    }
+
+    // Normal GET response echoes ACAO + ACAC + Vary for allowed origins.
+    let ok_get = Request::builder()
+        .method("GET")
+        .uri("/healthz")
+        .header(header::ORIGIN, "http://localhost:5173")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(ok_get).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("http://localhost:5173")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::VARY)
+            .and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+
+    // Unknown, spoofed, and wildcard origins are rejected without ACAO or ACAC.
+    for bad_origin in [
+        "https://evil.example",
+        "http://localhost.evil.example",
+        "http://evil@localhost",
+        "*",
+    ] {
+        let preflight = Request::builder()
+            .method("OPTIONS")
+            .uri("/oauth/token")
+            .header(header::ORIGIN, bad_origin)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(preflight).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "bad origin {bad_origin}"
+        );
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none()
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+
+        let normal = Request::builder()
+            .method("GET")
+            .uri("/healthz")
+            .header(header::ORIGIN, bad_origin)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(normal).await.unwrap();
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none()
+        );
+    }
 }

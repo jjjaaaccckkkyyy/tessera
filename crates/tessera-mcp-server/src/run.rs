@@ -7,15 +7,20 @@ use tessera_auth::JwtVerifier;
 use tessera_core::keys::Keys;
 use tessera_queue::claim_check::ClaimCheckStore;
 use tessera_queue::sqs::SqsFabric;
+use tessera_store::context::ContextStore;
 use tessera_store::redis_client;
 use tessera_store::steering::SteeringDeps;
 use tessera_store::task::{TaskKnobs, TaskRegistry};
+use tessera_store::workspace::WorkspaceStore;
 use tessera_transport::Streams;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{McpServerArgs, McpServerConfig};
 use crate::intake::{InletKnobs, Owners, SqsInlet};
-use crate::server::{McpServerDeps, build_router};
+use crate::server::{McpServerDeps, build_router_with_workspace_and_scheduler};
+use crate::workspace::WorkspaceDeps;
+
+const WORKSPACE_CONTEXT_IDLE_TTL_SECS: u64 = 30 * 24 * 3600;
 
 pub async fn run(args: McpServerArgs) -> anyhow::Result<()> {
     let config = McpServerConfig::from_args(&args)?;
@@ -55,7 +60,7 @@ pub async fn run(args: McpServerArgs) -> anyhow::Result<()> {
         redis_client.clone(),
         &config.redis_key_prefix,
     );
-    let owners = Owners::dynamodb(db, config.auth_table_name.clone());
+    let owners = Owners::dynamodb(db.clone(), config.auth_table_name.clone());
     let fabric = SqsFabric::new(&sdk, &config.queue_url);
     let store = match config.claim_bucket.as_deref() {
         Some(bucket) => {
@@ -64,6 +69,19 @@ pub async fn run(args: McpServerArgs) -> anyhow::Result<()> {
         None => None,
     };
     let keys = Keys::with_prefix(&config.redis_key_prefix);
+    let context_store = ContextStore::dynamodb(
+        db.clone(),
+        &config.context_table,
+        keys.clone(),
+        WORKSPACE_CONTEXT_IDLE_TTL_SECS,
+    );
+    let workspace_store = WorkspaceStore::dynamodb(db, &config.context_table, keys.clone());
+    let workspace_deps = WorkspaceDeps::new(
+        workspace_store,
+        context_store,
+        config.routine_min_interval_secs,
+        config.routine_poll_interval_ms,
+    );
     let steering = SteeringDeps {
         redis: redis.clone(),
         keys: keys.clone(),
@@ -91,20 +109,23 @@ pub async fn run(args: McpServerArgs) -> anyhow::Result<()> {
     )
     .with_cancel(shutdown.clone());
 
-    let router = build_router(McpServerDeps {
-        public_url: config.public_url.clone(),
-        oauth_issuer_url: config.oauth_issuer_url.clone(),
-        allowed_origins: config.allowed_origins.clone(),
-        verifier,
-        owners,
-        streams,
-        inlet,
-        inference: config.inference,
-        tasks: Some((Arc::new(tasks), config.task_list_max)),
-        steering: Some(steering),
-        readiness: Some(redis),
-        shutdown: shutdown.clone(),
-    });
+    let router = build_router_with_workspace_and_scheduler(
+        McpServerDeps {
+            public_url: config.public_url.clone(),
+            oauth_issuer_url: config.oauth_issuer_url.clone(),
+            allowed_origins: config.allowed_origins.clone(),
+            verifier,
+            owners,
+            streams,
+            inlet,
+            inference: config.inference,
+            tasks: Some((Arc::new(tasks), config.task_list_max)),
+            steering: Some(steering),
+            readiness: Some(redis),
+            shutdown: shutdown.clone(),
+        },
+        workspace_deps,
+    );
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port))
         .await

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::Router;
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::{Value, json};
@@ -20,9 +20,31 @@ use crate::config::{HttpArgs, HttpConfig};
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
+const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str =
+    "content-type, authorization, x-csrf-token, x-id-token, x-request-id";
+
 /// Builds the standalone `tessera-http` router serving strictly `Auth::router()`,
 /// `/healthz`, and `/readyz`. Every retired REST intake route falls through to `404`.
+///
+/// Allows credentialed CORS for loopback origins (`http(s)://localhost[:port]`,
+/// `http(s)://127.0.0.1[:port]`) and `auth.origin()`.
 pub fn build_router(auth: Auth, draining: CancellationToken) -> Router {
+    let origin = auth.origin().to_owned();
+    build_router_with_origin(auth, draining, Some(origin))
+}
+
+/// Builds the standalone `tessera-http` router with an explicit optional
+/// allowed CORS origin (normalized without trailing slash), in addition to
+/// loopback origins.
+pub fn build_router_with_origin(
+    auth: Auth,
+    draining: CancellationToken,
+    allowed_origin: Option<String>,
+) -> Router {
+    let normalized_origin = allowed_origin
+        .map(|o| normalize_origin(&o))
+        .filter(|o| !o.is_empty());
     auth.router()
         .route(
             "/healthz",
@@ -52,7 +74,125 @@ pub fn build_router(auth: Auth, draining: CancellationToken) -> Router {
                 }
             },
         ))
+        .layer(axum::middleware::from_fn(
+            move |request: Request, next: axum::middleware::Next| {
+                let normalized_origin = normalized_origin.clone();
+                async move { cors_layer(request, next, normalized_origin.as_deref()).await }
+            },
+        ))
         .layer(axum::middleware::from_fn(http_request_span))
+}
+
+fn normalize_origin(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_owned()
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(authority) = rest else {
+        return false;
+    };
+    if authority.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    matches!(host, "localhost" | "127.0.0.1")
+}
+
+fn check_allowed_origin(headers: &HeaderMap, allowed_origin: Option<&str>) -> OriginCheck {
+    let Some(raw) = headers.get(header::ORIGIN) else {
+        return OriginCheck::Absent;
+    };
+    let Ok(origin_str) = raw.to_str() else {
+        return OriginCheck::Rejected;
+    };
+    let normalized = normalize_origin(origin_str);
+    if normalized.is_empty() || normalized == "*" {
+        return OriginCheck::Rejected;
+    }
+    if is_loopback_origin(&normalized) || allowed_origin == Some(normalized.as_str()) {
+        OriginCheck::Allowed(normalized)
+    } else {
+        OriginCheck::Rejected
+    }
+}
+
+enum OriginCheck {
+    Absent,
+    Allowed(String),
+    Rejected,
+}
+
+async fn cors_layer(
+    request: Request,
+    next: axum::middleware::Next,
+    allowed_origin: Option<&str>,
+) -> Response {
+    let check = check_allowed_origin(request.headers(), allowed_origin);
+    if request.method() == Method::OPTIONS {
+        return match check {
+            OriginCheck::Allowed(origin) => {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                let headers = resp.headers_mut();
+                if let Ok(hv) = HeaderValue::from_str(&origin) {
+                    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+                    headers.insert(
+                        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                        HeaderValue::from_static("true"),
+                    );
+                }
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static(CORS_ALLOW_METHODS),
+                );
+                headers.insert(
+                    header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static(CORS_ALLOW_HEADERS),
+                );
+                headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+                resp
+            }
+            OriginCheck::Absent => {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                resp.headers_mut()
+                    .insert(header::VARY, HeaderValue::from_static("Origin"));
+                resp
+            }
+            OriginCheck::Rejected => {
+                let mut resp = respond(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "origin not allowed"}),
+                );
+                resp.headers_mut()
+                    .insert(header::VARY, HeaderValue::from_static("Origin"));
+                resp
+            }
+        };
+    }
+
+    let mut resp = next.run(request).await;
+    let headers = resp.headers_mut();
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    if let OriginCheck::Allowed(origin) = check
+        && let Ok(hv) = HeaderValue::from_str(&origin)
+    {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+    }
+    resp
 }
 
 pub async fn run(args: HttpArgs) -> anyhow::Result<()> {
