@@ -424,23 +424,40 @@ impl Streams {
         sub: &str,
         client_id: &str,
     ) -> anyhow::Result<String> {
-        if agent_id.is_empty() {
-            return Err(TransportError::InvalidInput {
-                message: "agent_id must not be empty".into(),
-            }
-            .into());
-        }
-        if sub.is_empty() && client_id.is_empty() {
-            return Err(TransportError::InvalidInput {
-                message: "at least one of sub or client_id must be non-empty".into(),
-            }
-            .into());
-        }
+        validate_registration_owner(agent_id, sub, client_id)?;
         let id = match &self.backend {
             Backend::Redis(r) => r.register(agent_id, sub, client_id, self.config).await?,
             Backend::Memory(m) => m.register(agent_id, sub, client_id, self.config)?,
         };
         log::debug!(outlet_id:% = id, agent_id, subject = sub, client_id; "outlet registered");
+        Ok(id)
+    }
+
+    /// Idempotently resolves or provisions the canonical per-agent SSE outlet
+    /// bound to `(agent_id, sub, client_id)`.
+    ///
+    /// Calling this repeatedly for the same `(agent_id, sub, client_id)` returns
+    /// the exact same `outletId` and refreshes the registration TTL so clients
+    /// can reconnect across generations and token expiries. Expired
+    /// registrations allocate a fresh `outletId`.
+    pub async fn ensure_for_agent(
+        &self,
+        agent_id: &str,
+        sub: &str,
+        client_id: &str,
+    ) -> anyhow::Result<String> {
+        validate_registration_owner(agent_id, sub, client_id)?;
+        let binding_hash = agent_outlet_hash(agent_id, sub, client_id);
+        let id = match &self.backend {
+            Backend::Redis(r) => {
+                r.ensure_for_agent(&binding_hash, agent_id, sub, client_id, self.config)
+                    .await?
+            }
+            Backend::Memory(m) => {
+                m.ensure_for_agent(&binding_hash, agent_id, sub, client_id, self.config)?
+            }
+        };
+        log::debug!(outlet_id:% = id, agent_id, subject = sub, client_id; "outlet ensured for agent");
         Ok(id)
     }
 
@@ -689,8 +706,33 @@ impl Streams {
     }
 }
 
+fn validate_registration_owner(agent_id: &str, sub: &str, client_id: &str) -> anyhow::Result<()> {
+    if agent_id.is_empty() {
+        return Err(TransportError::InvalidInput {
+            message: "agent_id must not be empty".into(),
+        }
+        .into());
+    }
+    if sub.is_empty() && client_id.is_empty() {
+        return Err(TransportError::InvalidInput {
+            message: "at least one of sub or client_id must be non-empty".into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) fn new_outlet_id() -> String {
     Uuid::new_v4().simple().to_string()
+}
+
+pub(crate) fn agent_outlet_hash(agent_id: &str, sub: &str, client_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    for part in ["agent", agent_id, sub, client_id] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }
 
 pub(crate) fn message_outlet_hash(
@@ -926,5 +968,71 @@ mod tests {
             kind: "reply".into(),
         };
         assert_eq!(wake.generation_id(), None);
+    }
+
+    #[tokio::test]
+    async fn ensure_for_agent_refreshes_ttl_and_reprovisions_after_expiry() {
+        let t0 = 1_797_000_000_000u64;
+        let (clock, clock_fn) = fake_clock(t0);
+        let streams = Streams::memory_with_clock(clock_fn);
+
+        let id1 = streams
+            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .await
+            .unwrap();
+        assert!(!id1.is_empty());
+        assert!(!id1.contains("agent-1"));
+        assert!(!id1.contains("sub-1"));
+        assert!(!id1.contains("client-1"));
+
+        // Advance 20h and call again: same outlet_id, TTL refreshed to t0 + 44h.
+        clock.store(t0 + 20 * 3_600_000, Ordering::SeqCst);
+        let id2 = streams
+            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .await
+            .unwrap();
+        assert_eq!(id1, id2);
+
+        // At t0 + 25h (past original 24h TTL), registration is still live.
+        clock.store(t0 + 25 * 3_600_000, Ordering::SeqCst);
+        assert!(
+            streams
+                .authorized(&id1, "agent-1", "sub-1", "client-1")
+                .await
+                .unwrap()
+        );
+        let id3 = streams
+            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .await
+            .unwrap();
+        assert_eq!(id1, id3);
+
+        // At t0 + 49h - 1ms (1ms before expiry from t0 + 25h refresh), still same id.
+        clock.store(t0 + 49 * 3_600_000 - 1, Ordering::SeqCst);
+        let id4 = streams
+            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .await
+            .unwrap();
+        assert_eq!(id1, id4);
+
+        // Advance full 24h without activity: old registration expires and a fresh id is issued.
+        clock.store(t0 + 73 * 3_600_000, Ordering::SeqCst);
+        assert!(
+            !streams
+                .authorized(&id1, "agent-1", "sub-1", "client-1")
+                .await
+                .unwrap()
+        );
+        let id5 = streams
+            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .await
+            .unwrap();
+        assert_ne!(id1, id5);
+        assert!(
+            streams
+                .authorized(&id5, "agent-1", "sub-1", "client-1")
+                .await
+                .unwrap()
+        );
     }
 }

@@ -399,6 +399,116 @@ async fn with_ttls_rejects_zero_and_enforces_rolling_retention() {
 }
 
 #[tokio::test]
+async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
+    let streams = Streams::memory();
+
+    let err = streams
+        .ensure_for_agent("", "sub-1", "client-a")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+
+    let err = streams
+        .ensure_for_agent("agent-1", "", "")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+
+    // Concurrent calls for the same tuple converge on one outletId.
+    let mut joins = Vec::new();
+    for _ in 0..16 {
+        let s = streams.clone();
+        joins.push(tokio::spawn(async move {
+            s.ensure_for_agent("agent-1", "sub-1", "client-a")
+                .await
+                .unwrap()
+        }));
+    }
+    let mut ids = HashSet::new();
+    for j in joins {
+        ids.insert(j.await.unwrap());
+    }
+    assert_eq!(ids.len(), 1);
+    let primary = ids.into_iter().next().unwrap();
+
+    assert_eq!(
+        streams
+            .ensure_for_agent("agent-1", "sub-1", "client-a")
+            .await
+            .unwrap(),
+        primary
+    );
+    assert!(
+        streams
+            .authorized(&primary, "agent-1", "sub-1", "client-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !streams
+            .authorized(&primary, "agent-2", "sub-1", "client-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !streams
+            .authorized(&primary, "agent-1", "sub-2", "client-a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !streams
+            .authorized(&primary, "agent-1", "sub-1", "client-b")
+            .await
+            .unwrap()
+    );
+
+    let other_agent = streams
+        .ensure_for_agent("agent-2", "sub-1", "client-a")
+        .await
+        .unwrap();
+    let other_sub = streams
+        .ensure_for_agent("agent-1", "sub-2", "client-a")
+        .await
+        .unwrap();
+    let other_client = streams
+        .ensure_for_agent("agent-1", "sub-1", "client-b")
+        .await
+        .unwrap();
+    let client_creds = streams
+        .ensure_for_agent("agent-1", "", "confidential-client")
+        .await
+        .unwrap();
+    let msg_outlet = streams
+        .ensure_for_message("agent-1", "sub-1", "client-a", "msg-1")
+        .await
+        .unwrap();
+
+    // Length-prefixed hashing prevents concatenation collisions.
+    let split_a = streams.ensure_for_agent("a", "bc", "d").await.unwrap();
+    let split_b = streams.ensure_for_agent("ab", "c", "d").await.unwrap();
+    assert_ne!(split_a, split_b);
+
+    let all: HashSet<_> = [
+        primary,
+        other_agent,
+        other_sub,
+        other_client,
+        client_creds,
+        msg_outlet,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(all.len(), 6);
+}
+
+#[tokio::test]
 async fn ensure_for_message_is_idempotent_and_scoped_to_owner() {
     let streams = Streams::memory();
     let first = streams
