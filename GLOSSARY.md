@@ -40,7 +40,7 @@ The non-empty `generationId` string identifying one push (generated as a UUID v4
 _Avoid_: Message id, request id
 
 **Intake**:
-The shared admission and enqueue substrate (`tessera-http::intake`) used by `tessera-mcp-server` and all-in-one `tessera run`. It checks the Bearer access token, `X-Id-Token` identity token, required scope, and generation ownership before calling `prepare_envelope` and sending the Envelope to the Inlet.
+The shared admission and enqueue module (`tessera-mcp-server::intake`) used by `tessera-mcp-server` and all-in-one `tessera run`. It checks the Bearer access token, `X-Id-Token` identity token, required scope, and generation ownership before calling `prepare_envelope` and sending the Envelope to the Inlet.
 _Avoid_: Intake command, REST envelope door
 
 **Inlet**:

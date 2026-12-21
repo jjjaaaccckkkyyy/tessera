@@ -12,9 +12,9 @@ use axum::routing::get;
 use redis::aio::ConnectionManager;
 use serde_json::{Value, json};
 use tessera_auth::{Auth, JwtVerifier};
-use tessera_http::config::InferenceAdmission;
-use tessera_http::intake::{Inlet, InletKnobs, Owners, SqsInlet};
 use tessera_http::server::{SHUTDOWN_TIMEOUT, http_request_span, request_timeout};
+use tessera_mcp_server::config::InferenceAdmission;
+use tessera_mcp_server::intake::{Inlet, InletKnobs, Owners, SqsInlet};
 use tessera_mcp_server::server::{McpServerDeps, build_embedded_router};
 use tessera_store::steering::SteeringDeps;
 use tessera_store::task::TaskLister;
@@ -405,7 +405,7 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
-    use tessera_http::intake::{InletOutcome, Push};
+    use tessera_mcp_server::intake::{InletOutcome, Push};
     use tower::ServiceExt;
 
     #[derive(Clone)]

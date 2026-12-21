@@ -6,5 +6,6 @@
 //! signing keys, zero LLM API keys, and zero `tessera-llm` / `rig-*` / `rmcp` dependencies.
 
 pub mod config;
+pub mod intake;
 pub mod server;
 pub mod session;

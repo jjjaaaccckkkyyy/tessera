@@ -15,8 +15,8 @@ use tessera_auth::{
     Auth, JwtVerifier, test_auth, test_expired_id_token, test_id_token, test_token,
 };
 use tessera_core::tools::EstimateSource;
-use tessera_http::config::InferenceAdmission;
-use tessera_http::intake::{Inlet, InletOutcome, Owners, Push};
+use tessera_mcp_server::config::InferenceAdmission;
+use tessera_mcp_server::intake::{Inlet, InletOutcome, Owners, Push};
 use tessera_mcp_server::server::{McpServerDeps, build_embedded_router, build_router};
 use tessera_store::task::{TaskError, TaskListItem, TaskLister};
 use tessera_transport::Streams;

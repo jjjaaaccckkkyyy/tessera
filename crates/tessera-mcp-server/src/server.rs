@@ -4,6 +4,8 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::InferenceAdmission;
+use crate::intake::{Inlet, InletOutcome, Owners, Push};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -24,8 +26,6 @@ use tessera_core::envelope::{
     AgentIdentity, InferenceSettingsDefaults, PrepareEnvelopeInput, incompatible_effort_for,
     missing_enabled_provider, prepare_envelope, resolve_route_settings,
 };
-use tessera_http::config::InferenceAdmission;
-use tessera_http::intake::{Inlet, InletOutcome, Owners, Push};
 use tessera_store::steering::{AppendOutcome, SteeringDeps, validate_steering_body};
 use tessera_store::task::TaskLister;
 use tessera_transport::{LiveSignal, Streams};

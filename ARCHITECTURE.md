@@ -74,7 +74,6 @@ flowchart TB
     tessera --> core
     tessera --> transport
 
-    mcps --> http
     mcps --> auth
     mcps --> obs
     mcps --> queue
@@ -84,10 +83,7 @@ flowchart TB
 
     http --> auth
     http --> obs
-    http --> queue
-    http --> store
     http --> core
-    http --> transport
 
     worker --> gen
     worker --> mcp
@@ -123,9 +119,9 @@ flowchart TB
 | `tessera-observability` | `.env` loading (`dotenvy`), `log` + `env_logger` setup with `serde_json` formatting, direct OpenTelemetry/Langfuse spans (`generationId` trace metadata, `providerGenerationId` observation metadata), and `MaskingProcessor` | `crates/tessera-observability/src/dotenv.rs`, `crates/tessera-observability/src/logging.rs`, `crates/tessera-observability/src/tracing.rs`, `crates/tessera-observability/src/mask.rs` |
 | `tessera-llm` | Sole `rig-core` / `rig-agent` (`=0.46.0`) crate: `AgentRun` loop driver, `RunSession`, `TurnPolicy`, OpenRouter and Isoquant providers, prompt caching, and stream watchdog | `crates/tessera-llm/src/runner.rs`, `crates/tessera-llm/src/providers.rs`, `crates/tessera-llm/src/isoquant.rs` |
 | `tessera-generation` | Rig-free domain policies: prompt resolution, inference ceilings, tool admission, `report_plan` hooks, mid-turn steering, and inline compaction | `crates/tessera-generation/src/policies.rs`, `crates/tessera-generation/src/prompt_source.rs`, `crates/tessera-generation/src/resolve.rs` |
-| `tessera-http` | Standalone OAuth 2.1 / OIDC identity and authorization server (`Auth::router()`, `/healthz`, `/readyz`), plus shared `Inlet`/`SqsInlet`/`Owners` (`generation#`) and admission config types | `crates/tessera-http/src/server.rs`, `crates/tessera-http/src/intake/mod.rs`, `crates/tessera-http/src/intake/inlet.rs`, `crates/tessera-http/src/intake/ownership.rs`, `crates/tessera-http/src/config.rs` |
+| `tessera-http` | Standalone OAuth 2.1 / OIDC identity and authorization server (`Auth::router()`, `/healthz`, `/readyz`) | `crates/tessera-http/src/server.rs`, `crates/tessera-http/src/config.rs` |
 | `tessera-worker` | Multi-loop SQS Drain, visibility `Hold`, `OutletRegistry` stream lifecycle, post-SQS `ContextLoader` hydration, `GenerationResponder` route fallback, `terminalBodyJson` settle-once delivery, post-settle compaction, and raw-TCP health probe | `crates/tessera-worker/src/drain/mod.rs`, `crates/tessera-worker/src/drain/settle.rs`, `crates/tessera-worker/src/drain/responder/mod.rs`, `crates/tessera-worker/src/compaction.rs`, `crates/tessera-worker/src/health.rs` |
-| `tessera-mcp-server` | Sole external caller gateway: dual-token-protected `/mcp` Streamable HTTP server (`send_prompt`, `steer_generation`, `list_tasks`), `build_embedded_router`, session registry, canonical `GET /v1/events`, and `GET /v1/outlets/{outlet_id}/events` SSE streams | `crates/tessera-mcp-server/src/server.rs`, `crates/tessera-mcp-server/src/session.rs` |
+| `tessera-mcp-server` | Sole external caller gateway: dual-token-protected `/mcp` Streamable HTTP server (`send_prompt`, `steer_generation`, `list_tasks`), shared `Inlet`/`SqsInlet`/`Owners` (`generation#`) and admission config types, `build_embedded_router`, session registry, canonical `GET /v1/events`, and `GET /v1/outlets/{outlet_id}/events` SSE streams | `crates/tessera-mcp-server/src/server.rs`, `crates/tessera-mcp-server/src/session.rs`, `crates/tessera-mcp-server/src/config.rs`, `crates/tessera-mcp-server/src/intake/mod.rs`, `crates/tessera-mcp-server/src/intake/inlet.rs`, `crates/tessera-mcp-server/src/intake/ownership.rs` |
 | `tessera` | Unified CLI (`tessera run` merging `Auth::router()` + `build_embedded_router`), `tessera-spike`, re-export facade, and workspace integration test suites | `crates/tessera/src/cli.rs`, `crates/tessera/src/daemon.rs` |
 
 ## 3. End-to-End Message Lifecycle
@@ -189,8 +185,8 @@ All `rig-core` and `rig-agent` (`=0.46.0`) imports are strictly isolated inside 
 | --- | --- | --- | --- |
 | **DynamoDB Auth table** (`pk`) | `tessera-auth`, `tessera-http`, `tessera-mcp-server` | Users (`display_name`), email OTPs, WebAuthn passkeys, OAuth clients/codes/refresh tokens, browser sessions, `generation#<sha256>` ownership bindings | Separate table from Context (boot fails if equal); numeric `expires_at` TTL |
 | **DynamoDB Context table** (`pk`, `sk`) | `tessera-store`, `tessera-worker` | Server-owned `{summary, messages[]}` keyed by `ContextKey { agent_id, session_id }` (`{prefix}context:{agent_id}:{session_id}`) | 30-day idle TTL; 3 MiB per-exchange UTF-8 cap; 300 KiB summary cap ([ADR-0008](docs/adr/0008-dynamodb-agent-context.md), [ADR-0011](docs/adr/0011-session-scoped-context-hydration.md)) |
-| **Redis (>= 7.0)** | `tessera-transport`, `tessera-store`, `tessera-mcp`, `tessera-http`, `tessera-worker` | SSE outlet streams & pub/sub, generation records (`status`, `verdict`, `terminalBodyJson`, steering, usage), task registry, and MCP tool catalogs | `noeviction` + persistence; 24h rolling stream retention; atomic Lua / `MULTI` updates |
-| **SQS Standard + S3** | `tessera-queue`, `tessera-http`, `tessera-worker`, `tessera-mcp-server` | Queued normalized envelopes and S3 claim-check objects for payloads over 1 MiB | Home-region resolved at boot; 5s abort on S3 delete so wedged deletes never stall settle ([ADR-0004](docs/adr/0004-queue-substrate-sqs-s3.md)) |
+| **Redis (>= 7.0)** | `tessera-transport`, `tessera-store`, `tessera-mcp`, `tessera-worker`, `tessera-mcp-server` | SSE outlet streams & pub/sub, generation records (`status`, `verdict`, `terminalBodyJson`, steering, usage), task registry, and MCP tool catalogs | `noeviction` + persistence; 24h rolling stream retention; atomic Lua / `MULTI` updates |
+| **SQS Standard + S3** | `tessera-queue`, `tessera-worker`, `tessera-mcp-server` | Queued normalized envelopes and S3 claim-check objects for payloads over 1 MiB | Home-region resolved at boot; 5s abort on S3 delete so wedged deletes never stall settle ([ADR-0004](docs/adr/0004-queue-substrate-sqs-s3.md)) |
 
 ## 6. Runtime Stack, Logging, and Observability
 

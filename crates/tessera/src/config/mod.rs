@@ -55,7 +55,7 @@ pub(super) fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(message.into())
 }
 
-pub use tessera_http::config::{InferenceAdmission, IntakeConfig};
+pub use tessera_mcp_server::config::{InferenceAdmission, IntakeConfig};
 
 #[derive(Clone)]
 pub struct InferenceConfig {

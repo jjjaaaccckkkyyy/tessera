@@ -1,6 +1,6 @@
 # `tessera-auth`
 
-This crate authenticates users and first-party clients. It issues OAuth tokens, OIDC `id_token` JWTs, and browser sessions. The [MCP gateway](../tessera-mcp-server/src/server.rs) verifies Bearer + `X-Id-Token` credentials, checks the required scope, and enforces [generation ownership](../tessera-http/src/intake/ownership.rs).
+This crate authenticates users and first-party clients. It issues OAuth tokens, OIDC `id_token` JWTs, and browser sessions. The [MCP gateway](../tessera-mcp-server/src/server.rs) verifies Bearer + `X-Id-Token` credentials, checks the required scope, and enforces [generation ownership](../tessera-mcp-server/src/intake/ownership.rs).
 
 ## Where to start
 
@@ -33,7 +33,7 @@ Run `cargo test -p tessera-auth --features test-support` for local identity and 
 Key namespaces in `config.table`:
 
 - `identity#*`: Email verification, user records (including optional `display_name`), passkeys, challenges and throttling. See [the identity API](IDENTITY.md).
-- `generation#<sha256>`: Persistent owner bindings for generations (`crates/tessera-http/src/intake/ownership.rs`). The client ID `bff-session` is reserved for server-managed browser sessions.
+- `generation#<sha256>`: Persistent owner bindings for generations (`crates/tessera-mcp-server/src/intake/ownership.rs`). The client ID `bff-session` is reserved for server-managed browser sessions.
 - `auth_code#<sha256>`: Single-use PKCE S256 authorization code record (tracks `used` and `family_id` for replay detection).
 - `device_code#<sha256>`: Device authorization state machine (`pending`, `approved`, `denied`, `consumed`).
 - `user_code#<normalized>`: Single-use normalized user code lookup pointing to `device_code_hash`.

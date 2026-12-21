@@ -76,7 +76,7 @@ The workspace builds five binary targets from `Cargo.toml`.
 
 ## Workspace crate dependency DAG
 
-The graph below matches all 14 workspace crates and all 43 normal (`dep.kind === null`) workspace edges from `cargo metadata --no-deps --format-version 1`. `tessera` depends on `tessera-mcp-server` so `tessera run` mounts `build_embedded_router` alongside `Auth::router()`.
+The graph below matches all 14 workspace crates and all 39 normal (`dep.kind === null`) workspace edges from `cargo metadata --no-deps --format-version 1`. `tessera` depends on `tessera-mcp-server` so `tessera run` mounts `build_embedded_router` alongside `Auth::router()`.
 
 ```mermaid
 %% cargo-metadata-crate-dag
@@ -115,15 +115,11 @@ flowchart TB
     tessera-http --> tessera-auth
     tessera-http --> tessera-core
     tessera-http --> tessera-observability
-    tessera-http --> tessera-queue
-    tessera-http --> tessera-store
-    tessera-http --> tessera-transport
     tessera-llm --> tessera-core
     tessera-mcp --> tessera-core
     tessera-mcp --> tessera-tools
     tessera-mcp-server --> tessera-auth
     tessera-mcp-server --> tessera-core
-    tessera-mcp-server --> tessera-http
     tessera-mcp-server --> tessera-observability
     tessera-mcp-server --> tessera-queue
     tessera-mcp-server --> tessera-store
@@ -157,9 +153,9 @@ Every symbol in the last column appears verbatim in at least one file listed on 
 | `tessera-mcp` | Outbound MCP Streamable HTTP discovery, egress checks, Redis tool catalog caching, and tool execution | `crates/tessera-mcp/src/lib.rs`, `crates/tessera-mcp/src/registry.rs`, `crates/tessera-mcp/src/client.rs`, `crates/tessera-mcp/src/egress.rs`, `crates/tessera-mcp/src/catalog.rs` | `McpConfig`, `RESERVED_TOOL_NAMES`, `McpHandle`, `McpExecutor`, `BoundTools`, `McpClient`, `CallResult`, `ListedTool`, `EgressPolicy`, `Catalog` |
 | `tessera-llm` | Sole `rig-core` and `rig-agent` boundary ([ADR-0003](../adr/0003-rig-generation-loop.md)), OpenRouter and Isoquant clients, and generic agent loop | `crates/tessera-llm/src/lib.rs`, `crates/tessera-llm/src/providers.rs`, `crates/tessera-llm/src/runner.rs`, `crates/tessera-llm/src/isoquant.rs` | `GenSpec`, `GenOutcome`, `GenError`, `LoopResume`, `LlmClient`, `OpenRouterConfig`, `TurnPolicy`, `PendingCall`, `IsoquantConfig` |
 | `tessera-generation` | Composable turn policies, route resolution, prompt serving from Langfuse or fallbacks, attachments, and summarization | `crates/tessera-generation/src/lib.rs`, `crates/tessera-generation/src/prompt_source.rs`, `crates/tessera-generation/src/resolve.rs`, `crates/tessera-generation/src/policies.rs` | `Generator`, `LoopLimits`, `BetweenTurns`, `PromptSource`, `ResolvedPrompts`, `GenerationConfig`, `ResolvedRoute`, `TesseraTurnPolicy` |
-| `tessera-http` | OAuth 2.1 / OIDC identity and authorization server (`/healthz`, `/readyz`) plus shared `Inlet`, `SqsInlet`, and generation-only `Owners` | `crates/tessera-http/src/main.rs`, `crates/tessera-http/src/config.rs`, `crates/tessera-http/src/server.rs`, `crates/tessera-http/src/intake/mod.rs`, `crates/tessera-http/src/intake/inlet.rs`, `crates/tessera-http/src/intake/ownership.rs` | `HttpArgs`, `HttpConfig`, `build_router`, `serve`, `Owners`, `SqsInlet`, `InletKnobs` |
+| `tessera-http` | Standalone OAuth 2.1 / OIDC identity and authorization server (`/healthz`, `/readyz`) | `crates/tessera-http/src/main.rs`, `crates/tessera-http/src/config.rs`, `crates/tessera-http/src/server.rs` | `HttpArgs`, `HttpConfig`, `build_router`, `serve` |
 | `tessera-worker` | SQS drain pool, generation responder, conversation compaction, and raw TCP health probe without production Axum | `crates/tessera-worker/src/main.rs`, `crates/tessera-worker/src/config.rs`, `crates/tessera-worker/src/drain/mod.rs`, `crates/tessera-worker/src/drain/responder/mod.rs`, `crates/tessera-worker/src/compaction.rs`, `crates/tessera-worker/src/health.rs` | `WorkerArgs`, `WorkerConfig`, `DrainParts`, `DrainKnobs`, `start`, `GenerationResponder`, `Compactor`, `serve_health_probe` |
-| `tessera-mcp-server` | Dual-token-protected inbound MCP Streamable HTTP server (`/mcp`), owner-bound sessions, embedded router, and canonical `GET /v1/events` SSE gateway | `crates/tessera-mcp-server/src/main.rs`, `crates/tessera-mcp-server/src/config.rs`, `crates/tessera-mcp-server/src/server.rs`, `crates/tessera-mcp-server/src/session.rs` | `McpServerArgs`, `McpServerConfig`, `McpServerDeps`, `build_router`, `build_embedded_router`, `McpSession`, `SessionFrame` |
+| `tessera-mcp-server` | Dual-token-protected inbound MCP Streamable HTTP server (`/mcp`), owner-bound sessions, shared `Inlet`, `SqsInlet`, generation-only `Owners`, embedded router, and canonical `GET /v1/events` SSE gateway | `crates/tessera-mcp-server/src/main.rs`, `crates/tessera-mcp-server/src/config.rs`, `crates/tessera-mcp-server/src/server.rs`, `crates/tessera-mcp-server/src/session.rs`, `crates/tessera-mcp-server/src/intake/mod.rs`, `crates/tessera-mcp-server/src/intake/inlet.rs`, `crates/tessera-mcp-server/src/intake/ownership.rs` | `McpServerArgs`, `McpServerConfig`, `IntakeConfig`, `InferenceAdmission`, `McpServerDeps`, `build_router`, `build_embedded_router`, `McpSession`, `SessionFrame`, `Owners`, `SqsInlet`, `InletKnobs` |
 | `tessera` | All-in-one daemon (`tessera run`) wiring intake, drain, outbound MCP, built-in tools, and the `tessera-spike` binary | `crates/tessera/src/main.rs`, `crates/tessera/src/cli.rs`, `crates/tessera/src/daemon.rs`, `crates/tessera/src/bin/tessera-spike.rs` | `Cli`, `Command`, `dispatch`, `run`, `aws_config`, `canned` |
 
 ## How to verify
