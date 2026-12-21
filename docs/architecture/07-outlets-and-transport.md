@@ -104,7 +104,7 @@ sequenceDiagram
 | `DEFAULT_REGISTRATION_TTL_SECONDS` | `86_400` s (24 h) | `crates/tessera-transport/src/lib.rs` | Idle TTL for outlet registrations |
 | `DEFAULT_READ_LIMIT` | `100` | `crates/tessera-transport/src/lib.rs` | Maximum events returned per `Streams::read` page |
 | `BROADCAST_CAPACITY` | `512` | `crates/tessera-transport/src/memory.rs` | In-memory live broadcast channel capacity |
-| `LIVE_SAFETY_POLL` / `FALLBACK_POLL` | `5` s / `250` ms | `crates/tessera-http/src/intake/outlets.rs` | Safety re-read interval with and without pub/sub |
+| `LIVE_SAFETY_POLL` / `FALLBACK_POLL` | `5` s / `250` ms | `crates/tessera-mcp-server/src/server.rs` | Safety re-read interval with and without pub/sub |
 
 ## Symbol reference
 
@@ -119,4 +119,4 @@ sequenceDiagram
 | Transport facade | `crates/tessera-transport/src/lib.rs` | `Streams`, `LiveSignal`, `LiveSubscription`, `TransportError`, `DEFAULT_EVENT_RETENTION_SECONDS`, `DEFAULT_REGISTRATION_TTL_SECONDS`, `DEFAULT_READ_LIMIT` |
 | Redis transport backend | `crates/tessera-transport/src/redis.rs` | `RedisBackend`, `PUBLISH_SCRIPT`, `PUBLISH_DELTA_SCRIPT`, `READ_SCRIPT`, `AUTHORIZED_SCRIPT`, `ENSURE_FOR_MESSAGE_SCRIPT` |
 | Memory transport backend | `crates/tessera-transport/src/memory.rs` | `MemoryBackend`, `BROADCAST_CAPACITY` |
-| Intake SSE HTTP route | `crates/tessera-http/src/intake/outlets.rs` | `Route`, `cursor`, `build_sse_response`, `LIVE_SAFETY_POLL`, `FALLBACK_POLL` |
+| Gateway SSE HTTP route | `crates/tessera-mcp-server/src/server.rs` | `canonical_events`, `outlet_events`, `stream_outlet_sse` |

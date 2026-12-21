@@ -12,7 +12,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use it_support::loopback::{
-    OUTLET_SECRET, Scripted, ServedDoor, Step, envelope, fast_knobs, normalized, wait_until,
+    OUTLET_SECRET, Scripted, Step, envelope, fast_knobs, normalized, wait_until,
 };
 use it_support::{Infra, localstack_config, redis_url, run_suffix, sqs_endpoint};
 use serde_json::{Value, json};
@@ -64,26 +64,28 @@ fn id(tag: &str) -> String {
 }
 
 #[tokio::test]
-async fn a_queued_envelope_produces_exactly_one_verified_callback_through_the_door() {
+async fn a_queued_envelope_produces_exactly_one_verified_callback_through_the_inlet() {
     let infra = Infra::with_dlq(2).await;
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
-    let catalog =
-        tessera::outlet::OutletCatalog::from_json(Some(r#"[{"service":"callback"}]"#)).unwrap();
-    let door = ServedDoor::start(infra.door(16).with_outlet_catalog(catalog)).await;
+    let inlet = infra.inlet(tessera::intake::InletKnobs::from(&infra.intake_config(16)));
     let drain = infra.start_drain(&receiver.url(), StubResponder::default(), fast_knobs());
     let message_id = id("door");
-    let (status, body) = door.post(&envelope(&message_id)).await;
+    let wire = envelope(&message_id);
+    let outcome = tessera::intake::Inlet::push(
+        &inlet,
+        tessera::intake::Push {
+            message_id: message_id.clone(),
+            agent_id: "agent-it".into(),
+            interface_id: "web".into(),
+            envelope_json: normalized(&wire),
+        },
+    )
+    .await;
     assert_eq!(
-        (status, body),
-        (
-            202,
-            json!({
-                "duplicate": false,
-                "messageId": message_id,
-                "agentId": "agent-it",
-                "outlet": {"service": "callback", "target": {}}
-            })
-        )
+        outcome,
+        tessera::intake::InletOutcome::Accepted {
+            promote_failed: false
+        }
     );
 
     receiver.wait_for(1, SETTLE_WITHIN).await;
@@ -107,7 +109,6 @@ async fn a_queued_envelope_produces_exactly_one_verified_callback_through_the_do
         Some("accomplished")
     );
     assert!(drain.shutdown().await);
-    door.stop().await;
     infra.teardown().await;
 }
 

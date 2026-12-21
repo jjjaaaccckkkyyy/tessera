@@ -1,6 +1,7 @@
 //! Isolated contract test for structured debug logging:
-//! - Single-`message_id` JSON timeline reconstruction across intake, transport,
-//!   worker attempt/responder, LLM turn/tool execution, and outlet delivery.
+//! - Single-`message_id`/`generation_id` JSON timeline reconstruction across
+//!   MCP gateway intake, transport, worker attempt/responder, LLM turn/tool
+//!   execution, and outlet delivery.
 //! - Zero leakage of sentinel secrets or payload text at `RUST_LOG=trace`.
 //! - Signal-to-noise budget comparing `RUST_LOG=info` vs targeted crate `debug`.
 //!
@@ -12,28 +13,27 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode};
-use chrono::{SecondsFormat, Utc};
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use clap::Parser;
 use serde_json::{Value, json};
 use support::mock_openai;
 use tessera::cli::{Cli, Command};
-use tessera::config::{IntakeConfig, RunConfig};
+use tessera::config::RunConfig;
 use tessera::context::LoadedContext;
 use tessera::drain::{GenerationResponder, Responder};
 use tessera::envelope::{InferenceRoute, validate_envelope};
 use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig, SearchConfig};
-use tessera::intake::{Access, Door, Inlet, InletOutcome, Push};
+use tessera::intake::{Inlet, InletOutcome, Owners, Push};
 use tessera::observability::{LogFormat, log_context};
 use tessera::outlet::{CallbackBody, OutletRegistry, OutletTarget, StreamKnobs, StreamOpen};
-use tessera_auth::{test_auth, test_token};
+use tessera_auth::{JwtVerifier, test_auth, test_id_token, test_token};
+use tessera_mcp_server::server::{McpServerDeps, build_router};
 use tessera_transport::Streams;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-const SCOPES: &str =
-    "agents:write outlets:write outlets:read envelopes:write tasks:read steering:write";
+const SCOPES: &str = "openid prompts:write outlets:write outlets:read tasks:read steering:write";
 const TARGETED_DEBUG_FILTER: &str = "info,tessera_auth=debug,tessera_http=debug,tessera_transport=debug,tessera_queue=debug,tessera_store=debug,tessera_worker=debug,tessera_generation=debug,tessera_llm=debug,tessera_mcp_server=debug,tessera_core=debug";
 
 #[derive(Clone)]
@@ -49,10 +49,12 @@ impl Inlet for PipelineInlet {
     }
 
     async fn push(&self, push: Push) -> InletOutcome {
-        let wire: Value = serde_json::from_str(&push.envelope_json).expect("normalized json");
+        let mut wire: Value = serde_json::from_str(&push.envelope_json).expect("normalized json");
+        wire["search"] = json!({"provider": ["brave"]});
         let envelope = validate_envelope(&wire, &self.default_route).expect("valid envelope");
         log_context::with_fields(
             [
+                ("generation_id", envelope.generation_id().to_owned()),
                 ("message_id", envelope.message_id().to_owned()),
                 ("agent_id", envelope.agent_id().to_owned()),
                 ("session_id", envelope.session_id().to_owned()),
@@ -74,7 +76,7 @@ impl Inlet for PipelineInlet {
                             agent_id: envelope.agent_id().to_owned(),
                             session_id: envelope.session_id().to_owned(),
                             interface_id: envelope.interface_id().to_owned(),
-                            attempt_id: format!("{}:1", envelope.message_id()),
+                            attempt_id: format!("{}:1", envelope.generation_id()),
                             target: OutletTarget::new(
                                 envelope.outlet().service.clone(),
                                 envelope.outlet().target.clone(),
@@ -107,15 +109,6 @@ impl Inlet for PipelineInlet {
             },
         )
         .await
-    }
-}
-
-fn intake_config() -> IntakeConfig {
-    IntakeConfig {
-        port: 0,
-        body_warn_bytes: 1_048_576,
-        seen_ttl_seconds: 3600,
-        max_backlog: 16,
     }
 }
 
@@ -176,7 +169,7 @@ fn keyless_search() -> SearchConfig {
 
 async fn run_one_pipeline_request(
     base_url: &str,
-    message_id: &str,
+    generation_id: &str,
     api_key: &str,
     prompt_text: &str,
     filter_expr: &str,
@@ -200,78 +193,85 @@ async fn run_one_pipeline_request(
     )
     .with_search(keyless_search());
     let default_route = vec![InferenceRoute::openrouter("mock/search-then-answer")];
-    let door = Door::new(
-        intake_config(),
-        inference_config(),
-        PipelineInlet {
+    let auth = test_auth();
+    let verifier = JwtVerifier::from_jwks_value(
+        auth.issuer().to_owned(),
+        vec![auth.audience().to_owned()],
+        &auth.jwks_json(),
+    )
+    .unwrap();
+    let app = build_router(McpServerDeps {
+        public_url: auth.origin().to_owned(),
+        oauth_issuer_url: auth.issuer().to_owned(),
+        allowed_origins: vec![auth.origin().to_owned()],
+        verifier,
+        owners: Owners::memory(),
+        streams,
+        inlet: PipelineInlet {
             responder,
             outlet_registry,
             default_route,
         },
-        Access::memory(test_auth(), streams),
-    );
-    let app = door.router();
+        inference: inference_config().into(),
+        tasks: None,
+        steering: None,
+        readiness: None,
+        shutdown: CancellationToken::new(),
+    });
     let token = test_token("sub-log-contract", "cli-log-contract", SCOPES);
+    let id_token = test_id_token("sub-log-contract", "cli-log-contract", Some("Logger"), None);
 
-    let agent_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/agents")
-                .header("authorization", format!("Bearer {token}"))
-                .body(Body::from("{}"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(agent_resp.status(), StatusCode::CREATED);
-    let agent_json: Value =
-        serde_json::from_slice(&to_bytes(agent_resp.into_body(), 4096).await.unwrap()).unwrap();
-    let agent_id = agent_json["agentId"].as_str().unwrap();
-
-    let queued_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    let envelope = json!({
-        "v": 1,
-        "agentId": agent_id,
-        "interfaceId": "http",
-        "messageId": message_id,
-        "messageText": prompt_text,
-        "queuedAt": queued_at,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
-        "inference": [{"service": "openrouter", "model": "mock/search-then-answer"}],
-        "search": {"provider": ["brave"]},
+    let mcp_call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "send_prompt",
+            "arguments": {
+                "generationId": generation_id,
+                "prompt": prompt_text,
+                "interfaceId": "http",
+                "inference": [{"service": "openrouter", "model": "mock/search-then-answer"}],
+                "waitForReply": false
+            }
+        }
     });
     let resp = app
         .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/envelopes")
-                .header("authorization", format!("Bearer {token}"))
-                .header("x-request-id", format!("req-{message_id}"))
-                .header("content-type", "application/json")
-                .body(Body::from(envelope.to_string()))
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("x-id-token", &id_token)
+                .header("x-request-id", format!("req-{generation_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(mcp_call.to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(resp.status(), StatusCode::OK);
     capture.take()
 }
 
-fn event_matches_message(ev: &Value, message_id: &str) -> bool {
-    if ev.pointer("/fields/message_id").and_then(Value::as_str) == Some(message_id) {
-        return true;
-    }
-    if ev.pointer("/span/message_id").and_then(Value::as_str) == Some(message_id) {
-        return true;
+fn event_matches_generation(ev: &Value, generation_id: &str) -> bool {
+    for key in ["generation_id", "message_id"] {
+        if ev
+            .pointer(&format!("/fields/{key}"))
+            .and_then(Value::as_str)
+            == Some(generation_id)
+        {
+            return true;
+        }
+        if ev.pointer(&format!("/span/{key}")).and_then(Value::as_str) == Some(generation_id) {
+            return true;
+        }
     }
     ev.get("spans")
         .and_then(Value::as_array)
         .is_some_and(|spans| {
-            spans
-                .iter()
-                .any(|s| s.get("message_id").and_then(Value::as_str) == Some(message_id))
+            spans.iter().any(|s| {
+                s.get("generation_id").and_then(Value::as_str) == Some(generation_id)
+                    || s.get("message_id").and_then(Value::as_str) == Some(generation_id)
+            })
         })
 }
 
@@ -279,11 +279,11 @@ fn event_matches_message(ev: &Value, message_id: &str) -> bool {
 async fn debug_logging_contracts_timeline_redaction_and_signal_budget() {
     let server = mock_openai::start().await;
 
-    // 1. Targeted debug: verify single-message_id JSON timeline and zero third-party noise.
-    let msg_debug = "msg-contract-debug-1";
+    // 1. Targeted debug: verify single-generation_id JSON timeline and zero third-party noise.
+    let gen_debug = "gen-contract-debug-1";
     let debug_raw = run_one_pipeline_request(
         &server.base_url,
-        msg_debug,
+        gen_debug,
         "sk-or-sentinel-secret-991",
         "PROMPT_SENTINEL_SECRET_TEXT_664",
         TARGETED_DEBUG_FILTER,
@@ -300,7 +300,7 @@ async fn debug_logging_contracts_timeline_redaction_and_signal_budget() {
         .collect();
     let matched: Vec<&Value> = debug_events
         .iter()
-        .filter(|ev| event_matches_message(ev, msg_debug))
+        .filter(|ev| event_matches_generation(ev, gen_debug))
         .collect();
     let messages: Vec<&str> = matched
         .iter()
@@ -308,8 +308,7 @@ async fn debug_logging_contracts_timeline_redaction_and_signal_budget() {
         .collect();
 
     for expected in [
-        "intake outlet admitted",
-        "outlet ensured for message",
+        "mcp send_prompt accepted by inlet",
         "generation policy resolved",
         "responder context and prompts prepared",
         "llm model response",
@@ -318,11 +317,10 @@ async fn debug_logging_contracts_timeline_redaction_and_signal_budget() {
         "search tool executed",
         "llm turn finished",
         "outlet event published",
-        "intake accepted envelope",
     ] {
         assert!(
             messages.contains(&expected),
-            "missing `{expected}` in message_id timeline: {messages:?}"
+            "missing `{expected}` in generation_id timeline: {messages:?}"
         );
     }
 
@@ -338,10 +336,10 @@ async fn debug_logging_contracts_timeline_redaction_and_signal_budget() {
     }
 
     // 2. Info baseline: stays sparse relative to targeted debug.
-    let msg_info = "msg-contract-info-1";
+    let gen_info = "gen-contract-info-1";
     let info_raw = run_one_pipeline_request(
         &server.base_url,
-        msg_info,
+        gen_info,
         "sk-or-sentinel-secret-991",
         "PROMPT_SENTINEL_SECRET_TEXT_664",
         "info",
@@ -363,7 +361,7 @@ async fn debug_logging_contracts_timeline_redaction_and_signal_budget() {
     let prompt_sentinel = "PROMPT_SENTINEL_SECRET_TEXT_664";
     let trace_raw = run_one_pipeline_request(
         &server.base_url,
-        "msg-contract-trace-1",
+        "gen-contract-trace-1",
         api_sentinel,
         prompt_sentinel,
         "trace",
