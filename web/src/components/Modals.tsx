@@ -1,0 +1,794 @@
+import { useState, type FormEvent, type ReactNode } from "react";
+import { Plus, Trash2, X } from "lucide-react";
+import type {
+  BotInput,
+  BotRecord,
+  BotSkill,
+  RouteService,
+  RoutineInput,
+  ThreadInput,
+  ThreadRecord,
+  WorkspaceMe,
+} from "../types/api";
+import { BOT_COLOR_SWATCHES } from "../utils/format";
+import { BotAvatar } from "./BotAvatar";
+import { ErrorBanner } from "./ErrorBanner";
+
+function ModalShell({
+  title,
+  onClose,
+  children,
+  maxWidth = "max-w-lg",
+}: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+  maxWidth?: string;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center px-4 py-6"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
+      <button
+        type="button"
+        aria-label={`Close ${title}`}
+        onClick={onClose}
+        className="absolute inset-0 bg-black/60"
+      />
+      <div
+        className={`relative z-10 flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-xl border ${maxWidth}`}
+        style={{
+          backgroundColor: "var(--bg-surface)",
+          borderColor: "var(--border-strong)",
+        }}
+      >
+        <div
+          className="flex shrink-0 items-center justify-between border-b px-4 py-3"
+          style={{ borderColor: "var(--border-hairline)" }}
+        >
+          <h2 className="m-0 text-[14.5px] font-semibold">{title}</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+const inputStyle = {
+  backgroundColor: "var(--bg-elevated)",
+  borderColor: "var(--border-hairline)",
+  color: "var(--text-primary)",
+};
+
+const labelClass = "mb-1 block text-[12px] font-medium";
+
+export function BotFormModal({
+  bot,
+  me,
+  onSave,
+  onDelete,
+  onClose,
+}: {
+  bot: BotRecord | null;
+  me: WorkspaceMe | null;
+  onSave: (input: BotInput, botId?: string) => Promise<void>;
+  onDelete?: (botId: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [handle, setHandle] = useState(bot?.handle ?? "");
+  const [name, setName] = useState(bot?.name ?? "");
+  const [role, setRole] = useState(bot?.role ?? "");
+  const [instructions, setInstructions] = useState(bot?.instructions ?? "");
+  const [service, setService] = useState<"" | RouteService>(bot?.service ?? "");
+  const [model, setModel] = useState(bot?.model ?? "");
+  const [effort, setEffort] = useState(bot?.effort ?? "");
+  const [avatarColor, setAvatarColor] = useState(bot?.avatarColor ?? BOT_COLOR_SWATCHES[0]);
+  const [skills, setSkills] = useState<BotSkill[]>(bot?.skills ?? []);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const addSkill = () => {
+    setSkills((prev) => [
+      ...prev,
+      {
+        id: `skill-${Date.now()}-${prev.length}`,
+        name: "",
+        description: "",
+        promptTemplate: "",
+      },
+    ]);
+  };
+
+  const updateSkill = (idx: number, patch: Partial<BotSkill>) => {
+    setSkills((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+  };
+
+  const removeSkill = (idx: number) => {
+    setSkills((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      await onSave(
+        {
+          handle: handle.trim().replace(/^@/, ""),
+          name: name.trim(),
+          role: role.trim(),
+          instructions: instructions.trim(),
+          service: service === "" ? null : service,
+          model: model.trim() || null,
+          effort: effort.trim() || null,
+          avatarColor,
+          skills: skills
+            .filter((s) => s.name.trim() && s.promptTemplate.trim())
+            .map((s) => ({
+              ...s,
+              name: s.name.trim(),
+              description: s.description.trim(),
+              promptTemplate: s.promptTemplate.trim(),
+            })),
+        },
+        bot?.botId,
+      );
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save bot.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!bot || !onDelete) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await onDelete(bot.botId);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete bot.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModalShell title={bot ? `Edit ${bot.name}` : "New Teammate"} onClose={onClose}>
+      <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
+        {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+
+        <div className="flex items-center gap-3">
+          <BotAvatar name={name || handle || "B"} color={avatarColor} size="lg" />
+          <div className="flex flex-wrap gap-1.5">
+            {BOT_COLOR_SWATCHES.map((swatch) => (
+              <button
+                key={swatch}
+                type="button"
+                aria-label={`Color ${swatch}`}
+                onClick={() => setAvatarColor(swatch)}
+                className="h-6 w-6 rounded-md border-2 transition-transform"
+                style={{
+                  backgroundColor: swatch,
+                  borderColor: avatarColor === swatch ? "var(--text-primary)" : "transparent",
+                }}
+              />
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label htmlFor="bot-name" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Name *
+            </label>
+            <input
+              id="bot-name"
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Systems Builder"
+              className="w-full rounded-lg border px-2.5 py-1.5 text-[13px] outline-none"
+              style={inputStyle}
+            />
+          </div>
+          <div>
+            <label htmlFor="bot-handle" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Handle *
+            </label>
+            <input
+              id="bot-handle"
+              required
+              value={handle}
+              onChange={(e) => setHandle(e.target.value)}
+              placeholder="builder"
+              className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-[13px] outline-none"
+              style={inputStyle}
+            />
+          </div>
+        </div>
+
+        <div>
+          <label htmlFor="bot-role" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+            Role
+          </label>
+          <input
+            id="bot-role"
+            value={role}
+            onChange={(e) => setRole(e.target.value)}
+            placeholder="Code & Architecture"
+            className="w-full rounded-lg border px-2.5 py-1.5 text-[13px] outline-none"
+            style={inputStyle}
+          />
+        </div>
+
+        <div>
+          <label htmlFor="bot-instructions" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+            Instructions
+          </label>
+          <textarea
+            id="bot-instructions"
+            rows={3}
+            value={instructions}
+            onChange={(e) => setInstructions(e.target.value)}
+            placeholder="Describe how this teammate thinks, responds, and delegates…"
+            className="w-full resize-y rounded-lg border px-2.5 py-1.5 text-[13px] outline-none"
+            style={inputStyle}
+          />
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div>
+            <label htmlFor="bot-service" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Service
+            </label>
+            <select
+              id="bot-service"
+              value={service}
+              onChange={(e) => setService(e.target.value as "" | RouteService)}
+              className="w-full rounded-lg border px-2 py-1.5 font-mono text-[12.5px] outline-none"
+              style={inputStyle}
+            >
+              <option value="">default ({me?.defaultService || "auto"})</option>
+              <option value="isoquant">isoquant{me && !me.isoquantEnabled ? " (disabled)" : ""}</option>
+              <option value="openrouter">openrouter{me && !me.openrouterEnabled ? " (disabled)" : ""}</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="bot-model" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Model
+            </label>
+            <input
+              id="bot-model"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              placeholder={me?.defaultModel || "default model"}
+              className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-[12.5px] outline-none"
+              style={inputStyle}
+            />
+          </div>
+          <div>
+            <label htmlFor="bot-effort" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Effort
+            </label>
+            <input
+              id="bot-effort"
+              value={effort}
+              onChange={(e) => setEffort(e.target.value)}
+              placeholder="low / medium / high"
+              className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-[12.5px] outline-none"
+              style={inputStyle}
+            />
+          </div>
+        </div>
+
+        {/* Skills editor */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-[12px] font-medium" style={{ color: "var(--text-secondary)" }}>
+              Quick-launch skills ({skills.length})
+            </span>
+            <button
+              type="button"
+              onClick={addSkill}
+              className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11.5px] hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: "var(--border-hairline)", color: "var(--text-primary)" }}
+            >
+              <Plus className="h-3 w-3" />
+              Add skill
+            </button>
+          </div>
+          {skills.map((skill, idx) => (
+            <div
+              key={skill.id}
+              className="space-y-1.5 rounded-lg border p-2.5"
+              style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-canvas)" }}
+            >
+              <div className="flex items-center gap-2">
+                <input
+                  value={skill.name}
+                  onChange={(e) => updateSkill(idx, { name: e.target.value })}
+                  placeholder="Skill name"
+                  className="flex-1 rounded border px-2 py-1 text-[12.5px] outline-none"
+                  style={inputStyle}
+                />
+                <button
+                  type="button"
+                  onClick={() => removeSkill(idx)}
+                  aria-label="Remove skill"
+                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <input
+                value={skill.description}
+                onChange={(e) => updateSkill(idx, { description: e.target.value })}
+                placeholder="Short description"
+                className="w-full rounded border px-2 py-1 text-[12px] outline-none"
+                style={inputStyle}
+              />
+              <textarea
+                rows={2}
+                value={skill.promptTemplate}
+                onChange={(e) => updateSkill(idx, { promptTemplate: e.target.value })}
+                placeholder="Prompt template…"
+                className="w-full rounded border px-2 py-1 font-mono text-[11.5px] outline-none"
+                style={inputStyle}
+              />
+            </div>
+          ))}
+        </div>
+
+        <div
+          className="flex items-center justify-between gap-2 border-t pt-3"
+          style={{ borderColor: "var(--border-hairline)" }}
+        >
+          <div>
+            {bot && onDelete && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleDelete()}
+                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[12.5px] transition-colors"
+                style={{
+                  borderColor: "color-mix(in srgb, var(--status-error) 40%, transparent)",
+                  color: "var(--status-error)",
+                }}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border px-3 py-1.5 text-[12.5px]"
+              style={{ borderColor: "var(--border-hairline)", color: "var(--text-secondary)" }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={busy || !name.trim() || !handle.trim()}
+              className="rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium disabled:opacity-45"
+              style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+            >
+              {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
+            </button>
+          </div>
+        </div>
+      </form>
+    </ModalShell>
+  );
+}
+
+export function GroupFormModal({
+  bots,
+  onCreate,
+  onClose,
+}: {
+  bots: BotRecord[];
+  onCreate: (input: ThreadInput) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [title, setTitle] = useState("");
+  const [selected, setSelected] = useState<string[]>(() => bots.slice(0, 2).map((b) => b.botId));
+  const [maxHandoffHops, setMaxHandoffHops] = useState(3);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const toggle = (botId: string) => {
+    setSelected((prev) => {
+      if (prev.includes(botId)) return prev.filter((id) => id !== botId);
+      if (prev.length >= 6) return prev;
+      return [...prev, botId];
+    });
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (selected.length < 2) {
+      setError("Pick between 2 and 6 teammates for a group chat.");
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      await onCreate({
+        title: title.trim() || undefined,
+        kind: "group",
+        participantBotIds: selected,
+        maxHandoffHops,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create group chat.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModalShell title="New Group Chat" onClose={onClose} maxWidth="max-w-md">
+      <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+        {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+
+        <div>
+          <label htmlFor="group-title" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+            Title
+          </label>
+          <input
+            id="group-title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Architecture Review"
+            className="w-full rounded-lg border px-2.5 py-1.5 text-[13px] outline-none"
+            style={inputStyle}
+          />
+        </div>
+
+        <div>
+          <span className={labelClass} style={{ color: "var(--text-secondary)" }}>
+            Participants ({selected.length}/6, min 2)
+          </span>
+          <div className="space-y-1.5">
+            {bots.map((bot) => {
+              const checked = selected.includes(bot.botId);
+              return (
+                <button
+                  key={bot.botId}
+                  type="button"
+                  onClick={() => toggle(bot.botId)}
+                  className="flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors"
+                  style={{
+                    backgroundColor: checked ? "var(--accent-soft)" : "var(--bg-elevated)",
+                    borderColor: checked ? "var(--accent)" : "var(--border-hairline)",
+                  }}
+                >
+                  <BotAvatar name={bot.name} color={bot.avatarColor} size="sm" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13px] font-medium">{bot.name}</div>
+                    <div className="truncate font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                      @{bot.handle}
+                    </div>
+                  </div>
+                  <span
+                    className="font-mono text-[11px]"
+                    style={{ color: checked ? "var(--accent-hover)" : "var(--text-muted)" }}
+                  >
+                    {checked ? "Added" : "Add"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div>
+          <div className="mb-1 flex items-center justify-between text-[12px]">
+            <label htmlFor="group-hops" style={{ color: "var(--text-secondary)" }}>
+              Max bot-to-bot handoff hops
+            </label>
+            <span className="font-mono font-medium">{maxHandoffHops}</span>
+          </div>
+          <input
+            id="group-hops"
+            type="range"
+            min={1}
+            max={6}
+            value={maxHandoffHops}
+            onChange={(e) => setMaxHandoffHops(Number(e.target.value))}
+            className="w-full accent-[#6366f1]"
+          />
+          <p className="mt-1 mb-0 text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+            Caps @mention relay depth to prevent ping-pong loops.
+          </p>
+        </div>
+
+        <div
+          className="flex justify-end gap-2 border-t pt-3"
+          style={{ borderColor: "var(--border-hairline)" }}
+        >
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border px-3 py-1.5 text-[12.5px]"
+            style={{ borderColor: "var(--border-hairline)", color: "var(--text-secondary)" }}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={busy || selected.length < 2}
+            className="rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium disabled:opacity-45"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+          >
+            {busy ? "Creating…" : "Create group"}
+          </button>
+        </div>
+      </form>
+    </ModalShell>
+  );
+}
+
+export function RoutineFormModal({
+  bots,
+  threads,
+  defaultBotId,
+  defaultThreadId,
+  onCreate,
+  onClose,
+}: {
+  bots: BotRecord[];
+  threads: ThreadRecord[];
+  defaultBotId?: string;
+  defaultThreadId?: string;
+  onCreate: (input: RoutineInput) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [botId, setBotId] = useState(defaultBotId || bots[0]?.botId || "");
+  const [threadId, setThreadId] = useState(defaultThreadId || threads[0]?.threadId || "");
+  const [prompt, setPrompt] = useState("");
+  const [intervalSecs, setIntervalSecs] = useState(3600);
+  const [enabled, setEnabled] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      await onCreate({
+        name: name.trim(),
+        botId,
+        threadId,
+        prompt: prompt.trim(),
+        intervalSecs: Math.max(60, Math.floor(intervalSecs)),
+        enabled,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create routine.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModalShell title="New Routine" onClose={onClose} maxWidth="max-w-md">
+      <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
+        {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+
+        <div>
+          <label htmlFor="rt-name" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+            Name *
+          </label>
+          <input
+            id="rt-name"
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Daily briefing"
+            className="w-full rounded-lg border px-2.5 py-1.5 text-[13px] outline-none"
+            style={inputStyle}
+          />
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label htmlFor="rt-bot" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Bot *
+            </label>
+            <select
+              id="rt-bot"
+              value={botId}
+              onChange={(e) => setBotId(e.target.value)}
+              className="w-full rounded-lg border px-2 py-1.5 text-[13px] outline-none"
+              style={inputStyle}
+            >
+              {bots.map((b) => (
+                <option key={b.botId} value={b.botId}>
+                  {b.name} (@{b.handle})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label htmlFor="rt-thread" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Thread *
+            </label>
+            <select
+              id="rt-thread"
+              value={threadId}
+              onChange={(e) => setThreadId(e.target.value)}
+              className="w-full rounded-lg border px-2 py-1.5 text-[13px] outline-none"
+              style={inputStyle}
+            >
+              {threads.map((t) => (
+                <option key={t.threadId} value={t.threadId}>
+                  {t.title}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label htmlFor="rt-prompt" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+            Prompt *
+          </label>
+          <textarea
+            id="rt-prompt"
+            rows={3}
+            required
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder="Summarize open tasks and flag blockers."
+            className="w-full rounded-lg border px-2.5 py-1.5 text-[13px] outline-none"
+            style={inputStyle}
+          />
+        </div>
+
+        <div className="flex items-end gap-3">
+          <div className="flex-1">
+            <label htmlFor="rt-interval" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Interval (seconds)
+            </label>
+            <input
+              id="rt-interval"
+              type="number"
+              min={60}
+              max={2592000}
+              value={intervalSecs}
+              onChange={(e) => setIntervalSecs(Number(e.target.value))}
+              className="w-full rounded-lg border px-2.5 py-1.5 font-mono text-[13px] outline-none"
+              style={inputStyle}
+            />
+          </div>
+          <label className="mb-1.5 flex items-center gap-2 text-[12.5px]">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)}
+              className="accent-[#6366f1]"
+            />
+            Enabled
+          </label>
+        </div>
+
+        <div
+          className="flex justify-end gap-2 border-t pt-3"
+          style={{ borderColor: "var(--border-hairline)" }}
+        >
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border px-3 py-1.5 text-[12.5px]"
+            style={{ borderColor: "var(--border-hairline)", color: "var(--text-secondary)" }}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={busy || !name.trim() || !prompt.trim() || !botId || !threadId}
+            className="rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium disabled:opacity-45"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+          >
+            {busy ? "Creating…" : "Create routine"}
+          </button>
+        </div>
+      </form>
+    </ModalShell>
+  );
+}
+
+export function ProfileModal({
+  initialName,
+  onSave,
+  onClose,
+}: {
+  initialName: string;
+  onSave: (displayName: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState(initialName);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      await onSave(name.trim());
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update display name.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModalShell title="Profile" onClose={onClose} maxWidth="max-w-sm">
+      <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
+        {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+        <div>
+          <label htmlFor="profile-name" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+            Display name
+          </label>
+          <input
+            id="profile-name"
+            autoFocus
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Your name"
+            className="w-full rounded-lg border px-2.5 py-1.5 text-[13px] outline-none"
+            style={inputStyle}
+          />
+        </div>
+        <div
+          className="flex justify-end gap-2 border-t pt-3"
+          style={{ borderColor: "var(--border-hairline)" }}
+        >
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border px-3 py-1.5 text-[12.5px]"
+            style={{ borderColor: "var(--border-hairline)", color: "var(--text-secondary)" }}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={busy}
+            className="rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium disabled:opacity-45"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+          >
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </div>
+      </form>
+    </ModalShell>
+  );
+}
