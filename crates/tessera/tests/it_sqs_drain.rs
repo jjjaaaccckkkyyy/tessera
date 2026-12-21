@@ -723,7 +723,7 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
     let port = tokio::time::timeout(Duration::from_secs(30), async {
         let mut seen = Vec::new();
         while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("intake listening") {
+            if line.contains("tessera all-in-one server listening") {
                 let at = line.find("port=").expect("port field") + 5;
                 return line[at..]
                     .split_whitespace()
@@ -737,7 +737,7 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
         panic!("tessera run exited before listening:\n{}", seen.join("\n"));
     })
     .await
-    .expect("intake listening within 30 s");
+    .expect("tessera all-in-one server listening within 30 s");
     let logs = tokio::spawn(async move {
         let mut seen = Vec::new();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -856,7 +856,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     let port = tokio::time::timeout(Duration::from_secs(30), async {
         let mut seen = Vec::new();
         while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("intake listening") {
+            if line.contains("tessera all-in-one server listening") {
                 let at = line.find("port=").expect("port field") + 5;
                 return line[at..]
                     .split_whitespace()
@@ -870,7 +870,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         panic!("tessera run exited before listening:\n{}", seen.join("\n"));
     })
     .await
-    .expect("intake listening within 30 s");
+    .expect("tessera all-in-one server listening within 30 s");
     let logs = tokio::spawn(async move {
         let mut seen = Vec::new();
         while let Ok(Some(line)) = lines.next_line().await {
