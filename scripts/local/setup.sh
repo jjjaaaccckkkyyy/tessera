@@ -14,4 +14,3 @@ fi
 git -C "${ROOT_DIR}" config core.hooksPath .githooks
 "${SCRIPT_DIR}/setup-localstack.sh"
 "${SCRIPT_DIR}/setup-auth-config.sh"
-python3 "${SCRIPT_DIR}/bootstrap-web-auth.py"

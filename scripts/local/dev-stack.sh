@@ -66,13 +66,9 @@ export OAUTH_JWKS_URL="${OAUTH_JWKS_URL:-http://localhost:${HTTP_PORT}/.well-kno
 export MCP_PUBLIC_URL="${MCP_PUBLIC_URL:-http://localhost:${MCP_PORT}}"
 export MCP_ALLOWED_ORIGINS="${MCP_ALLOWED_ORIGINS:-http://localhost:${HTTP_PORT},http://localhost:${MCP_PORT},http://127.0.0.1:${HTTP_PORT},http://127.0.0.1:${MCP_PORT},${WEB_ORIGIN},http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}"
 
-if [ ! -f "${AUTH_CONFIG_FILE}" ]; then
-  AUTH_CONFIG_OUT="${AUTH_CONFIG_FILE}" \
-    PUBLIC_HTTP_ORIGIN="${OAUTH_ISSUER_URL}" \
-    "${SCRIPT_DIR}/setup-auth-config.sh"
-fi
-
-AUTH_CONFIG_OUT="${AUTH_CONFIG_FILE}" python3 "${SCRIPT_DIR}/bootstrap-web-auth.py"
+AUTH_CONFIG_OUT="${AUTH_CONFIG_FILE}" \
+  PUBLIC_HTTP_ORIGIN="${WEB_ORIGIN}" \
+  "${SCRIPT_DIR}/setup-auth-config.sh"
 
 if [ -n "${INTAKE_ENABLED_PROVIDERS:-}" ] && [ -n "${GENERATION_INFERENCE_ROUTING:-}" ]; then
   echo "[dev-stack] provider: from env (INTAKE_ENABLED_PROVIDERS=${INTAKE_ENABLED_PROVIDERS})"

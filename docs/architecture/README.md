@@ -45,6 +45,6 @@ Run the 7 existing CI doc guards from the repository root.
 
 ```sh
 for guard in check-adr-ledger check-cli-commands check-config-doc check-flags-doc check-mermaid check-paths check-section-refs; do
-	npx --yes tsx scripts/$guard/run.ts
+	node scripts/$guard/run.ts
 done
 ```

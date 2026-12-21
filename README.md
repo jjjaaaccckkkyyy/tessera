@@ -89,7 +89,7 @@ For the Grok Bot workspace ([ADR-0014](docs/adr/0014-grokbot-workspace-and-web-f
 DEV_SKIP_WEB=1 ./scripts/local/dev-stack.sh  # backend 3-service stack only
 ```
 
-`scripts/local/dev-stack.sh` loads `.env` if present, calls `scripts/local/bootstrap-web-auth.py` to idempotently register the public PKCE `tessera-web` client in `.local/bootstrap/auth-config.json`, and selects **Isoquant** (`deepseek-v4.1-flash`, `effort: "low"`, `INTAKE_ENABLED_PROVIDERS=isoquant`, `GENERATION_INFERENCE_ROUTING='[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]'`) automatically whenever `ISOQUANT_API_KEY` is non-empty, falling back to **OpenRouter** when only `OPENROUTER_API_KEY` is set. Worker requests on `isoquant` legs automatically include `Isoquant-ZDR: required` (`crates/tessera-llm/src/wire.rs`) and top-level `reasoning_effort` (`crates/tessera-llm/src/providers.rs`).
+`scripts/local/dev-stack.sh` loads `.env` if present, calls `scripts/local/setup-auth-config.sh` to idempotently bootstrap `.local/bootstrap/auth-config.json` with the public PKCE `tessera-web` client, and selects **Isoquant** (`deepseek-v4.1-flash`, `effort: "low"`, `INTAKE_ENABLED_PROVIDERS=isoquant`, `GENERATION_INFERENCE_ROUTING='[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]'`) automatically whenever `ISOQUANT_API_KEY` is non-empty, falling back to **OpenRouter** when only `OPENROUTER_API_KEY` is set. Worker requests on `isoquant` legs automatically include `Isoquant-ZDR: required` (`crates/tessera-llm/src/wire.rs`) and top-level `reasoning_effort` (`crates/tessera-llm/src/providers.rs`).
 
 ## Registering an Outlet
 
@@ -106,4 +106,4 @@ The Drain saves a terminal reply before settlement, even with no client connecte
 
 **Cutover:** drain pre-migration messages before switching. Shared Intake keys are retired, and the all-in-one daemon subcommand is replaced by `tessera http`, `tessera mcp`, and `tessera worker` ([ADR-0013](docs/adr/0013-separate-cli-subcommands-http-mcp-worker.md)). `CALLBACK_URL` and `CALLBACK_SECRET` are opt-in as a matched pair on `tessera worker` / `tessera-worker` only (rejected if half-configured, and never accepted on `tessera http` or `tessera mcp`). Agent context now keys on `agentId` plus `sessionId` (ADR-0011). A new DynamoDB table starts with empty histories, and existing `agentId:interfaceId` partitions are not migrated automatically.
 
-`REDIS_URI` defaults to `redis://:password@localhost:6382/24`. `tessera http --help`, `tessera mcp --help`, and `tessera worker --help` list every knob with its env twin. To regenerate the envelope 400 table after a schema change: `cd scripts/envelope-oracle && npm install && node run.ts` (zod 4.6.7; Node 23+ runs the `.ts` files directly).
+`REDIS_URI` defaults to `redis://:password@localhost:6382/24`. `tessera http --help`, `tessera mcp --help`, and `tessera worker --help` list every knob with its env twin.
