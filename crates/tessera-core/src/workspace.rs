@@ -801,7 +801,7 @@ mod tests {
         assert_eq!(json["botId"], "bot-chief");
         assert_eq!(json["avatarColor"], "#f59e0b");
         assert_eq!(json["service"], "isoquant");
-        assert_eq!(json["skills"][0]["promptTemplate"].is_string(), true);
+        assert!(json["skills"][0]["promptTemplate"].is_string());
 
         let round_trip: BotRecord = serde_json::from_value(json).unwrap();
         assert_eq!(round_trip, chief);
