@@ -81,11 +81,21 @@ pub enum LiveSignal {
         kind: String,
     },
     Delta {
-        #[serde(rename = "messageId")]
+        #[serde(rename = "messageId", alias = "generationId")]
         message_id: String,
         kind: String,
         text: String,
     },
+}
+
+impl LiveSignal {
+    /// Returns the generation identifier on a [`LiveSignal::Delta`].
+    pub fn generation_id(&self) -> Option<&str> {
+        match self {
+            Self::Delta { message_id, .. } => Some(message_id.as_str()),
+            Self::DurableWake { .. } => None,
+        }
+    }
 }
 
 /// Async receiver for live outlet signals (Pub/Sub on Redis, broadcast in memory).
@@ -435,10 +445,22 @@ impl Streams {
     }
 
     /// Idempotently resolves or provisions a default SSE outlet for
-    /// `(agent_id, sub, client_id, message_id)`.
+    /// `(agent_id, sub, client_id, generation_id)`.
     ///
-    /// Calling this twice for the same owner and `message_id` returns the exact
-    /// same `outletId` so duplicate intake retries never orphan an SSE stream.
+    /// Calling this twice for the same owner and `generation_id` returns the
+    /// exact same `outletId` so duplicate intake retries never orphan an SSE stream.
+    pub async fn ensure_for_generation(
+        &self,
+        agent_id: &str,
+        sub: &str,
+        client_id: &str,
+        generation_id: &str,
+    ) -> anyhow::Result<String> {
+        self.ensure_for_message(agent_id, sub, client_id, generation_id)
+            .await
+    }
+
+    /// Temporary legacy alias for [`Self::ensure_for_generation`].
     pub async fn ensure_for_message(
         &self,
         agent_id: &str,
@@ -866,5 +888,43 @@ mod tests {
             err.downcast_ref::<TransportError>(),
             Some(&TransportError::StreamNotFound)
         );
+    }
+
+    #[tokio::test]
+    async fn ensure_for_generation_is_idempotent_and_live_signal_dual_accepts_generation_id() {
+        let streams = Streams::memory();
+        let first = streams
+            .ensure_for_generation("agent-1", "sub-1", "client-1", "gen-1")
+            .await
+            .unwrap();
+        let second = streams
+            .ensure_for_generation("agent-1", "sub-1", "client-1", "gen-1")
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+
+        let from_gen: LiveSignal = serde_json::from_value(json!({
+            "type": "delta",
+            "generationId": "gen-42",
+            "kind": "delta",
+            "text": "hi"
+        }))
+        .unwrap();
+        assert_eq!(from_gen.generation_id(), Some("gen-42"));
+
+        let from_msg: LiveSignal = serde_json::from_value(json!({
+            "type": "delta",
+            "messageId": "msg-42",
+            "kind": "delta",
+            "text": "hi"
+        }))
+        .unwrap();
+        assert_eq!(from_msg.generation_id(), Some("msg-42"));
+
+        let wake = LiveSignal::DurableWake {
+            id: "1-0".into(),
+            kind: "reply".into(),
+        };
+        assert_eq!(wake.generation_id(), None);
     }
 }

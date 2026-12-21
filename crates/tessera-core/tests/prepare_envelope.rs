@@ -1,0 +1,425 @@
+use chrono::{SecondsFormat, TimeZone, Utc};
+use serde_json::{Map, Value, json};
+use tessera_core::envelope::{
+    AgentIdentity, InferenceRoute, PlanEvent, PlanSource, PrepareEnvelopeInput, PromptSelection,
+    prepare_envelope, validate_envelope,
+};
+use tessera_core::outlet::{CallbackBody, OutletDescriptor};
+
+fn default_route() -> Vec<InferenceRoute> {
+    vec![InferenceRoute::openrouter("operator/default")]
+}
+
+fn fixed_time() -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 21, 3, 45, 12)
+        .unwrap()
+        .checked_add_signed(chrono::Duration::milliseconds(345))
+        .unwrap()
+}
+
+fn identity(agent_id: &str, agent_name: Option<&str>) -> AgentIdentity {
+    AgentIdentity {
+        agent_id: agent_id.to_owned(),
+        agent_name: agent_name.map(str::to_owned),
+    }
+}
+
+fn minimal_input(prompt: &str) -> PrepareEnvelopeInput {
+    PrepareEnvelopeInput {
+        prompt: prompt.to_owned(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn prepare_envelope_rejects_blank_agent_id_or_prompt() {
+    for bad_agent in ["", "   ", "\t\n"] {
+        let err = prepare_envelope(
+            &identity(bad_agent, None),
+            minimal_input("hello"),
+            &default_route(),
+            fixed_time(),
+        )
+        .unwrap_err();
+        assert!(err.contains("agent_id"), "unexpected error: {err}");
+    }
+
+    for bad_prompt in ["", "   ", "\n\t "] {
+        let err = prepare_envelope(
+            &identity("agent-1", None),
+            minimal_input(bad_prompt),
+            &default_route(),
+            fixed_time(),
+        )
+        .unwrap_err();
+        assert!(err.contains("prompt"), "unexpected error: {err}");
+    }
+}
+
+#[test]
+fn prepare_envelope_stamps_identity_and_defaults_strictly() {
+    let ts = fixed_time();
+    let env = prepare_envelope(
+        &identity("sub-user-42", Some("Ada Lovelace")),
+        minimal_input("  keep indentation\nline 2"),
+        &default_route(),
+        ts,
+    )
+    .unwrap();
+
+    assert_eq!(env.json()["v"], json!(1));
+    assert_eq!(env.agent_id(), "sub-user-42");
+    assert_eq!(env.agent_name(), Some("Ada Lovelace"));
+    assert_eq!(env.interface_id(), "mcp");
+    assert_eq!(env.session_id(), "default");
+    assert_eq!(env.prompt(), "  keep indentation\nline 2");
+    assert_eq!(env.message_text(), "  keep indentation\nline 2");
+    assert_eq!(
+        env.queued_at(),
+        ts.to_rfc3339_opts(SecondsFormat::Millis, true)
+    );
+    assert_eq!(env.retries(), 0);
+    assert_eq!(
+        env.json()["triage"],
+        json!({ "confidence": 1, "gate": 0.5, "questions": [] })
+    );
+    assert_eq!(env.outlet_service(), "sse");
+    assert_eq!(
+        env.json()["inference"],
+        json!([{ "service": "openrouter", "model": "operator/default" }])
+    );
+
+    // Wire emits new keys only, not legacy messageId/messageText.
+    assert!(env.json().get("generationId").is_some());
+    assert!(env.json().get("messageId").is_none());
+    assert!(env.json().get("messageText").is_none());
+
+    // Generated generationId is a valid UUID v4.
+    let parsed = uuid::Uuid::parse_str(env.generation_id()).expect("uuid parses");
+    assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+    assert_eq!(env.message_id(), env.generation_id());
+}
+
+#[test]
+fn prepare_envelope_omits_absent_or_blank_agent_name() {
+    for name in [None, Some(""), Some("   ")] {
+        let env = prepare_envelope(
+            &identity("agent-no-name", name),
+            minimal_input("hello"),
+            &default_route(),
+            fixed_time(),
+        )
+        .unwrap();
+        assert_eq!(env.agent_name(), None);
+        assert!(env.json().get("agentName").is_none());
+    }
+}
+
+#[test]
+fn prepare_envelope_preserves_explicit_generation_id_and_regenerates_when_blank() {
+    let explicit = prepare_envelope(
+        &identity("agent-1", None),
+        PrepareEnvelopeInput {
+            prompt: "retry me".into(),
+            generation_id: Some("caller-gen-123".into()),
+            ..Default::default()
+        },
+        &default_route(),
+        fixed_time(),
+    )
+    .unwrap();
+    assert_eq!(explicit.generation_id(), "caller-gen-123");
+
+    let blank = prepare_envelope(
+        &identity("agent-1", None),
+        PrepareEnvelopeInput {
+            prompt: "fresh id".into(),
+            generation_id: Some("   ".into()),
+            ..Default::default()
+        },
+        &default_route(),
+        fixed_time(),
+    )
+    .unwrap();
+    let parsed = uuid::Uuid::parse_str(blank.generation_id()).expect("uuid parses");
+    assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+}
+
+#[test]
+fn prepare_envelope_preserves_non_sse_outlet_and_system_prompt_template() {
+    let mut target = Map::new();
+    target.insert("topic".into(), Value::String("alerts".into()));
+    let outlet = OutletDescriptor {
+        service: "webhook_relay".into(),
+        target,
+    };
+
+    let env = prepare_envelope(
+        &identity("agent-1", Some("Grace")),
+        PrepareEnvelopeInput {
+            prompt: "status report".into(),
+            interface_id: Some("cli".into()),
+            session_id: Some("ops-1".into()),
+            outlet: Some(outlet.clone()),
+            system_prompt_template: Some(PromptSelection {
+                name: "tessera-ops".into(),
+                label: Some("production".into()),
+            }),
+            ..Default::default()
+        },
+        &default_route(),
+        fixed_time(),
+    )
+    .unwrap();
+
+    assert_eq!(env.interface_id(), "cli");
+    assert_eq!(env.session_id(), "ops-1");
+    assert_eq!(env.outlet(), outlet);
+    assert_eq!(env.outlet_service(), "webhook_relay");
+    assert_eq!(
+        env.system_prompt_template(),
+        Some(PromptSelection {
+            name: "tessera-ops".into(),
+            label: Some("production".into()),
+        })
+    );
+    assert_eq!(env.prompt_selection(), env.system_prompt_template());
+    assert_eq!(
+        env.json()["systemPromptTemplate"],
+        json!({ "name": "tessera-ops", "label": "production" })
+    );
+}
+
+#[test]
+fn prepare_envelope_preserves_generation_knobs_and_validates_bounds() {
+    let env = prepare_envelope(
+        &identity("agent-1", None),
+        PrepareEnvelopeInput {
+            prompt: "analyze".into(),
+            report_plan: Some(true),
+            inference: Some(json!([{ "service": "openrouter", "model": "custom/model" }])),
+            effort: Some("high".into()),
+            max_output_tokens: Some(4096),
+            temperature: Some(0.0),
+            dynamic_prompt: Some("analyst_v2".into()),
+            system_message: Some("Be concise.".into()),
+            generation: Some(json!({ "totalMs": 30000, "idleMs": 10000, "maxTurn": 4 })),
+            inline_compact: Some(false),
+            traceparent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into()),
+            ..Default::default()
+        },
+        &default_route(),
+        fixed_time(),
+    )
+    .unwrap();
+
+    assert_eq!(env.report_plan(), Some(true));
+    assert_eq!(env.inference_policy()[0].model, "custom/model");
+    assert_eq!(env.effort(), Some("high"));
+    assert_eq!(env.max_output_tokens(), Some(4096));
+    assert_eq!(env.temperature(), Some(0.0));
+    assert_eq!(env.dynamic_prompt(), Some("analyst_v2"));
+    assert_eq!(env.system_message(), Some("Be concise."));
+    assert_eq!(env.generation_bounds().total_ms, Some(30000));
+    assert_eq!(env.generation_bounds().idle_ms, Some(10000));
+    assert_eq!(env.generation_bounds().max_turn, Some(4));
+    assert_eq!(env.inline_compact(), Some(false));
+    assert_eq!(
+        env.traceparent(),
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+    );
+
+    let err = prepare_envelope(
+        &identity("agent-1", None),
+        PrepareEnvelopeInput {
+            prompt: "bad temp".into(),
+            temperature: Some(3.0),
+            ..Default::default()
+        },
+        &default_route(),
+        fixed_time(),
+    )
+    .unwrap_err();
+    assert!(err.contains("temperature"), "unexpected error: {err}");
+
+    let empty_iface_err = prepare_envelope(
+        &identity("agent-1", None),
+        PrepareEnvelopeInput {
+            prompt: "empty interface".into(),
+            interface_id: Some(String::new()),
+            ..Default::default()
+        },
+        &default_route(),
+        fixed_time(),
+    )
+    .unwrap_err();
+    assert!(
+        empty_iface_err.contains("interfaceId"),
+        "unexpected error: {empty_iface_err}"
+    );
+}
+
+#[test]
+fn validate_envelope_dual_accepts_new_and_legacy_wire_shapes() {
+    let route = default_route();
+
+    // New shape: generationId, string prompt, object systemPromptTemplate.
+    let new_wire = json!({
+        "v": 1,
+        "agentId": "a-1",
+        "interfaceId": "mcp",
+        "generationId": "gen-1",
+        "prompt": "hello world",
+        "systemPromptTemplate": { "name": "core-v2", "label": "staging" },
+        "triage": { "confidence": 1, "gate": 0.5, "questions": [] },
+        "queuedAt": "2026-12-21T03:45:12.000Z"
+    });
+    let new_env = validate_envelope(&new_wire, &route).unwrap();
+    assert_eq!(new_env.generation_id(), "gen-1");
+    assert_eq!(new_env.message_id(), "gen-1");
+    assert_eq!(new_env.prompt(), "hello world");
+    assert_eq!(new_env.message_text(), "hello world");
+    assert_eq!(
+        new_env.system_prompt_template(),
+        Some(PromptSelection {
+            name: "core-v2".into(),
+            label: Some("staging".into()),
+        })
+    );
+    assert_eq!(new_env.prompt_selection(), new_env.system_prompt_template());
+
+    // Legacy shape: messageId, messageText, object prompt.
+    let legacy_wire = json!({
+        "v": 1,
+        "agentId": "a-1",
+        "interfaceId": "web",
+        "messageId": "msg-1",
+        "messageText": "legacy hello",
+        "prompt": { "name": "core-v1", "label": "production" },
+        "triage": { "confidence": 1, "gate": 0.5, "questions": [] },
+        "queuedAt": "2026-12-21T03:45:12.000Z"
+    });
+    let legacy_env = validate_envelope(&legacy_wire, &route).unwrap();
+    assert_eq!(legacy_env.generation_id(), "msg-1");
+    assert_eq!(legacy_env.message_id(), "msg-1");
+    assert_eq!(legacy_env.prompt(), "legacy hello");
+    assert_eq!(legacy_env.message_text(), "legacy hello");
+    assert_eq!(
+        legacy_env.system_prompt_template(),
+        Some(PromptSelection {
+            name: "core-v1".into(),
+            label: Some("production".into()),
+        })
+    );
+    assert_eq!(
+        legacy_env.prompt_selection(),
+        legacy_env.system_prompt_template()
+    );
+    assert!(legacy_env.json().get("generationId").is_none());
+    assert!(legacy_env.json().get("systemPromptTemplate").is_none());
+
+    // Invalid empty generationId rejected.
+    let mut bad_gen = new_wire.clone();
+    bad_gen["generationId"] = json!("");
+    let err = validate_envelope(&bad_gen, &route).unwrap_err();
+    assert!(err.contains("generationId"), "unexpected error: {err}");
+
+    // Empty string prompt allowed at validate_envelope seam (matches messageText).
+    let mut empty_prompt = new_wire.clone();
+    empty_prompt["prompt"] = json!("");
+    assert_eq!(
+        validate_envelope(&empty_prompt, &route).unwrap().prompt(),
+        ""
+    );
+
+    // Non-object systemPromptTemplate rejected.
+    let mut bad_tmpl = new_wire;
+    bad_tmpl["systemPromptTemplate"] = json!("not-an-object");
+    let err = validate_envelope(&bad_tmpl, &route).unwrap_err();
+    assert!(
+        err.contains("systemPromptTemplate"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn callback_body_and_plan_event_accept_generation_id() {
+    let env = prepare_envelope(
+        &identity("agent-1", None),
+        PrepareEnvelopeInput {
+            prompt: "hi".into(),
+            generation_id: Some("gen-cb-1".into()),
+            ..Default::default()
+        },
+        &default_route(),
+        fixed_time(),
+    )
+    .unwrap();
+
+    let delivered = CallbackBody::delivered(&env, "ok".into(), Map::new());
+    assert_eq!(delivered.generation_id(), "gen-cb-1");
+    assert_eq!(delivered.message_id, "gen-cb-1");
+
+    let failed = CallbackBody::failed(&env, "boom");
+    assert_eq!(failed.generation_id(), "gen-cb-1");
+
+    let cb_from_gen_id: CallbackBody = serde_json::from_value(json!({
+        "v": 1,
+        "agentId": "agent-1",
+        "interfaceId": "mcp",
+        "generationId": "gen-from-wire",
+        "outcome": "delivered",
+        "replyText": "done"
+    }))
+    .unwrap();
+    assert_eq!(cb_from_gen_id.generation_id(), "gen-from-wire");
+
+    // Existing delivered callbacks carry the LLM provider's generationId inside `extra`.
+    // Keep it intact whenever legacy `messageId` is present.
+    let cb_with_provider_gen: CallbackBody = serde_json::from_value(json!({
+        "v": 1,
+        "agentId": "agent-1",
+        "interfaceId": "web",
+        "messageId": "msg-push-1",
+        "generationId": "gen-mock-1",
+        "outcome": "delivered",
+        "replyText": "done"
+    }))
+    .unwrap();
+    assert_eq!(cb_with_provider_gen.message_id, "msg-push-1");
+    assert_eq!(cb_with_provider_gen.generation_id(), "msg-push-1");
+    assert_eq!(
+        cb_with_provider_gen.extra.get("generationId"),
+        Some(&json!("gen-mock-1"))
+    );
+
+    let plan = PlanEvent::new(
+        "agent-1",
+        "mcp",
+        "gen-plan-1",
+        "att-1",
+        1,
+        "2026-12-21T03:45:12.000Z",
+        "Working on it".into(),
+        vec![PlanSource::ReportPlan],
+    )
+    .unwrap();
+    assert_eq!(plan.generation_id(), "gen-plan-1");
+
+    let plan_from_gen_id: PlanEvent = serde_json::from_value(json!({
+        "v": 1,
+        "event": "working-lines",
+        "ephemeral": true,
+        "agentId": "agent-1",
+        "interfaceId": "mcp",
+        "generationId": "gen-plan-wire",
+        "attemptId": "att-1",
+        "iteration": 1,
+        "nextIteration": 2,
+        "emittedAt": "2026-12-21T03:45:12.000Z",
+        "text": "Working on it",
+        "sources": ["report_plan"]
+    }))
+    .unwrap();
+    assert_eq!(plan_from_gen_id.generation_id(), "gen-plan-wire");
+}

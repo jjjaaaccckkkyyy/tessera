@@ -27,22 +27,22 @@ impl Keys {
 
     /// The intake seen-mark: `claim:<token>` while a push is in flight, `1`
     /// once the envelope is on the queue.
-    pub fn seen(&self, message_id: &str) -> String {
-        format!("{}intake:seen:{message_id}", self.prefix)
+    pub fn seen(&self, generation_id: &str) -> String {
+        format!("{}intake:seen:{generation_id}", self.prefix)
     }
 
     /// One generation record per push: usage counters, pending steering,
     /// and settle status share one hash, refreshed under the seen TTL.
-    pub fn generation_record(&self, message_id: &str) -> String {
-        format!("{}gen:{message_id}", self.prefix)
+    pub fn generation_record(&self, generation_id: &str) -> String {
+        format!("{}gen:{generation_id}", self.prefix)
     }
-    /// The per-agent Task registry index (a set of messageIds).
+    /// The per-agent Task registry index (a set of generationIds).
     pub fn task_index(&self, agent_id: &str) -> String {
         format!("{}task:{agent_id}", self.prefix)
     }
 
-    pub fn task_entry(&self, agent_id: &str, message_id: &str) -> String {
-        format!("{}task:{agent_id}:{message_id}", self.prefix)
+    pub fn task_entry(&self, agent_id: &str, generation_id: &str) -> String {
+        format!("{}task:{agent_id}:{generation_id}", self.prefix)
     }
 
     /// Server-owned Agent context: one epoch-isolated item group per
@@ -72,6 +72,18 @@ mod tests {
         assert_eq!(
             prefixed.context("agent-1", "sess-2"),
             "test-run:context:agent-1:sess-2"
+        );
+    }
+
+    #[test]
+    fn generation_scoped_keys_format_with_prefix() {
+        let keys = Keys::with_prefix("run:");
+        assert_eq!(keys.seen("gen-1"), "run:intake:seen:gen-1");
+        assert_eq!(keys.generation_record("gen-1"), "run:gen:gen-1");
+        assert_eq!(keys.task_index("agent-1"), "run:task:agent-1");
+        assert_eq!(
+            keys.task_entry("agent-1", "gen-1"),
+            "run:task:agent-1:gen-1"
         );
     }
 }
