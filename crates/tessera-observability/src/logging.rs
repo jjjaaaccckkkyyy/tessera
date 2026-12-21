@@ -328,7 +328,7 @@ mod tests {
     async fn format_record_json_and_text_merge_task_local_context_and_kv_fields() {
         log_context::with_fields(
             [
-                ("message_id", "msg-42".into()),
+                ("generation_id", "gen-42".into()),
                 ("agent_id", "agent-7".into()),
             ],
             async {
@@ -348,7 +348,7 @@ mod tests {
                 let parsed: Value = serde_json::from_str(&json_line).expect("valid JSON");
                 assert_eq!(parsed["level"], "DEBUG");
                 assert_eq!(parsed["target"], "tessera_llm::runner");
-                assert_eq!(parsed["fields"]["message_id"], "msg-42");
+                assert_eq!(parsed["fields"]["generation_id"], "gen-42");
                 assert_eq!(parsed["fields"]["agent_id"], "agent-7");
                 assert_eq!(parsed["fields"]["outlet_id"], "out-9");
                 assert_eq!(parsed["fields"]["turns"], 3);
@@ -357,7 +357,7 @@ mod tests {
 
                 let text_line = format_record_text(&record);
                 assert!(text_line.contains("DEBUG tessera_llm::runner: llm turn finished"));
-                assert!(text_line.contains("message_id=msg-42"));
+                assert!(text_line.contains("generation_id=gen-42"));
                 assert!(text_line.contains("outlet_id=out-9"));
                 assert!(text_line.contains("turns=3"));
             },

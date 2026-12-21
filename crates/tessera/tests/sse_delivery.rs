@@ -253,11 +253,11 @@ async fn tool_round_emits_tool_events_even_when_report_plan_is_disabled() {
         .expect("subscription should stay open");
     match signal {
         tessera_transport::LiveSignal::Delta {
-            message_id,
+            generation_id,
             kind,
             text,
         } => {
-            assert_eq!(message_id, "attempt-1");
+            assert_eq!(generation_id, "attempt-1");
             assert_eq!(kind, "tool");
             let parsed: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed["name"], json!("web_search"));

@@ -730,7 +730,7 @@ impl McpHandle {
         {
             log::debug!(
                 narrative = "mcp-actor",
-                message_id = envelope.message_id(),
+                generation_id = envelope.generation_id(),
                 agent_id = envelope.agent_id(),
                 interface_id = envelope.interface_id(),
                 sub = claims.sub,

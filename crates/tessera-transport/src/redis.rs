@@ -129,7 +129,7 @@ local event_id = redis.call(
   'MINID', '=', minid,
   '*',
   'kind', kind,
-  'messageId', ARGV[2],
+  'generationId', ARGV[2],
   'payload', ARGV[4]
 )
 
@@ -225,8 +225,8 @@ impl RedisBackend {
         format!("{}outlet:live:{id}", self.prefix)
     }
 
-    fn reply_key(&self, id: &str, message_id: &str) -> String {
-        format!("{}outlet:reply:{id}:{message_id}", self.prefix)
+    fn reply_key(&self, id: &str, generation_id: &str) -> String {
+        format!("{}outlet:reply:{id}:{generation_id}", self.prefix)
     }
 
     pub(crate) async fn register(
@@ -279,7 +279,7 @@ impl RedisBackend {
         .await
     }
 
-    pub(crate) async fn ensure_for_message(
+    pub(crate) async fn ensure_for_generation(
         &self,
         binding_hash: &str,
         agent_id: &str,
@@ -293,7 +293,7 @@ impl RedisBackend {
             sub,
             client_id,
             config,
-            "ensure default outlet for message in redis",
+            "ensure default outlet for generation in redis",
         )
         .await
     }
@@ -423,7 +423,7 @@ impl RedisBackend {
         &self,
         id: &str,
         agent_id: &str,
-        message_id: &str,
+        generation_id: &str,
         kind: EventKind,
         payload: &Value,
         config: Config,
@@ -434,9 +434,9 @@ impl RedisBackend {
         let (status, value): (String, String) = PUBLISH_SCRIPT
             .key(self.reg_key(id))
             .key(self.stream_key(id))
-            .key(self.reply_key(id, message_id))
+            .key(self.reply_key(id, generation_id))
             .arg(agent_id)
-            .arg(message_id)
+            .arg(generation_id)
             .arg(kind.as_str())
             .arg(payload_json)
             .arg(config.event_retention_ms)

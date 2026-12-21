@@ -108,9 +108,9 @@ fn inference() -> InferenceConfig {
     }
 }
 
-fn item(message_id: &str, registered_at: &str) -> TaskListItem {
+fn item(generation_id: &str, registered_at: &str) -> TaskListItem {
     TaskListItem {
-        message_id: message_id.into(),
+        generation_id: generation_id.into(),
         interface_id: "web".into(),
         agent_name: Some("Atlas".into()),
         description: "triage inbox".into(),

@@ -162,7 +162,10 @@ async fn a_delivered_attempt_traces_its_tool_round_and_terminal_spend() {
         Some(Attr::String("ERROR".into())),
         "the keyless search rides an error observation"
     );
-    assert_eq!(own_meta(&roots[0], "generationId"), json!("gen-mock-1"));
+    assert_eq!(
+        own_meta(&roots[0], "providerGenerationId"),
+        json!("gen-mock-1")
+    );
     assert_eq!(own_meta(&roots[0], "costUsd"), json!(0.000123));
     assert!(
         attr(&roots[0], "langfuse.observation.metadata.steeringApplied").is_none(),

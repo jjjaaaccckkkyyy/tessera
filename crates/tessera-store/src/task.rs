@@ -3,7 +3,7 @@
 //! task-list route's read seam.
 //!
 //! Storage mirrors the source daemon with Tessera's renames: the index is a
-//! set of message ids per agent, each entry a hash. `mindName` becomes the
+//! set of generation ids per agent, each entry a hash. `mindName` becomes the
 //! optional `agentName`; the push-scoping `conversationId` (gone with
 //! ADR-0007) becomes `interfaceId`. The settling and settled record statuses
 //! keep the source semantics: a register loses to either, the lister skips
@@ -56,7 +56,7 @@ pub enum RegisterOutcome {
 /// One live task, parsed from its storage hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskEntry {
-    pub message_id: String,
+    pub generation_id: String,
     pub interface_id: String,
     pub agent_name: Option<String>,
     pub description: String,
@@ -67,13 +67,12 @@ pub struct TaskEntry {
     pub steers: u64,
 }
 
-/// The public `GET /v1/tasks/:agentId` row: the entry projected
-/// field-for-field so the storage shape can never leak a future internal
-/// field.
+/// The public task-list row: the entry projected field-for-field so the
+/// storage shape can never leak a future internal field.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskListItem {
-    pub message_id: String,
+    pub generation_id: String,
     pub interface_id: String,
     pub agent_name: Option<String>,
     pub description: String,
@@ -87,7 +86,7 @@ pub struct TaskListItem {
 impl From<TaskEntry> for TaskListItem {
     fn from(entry: TaskEntry) -> Self {
         Self {
-            message_id: entry.message_id,
+            generation_id: entry.generation_id,
             interface_id: entry.interface_id,
             agent_name: entry.agent_name,
             description: entry.description,
@@ -168,7 +167,7 @@ pub fn parse_task_entry(fields: &HashMap<String, String>) -> Option<TaskEntry> {
         Some(steer) => Some(steer.clone()),
     };
     Some(TaskEntry {
-        message_id: nonempty(fields, "messageId")?,
+        generation_id: nonempty(fields, "generationId")?,
         interface_id: nonempty(fields, "interfaceId")?,
         agent_name,
         description: fields.get("description")?.clone(),
@@ -233,10 +232,10 @@ impl TaskRegistry {
     /// The push's record status: `settling` or `settled` refuses the write
     /// first, like the source registry, so a task finishing between
     /// generation end and settlement never registers.
-    async fn record_status(&self, message_id: &str) -> Result<Option<String>, TaskError> {
+    async fn record_status(&self, generation_id: &str) -> Result<Option<String>, TaskError> {
         let mut con = self.redis.clone();
         let status: Vec<Option<String>> = redis::cmd("HMGET")
-            .arg(self.keys.generation_record(message_id))
+            .arg(self.keys.generation_record(generation_id))
             .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
             .query_async(&mut con)
             .await?;
@@ -254,11 +253,11 @@ impl TaskRegistry {
     ) -> Result<RegisterOutcome, TaskError> {
         let mut con = self.redis.clone();
         let index = self.keys.task_index(env.agent_id());
-        let hash = self.keys.task_entry(env.agent_id(), env.message_id());
-        match self.record_status(env.message_id()).await?.as_deref() {
+        let hash = self.keys.task_entry(env.agent_id(), env.generation_id());
+        match self.record_status(env.generation_id()).await?.as_deref() {
             Some(crate::record::GENERATION_RECORD_SETTLING_STATUS) => {
                 log::debug!(
-                    message_id = env.message_id(),
+                    generation_id = env.generation_id(),
                     agent_id = env.agent_id(),
                     outcome = "already_settling";
                     "task write"
@@ -267,7 +266,7 @@ impl TaskRegistry {
             }
             Some(crate::record::GENERATION_RECORD_SETTLED_STATUS) => {
                 log::debug!(
-                    message_id = env.message_id(),
+                    generation_id = env.generation_id(),
                     agent_id = env.agent_id(),
                     outcome = "already_done";
                     "task write"
@@ -284,11 +283,11 @@ impl TaskRegistry {
                 .ignore()
                 .cmd("SREM")
                 .arg(&index)
-                .arg(env.message_id())
+                .arg(env.generation_id())
                 .ignore();
             pipe.query_async::<()>(&mut con).await?;
             log::debug!(
-                message_id = env.message_id(),
+                generation_id = env.generation_id(),
                 agent_id = env.agent_id(),
                 estimated_turns = registration.estimated_turns,
                 outcome = "removed_short";
@@ -297,7 +296,7 @@ impl TaskRegistry {
             return Ok(RegisterOutcome::Fresh);
         }
         let mut record: Vec<(String, String)> = vec![
-            ("messageId".into(), env.message_id().to_owned()),
+            ("generationId".into(), env.generation_id().to_owned()),
             ("interfaceId".into(), env.interface_id().to_owned()),
             (
                 "description".into(),
@@ -333,7 +332,7 @@ impl TaskRegistry {
             .ignore()
             .cmd("SADD")
             .arg(&index)
-            .arg(env.message_id())
+            .arg(env.generation_id())
             .ignore()
             .cmd("EXPIRE")
             .arg(&index)
@@ -341,7 +340,7 @@ impl TaskRegistry {
             .ignore();
         pipe.query_async::<()>(&mut con).await?;
         log::debug!(
-            message_id = env.message_id(),
+            generation_id = env.generation_id(),
             agent_id = env.agent_id(),
             interface_id = env.interface_id(),
             estimated_turns = registration.estimated_turns,
@@ -367,13 +366,13 @@ impl TaskRegistry {
             return Ok(());
         }
         let mut con = self.redis.clone();
-        let hash = self.keys.task_entry(env.agent_id(), env.message_id());
+        let hash = self.keys.task_entry(env.agent_id(), env.generation_id());
         // One pipelined guard round trip: the record status plus the entry
         // existence land together.
         let mut guard = redis::pipe();
         guard
             .cmd("HMGET")
-            .arg(self.keys.generation_record(env.message_id()))
+            .arg(self.keys.generation_record(env.generation_id()))
             .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
             .cmd("EXISTS")
             .arg(&hash);
@@ -387,7 +386,7 @@ impl TaskRegistry {
             let outcome = self.write(env, registration).await?;
             if outcome != RegisterOutcome::Fresh {
                 log::warn!(
-                    message_id = env.message_id(),
+                    generation_id = env.generation_id(),
                     outcome:?;
                     "task update landed in a settled hash"
                 );
@@ -468,7 +467,7 @@ impl TaskRegistry {
             match parse_task_entry(&fields) {
                 Some(entry) => live.push(entry),
                 None => log::warn!(
-                    message_id:% = id;
+                    generation_id:% = id;
                     "malformed task entry dropped from the list"
                 ),
             }
@@ -625,7 +624,7 @@ impl tessera_core::tools::ToolExecutor for TaskToolExecutor {
         match self.registry.write(&self.envelope, &registration).await {
             Ok(RegisterOutcome::Fresh) => {
                 log::debug!(
-                    message_id = self.envelope.message_id(),
+                    generation_id = self.envelope.generation_id(),
                     agent_id = self.envelope.agent_id(),
                     call_id:% = call.id,
                     estimated_turns = registration.estimated_turns,
@@ -662,8 +661,8 @@ impl tessera_core::tools::ToolExecutor for TaskToolExecutor {
             )
         } else {
             tessera_core::tools::ToolOutcome::ok(format!(
-                "{{\"registered\":true,\"messageId\":{message_id},\"estimatedTurns\":{turns}}}",
-                message_id = serde_json::to_string(self.envelope.message_id())
+                "{{\"registered\":true,\"generationId\":{generation_id},\"estimatedTurns\":{turns}}}",
+                generation_id = serde_json::to_string(self.envelope.generation_id())
                     .unwrap_or_else(|_| "\"\"".into()),
                 turns = registration.estimated_turns,
             ))
@@ -684,7 +683,7 @@ mod tests {
 
     fn stored() -> HashMap<String, String> {
         fields(&[
-            ("messageId", "msg-1"),
+            ("generationId", "gen-1"),
             ("interfaceId", "web"),
             ("agentName", "Atlas"),
             ("description", "triage inbox"),
@@ -721,7 +720,7 @@ mod tests {
     #[test]
     fn a_complete_stored_hash_parses_with_null_steer() {
         let entry = parse_task_entry(&stored()).expect("parses");
-        assert_eq!(entry.message_id, "msg-1");
+        assert_eq!(entry.generation_id, "gen-1");
         assert_eq!(entry.interface_id, "web");
         assert_eq!(entry.agent_name.as_deref(), Some("Atlas"));
         assert_eq!(entry.estimated_turns, 5);
@@ -740,7 +739,7 @@ mod tests {
     #[test]
     fn malformed_hashes_read_as_absent() {
         for (field, value) in [
-            ("messageId", ""),
+            ("generationId", ""),
             ("interfaceId", ""),
             ("agentName", ""),
             ("estimatedTurns", "not-a-number"),
@@ -755,7 +754,12 @@ mod tests {
             hash.insert(field.into(), value.into());
             assert_eq!(parse_task_entry(&hash), None, "{field}={value}");
         }
-        for missing in ["messageId", "interfaceId", "description", "estimatedTurns"] {
+        for missing in [
+            "generationId",
+            "interfaceId",
+            "description",
+            "estimatedTurns",
+        ] {
             let mut hash = stored();
             hash.remove(missing);
             assert_eq!(parse_task_entry(&hash), None, "missing {missing}");
@@ -774,7 +778,7 @@ mod tests {
 
     fn entry(id: &str, registered_at: &str, steers: u64) -> TaskEntry {
         let mut entry = parse_task_entry(&stored()).unwrap();
-        entry.message_id = id.into();
+        entry.generation_id = id.into();
         entry.registered_at = registered_at.into();
         entry.steers = steers;
         entry
@@ -791,7 +795,7 @@ mod tests {
         sort_tasks(&mut entries);
         let order = entries
             .iter()
-            .map(|entry| entry.message_id.as_str())
+            .map(|entry| entry.generation_id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(order, ["newest", "tied-high", "tied-low", "old"]);
     }
@@ -802,7 +806,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&item).unwrap(),
             serde_json::json!({
-                "messageId": "msg-1",
+                "generationId": "gen-1",
                 "interfaceId": "web",
                 "agentName": "Atlas",
                 "description": "triage inbox",

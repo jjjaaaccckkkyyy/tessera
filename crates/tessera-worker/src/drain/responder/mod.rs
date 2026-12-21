@@ -302,18 +302,18 @@ impl GenerationResponder {
 
     /// Records one executed leg: without a ledger this is a no-op, and the
     /// ledger itself fails open, so recording never fails generation.
-    async fn record_step(&self, message_id: &str, step: Option<crate::usage::UsageFrame>) {
+    async fn record_step(&self, generation_id: &str, step: Option<crate::usage::UsageFrame>) {
         if let Some(ledger) = &self.usage {
-            ledger.record_step(message_id, step).await;
+            ledger.record_step(generation_id, step).await;
         }
     }
 
     /// Records every billed model step in turn order: the source ledger
     /// sums all inference steps, so a multi-turn loop settles the sum of
     /// its turns, not just the terminal one.
-    async fn record_steps(&self, message_id: &str, steps: &[crate::generation::Usage]) {
+    async fn record_steps(&self, generation_id: &str, steps: &[crate::generation::Usage]) {
         for step in steps {
-            self.record_step(message_id, usage_frame(step)).await;
+            self.record_step(generation_id, usage_frame(step)).await;
         }
     }
 
@@ -329,7 +329,12 @@ impl GenerationResponder {
         let Some(deps) = &self.steering else {
             return Vec::new();
         };
-        let read = drain_boundary(&mut deps.redis.clone(), &deps.keys, envelope.message_id()).await;
+        let read = drain_boundary(
+            &mut deps.redis.clone(),
+            &deps.keys,
+            envelope.generation_id(),
+        )
+        .await;
         session.inject(&read).into_iter().map(Turn::user).collect()
     }
 }
@@ -367,7 +372,7 @@ impl Responder for GenerationResponder {
             .unwrap_or(envelope.retries() + 1);
         log::debug!(
             narrative = "attempt-start",
-            message_id = envelope.message_id(),
+            generation_id = envelope.generation_id(),
             agent_id = envelope.agent_id(),
             interface_id = envelope.interface_id(),
             attempt = attempt_index,
@@ -416,8 +421,8 @@ impl Responder for GenerationResponder {
                 interface_id: envelope.interface_id(),
                 outlet_service: envelope.outlet_service(),
                 agent_name: envelope.agent_name(),
-                message_id: envelope.message_id(),
-                message_text: envelope.message_text(),
+                generation_id: envelope.generation_id(),
+                prompt: envelope.prompt(),
                 ambient: envelope.ambient(),
                 system_message: envelope.system_message(),
                 attachments: attachment_summaries.as_deref(),
@@ -480,7 +485,7 @@ impl Responder for GenerationResponder {
             match tool_spec_from_definition(&definition) {
                 Some(spec) => tools.push(spec),
                 None => log::warn!(
-                    message_id = envelope.message_id();
+                    generation_id = envelope.generation_id();
                     "search tool definition unparseable — the push proceeds without web_search"
                 ),
             }
@@ -490,7 +495,7 @@ impl Responder for GenerationResponder {
             match tool_spec_from_definition(&definition) {
                 Some(spec) => tools.push(spec),
                 None => log::warn!(
-                    message_id = envelope.message_id();
+                    generation_id = envelope.generation_id();
                     "fetch tool definition unparseable — the push proceeds without web_fetch"
                 ),
             }
@@ -549,7 +554,7 @@ impl Responder for GenerationResponder {
             .prompts
             .resolve(
                 envelope.agent_name(),
-                envelope.prompt_selection().as_ref(),
+                envelope.system_prompt_template().as_ref(),
                 envelope.dynamic_prompt(),
             )
             .await;
@@ -577,12 +582,12 @@ impl Responder for GenerationResponder {
             &summary,
             &exchange_refs,
             &ambient,
-            envelope.message_text(),
+            envelope.prompt(),
             !tools.is_empty(),
         );
         let envelope_attachments = envelope.attachments();
         let rendered_user = crate::generation::render_user_content(
-            envelope.message_text(),
+            envelope.prompt(),
             envelope_attachments.as_deref(),
         )
         .map_err(|error| AttemptError::Permanent {
@@ -632,7 +637,7 @@ impl Responder for GenerationResponder {
         let mut boundary = self.steering.as_ref().map(|deps| MidTurnSteering {
             redis: deps.redis.clone(),
             keys: deps.keys.clone(),
-            message_id: envelope.message_id().to_owned(),
+            generation_id: envelope.generation_id().to_owned(),
             session: &mut session,
             task: task.clone(),
         });
@@ -650,7 +655,7 @@ impl Responder for GenerationResponder {
             })
             .collect();
         let incoming_content = if prompt_parts.is_empty() {
-            Value::String(envelope.message_text().to_owned())
+            Value::String(envelope.prompt().to_owned())
         } else {
             Value::Array(
                 prompt_parts
@@ -720,7 +725,7 @@ impl Responder for GenerationResponder {
                 emitter.clone(),
                 envelope.agent_id(),
                 envelope.interface_id(),
-                envelope.message_id(),
+                envelope.generation_id(),
                 uuid::Uuid::new_v4().to_string(),
             )
         });
@@ -741,7 +746,7 @@ impl Responder for GenerationResponder {
                 service: route.service,
                 model: route.model.clone(),
                 messages: messages.clone(),
-                prompt: envelope.message_text().to_owned(),
+                prompt: envelope.prompt().to_owned(),
                 prompt_parts: prompt_parts.clone(),
                 temperature: route.temperature,
                 max_output_tokens: route.max_output_tokens,
@@ -753,7 +758,7 @@ impl Responder for GenerationResponder {
             };
             log::debug!(
                 narrative = "inference-leg",
-                message_id = envelope.message_id(),
+                generation_id = envelope.generation_id(),
                 attempt = attempt_index,
                 requested_model = route.model,
                 tool_count = tool_count,
@@ -858,7 +863,7 @@ impl Responder for GenerationResponder {
                         served_model: None,
                         served_provider: None,
                         request_id: None,
-                        generation_id: None,
+                        provider_generation_id: None,
                         fallback_reason: last_error_message(&last_error),
                         cost_estimated: false,
                         outcome: LegOutcome::FailedRetryable,
@@ -869,13 +874,13 @@ impl Responder for GenerationResponder {
                         tool_count,
                         tool_definition_bytes,
                     });
-                    self.record_step(envelope.message_id(), None).await;
+                    self.record_step(envelope.generation_id(), None).await;
                     attempt.set_steering_applied(session.applied().to_vec(), 0);
                     attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, message));
                     log::debug!(
                         narrative = "attempt-outcome",
-                        message_id = envelope.message_id(),
+                        generation_id = envelope.generation_id(),
                         attempt = attempt_index,
                         outcome = "failed-retryable";
                         "generation attempt settled, retryable failure"
@@ -890,11 +895,11 @@ impl Responder for GenerationResponder {
                         // leg resumes the history but bills only its own
                         // turns, like the source per-step ledger.
                         let steps = carried.take_usage_steps();
-                        self.record_steps(envelope.message_id(), &steps).await;
+                        self.record_steps(envelope.generation_id(), &steps).await;
                     }
                     log::debug!(
                         narrative = "inference-leg",
-                        message_id = envelope.message_id(),
+                        generation_id = envelope.generation_id(),
                         attempt = attempt_index,
                         requested_model = route.model,
                         tool_count = tool_count,
@@ -910,7 +915,7 @@ impl Responder for GenerationResponder {
                         served_model: None,
                         served_provider: None,
                         request_id: None,
-                        generation_id: None,
+                        provider_generation_id: None,
                         fallback_reason: last_error_message(&last_error),
                         cost_estimated: false,
                         outcome: LegOutcome::FailedRetryable,
@@ -921,7 +926,7 @@ impl Responder for GenerationResponder {
                         tool_count,
                         tool_definition_bytes,
                     });
-                    self.record_step(envelope.message_id(), None).await;
+                    self.record_step(envelope.generation_id(), None).await;
                     last_error = Some(AttemptError::Retryable(message));
                 }
                 Ok(Err(error)) => {
@@ -935,7 +940,7 @@ impl Responder for GenerationResponder {
                         served_model: None,
                         served_provider: None,
                         request_id: None,
-                        generation_id: None,
+                        provider_generation_id: None,
                         fallback_reason: last_error_message(&last_error),
                         cost_estimated: false,
                         outcome: LegOutcome::FailedDeterministic,
@@ -946,13 +951,13 @@ impl Responder for GenerationResponder {
                         tool_count,
                         tool_definition_bytes,
                     });
-                    self.record_step(envelope.message_id(), None).await;
+                    self.record_step(envelope.generation_id(), None).await;
                     attempt.set_steering_applied(session.applied().to_vec(), 0);
                     attempt.set_terminal_outcome(None, None);
                     attempt.settle(provenance.failed(&bounds_json, legs, &message));
                     log::debug!(
                         narrative = "attempt-outcome",
-                        message_id = envelope.message_id(),
+                        generation_id = envelope.generation_id(),
                         attempt = attempt_index,
                         outcome = "failed-deterministic";
                         "generation attempt settled, deterministic failure"
@@ -971,7 +976,7 @@ impl Responder for GenerationResponder {
                             served_model: generated.served_model.clone(),
                             served_provider: generated.upstream_provider.clone(),
                             request_id: generated.request_id.clone(),
-                            generation_id: generated.generation_id.clone(),
+                            provider_generation_id: generated.generation_id.clone(),
                             fallback_reason: last_error_message(&last_error),
                             cost_estimated: generated.usage.cost_estimated,
                             outcome: LegOutcome::FailedDeterministic,
@@ -986,7 +991,7 @@ impl Responder for GenerationResponder {
                         // the reply text is missing. The ledger keeps the
                         // billed steps, like the source per-step recording —
                         // the failed callback itself carries no usage.
-                        self.record_steps(envelope.message_id(), &generated.usage_steps)
+                        self.record_steps(envelope.generation_id(), &generated.usage_steps)
                             .await;
                         record_tool_calls(&attempt, &generated.tool_calls);
                         attempt.set_steering_applied(session.applied().to_vec(), 0);
@@ -994,7 +999,7 @@ impl Responder for GenerationResponder {
                         attempt.settle(provenance.failed(&bounds_json, legs, message));
                         log::debug!(
                             narrative = "attempt-outcome",
-                            message_id = envelope.message_id(),
+                            generation_id = envelope.generation_id(),
                             attempt = attempt_index,
                             outcome = "failed-deterministic";
                             "generation attempt settled, deterministic failure"
@@ -1022,7 +1027,7 @@ impl Responder for GenerationResponder {
                         served_model: generated.served_model.clone(),
                         served_provider: served_provider.clone(),
                         request_id: generated.request_id.clone(),
-                        generation_id: generated.generation_id.clone(),
+                        provider_generation_id: generated.generation_id.clone(),
                         fallback_reason: last_error_message(&last_error),
                         cost_estimated: generated.usage.cost_estimated,
                         outcome: LegOutcome::Completed,
@@ -1035,7 +1040,7 @@ impl Responder for GenerationResponder {
                     });
                     log::debug!(
                         narrative = "inference-leg",
-                        message_id = envelope.message_id(),
+                        generation_id = envelope.generation_id(),
                         attempt = attempt_index,
                         requested_service = route.service.as_str(),
                         requested_model = route.model,
@@ -1046,7 +1051,7 @@ impl Responder for GenerationResponder {
                         outcome = "completed";
                         "inference leg completed"
                     );
-                    self.record_steps(envelope.message_id(), &generated.usage_steps)
+                    self.record_steps(envelope.generation_id(), &generated.usage_steps)
                         .await;
                     let extra = build_delivered_extra(
                         envelope,
@@ -1064,7 +1069,7 @@ impl Responder for GenerationResponder {
                     attempt.settle(provenance.delivered(&bounds_json, legs, &reply_text));
                     log::debug!(
                         narrative = "attempt-outcome",
-                        message_id = envelope.message_id(),
+                        generation_id = envelope.generation_id(),
                         attempt = attempt_index,
                         outcome = "delivered",
                         prompt_name = served.core.name,
@@ -1093,7 +1098,7 @@ impl Responder for GenerationResponder {
         attempt.settle(provenance.failed(&bounds_json, legs, &message));
         log::debug!(
             narrative = "attempt-outcome",
-            message_id = envelope.message_id(),
+            generation_id = envelope.generation_id(),
             attempt = attempt_index,
             outcome = "failed-retryable";
             "generation attempt settled, retryable failure"

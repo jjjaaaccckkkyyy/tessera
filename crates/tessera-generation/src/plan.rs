@@ -60,7 +60,7 @@ pub struct PlanReporter {
     emitter: OutletEmitter,
     agent_id: String,
     interface_id: String,
-    message_id: String,
+    generation_id: String,
     attempt_id: String,
     notified_iteration: AtomicU64,
 }
@@ -71,7 +71,7 @@ impl std::fmt::Debug for PlanReporter {
             .field("report_plan", &self.emitter.report_plan_enabled())
             .field("agent_id", &self.agent_id)
             .field("interface_id", &self.interface_id)
-            .field("message_id", &self.message_id)
+            .field("generation_id", &self.generation_id)
             .field("attempt_id", &self.attempt_id)
             .finish()
     }
@@ -83,14 +83,14 @@ impl PlanReporter {
         emitter: OutletEmitter,
         agent_id: impl Into<String>,
         interface_id: impl Into<String>,
-        message_id: impl Into<String>,
+        generation_id: impl Into<String>,
         attempt_id: impl Into<String>,
     ) -> Self {
         Self {
             emitter,
             agent_id: agent_id.into(),
             interface_id: interface_id.into(),
-            message_id: message_id.into(),
+            generation_id: generation_id.into(),
             attempt_id: attempt_id.into(),
             notified_iteration: AtomicU64::new(0),
         }
@@ -130,7 +130,7 @@ impl PlanHook for PlanReporter {
         // its iteration.
         if round.blocked || !round.registered {
             log::debug!(
-                message_id:% = self.message_id,
+                generation_id:% = self.generation_id,
                 iteration = round.iteration,
                 blocked = round.blocked,
                 registered = round.registered;
@@ -152,7 +152,7 @@ impl PlanHook for PlanReporter {
         let event = match PlanEvent::new(
             &self.agent_id,
             &self.interface_id,
-            &self.message_id,
+            &self.generation_id,
             &self.attempt_id,
             round.iteration,
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -161,12 +161,12 @@ impl PlanHook for PlanReporter {
         ) {
             Ok(event) => event,
             Err(error) => {
-                log::debug!(error:%, message_id:% = self.message_id; "plan line invalid — the line is lost, generation continues");
+                log::debug!(error:%, generation_id:% = self.generation_id; "plan line invalid — the line is lost, generation continues");
                 return;
             }
         };
         log::debug!(
-            message_id:% = self.message_id,
+            generation_id:% = self.generation_id,
             iteration = round.iteration;
             "plan line submitted"
         );

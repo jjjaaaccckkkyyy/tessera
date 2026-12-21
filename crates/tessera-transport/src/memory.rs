@@ -158,7 +158,7 @@ impl MemoryBackend {
         ))
     }
 
-    pub(crate) fn ensure_for_message(
+    pub(crate) fn ensure_for_generation(
         &self,
         binding_hash: &str,
         agent_id: &str,
@@ -277,7 +277,7 @@ impl MemoryBackend {
         &self,
         id: &str,
         agent_id: &str,
-        message_id: &str,
+        generation_id: &str,
         kind: EventKind,
         payload: &Value,
         config: Config,
@@ -309,13 +309,14 @@ impl MemoryBackend {
             stream.expires_at_ms = 0;
         }
 
-        if let Some((existing_id, exp)) = stream.replies.get(message_id).cloned() {
+        if let Some((existing_id, exp)) = stream.replies.get(generation_id).cloned() {
             if exp > now {
                 if kind == EventKind::Reply {
                     let new_reply_exp = now.saturating_add(config.reply_ttl_ms());
-                    stream
-                        .replies
-                        .insert(message_id.to_owned(), (existing_id.clone(), new_reply_exp));
+                    stream.replies.insert(
+                        generation_id.to_owned(),
+                        (existing_id.clone(), new_reply_exp),
+                    );
                     if !stream.events.is_empty() {
                         stream.expires_at_ms = now.saturating_add(config.event_retention_ms);
                     }
@@ -326,7 +327,7 @@ impl MemoryBackend {
                 }
                 return Err(TransportError::ReplyAlreadyPublished.into());
             }
-            stream.replies.remove(message_id);
+            stream.replies.remove(generation_id);
         }
 
         let cutoff = StreamId {
@@ -363,7 +364,7 @@ impl MemoryBackend {
 
         if kind == EventKind::Reply {
             stream.replies.insert(
-                message_id.to_owned(),
+                generation_id.to_owned(),
                 (event_id.clone(), now.saturating_add(config.reply_ttl_ms())),
             );
         }
