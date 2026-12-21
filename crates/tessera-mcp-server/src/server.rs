@@ -1,4 +1,4 @@
-//! Inbound MCP Streamable HTTP (`POST`/`GET`/`DELETE /mcp`) + agent SSE routes.
+//! Inbound MCP Streamable HTTP (`POST`/`GET`/`DELETE /mcp`) + canonical per-agent SSE routes.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -11,15 +11,19 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use redis::aio::ConnectionManager;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tessera_auth::{
-    JwtVerifier, PUBLIC_SCOPES, Principal, protected_resource_metadata_router,
+    JwtVerifier, PUBLIC_SCOPES, VerifiedIdentity, protected_resource_metadata_router,
     www_authenticate_header,
 };
-use tessera_core::envelope::validate_envelope;
+use tessera_core::effort::Effort;
+use tessera_core::envelope::{
+    AgentIdentity, InferenceSettingsDefaults, PrepareEnvelopeInput, incompatible_effort_for,
+    missing_enabled_provider, prepare_envelope, resolve_route_settings,
+};
 use tessera_http::config::InferenceAdmission;
 use tessera_http::intake::{Inlet, InletOutcome, Owners, Push};
 use tessera_store::steering::{AppendOutcome, SteeringDeps, validate_steering_body};
@@ -62,6 +66,20 @@ struct JsonRpcRequest {
     params: Value,
 }
 
+fn core_routes<I: Inlet>() -> Router<Arc<AppState<I>>> {
+    Router::new()
+        .route(
+            "/mcp",
+            post(mcp_post::<I>)
+                .get(mcp_get::<I>)
+                .delete(mcp_delete::<I>),
+        )
+        .route("/v1/events", get(canonical_events::<I>))
+        .route("/v1/outlets/{outlet_id}/events", get(outlet_events::<I>))
+}
+
+/// Builds the standalone MCP + SSE gateway router including RFC 9728 protected-resource
+/// metadata (`/.well-known/oauth-protected-resource`), `/healthz`, and `/readyz`.
 pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
     let scopes = PUBLIC_SCOPES.iter().map(|s| (*s).to_owned()).collect();
     let prm_router = protected_resource_metadata_router(
@@ -69,23 +87,35 @@ pub fn build_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
         vec![deps.oauth_issuer_url.clone()],
         scopes,
     );
+    let readiness = deps.readiness.clone();
     let state = Arc::new(AppState {
         deps,
         sessions: SessionRegistry::default(),
     });
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz::<I>))
-        .route(
-            "/mcp",
-            post(mcp_post::<I>)
-                .get(mcp_get::<I>)
-                .delete(mcp_delete::<I>),
-        )
-        .route("/v1/outlets/{outlet_id}/events", get(outlet_events::<I>))
-        .route("/v1/agents/{agent_id}/events", get(agent_events::<I>))
+    core_routes::<I>()
         .with_state(state)
+        .route("/healthz", get(healthz))
+        .route(
+            "/readyz",
+            get(move || {
+                let readiness = readiness.clone();
+                async move { readyz_with(readiness).await }
+            }),
+        )
         .merge(prm_router)
+        .layer(axum::middleware::from_fn(http_request_span))
+}
+
+/// Builds the embedded MCP + SSE router without `/.well-known/oauth-protected-resource`,
+/// `/healthz`, or `/readyz` so all-in-one `tessera run` can merge it with `Auth::router()`
+/// without duplicate-route panics.
+pub fn build_embedded_router<I: Inlet>(deps: McpServerDeps<I>) -> Router {
+    let state = Arc::new(AppState {
+        deps,
+        sessions: SessionRegistry::default(),
+    });
+    core_routes::<I>()
+        .with_state(state)
         .layer(axum::middleware::from_fn(http_request_span))
 }
 
@@ -118,11 +148,10 @@ async fn healthz() -> Response {
     (StatusCode::OK, Json(json!({"status": "ok"}))).into_response()
 }
 
-async fn readyz<I>(State(state): State<Arc<AppState<I>>>) -> Response {
-    let Some(con) = &state.deps.readiness else {
+async fn readyz_with(readiness: Option<ConnectionManager>) -> Response {
+    let Some(mut con) = readiness else {
         return (StatusCode::OK, Json(json!({"status": "ready"}))).into_response();
     };
-    let mut con = con.clone();
     match redis::cmd("PING").query_async::<String>(&mut con).await {
         Ok(_) => (StatusCode::OK, Json(json!({"status": "ready"}))).into_response(),
         Err(_) => (
@@ -175,11 +204,16 @@ fn check_protocol_version(headers: &HeaderMap) -> Result<&'static str, Box<Respo
 async fn authenticate<I>(
     state: &AppState<I>,
     headers: &HeaderMap,
-) -> Result<Principal, Box<Response>> {
+) -> Result<VerifiedIdentity, Box<Response>> {
     check_origin(state, headers)?;
-    if let Some(principal) = state.deps.verifier.authenticate(headers).await {
-        log::debug!(subject:% = principal.sub, client_id:% = principal.client_id; "mcp request authenticated");
-        return Ok(principal);
+    if let Some(identity) = state.deps.verifier.authenticate_identity(headers).await {
+        log::debug!(
+            subject:% = identity.principal.sub,
+            client_id:% = identity.principal.client_id,
+            agent_id:% = identity.agent_id;
+            "mcp request authenticated"
+        );
+        return Ok(identity);
     }
     log::debug!("mcp request unauthorized");
     let metadata_url = format!(
@@ -236,11 +270,40 @@ fn parse_stream_cursor(headers: &HeaderMap) -> Result<String, Box<Response>> {
     if ids.next().is_some()
         || [ms, seq]
             .iter()
-            .any(|v| v.parse::<u64>().map_or(true, |n| n.to_string() != *v))
+            .any(|v| v.parse::<u64>().ok().is_none_or(|n| n.to_string() != *v))
     {
         return Err(Box::new(bad_request_json("invalid Last-Event-ID")));
     }
     Ok(raw.to_owned())
+}
+
+fn remaining_until_expiry(expires_epoch_secs: u64) -> Duration {
+    let now_ms = Utc::now().timestamp_millis();
+    let exp_ms = i128::from(expires_epoch_secs) * 1000;
+    let remaining_ms = exp_ms - i128::from(now_ms);
+    if remaining_ms <= 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(remaining_ms.min(i128::from(u64::MAX)) as u64)
+    }
+}
+
+async fn wait_for_expiry(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(ts) => tokio::time::sleep_until(ts).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn is_expired(expires_epoch_secs: u64) -> bool {
+    Utc::now().timestamp() as u64 >= expires_epoch_secs
+}
+
+fn event_generation_id(payload: &Value) -> Option<&str> {
+    payload
+        .get("generationId")
+        .or_else(|| payload.get("messageId"))
+        .and_then(Value::as_str)
 }
 
 async fn mcp_post<I: Inlet>(
@@ -248,8 +311,8 @@ async fn mcp_post<I: Inlet>(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let principal = match authenticate(&state, &headers).await {
-        Ok(p) => p,
+    let identity = match authenticate(&state, &headers).await {
+        Ok(id) => id,
         Err(resp) => return *resp,
     };
     let negotiated_header_version = match check_protocol_version(&headers) {
@@ -272,8 +335,9 @@ async fn mcp_post<I: Inlet>(
     };
 
     log::debug!(
-        subject:% = principal.sub,
-        client_id:% = principal.client_id,
+        subject:% = identity.principal.sub,
+        client_id:% = identity.principal.client_id,
+        agent_id:% = identity.agent_id,
         method:% = req.method;
         "mcp json-rpc dispatch"
     );
@@ -284,9 +348,11 @@ async fn mcp_post<I: Inlet>(
             .and_then(Value::as_str)
             .and_then(|v| SUPPORTED_MCP_VERSIONS.iter().copied().find(|s| *s == v))
             .unwrap_or(negotiated_header_version);
-        let session = state
-            .sessions
-            .create(&principal.sub, &principal.client_id, asked);
+        let session = state.sessions.create(
+            &identity.principal.sub,
+            &identity.principal.client_id,
+            asked,
+        );
         let id = req.id.unwrap_or(Value::Null);
         let body = rpc_result(
             id,
@@ -318,10 +384,11 @@ async fn mcp_post<I: Inlet>(
     // Optional session binding: if `Mcp-Session-Id` is sent, enforce strict owner binding.
     let session = if let Some(raw_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
     {
-        match state
-            .sessions
-            .get_owned(raw_sid, &principal.sub, &principal.client_id)
-        {
+        match state.sessions.get_owned(
+            raw_sid,
+            &identity.principal.sub,
+            &identity.principal.client_id,
+        ) {
             Ok(Some(s)) => Some(s),
             Ok(None) => {
                 return (
@@ -368,10 +435,10 @@ async fn mcp_post<I: Inlet>(
             )
                 .into_response()
         }
-        "resources/read" => handle_resource_read(&state, &principal, id, &req.params).await,
+        "resources/read" => handle_resource_read(&state, &identity, id, &req.params).await,
         "tools/call" => {
             let wants_sse = accepts_sse(&headers);
-            handle_tool_call(&state, &principal, session, id, &req.params, wants_sse).await
+            handle_tool_call(&state, &identity, session, id, &req.params, wants_sse).await
         }
         _ => (
             StatusCode::OK,
@@ -382,17 +449,18 @@ async fn mcp_post<I: Inlet>(
 }
 
 async fn mcp_get<I: Inlet>(State(state): State<Arc<AppState<I>>>, headers: HeaderMap) -> Response {
-    let principal = match authenticate(&state, &headers).await {
-        Ok(p) => p,
+    let identity = match authenticate(&state, &headers).await {
+        Ok(id) => id,
         Err(resp) => return *resp,
     };
     let Some(raw_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) else {
         return bad_request_json("Mcp-Session-Id header is required for GET /mcp");
     };
-    let session = match state
-        .sessions
-        .get_owned(raw_sid, &principal.sub, &principal.client_id)
-    {
+    let session = match state.sessions.get_owned(
+        raw_sid,
+        &identity.principal.sub,
+        &identity.principal.client_id,
+    ) {
         Ok(Some(s)) => s,
         Ok(None) => {
             return (
@@ -408,12 +476,13 @@ async fn mcp_get<I: Inlet>(State(state): State<Arc<AppState<I>>>, headers: Heade
     let mut rx = session.subscribe();
     let replay = session.replay_after(after_seq);
     let shutdown = state.deps.shutdown.clone();
-    let expires = principal.exp;
+    let expires = identity.effective_exp();
+    let expiry_deadline = tokio::time::Instant::now().checked_add(remaining_until_expiry(expires));
 
     let stream = async_stream::stream! {
         let mut last_seq = after_seq;
         for frame in replay {
-            if shutdown.is_cancelled() || chrono::Utc::now().timestamp() as u64 >= expires {
+            if shutdown.is_cancelled() || is_expired(expires) {
                 return;
             }
             last_seq = frame.seq;
@@ -425,12 +494,13 @@ async fn mcp_get<I: Inlet>(State(state): State<Arc<AppState<I>>>, headers: Heade
             );
         }
         loop {
-            if shutdown.is_cancelled() || chrono::Utc::now().timestamp() as u64 >= expires {
+            if shutdown.is_cancelled() || is_expired(expires) {
                 break;
             }
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
+                () = wait_for_expiry(expiry_deadline) => break,
                 res = rx.recv() => match res {
                     Ok(frame) if frame.seq > last_seq => {
                         last_seq = frame.seq;
@@ -473,17 +543,18 @@ async fn mcp_delete<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate(&state, &headers).await {
-        Ok(p) => p,
+    let identity = match authenticate(&state, &headers).await {
+        Ok(id) => id,
         Err(resp) => return *resp,
     };
     let Some(raw_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) else {
         return bad_request_json("Mcp-Session-Id header is required");
     };
-    match state
-        .sessions
-        .remove_owned(raw_sid, &principal.sub, &principal.client_id)
-    {
+    match state.sessions.remove_owned(
+        raw_sid,
+        &identity.principal.sub,
+        &identity.principal.client_id,
+    ) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => (
             StatusCode::NOT_FOUND,
@@ -494,81 +565,32 @@ async fn mcp_delete<I: Inlet>(
     }
 }
 
-async fn outlet_events<I: Inlet>(
+/// Canonical per-agent SSE endpoint: resolves/refreshes the owner's stable
+/// `Streams::ensure_for_agent` outlet and streams deltas, `plan`, and `reply`
+/// events across generations, closing cleanly at `min(access_token.exp, id_token.exp)`.
+async fn canonical_events<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
-    Path(outlet_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate(&state, &headers).await {
-        Ok(p) => p,
+    let identity = match authenticate(&state, &headers).await {
+        Ok(id) => id,
         Err(resp) => return *resp,
     };
-    if !principal.has_scope("outlets:read") {
+    if !identity.principal.has_scope("outlets:read") {
         return forbidden_json("missing scope outlets:read");
     }
     let after = match parse_stream_cursor(&headers) {
         Ok(c) => c,
         Err(resp) => return *resp,
     };
-    let agent_id = match state
-        .deps
-        .streams
-        .agent(&outlet_id, &principal.sub, &principal.client_id)
-        .await
-    {
-        Ok(Some(a)) => a,
-        Ok(None) => return forbidden_json("outlet not owned by principal"),
-        Err(_) => return service_unavailable(),
-    };
-    match state
-        .deps
-        .owners
-        .owns_agent(&principal.sub, &principal.client_id, &agent_id)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => return forbidden_json("agent not owned by principal"),
-        Err(_) => return service_unavailable(),
-    }
-    stream_outlet_sse(
-        state.deps.streams.clone(),
-        outlet_id,
-        after,
-        principal.exp,
-        state.deps.shutdown.clone(),
-    )
-    .await
-}
-
-/// Direct agent SSE endpoint: provisions a fresh SSE outlet for an owned agent
-/// and immediately streams events on it (returning `X-Outlet-Id` header so
-/// callers can target it in subsequent `send_message` calls).
-async fn agent_events<I: Inlet>(
-    State(state): State<Arc<AppState<I>>>,
-    Path(agent_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let principal = match authenticate(&state, &headers).await {
-        Ok(p) => p,
-        Err(resp) => return *resp,
-    };
-    if !principal.has_scope("outlets:read") || !principal.has_scope("outlets:write") {
-        return forbidden_json("missing required outlet scopes");
-    }
-    match state
-        .deps
-        .owners
-        .owns_agent(&principal.sub, &principal.client_id, &agent_id)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => return forbidden_json("agent not owned by principal"),
-        Err(_) => return service_unavailable(),
-    }
     let outlet_id = match state
         .deps
         .streams
-        .register(&agent_id, &principal.sub, &principal.client_id)
+        .ensure_for_agent(
+            &identity.agent_id,
+            &identity.principal.sub,
+            &identity.principal.client_id,
+        )
         .await
     {
         Ok(id) => id,
@@ -577,8 +599,8 @@ async fn agent_events<I: Inlet>(
     let mut resp = stream_outlet_sse(
         state.deps.streams.clone(),
         outlet_id.clone(),
-        "0-0".to_owned(),
-        principal.exp,
+        after,
+        identity.effective_exp(),
         state.deps.shutdown.clone(),
     )
     .await;
@@ -589,6 +611,46 @@ async fn agent_events<I: Inlet>(
     resp
 }
 
+async fn outlet_events<I: Inlet>(
+    State(state): State<Arc<AppState<I>>>,
+    Path(outlet_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let identity = match authenticate(&state, &headers).await {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    if !identity.principal.has_scope("outlets:read") {
+        return forbidden_json("missing scope outlets:read");
+    }
+    let after = match parse_stream_cursor(&headers) {
+        Ok(c) => c,
+        Err(resp) => return *resp,
+    };
+    match state
+        .deps
+        .streams
+        .agent(
+            &outlet_id,
+            &identity.principal.sub,
+            &identity.principal.client_id,
+        )
+        .await
+    {
+        Ok(Some(registered_agent)) if registered_agent == identity.agent_id => {}
+        Ok(Some(_)) | Ok(None) => return forbidden_json("outlet not owned by principal"),
+        Err(_) => return service_unavailable(),
+    }
+    stream_outlet_sse(
+        state.deps.streams.clone(),
+        outlet_id,
+        after,
+        identity.effective_exp(),
+        state.deps.shutdown.clone(),
+    )
+    .await
+}
+
 async fn stream_outlet_sse(
     streams: Streams,
     outlet_id: String,
@@ -596,19 +658,21 @@ async fn stream_outlet_sse(
     expires: u64,
     shutdown: CancellationToken,
 ) -> Response {
-    let mut sub = streams.subscribe(&outlet_id).await.unwrap_or_else(|_| {
-        // Fall back to non-live polling when Pub/Sub is temporarily unreachable.
-        futures::executor::block_on(Streams::memory().subscribe("")).unwrap()
-    });
+    // Subscribe BEFORE reading durable history so zero live signals or fast writes are missed.
+    let mut sub = streams
+        .subscribe(&outlet_id)
+        .await
+        .unwrap_or_else(|_| futures::executor::block_on(Streams::memory().subscribe("")).unwrap());
     let poll = if sub.is_live() {
         Duration::from_secs(5)
     } else {
         Duration::from_millis(250)
     };
+    let expiry_deadline = tokio::time::Instant::now().checked_add(remaining_until_expiry(expires));
     let events = async_stream::stream! {
         let mut after = after;
         'outer: loop {
-            if shutdown.is_cancelled() || chrono::Utc::now().timestamp() as u64 >= expires {
+            if shutdown.is_cancelled() || is_expired(expires) {
                 break;
             }
             loop {
@@ -629,20 +693,21 @@ async fn stream_outlet_sse(
                 }
             }
             loop {
-                if shutdown.is_cancelled() || chrono::Utc::now().timestamp() as u64 >= expires {
+                if shutdown.is_cancelled() || is_expired(expires) {
                     break 'outer;
                 }
                 if sub.is_live() {
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break 'outer,
+                        () = wait_for_expiry(expiry_deadline) => break 'outer,
                         sig = sub.recv() => match sig {
                             Some(LiveSignal::DurableWake { .. }) | None => break,
                             Some(LiveSignal::Delta { message_id, kind, text }) => {
                                 yield Ok::<_, Infallible>(
                                     Event::default()
                                         .event(kind)
-                                        .data(json!({"messageId": message_id, "text": text}).to_string()),
+                                        .data(json!({"generationId": message_id, "text": text}).to_string()),
                                 );
                             }
                         },
@@ -652,6 +717,7 @@ async fn stream_outlet_sse(
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break 'outer,
+                        () = wait_for_expiry(expiry_deadline) => break 'outer,
                         _ = tokio::time::sleep(poll) => break,
                     }
                 }
@@ -670,11 +736,11 @@ async fn stream_outlet_sse(
 
 async fn handle_resource_read<I: Inlet>(
     state: &AppState<I>,
-    principal: &Principal,
+    identity: &VerifiedIdentity,
     id: Value,
     params: &Value,
 ) -> Response {
-    if !principal.has_scope("outlets:read") {
+    if !identity.principal.has_scope("outlets:read") {
         return forbidden_json("missing scope outlets:read");
     }
     let Some(uri) = params.get("uri").and_then(Value::as_str) else {
@@ -690,11 +756,15 @@ async fn handle_resource_read<I: Inlet>(
     match state
         .deps
         .streams
-        .agent(outlet_id, &principal.sub, &principal.client_id)
+        .agent(
+            outlet_id,
+            &identity.principal.sub,
+            &identity.principal.client_id,
+        )
         .await
     {
-        Ok(Some(_)) => {}
-        Ok(None) => return forbidden_json("outlet not owned by principal"),
+        Ok(Some(registered_agent)) if registered_agent == identity.agent_id => {}
+        Ok(Some(_)) | Ok(None) => return forbidden_json("outlet not owned by principal"),
         Err(_) => return service_unavailable(),
     }
     let events = match state.deps.streams.read(outlet_id, "0-0").await {
@@ -713,7 +783,7 @@ async fn handle_resource_read<I: Inlet>(
 
 async fn handle_tool_call<I: Inlet>(
     state: &Arc<AppState<I>>,
-    principal: &Principal,
+    identity: &VerifiedIdentity,
     session: Option<Arc<McpSession>>,
     id: Value,
     params: &Value,
@@ -727,8 +797,9 @@ async fn handle_tool_call<I: Inlet>(
             .into_response();
     };
     log::debug!(
-        subject:% = principal.sub,
-        client_id:% = principal.client_id,
+        subject:% = identity.principal.sub,
+        client_id:% = identity.principal.client_id,
+        agent_id:% = identity.agent_id,
         tool = name,
         wants_sse;
         "mcp tool call"
@@ -738,41 +809,20 @@ async fn handle_tool_call<I: Inlet>(
         .cloned()
         .unwrap_or_else(|| json!({}));
     match name {
-        "create_agent" => {
-            if !principal.has_scope("agents:write") {
-                return forbidden_json("missing scope agents:write");
-            }
-            match state
-                .deps
-                .owners
-                .create_agent(&principal.sub, &principal.client_id)
-                .await
-            {
-                Ok(agent_id) => tool_json_ok(id, json!({ "agentId": agent_id })),
-                Err(_) => service_unavailable(),
-            }
-        }
         "list_tasks" => {
-            if !principal.has_scope("tasks:read") {
+            if !identity.principal.has_scope("tasks:read") {
                 return forbidden_json("missing scope tasks:read");
             }
-            let Some(agent_id) = args.get("agentId").and_then(Value::as_str) else {
-                return tool_error(id, "agentId is required");
-            };
-            match state
-                .deps
-                .owners
-                .owns_agent(&principal.sub, &principal.client_id, agent_id)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => return forbidden_json("agent not owned by principal"),
-                Err(_) => return service_unavailable(),
+            if !args.is_object() {
+                return tool_error(id, "arguments must be an object");
+            }
+            if args.get("agentId").is_some() {
+                return tool_error(id, "agentId is not accepted; it is derived from X-Id-Token");
             }
             let Some((lister, max)) = &state.deps.tasks else {
                 return tool_json_ok(id, json!({ "tasks": [] }));
             };
-            match lister.list_live(agent_id.to_owned()).await {
+            match lister.list_live(identity.agent_id.clone()).await {
                 Ok(mut items) => {
                     items.truncate(*max);
                     tool_json_ok(id, json!({ "tasks": items }))
@@ -780,34 +830,45 @@ async fn handle_tool_call<I: Inlet>(
                 Err(_) => service_unavailable(),
             }
         }
-        "steer_message" => {
-            if !principal.has_scope("steering:write") {
+        "steer_generation" => {
+            if !identity.principal.has_scope("steering:write") {
                 return forbidden_json("missing scope steering:write");
             }
-            let Some(message_id) = args.get("messageId").and_then(Value::as_str) else {
-                return tool_error(id, "messageId is required");
+            if !args.is_object() {
+                return tool_error(id, "arguments must be an object");
+            }
+            let Some(generation_id) = args
+                .get("generationId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return tool_error(id, "generationId is required");
             };
             let Some(text) = args.get("text").and_then(Value::as_str) else {
                 return tool_error(id, "text is required");
             };
+            let steering_id = match args.get("steeringId") {
+                None => uuid::Uuid::new_v4().to_string(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return tool_error(id, "steeringId must be a string"),
+            };
             match state
                 .deps
                 .owners
-                .owns_message(&principal.sub, &principal.client_id, message_id)
+                .owns_generation(
+                    &identity.principal.sub,
+                    &identity.principal.client_id,
+                    generation_id,
+                )
                 .await
             {
                 Ok(true) => {}
-                Ok(false) => return forbidden_json("message not owned by principal"),
+                Ok(false) => return forbidden_json("generation not owned by principal"),
                 Err(_) => return service_unavailable(),
             }
             let Some(deps) = &state.deps.steering else {
                 return service_unavailable();
             };
-            let steering_id = args
-                .get("steeringId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let entry = match validate_steering_body(
                 &json!({"steeringId": steering_id, "text": text}),
                 deps.knobs.max_text_bytes,
@@ -818,23 +879,22 @@ async fn handle_tool_call<I: Inlet>(
             match tessera_store::steering::append(
                 &mut deps.redis.clone(),
                 &deps.keys,
-                message_id,
+                generation_id,
                 &entry,
                 &deps.knobs,
             )
             .await
             {
-                Ok(AppendOutcome::Accepted | AppendOutcome::Duplicate) => {
-                    tool_json_ok(id, json!({ "accepted": true }))
-                }
-                Ok(AppendOutcome::Settled) => tool_error(id, "message already settled"),
+                Ok(AppendOutcome::Accepted | AppendOutcome::Duplicate) => tool_json_ok(
+                    id,
+                    json!({ "accepted": true, "generationId": generation_id }),
+                ),
+                Ok(AppendOutcome::Settled) => tool_error(id, "generation already settled"),
                 Ok(AppendOutcome::Overflow) => tool_error(id, "steering cap exceeded"),
                 Err(_) => service_unavailable(),
             }
         }
-        "send_message" => {
-            handle_send_message(state, principal, session, id, &args, wants_sse).await
-        }
+        "send_prompt" => handle_send_prompt(state, identity, session, id, &args, wants_sse).await,
         _ => (
             StatusCode::OK,
             Json(rpc_error(id, -32602, &format!("unknown tool: {name}"))),
@@ -843,97 +903,182 @@ async fn handle_tool_call<I: Inlet>(
     }
 }
 
-async fn handle_send_message<I: Inlet>(
+fn optional_string(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+async fn handle_send_prompt<I: Inlet>(
     state: &Arc<AppState<I>>,
-    principal: &Principal,
+    identity: &VerifiedIdentity,
     session: Option<Arc<McpSession>>,
     id: Value,
     args: &Value,
     wants_sse: bool,
 ) -> Response {
-    if !principal.has_scope("envelopes:write") {
-        return forbidden_json("missing scope envelopes:write");
+    if !identity.principal.has_scope("prompts:write") {
+        return forbidden_json("missing scope prompts:write");
     }
-    let Some(message_text) = args
-        .get("message")
-        .or_else(|| args.get("prompt"))
+    if !args.is_object() {
+        return tool_error(id, "arguments must be an object");
+    }
+    if args.get("agentId").is_some() {
+        return tool_error(id, "agentId is not accepted; it is derived from X-Id-Token");
+    }
+    if args.get("agentName").is_some() {
+        return tool_error(
+            id,
+            "agentName is not accepted; it is derived from X-Id-Token",
+        );
+    }
+    let Some(prompt) = args
+        .get("prompt")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     else {
-        return tool_error(id, "message (non-empty string) is required");
+        return tool_error(id, "prompt (non-empty string) is required");
     };
 
-    let agent_id = match args.get("agentId").and_then(Value::as_str) {
-        Some(aid) => {
-            match state
-                .deps
-                .owners
-                .owns_agent(&principal.sub, &principal.client_id, aid)
-                .await
-            {
-                Ok(true) => aid.to_owned(),
-                Ok(false) => return forbidden_json("agent not owned by principal"),
-                Err(_) => return service_unavailable(),
-            }
-        }
-        None => {
-            if !principal.has_scope("agents:write") {
-                return forbidden_json("missing scope agents:write to auto-create agent");
-            }
-            match state
-                .deps
-                .owners
-                .create_agent(&principal.sub, &principal.client_id)
-                .await
-            {
-                Ok(aid) => aid,
-                Err(_) => return service_unavailable(),
-            }
-        }
+    let generation_id_arg = match optional_string(args, "generationId") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(id, &msg),
     };
-
-    let message_id = args
-        .get("messageId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let interface_id = args
-        .get("interfaceId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("mcp")
-        .to_owned();
-    let session_id = match args.get("sessionId") {
+    let session_id = match optional_string(args, "sessionId") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(id, &msg),
+    };
+    let interface_id = match optional_string(args, "interfaceId") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(id, &msg),
+    };
+    let explicit_outlet_id = match optional_string(args, "outletId") {
+        Ok(Some(s)) if s.trim().is_empty() => {
+            return tool_error(id, "outletId must be a non-empty string");
+        }
+        Ok(v) => v,
+        Err(msg) => return tool_error(id, &msg),
+    };
+    let wait_for_reply = match optional_bool(args, "waitForReply") {
+        Ok(v) => v.unwrap_or(true),
+        Err(msg) => return tool_error(id, &msg),
+    };
+    let report_plan = match optional_bool(args, "reportPlan") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(id, &msg),
+    };
+    let effort = match optional_string(args, "effort") {
+        Ok(v) => v,
+        Err(msg) => return tool_error(id, &msg),
+    };
+    let max_output_tokens = match args.get("maxOutputTokens") {
         None => None,
-        Some(Value::String(raw)) => Some(raw.clone()),
-        Some(_) => return tool_error(id, "sessionId must be a string"),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) => Some(v),
+            None => return tool_error(id, "maxOutputTokens must be a non-negative integer"),
+        },
+        Some(_) => return tool_error(id, "maxOutputTokens must be a non-negative integer"),
     };
-    let wait_for_reply = args
-        .get("waitForReply")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let temperature = match args.get("temperature") {
+        None => None,
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(v) => Some(v),
+            None => return tool_error(id, "temperature must be a number"),
+        },
+        Some(_) => return tool_error(id, "temperature must be a number"),
+    };
+    let inference = args.get("inference").cloned();
 
-    // Bind message ownership first, then resolve or idempotently provision SSE outlet.
-    match state
-        .deps
-        .owners
-        .bind_message(&principal.sub, &principal.client_id, &agent_id, &message_id)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => return forbidden_json("messageId belongs to another principal"),
-        Err(_) => return service_unavailable(),
+    let agent_identity = AgentIdentity {
+        agent_id: identity.agent_id.clone(),
+        agent_name: identity.agent_name.clone(),
+    };
+    let input = PrepareEnvelopeInput {
+        prompt: prompt.to_owned(),
+        generation_id: generation_id_arg,
+        session_id,
+        interface_id,
+        report_plan,
+        inference,
+        effort,
+        max_output_tokens,
+        temperature,
+        ..PrepareEnvelopeInput::default()
+    };
+    let mut envelope = match prepare_envelope(
+        &agent_identity,
+        input,
+        &state.deps.inference.default_route,
+        Utc::now(),
+    ) {
+        Ok(env) => env,
+        Err(detail) => return tool_error(id, &detail),
+    };
+
+    // Enforce fleet provider and effort admission rules before binding ownership or streams.
+    let admission = &state.deps.inference;
+    let policy = envelope.inference_policy();
+    if let Some(missing) = missing_enabled_provider(
+        &policy,
+        admission.openrouter_enabled,
+        admission.isoquant_enabled,
+    ) {
+        return tool_error(id, &format!("inference: {missing}"));
+    }
+    let asked_effort = envelope
+        .effort()
+        .and_then(|word| word.parse::<Effort>().ok());
+    let defaults = InferenceSettingsDefaults {
+        effort_default: admission.effort_default,
+        effort_max: admission.effort_max,
+        max_output_tokens: admission.max_output_tokens,
+        temperature: admission.temperature,
+    };
+    if let Some(issue) = incompatible_effort_for(&policy, |route| {
+        resolve_route_settings(
+            route,
+            asked_effort,
+            envelope.max_output_tokens(),
+            envelope.temperature(),
+            defaults,
+        )
+        .effort
+    }) {
+        return tool_error(id, &format!("inference: {issue}"));
     }
 
-    let outlet_id = if let Some(explicit) = args.get("outletId").and_then(Value::as_str) {
+    let agent_id = envelope.agent_id().to_owned();
+    let generation_id = envelope.generation_id().to_owned();
+    let interface_id_final = envelope.interface_id().to_owned();
+    let session_id_log = envelope.session_id().to_owned();
+
+    // Resolve explicit owned outlet or idempotent canonical per-agent SSE stream.
+    let (outlet_id, events_url) = if let Some(explicit) = explicit_outlet_id {
         match state
             .deps
             .streams
-            .authorized(explicit, &agent_id, &principal.sub, &principal.client_id)
+            .authorized(
+                &explicit,
+                &agent_id,
+                &identity.principal.sub,
+                &identity.principal.client_id,
+            )
             .await
         {
-            Ok(true) => explicit.to_owned(),
+            Ok(true) => {
+                let url = format!("/v1/outlets/{explicit}/events");
+                (explicit, url)
+            }
             Ok(false) => return forbidden_json("outlet not owned by principal"),
             Err(_) => return service_unavailable(),
         }
@@ -941,25 +1086,45 @@ async fn handle_send_message<I: Inlet>(
         match state
             .deps
             .streams
-            .ensure_for_message(&agent_id, &principal.sub, &principal.client_id, &message_id)
+            .ensure_for_agent(
+                &agent_id,
+                &identity.principal.sub,
+                &identity.principal.client_id,
+            )
             .await
         {
-            Ok(oid) => oid,
+            Ok(oid) => (oid, "/v1/events".to_owned()),
             Err(_) => return service_unavailable(),
         }
     };
 
+    match state
+        .deps
+        .owners
+        .bind_generation(
+            &identity.principal.sub,
+            &identity.principal.client_id,
+            &agent_id,
+            &generation_id,
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return forbidden_json("generationId belongs to another principal"),
+        Err(_) => return service_unavailable(),
+    }
+
+    envelope.set_sse_outlet_id(outlet_id.clone());
     if let Some(sess) = &session {
         sess.record_outlet(agent_id.clone(), outlet_id.clone());
     }
 
-    let session_id_log = session_id.as_deref().unwrap_or("default").to_owned();
     tessera_core::log_context::with_fields(
         [
-            ("message_id", message_id.clone()),
+            ("generation_id", generation_id.clone()),
             ("agent_id", agent_id.clone()),
             ("session_id", session_id_log),
-            ("interface_id", interface_id.clone()),
+            ("interface_id", interface_id_final.clone()),
             ("outlet_service", "sse".to_owned()),
             ("outlet_id", outlet_id.clone()),
             ("wait_for_reply", wait_for_reply.to_string()),
@@ -972,62 +1137,39 @@ async fn handle_send_message<I: Inlet>(
                 .streams
                 .subscribe(&outlet_id)
                 .await
-                .unwrap_or_else(|_| futures::executor::block_on(Streams::memory().subscribe("")).unwrap());
+                .unwrap_or_else(|_| {
+                    futures::executor::block_on(Streams::memory().subscribe("")).unwrap()
+                });
 
-            let queued_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-            let mut wire = json!({
-                "v": 1,
-                "agentId": agent_id,
-                "interfaceId": interface_id,
-                "messageId": message_id,
-                "messageText": message_text,
-                "queuedAt": queued_at,
-                "outlet": {
-                    "service": "sse",
-                    "target": {
-                        "outletId": outlet_id
-                    }
-                },
-                "triage": { "confidence": 1, "gate": 0.5, "questions": [] }
-            });
-            if let Some(sid) = session_id {
-                wire["sessionId"] = Value::String(sid);
-            }
-            let envelope = match validate_envelope(&wire, &state.deps.inference.default_route) {
-                Ok(e) => e,
-                Err(detail) => return tool_error(id, &detail),
-            };
             let push = Push {
-                message_id: envelope.message_id().to_owned(),
-                agent_id: envelope.agent_id().to_owned(),
-                interface_id: envelope.interface_id().to_owned(),
+                message_id: generation_id.clone(),
+                agent_id: agent_id.clone(),
+                interface_id: interface_id_final,
                 envelope_json: envelope.to_json(),
             };
             let duplicate = match state.deps.inlet.push(push).await {
                 InletOutcome::Accepted { .. } => {
-                    log::debug!("mcp send_message accepted by inlet");
+                    log::debug!("mcp send_prompt accepted by inlet");
                     false
                 }
                 InletOutcome::Duplicate => {
-                    log::debug!("mcp send_message duplicate absorbed by inlet");
+                    log::debug!("mcp send_prompt duplicate absorbed by inlet");
                     true
                 }
                 _ => {
-                    log::debug!("mcp send_message rejected by inlet");
+                    log::debug!("mcp send_prompt rejected by inlet");
                     return service_unavailable();
                 }
             };
 
-            let events_url = format!("/v1/outlets/{outlet_id}/events");
             if !wait_for_reply {
-                // Forward background events to the MCP session's GET /mcp SSE stream if present.
                 if let Some(sess) = session {
                     let streams = state.deps.streams.clone();
                     let oid = outlet_id.clone();
-                    let mid = message_id.clone();
+                    let gid = generation_id.clone();
                     let shutdown = state.deps.shutdown.clone();
                     tessera_core::log_context::spawn_with_context(async move {
-                        forward_outlet_to_session(streams, sub, oid, mid, sess, shutdown).await;
+                        forward_outlet_to_session(streams, sub, oid, gid, sess, shutdown).await;
                     });
                 }
                 return tool_json_ok(
@@ -1036,7 +1178,7 @@ async fn handle_send_message<I: Inlet>(
                         "accepted": true,
                         "duplicate": duplicate,
                         "agentId": agent_id,
-                        "messageId": message_id,
+                        "generationId": generation_id,
                         "outletId": outlet_id,
                         "eventsUrl": events_url,
                     }),
@@ -1059,14 +1201,14 @@ async fn handle_send_message<I: Inlet>(
                         if let Ok(batch) = streams.read(&outlet_id, &after).await {
                             for event in batch {
                                 after = event.id.clone();
-                                let matches_msg = event.payload.get("messageId").and_then(Value::as_str) == Some(message_id.as_str());
-                                if event.kind == "plan" && matches_msg {
+                                let matches_gen = event_generation_id(&event.payload) == Some(generation_id.as_str());
+                                if event.kind == "plan" && matches_gen {
                                     progress += 1;
                                     let notif = json!({
                                         "jsonrpc": "2.0",
                                         "method": "notifications/progress",
                                         "params": {
-                                            "progressToken": message_id,
+                                            "progressToken": generation_id,
                                             "progress": progress,
                                             "message": event.payload.get("text").and_then(Value::as_str).unwrap_or(""),
                                             "kind": "plan"
@@ -1076,10 +1218,10 @@ async fn handle_send_message<I: Inlet>(
                                         sess.emit(notif.clone());
                                     }
                                     yield Ok::<_, Infallible>(Event::default().id(&after).event("message").data(notif.to_string()));
-                                } else if event.kind == "reply" && matches_msg {
+                                } else if event.kind == "reply" && matches_gen {
                                     let final_body = json!({
                                         "agentId": agent_id,
-                                        "messageId": message_id,
+                                        "generationId": generation_id,
                                         "outletId": outlet_id,
                                         "eventsUrl": events_url,
                                         "duplicate": duplicate,
@@ -1113,13 +1255,13 @@ async fn handle_send_message<I: Inlet>(
                             () = shutdown.cancelled() => break 'outer,
                             _ = tokio::time::sleep_until(deadline) => continue,
                             sig = sub.recv(), if sub.is_live() => match sig {
-                                Some(LiveSignal::Delta { message_id: mid, kind, text }) if mid == message_id => {
+                                Some(LiveSignal::Delta { message_id: gid, kind, text }) if gid == generation_id => {
                                     progress += 1;
                                     let notif = json!({
                                         "jsonrpc": "2.0",
                                         "method": "notifications/progress",
                                         "params": {
-                                            "progressToken": message_id,
+                                            "progressToken": generation_id,
                                             "progress": progress,
                                             "message": text,
                                             "kind": kind
@@ -1162,12 +1304,11 @@ async fn handle_send_message<I: Inlet>(
                     for event in batch {
                         after = event.id;
                         if event.kind == "reply"
-                            && event.payload.get("messageId").and_then(Value::as_str)
-                                == Some(message_id.as_str())
+                            && event_generation_id(&event.payload) == Some(generation_id.as_str())
                         {
                             let final_body = json!({
                                 "agentId": agent_id,
-                                "messageId": message_id,
+                                "generationId": generation_id,
                                 "outletId": outlet_id,
                                 "eventsUrl": events_url,
                                 "duplicate": duplicate,
@@ -1189,15 +1330,15 @@ async fn handle_send_message<I: Inlet>(
                     () = state.deps.shutdown.cancelled() => continue,
                     _ = tokio::time::sleep_until(deadline) => continue,
                     sig = sub.recv(), if sub.is_live() => {
-                        if let Some(LiveSignal::Delta { message_id: mid, kind, text }) = sig
-                            && mid == message_id
+                        if let Some(LiveSignal::Delta { message_id: gid, kind, text }) = sig
+                            && gid == generation_id
                             && let Some(sess) = &session
                         {
                             sess.emit(json!({
                                 "jsonrpc": "2.0",
                                 "method": "notifications/progress",
                                 "params": {
-                                    "progressToken": message_id,
+                                    "progressToken": generation_id,
                                     "message": text,
                                     "kind": kind
                                 }
@@ -1216,7 +1357,7 @@ async fn forward_outlet_to_session(
     streams: Streams,
     mut sub: tessera_transport::LiveSubscription,
     outlet_id: String,
-    message_id: String,
+    generation_id: String,
     session: Arc<McpSession>,
     shutdown: CancellationToken,
 ) {
@@ -1230,15 +1371,14 @@ async fn forward_outlet_to_session(
         if let Ok(batch) = streams.read(&outlet_id, &after).await {
             for event in batch {
                 after = event.id;
-                let matches = event.payload.get("messageId").and_then(Value::as_str)
-                    == Some(message_id.as_str());
+                let matches = event_generation_id(&event.payload) == Some(generation_id.as_str());
                 if event.kind == "plan" && matches {
                     progress += 1;
                     session.emit(json!({
                         "jsonrpc": "2.0",
                         "method": "notifications/progress",
                         "params": {
-                            "progressToken": message_id,
+                            "progressToken": generation_id,
                             "progress": progress,
                             "message": event.payload.get("text").and_then(Value::as_str).unwrap_or(""),
                             "kind": "plan"
@@ -1252,7 +1392,7 @@ async fn forward_outlet_to_session(
                             "level": "info",
                             "data": {
                                 "outletId": outlet_id,
-                                "messageId": message_id,
+                                "generationId": generation_id,
                                 "reply": event.payload
                             }
                         }
@@ -1271,15 +1411,15 @@ async fn forward_outlet_to_session(
             () = shutdown.cancelled() => break,
             _ = tokio::time::sleep_until(deadline) => break,
             sig = sub.recv(), if sub.is_live() => {
-                if let Some(LiveSignal::Delta { message_id: mid, kind, text }) = sig
-                    && mid == message_id
+                if let Some(LiveSignal::Delta { message_id: gid, kind, text }) = sig
+                    && gid == generation_id
                 {
                     progress += 1;
                     session.emit(json!({
                         "jsonrpc": "2.0",
                         "method": "notifications/progress",
                         "params": {
-                            "progressToken": message_id,
+                            "progressToken": generation_id,
                             "progress": progress,
                             "message": text,
                             "kind": kind
@@ -1296,39 +1436,36 @@ fn tools_list_payload() -> Value {
     json!({
         "tools": [
             {
-                "name": "create_agent",
-                "description": "Create a new owner-bound Tessera agent.",
+                "name": "send_prompt",
+                "description": "Send a prompt to the authenticated Tessera agent, defaulting to the canonical per-agent SSE stream (GET /v1/events).",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "send_message",
-                "description": "Send a user prompt to a Tessera agent, provisioning a default SSE outlet and streaming live deltas and the durable terminal reply.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["message"],
+                    "required": ["prompt"],
+                    "additionalProperties": false,
                     "properties": {
-                        "agentId": { "type": "string", "description": "Owned agentId (auto-created if omitted)." },
-                        "message": { "type": "string", "description": "Prompt text for the agent." },
-                        "interfaceId": { "type": "string", "description": "Conversation interface key (defaults to 'mcp')." },
+                        "prompt": { "type": "string", "description": "Prompt text for the agent." },
                         "sessionId": { "type": "string", "description": "Agent-scoped session key (defaults to 'default')." },
-                        "messageId": { "type": "string", "description": "Idempotent message ID (UUID generated if omitted)." },
-                        "outletId": { "type": "string", "description": "Existing owned outletId (auto-provisioned SSE outlet if omitted)." },
-                        "waitForReply": { "type": "boolean", "description": "Wait/stream until terminal reply (default true)." }
+                        "interfaceId": { "type": "string", "description": "Conversation interface key (defaults to 'mcp')." },
+                        "generationId": { "type": "string", "description": "Idempotent generation ID (UUID v4 generated if omitted)." },
+                        "outletId": { "type": "string", "description": "Existing owned outletId override (canonical per-agent stream if omitted)." },
+                        "waitForReply": { "type": "boolean", "description": "Wait/stream until terminal reply (default true)." },
+                        "reportPlan": { "type": "boolean", "description": "Opt in/out of plan progress events for this generation." },
+                        "inference": { "type": "array", "description": "Optional fallback-ordered inference routing policy." },
+                        "effort": { "type": "string", "description": "Optional reasoning effort selection." },
+                        "maxOutputTokens": { "type": "integer", "minimum": 1, "description": "Optional output token cap." },
+                        "temperature": { "type": "number", "description": "Optional sampling temperature." }
                     }
                 }
             },
             {
-                "name": "steer_message",
-                "description": "Append steering text to an in-flight agent message owned by the caller.",
+                "name": "steer_generation",
+                "description": "Append steering text to an in-flight generation owned by the caller.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["messageId", "text"],
+                    "required": ["generationId", "text"],
+                    "additionalProperties": false,
                     "properties": {
-                        "messageId": { "type": "string" },
+                        "generationId": { "type": "string" },
                         "text": { "type": "string" },
                         "steeringId": { "type": "string" }
                     }
@@ -1336,13 +1473,11 @@ fn tools_list_payload() -> Value {
             },
             {
                 "name": "list_tasks",
-                "description": "List live registered tasks for an owned Tessera agent.",
+                "description": "List live registered tasks for the authenticated Tessera agent.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["agentId"],
-                    "properties": {
-                        "agentId": { "type": "string" }
-                    }
+                    "properties": {},
+                    "additionalProperties": false
                 }
             }
         ]
