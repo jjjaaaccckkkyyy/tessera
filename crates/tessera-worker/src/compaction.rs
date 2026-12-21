@@ -61,7 +61,7 @@ struct CompactionDetail {
     model: Option<String>,
     prompt: Option<crate::observability::CompactionPromptMeta>,
     usage: Option<crate::generation::Usage>,
-    generation_id: Option<String>,
+    provider_generation_id: Option<String>,
     gate: Option<String>,
 }
 
@@ -72,7 +72,7 @@ impl CompactionDetail {
             model: None,
             prompt: None,
             usage: None,
-            generation_id: None,
+            provider_generation_id: None,
             gate: Some(gate.into()),
         }
     }
@@ -143,7 +143,7 @@ pub fn compaction_messages(
     );
     user.insert(
         "message".into(),
-        Value::String(envelope.message_text().to_owned()),
+        Value::String(envelope.prompt().to_owned()),
     );
     user.insert("outcome".into(), Value::Object(outcome_object));
     vec![
@@ -250,13 +250,13 @@ impl Compactor {
                         trace_context: Some(crate::observability::CompactionTraceContext {
                             agent_id: envelope.agent_id().into(),
                             interface_id: envelope.interface_id().into(),
-                            message_id: envelope.message_id().into(),
+                            generation_id: envelope.generation_id().into(),
                         }),
                         outcome: crate::observability::CompactionOutcome::SinkFailed,
                         model: None,
                         prompt: None,
                         usage: None,
-                        generation_id: None,
+                        provider_generation_id: None,
                         gate: Some("store-unavailable"),
                     });
             }
@@ -271,13 +271,13 @@ impl Compactor {
                     trace_context: Some(crate::observability::CompactionTraceContext {
                         agent_id: envelope.agent_id().into(),
                         interface_id: envelope.interface_id().into(),
-                        message_id: envelope.message_id().into(),
+                        generation_id: envelope.generation_id().into(),
                     }),
                     outcome: detail.outcome,
                     model: detail.model.as_deref(),
                     prompt: detail.prompt.clone(),
                     usage: detail.usage.as_ref(),
-                    generation_id: detail.generation_id.as_deref(),
+                    provider_generation_id: detail.provider_generation_id.as_deref(),
                     gate: detail.gate.as_deref(),
                 });
         }
@@ -324,7 +324,7 @@ impl Compactor {
                     model: skipped.model,
                     prompt: skipped.prompt,
                     usage: skipped.usage,
-                    generation_id: skipped.generation_id,
+                    provider_generation_id: skipped.provider_generation_id,
                     gate: skipped.gate,
                 },
             )),
@@ -346,7 +346,7 @@ impl Compactor {
                                 model: Some(loaded.model),
                                 prompt: Some(prompt_meta),
                                 usage: Some(loaded.usage),
-                                generation_id: loaded.generation_id,
+                                provider_generation_id: loaded.provider_generation_id,
                                 gate: Some("rewrite-missed".into()),
                             },
                         ))
@@ -363,7 +363,7 @@ impl Compactor {
                                 model: Some(loaded.model),
                                 prompt: Some(prompt_meta),
                                 usage: Some(loaded.usage),
-                                generation_id: loaded.generation_id,
+                                provider_generation_id: loaded.provider_generation_id,
                                 gate: Some("stale-revision".into()),
                             },
                         ))
@@ -377,7 +377,7 @@ impl Compactor {
                                 model: Some(loaded.model),
                                 prompt: Some(prompt_meta),
                                 usage: Some(loaded.usage),
-                                generation_id: loaded.generation_id,
+                                provider_generation_id: loaded.provider_generation_id,
                                 gate: None,
                             },
                         ))
@@ -393,7 +393,7 @@ impl Compactor {
 pub struct LoadedSummary {
     pub summary: String,
     pub usage: crate::generation::Usage,
-    pub generation_id: Option<String>,
+    pub provider_generation_id: Option<String>,
     pub model: String,
 }
 
@@ -404,7 +404,7 @@ pub struct LoadedSkip {
     pub model: Option<String>,
     pub prompt: Option<crate::observability::CompactionPromptMeta>,
     pub usage: Option<crate::generation::Usage>,
-    pub generation_id: Option<String>,
+    pub provider_generation_id: Option<String>,
     pub gate: Option<String>,
 }
 
@@ -425,7 +425,7 @@ fn loaded_skip(outcome: crate::observability::CompactionOutcome, gate: &str) -> 
         model: None,
         prompt: None,
         usage: None,
-        generation_id: None,
+        provider_generation_id: None,
         gate: Some(gate.into()),
     })
 }
@@ -511,7 +511,7 @@ pub async fn compact_loaded(
                     model: Some(model),
                     prompt: Some(prompt_meta.clone()),
                     usage: None,
-                    generation_id: None,
+                    provider_generation_id: None,
                     gate: Some("inference-timeout".into()),
                 });
             }
@@ -523,14 +523,14 @@ pub async fn compact_loaded(
                     model: Some(model),
                     prompt: Some(prompt_meta.clone()),
                     usage: None,
-                    generation_id: None,
+                    provider_generation_id: None,
                     gate: Some(message),
                 });
             }
             Ok(Ok(generated)) => generated,
         };
     let usage = generated.usage.clone();
-    let generation_id = generated.generation_id.clone();
+    let provider_generation_id = generated.generation_id.clone();
     let Some(summary) = parse_summary(&generated.text) else {
         log::warn!("compaction output malformed — store stays over cap");
         return LoadedCompaction::Skipped(LoadedSkip {
@@ -538,14 +538,14 @@ pub async fn compact_loaded(
             model: Some(model),
             prompt: Some(prompt_meta.clone()),
             usage: Some(usage),
-            generation_id: None,
+            provider_generation_id: None,
             gate: Some("malformed-summary".into()),
         });
     };
     LoadedCompaction::Compacted(LoadedSummary {
         summary,
         usage,
-        generation_id,
+        provider_generation_id,
         model,
     })
 }

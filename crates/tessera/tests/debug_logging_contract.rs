@@ -260,18 +260,26 @@ async fn run_one_pipeline_request(
 }
 
 fn event_matches_message(ev: &Value, message_id: &str) -> bool {
-    if ev.pointer("/fields/message_id").and_then(Value::as_str) == Some(message_id) {
-        return true;
-    }
-    if ev.pointer("/span/message_id").and_then(Value::as_str) == Some(message_id) {
-        return true;
+    for key in ["message_id", "generation_id"] {
+        if ev
+            .pointer(&format!("/fields/{key}"))
+            .and_then(Value::as_str)
+            == Some(message_id)
+        {
+            return true;
+        }
+        if ev.pointer(&format!("/span/{key}")).and_then(Value::as_str) == Some(message_id) {
+            return true;
+        }
     }
     ev.get("spans")
         .and_then(Value::as_array)
         .is_some_and(|spans| {
-            spans
-                .iter()
-                .any(|s| s.get("message_id").and_then(Value::as_str) == Some(message_id))
+            spans.iter().any(|s| {
+                ["message_id", "generation_id"]
+                    .iter()
+                    .any(|key| s.get(*key).and_then(Value::as_str) == Some(message_id))
+            })
         })
 }
 
@@ -309,7 +317,7 @@ async fn debug_logging_contracts_timeline_redaction_and_signal_budget() {
 
     for expected in [
         "intake outlet admitted",
-        "outlet ensured for message",
+        "outlet ensured for generation",
         "generation policy resolved",
         "responder context and prompts prepared",
         "llm model response",

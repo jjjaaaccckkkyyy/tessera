@@ -638,7 +638,7 @@ async fn stream_outlet_sse(
                         () = shutdown.cancelled() => break 'outer,
                         sig = sub.recv() => match sig {
                             Some(LiveSignal::DurableWake { .. }) | None => break,
-                            Some(LiveSignal::Delta { message_id, kind, text }) => {
+                            Some(LiveSignal::Delta { generation_id: message_id, kind, text }) => {
                                 yield Ok::<_, Infallible>(
                                     Event::default()
                                         .event(kind)
@@ -1113,7 +1113,7 @@ async fn handle_send_message<I: Inlet>(
                             () = shutdown.cancelled() => break 'outer,
                             _ = tokio::time::sleep_until(deadline) => continue,
                             sig = sub.recv(), if sub.is_live() => match sig {
-                                Some(LiveSignal::Delta { message_id: mid, kind, text }) if mid == message_id => {
+                                Some(LiveSignal::Delta { generation_id: mid, kind, text }) if mid == message_id => {
                                     progress += 1;
                                     let notif = json!({
                                         "jsonrpc": "2.0",
@@ -1189,7 +1189,7 @@ async fn handle_send_message<I: Inlet>(
                     () = state.deps.shutdown.cancelled() => continue,
                     _ = tokio::time::sleep_until(deadline) => continue,
                     sig = sub.recv(), if sub.is_live() => {
-                        if let Some(LiveSignal::Delta { message_id: mid, kind, text }) = sig
+                        if let Some(LiveSignal::Delta { generation_id: mid, kind, text }) = sig
                             && mid == message_id
                             && let Some(sess) = &session
                         {
@@ -1271,7 +1271,7 @@ async fn forward_outlet_to_session(
             () = shutdown.cancelled() => break,
             _ = tokio::time::sleep_until(deadline) => break,
             sig = sub.recv(), if sub.is_live() => {
-                if let Some(LiveSignal::Delta { message_id: mid, kind, text }) = sig
+                if let Some(LiveSignal::Delta { generation_id: mid, kind, text }) = sig
                     && mid == message_id
                 {
                     progress += 1;

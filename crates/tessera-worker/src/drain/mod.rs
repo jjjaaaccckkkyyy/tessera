@@ -323,7 +323,7 @@ pub fn stale_bound(
 
 fn envelope_log_fields(envelope: &Envelope, delivery: u32) -> Vec<(&'static str, String)> {
     let mut fields = vec![
-        ("message_id", envelope.message_id().to_owned()),
+        ("generation_id", envelope.generation_id().to_owned()),
         ("agent_id", envelope.agent_id().to_owned()),
         ("session_id", envelope.session_id().to_owned()),
         ("interface_id", envelope.interface_id().to_owned()),
@@ -397,7 +397,7 @@ struct Claim {
 struct Pointer {
     bucket: String,
     key: String,
-    message_id: String,
+    generation_id: String,
     agent_id: String,
     interface_id: String,
     bytes: usize,
@@ -420,7 +420,7 @@ fn parse_pointer(wire: &Value) -> Option<Pointer> {
             "claimCheck",
             "bucket",
             "key",
-            "messageId",
+            "generationId",
             "agentId",
             "interfaceId",
             "bytes",
@@ -441,7 +441,7 @@ fn parse_pointer(wire: &Value) -> Option<Pointer> {
     Some(Pointer {
         bucket: nonempty("bucket")?.to_owned(),
         key: nonempty("key")?.to_owned(),
-        message_id: nonempty("messageId")?.to_owned(),
+        generation_id: nonempty("generationId")?.to_owned(),
         agent_id: nonempty("agentId")?.to_owned(),
         interface_id: nonempty("interfaceId")?.to_owned(),
         bytes: usize::try_from(bytes).ok()?,
@@ -465,7 +465,7 @@ async fn process_pointer<R: Responder>(
     };
     let Some(store) = shared.store.clone() else {
         log::error!(
-            message_id = pointer.message_id,
+            generation_id = pointer.generation_id,
             delivery;
             "claim-check pointer received but no store is configured — abandoning for redelivery"
         );
@@ -473,16 +473,16 @@ async fn process_pointer<R: Responder>(
     };
     if store.bucket() != pointer.bucket {
         log::error!(
-            message_id = pointer.message_id,
+            generation_id = pointer.generation_id,
             bucket = pointer.bucket,
             delivery;
             "claim-check bucket mismatch — abandoning for redelivery"
         );
         return;
     }
-    if pointer.key != claim_check_key(&pointer.message_id) {
+    if pointer.key != claim_check_key(&pointer.generation_id) {
         log::error!(
-            message_id = pointer.message_id;
+            generation_id = pointer.generation_id;
             "claim-check key mismatch — dropping"
         );
         shared.delete(receipt).await;
@@ -515,10 +515,10 @@ async fn process_pointer<R: Responder>(
         Some(Ok(bytes)) => bytes,
         Some(Err(ClaimCheckFetchError::Oversize)) => {
             log::error!(
-                message_id = pointer.message_id;
+                generation_id = pointer.generation_id;
                 "oversize claim-check object — dropping"
             );
-            delete_claim(&claim, &pointer.message_id).await;
+            delete_claim(&claim, &pointer.generation_id).await;
             shared.delete(receipt).await;
             hold.release().await;
             return;
@@ -530,14 +530,14 @@ async fn process_pointer<R: Responder>(
             }
             if delivery > DELIVERY_CAP {
                 log::error!(
-                    message_id = pointer.message_id,
+                    generation_id = pointer.generation_id,
                     error:%;
                     "claim-check fetch failed past the delivery cap — marking poison"
                 );
-                mark_poison(shared, &pointer.message_id).await;
+                mark_poison(shared, &pointer.generation_id).await;
             } else {
                 log::warn!(
-                    message_id = pointer.message_id,
+                    generation_id = pointer.generation_id,
                     error:%;
                     "claim-check fetch failed — abandoning for redelivery"
                 );
@@ -551,7 +551,7 @@ async fn process_pointer<R: Responder>(
         return;
     }
     let Some(envelope) = hydrate(shared, &bytes, &pointer) else {
-        delete_claim(&claim, &pointer.message_id).await;
+        delete_claim(&claim, &pointer.generation_id).await;
         shared.delete(receipt).await;
         hold.release().await;
         return;
@@ -597,7 +597,7 @@ async fn fetch_pointer(
 fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Envelope> {
     if bytes.len() != pointer.bytes || bytes.len() > CLAIM_CHECK_MAX_BODY_BYTES {
         log::error!(
-            message_id = pointer.message_id;
+            generation_id = pointer.generation_id;
             "claim-check byte mismatch — dropping"
         );
         return None;
@@ -606,7 +606,7 @@ fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Env
         Ok(wire) => wire,
         Err(error) => {
             log::error!(
-                message_id = pointer.message_id,
+                generation_id = pointer.generation_id,
                 error:%;
                 "corrupt claim-check object — dropping"
             );
@@ -617,19 +617,19 @@ fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Env
         Ok(envelope) => envelope,
         Err(detail) => {
             log::error!(
-                message_id = pointer.message_id,
+                generation_id = pointer.generation_id,
                 detail:%;
                 "corrupt claim-check object — dropping"
             );
             return None;
         }
     };
-    if envelope.message_id() != pointer.message_id
+    if envelope.generation_id() != pointer.generation_id
         || envelope.agent_id() != pointer.agent_id
         || envelope.interface_id() != pointer.interface_id
     {
         log::error!(
-            message_id = pointer.message_id;
+            generation_id = pointer.generation_id;
             "claim-check identity mismatch — dropping"
         );
         return None;
@@ -640,9 +640,9 @@ fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Env
 /// A fetch that kept failing past the delivery cap: no outlet post, no SQS
 /// delete — only the record's settled status and failed verdict, leaving the
 /// pointer for the DLQ. A marks failure leaves the message for redelivery.
-async fn mark_poison<R>(shared: &Shared<R>, message_id: &str) {
+async fn mark_poison<R>(shared: &Shared<R>, generation_id: &str) {
     let mut con = shared.redis.clone();
-    let record = shared.keys.generation_record(message_id);
+    let record = shared.keys.generation_record(generation_id);
     let result: redis::RedisResult<()> = redis::pipe()
         .atomic()
         .cmd("HSET")
@@ -663,7 +663,7 @@ async fn mark_poison<R>(shared: &Shared<R>, message_id: &str) {
     if let Err(error) = result {
         log::error!(
             error:%,
-            message_id;
+            generation_id;
             "poison marks MULTI failed — message left for redelivery"
         );
     }
@@ -671,12 +671,12 @@ async fn mark_poison<R>(shared: &Shared<R>, message_id: &str) {
 
 /// Best-effort S3 delete after a settle or a poisoned object: a failure
 /// WARNs and the bucket lifecycle reaps the leftover.
-async fn delete_claim(claim: &Claim, message_id: &str) {
+async fn delete_claim(claim: &Claim, generation_id: &str) {
     if let Err(error) = claim.store.delete(&claim.key).await {
         log::warn!(
             error:% = format!("{error:#}"),
             key = claim.key.as_str(),
-            message_id;
+            generation_id;
             "claim-check S3 delete failed"
         );
     }
@@ -885,7 +885,7 @@ async fn attempt_claimed<R: Responder>(params: ClaimedAttempt<'_, R>) {
 /// message for redelivery.
 async fn clear_stale_steering<R>(shared: &Shared<R>, envelope: &Envelope) -> Result<(), ()> {
     let cleared: redis::RedisResult<(Vec<Option<String>>, i64)> =
-        settle::clear_stale_steering_marks(&shared.keys, envelope.message_id())
+        settle::clear_stale_steering_marks(&shared.keys, envelope.generation_id())
             .query_async(&mut shared.redis.clone())
             .await;
     match cleared {
@@ -928,8 +928,8 @@ enum RedeliveryState {
     Unavailable,
 }
 
-async fn read_redelivery_state<R>(shared: &Shared<R>, message_id: &str) -> RedeliveryState {
-    let record = shared.keys.generation_record(message_id);
+async fn read_redelivery_state<R>(shared: &Shared<R>, generation_id: &str) -> RedeliveryState {
+    let record = shared.keys.generation_record(generation_id);
     let mut con = shared.redis.clone();
     let res: redis::RedisResult<(Option<String>, Option<String>)> = redis::cmd("HMGET")
         .arg(&record)
@@ -944,13 +944,13 @@ async fn read_redelivery_state<R>(shared: &Shared<R>, message_id: &str) -> Redel
         Ok((_, Some(raw))) if !raw.is_empty() => match serde_json::from_str::<CallbackBody>(&raw) {
             Ok(body) => RedeliveryState::ResumePostFinish(body),
             Err(error) => {
-                log::warn!(error:%, message_id; "corrupt terminalBodyJson in generation record — ignoring");
+                log::warn!(error:%, generation_id; "corrupt terminalBodyJson in generation record — ignoring");
                 RedeliveryState::Fresh
             }
         },
         Ok(_) => RedeliveryState::Fresh,
         Err(error) => {
-            log::warn!(error:%, message_id; "redelivery status check failed — abandoning for redelivery");
+            log::warn!(error:%, generation_id; "redelivery status check failed — abandoning for redelivery");
             RedeliveryState::Unavailable
         }
     }
@@ -969,11 +969,11 @@ async fn run_generation<R: Responder>(
     started: Instant,
 ) {
     let receipt = message.receipt_handle.as_str();
-    match read_redelivery_state(shared, envelope.message_id()).await {
+    match read_redelivery_state(shared, envelope.generation_id()).await {
         RedeliveryState::AlreadySettled => {
             log::info!("redelivery short-circuit: generation already settled — cleaning up SQS/S3");
             if let Some(claim) = &claim {
-                delete_claim(claim, envelope.message_id()).await;
+                delete_claim(claim, envelope.generation_id()).await;
             }
             shared.delete(receipt).await;
             release_tail(shared, receipt, hold).await;
@@ -1170,7 +1170,7 @@ async fn delivered_with_usage<R>(
 ) -> CallbackBody {
     let mut extra = Map::new();
     let total = match &shared.usage {
-        Some(ledger) => ledger.read_total(envelope.message_id()).await,
+        Some(ledger) => ledger.read_total(envelope.generation_id()).await,
         None => None,
     };
     if reply.extra.get("usage").is_none()

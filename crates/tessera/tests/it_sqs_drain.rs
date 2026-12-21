@@ -768,7 +768,7 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
         "totalTokens": 49,
         "costUsd": 0.000123,
     });
-    expected["generationId"] = serde_json::json!("gen-mock-1");
+    expected["providerGenerationId"] = serde_json::json!("gen-mock-1");
     assert_eq!(&reply, &expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(infra.seen(&message_id).await.as_deref(), Some("1"));
@@ -899,7 +899,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
         "totalTokens": 49,
         "costUsd": 0.000123,
     });
-    expected["generationId"] = serde_json::json!("gen-mock-1");
+    expected["providerGenerationId"] = serde_json::json!("gen-mock-1");
     assert_eq!(&reply, &expected);
     infra.wait_queue_empty(Duration::from_secs(10)).await;
     assert_eq!(
@@ -968,7 +968,7 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
             "messageId": message_id,
             "outcome": "delivered",
             "replyText": "Hello world",
-            "generationId": "gen-mock-1",
+            "providerGenerationId": "gen-mock-1",
         })
     );
     let (_, body) = mock.recorded.last().await;
@@ -1008,7 +1008,7 @@ fn pointer(bucket: &str, key: &str, message_id: &str, bytes: usize) -> Value {
         "claimCheck": true,
         "bucket": bucket,
         "key": key,
-        "messageId": message_id,
+        "generationId": message_id,
         "agentId": "agent-it",
         "interfaceId": "web",
         "bytes": bytes,

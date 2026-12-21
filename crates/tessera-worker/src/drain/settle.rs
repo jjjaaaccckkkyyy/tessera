@@ -87,9 +87,9 @@ pub fn settle_marks(
     record_ttl_seconds: u64,
     now_ms: u64,
 ) -> redis::Pipeline {
-    let message_id = envelope.message_id();
+    let generation_id = envelope.generation_id();
     let agent_id = envelope.agent_id();
-    let record = keys.generation_record(message_id);
+    let record = keys.generation_record(generation_id);
     let mut pipe = redis::pipe();
     pipe.atomic()
         .cmd("HMGET")
@@ -109,10 +109,10 @@ pub fn settle_marks(
         .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
         .cmd("SREM")
         .arg(keys.task_index(agent_id))
-        .arg(message_id)
+        .arg(generation_id)
         .ignore()
         .cmd("DEL")
-        .arg(keys.task_entry(agent_id, message_id))
+        .arg(keys.task_entry(agent_id, generation_id))
         .ignore()
         .cmd("EXPIRE")
         .arg(&record)
@@ -125,8 +125,11 @@ pub fn settle_marks(
 /// before the HDEL so the dropped total counts entries, not fields.
 /// `settle_marks` folds the same read into the settle MULTI; this one runs
 /// alone because the redelivery never settles here.
-pub fn clear_stale_steering_marks(keys: &crate::keys::Keys, message_id: &str) -> redis::Pipeline {
-    let record = keys.generation_record(message_id);
+pub fn clear_stale_steering_marks(
+    keys: &crate::keys::Keys,
+    generation_id: &str,
+) -> redis::Pipeline {
+    let record = keys.generation_record(generation_id);
     let mut pipe = redis::pipe();
     pipe.atomic()
         .cmd("HMGET")
@@ -164,14 +167,14 @@ pub(super) async fn mark_poison_and_cleanup<R>(
     {
         log::error!(
             error:%,
-            message_id = envelope.message_id();
+            generation_id = envelope.generation_id();
             "poison marks MULTI failed — message left for redelivery"
         );
         return;
     }
     if disposition == Disposition::Delete {
         if let Some(claim) = claim {
-            super::delete_claim(claim, envelope.message_id()).await;
+            super::delete_claim(claim, envelope.generation_id()).await;
         }
         shared.delete(receipt).await;
     }
@@ -203,7 +206,7 @@ pub(super) async fn settle<R: Responder>(
         claim,
         parent,
     } = ctx;
-    let record = shared.keys.generation_record(envelope.message_id());
+    let record = shared.keys.generation_record(envelope.generation_id());
     let mut settling = redis::pipe();
     settling
         .atomic()
@@ -250,7 +253,7 @@ pub(super) async fn settle<R: Responder>(
                     // Continue so settle_marks can commit without re-running the LLM; if Redis is down, settle_marks fails and leaves SQS for redelivery.
                     log::warn!(
                         error:%,
-                        message_id = envelope.message_id();
+                        generation_id = envelope.generation_id();
                         "terminalBodyJson HSETNX MULTI failed — continuing settlement"
                     );
                 }
@@ -385,7 +388,7 @@ pub(super) async fn resume_post_finish_settle<R: Responder>(
     }
     if disposition == Disposition::Delete {
         if let Some(claim) = claim {
-            super::delete_claim(claim, envelope.message_id()).await;
+            super::delete_claim(claim, envelope.generation_id()).await;
         }
         shared.delete(receipt).await;
     }
@@ -705,7 +708,7 @@ mod tests {
     }
 
     fn envelope_sse(
-        message_id: &str,
+        generation_id: &str,
         session_id: Option<&str>,
         outlet_id: Option<&str>,
     ) -> Envelope {
@@ -713,8 +716,8 @@ mod tests {
             "v": 1,
             "agentId": "agent-1",
             "interfaceId": "web",
-            "messageText": "hello",
-            "messageId": message_id,
+            "prompt": "hello",
+            "generationId": generation_id,
             "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-20T00:00:00.000Z"
         });
@@ -727,13 +730,13 @@ mod tests {
         validate_envelope(&wire, &[InferenceRoute::openrouter("a/b")]).unwrap()
     }
 
-    fn envelope_service(message_id: &str, service: &str) -> Envelope {
+    fn envelope_service(generation_id: &str, service: &str) -> Envelope {
         let wire = json!({
             "v": 1,
             "agentId": "agent-1",
             "interfaceId": "web",
-            "messageText": "hello",
-            "messageId": message_id,
+            "prompt": "hello",
+            "generationId": generation_id,
             "outlet": {"service": service, "target": {}},
             "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)

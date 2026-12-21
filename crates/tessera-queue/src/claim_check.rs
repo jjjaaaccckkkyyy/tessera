@@ -16,12 +16,12 @@ pub const CLAIM_CHECK_MAX_BODY_BYTES: usize = 16_777_216;
 pub const CLAIM_CHECK_PREFIX: &str = "tessera-envelopes/";
 const ENCODED_ID_MAX: usize = 512;
 
-/// The S3 key for a messageId: `encodeURIComponent(id)`, or `sha256-<hex>` of
+/// The S3 key for a generationId: `encodeURIComponent(id)`, or `sha256-<hex>` of
 /// the id when the encoding is longer than 512 bytes or is a dot segment.
-pub fn claim_check_key(message_id: &str) -> String {
-    let encoded = encode_uri_component(message_id);
+pub fn claim_check_key(generation_id: &str) -> String {
+    let encoded = encode_uri_component(generation_id);
     let stem = if encoded.len() > ENCODED_ID_MAX || encoded == "." || encoded == ".." {
-        let digest = Sha256::digest(message_id.as_bytes());
+        let digest = Sha256::digest(generation_id.as_bytes());
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         format!("sha256-{hex}")
     } else {
@@ -50,7 +50,7 @@ pub struct ClaimCheckPointer {
     pub claim_check: bool,
     pub bucket: String,
     pub key: String,
-    pub message_id: String,
+    pub generation_id: String,
     pub agent_id: String,
     pub interface_id: String,
     pub bytes: usize,

@@ -546,10 +546,12 @@ async fn conformance_1_strict_fifo_ordering_across_all_backends() {
                 {
                     match sig {
                         LiveSignal::Delta {
-                            message_id, kind, ..
+                            generation_id,
+                            kind,
+                            ..
                         } => {
                             live_kinds.push(kind);
-                            delta_corr.push(message_id);
+                            delta_corr.push(generation_id);
                         }
                         LiveSignal::DurableWake { kind, .. } => live_kinds.push(kind),
                     }

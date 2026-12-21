@@ -137,12 +137,12 @@ static APPEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub async fn append(
     con: &mut ConnectionManager,
     keys: &Keys,
-    message_id: &str,
+    generation_id: &str,
     entry: &SteeringEntry,
     knobs: &SteeringKnobs,
 ) -> Result<AppendOutcome, redis::RedisError> {
     let _guard = APPEND_LOCK.lock().await;
-    let key = keys.generation_record(message_id);
+    let key = keys.generation_record(generation_id);
     let (status, settled_at, raw): (Option<String>, Option<String>, Option<String>) =
         redis::cmd("HMGET")
             .arg(&key)
@@ -158,7 +158,7 @@ pub async fn append(
         crate::record::now_ms(),
     ) {
         log::debug!(
-            message_id,
+            generation_id,
             steering_id:% = entry.steering_id,
             bytes = entry.text.len(),
             outcome = "settled";
@@ -176,7 +176,7 @@ pub async fn append(
             .arg(knobs.record_ttl_seconds);
         pipe.query_async::<()>(con).await?;
         log::debug!(
-            message_id,
+            generation_id,
             steering_id:% = entry.steering_id,
             bytes = entry.text.len(),
             members = members.len(),
@@ -187,7 +187,7 @@ pub async fn append(
     }
     if members.len() >= STEERING_CAP {
         log::debug!(
-            message_id,
+            generation_id,
             steering_id:% = entry.steering_id,
             bytes = entry.text.len(),
             members = members.len(),
@@ -212,7 +212,7 @@ pub async fn append(
         .arg(knobs.record_ttl_seconds);
     pipe.query_async::<()>(con).await?;
     log::debug!(
-        message_id,
+        generation_id,
         steering_id:% = entry.steering_id,
         bytes = entry.text.len(),
         members = members_after,
@@ -264,9 +264,9 @@ impl SteeringRead {
 pub async fn drain(
     con: &mut ConnectionManager,
     keys: &Keys,
-    message_id: &str,
+    generation_id: &str,
 ) -> Result<SteeringRead, redis::RedisError> {
-    let key = keys.generation_record(message_id);
+    let key = keys.generation_record(generation_id);
     let mut pipe = redis::pipe();
     pipe.atomic()
         .cmd("HMGET")
@@ -282,12 +282,12 @@ pub async fn drain(
         None | Some("") => Vec::new(),
         Some(raw) => parse_steering_array(Some(raw))?,
     };
-    Ok(parse_members(members, message_id))
+    Ok(parse_members(members, generation_id))
 }
 
 /// Parses drained members, skipping malformed ones. Well-formed siblings
 /// still inject, and an all-malformed list drains clean.
-pub fn parse_members(members: Vec<String>, message_id: &str) -> SteeringRead {
+pub fn parse_members(members: Vec<String>, generation_id: &str) -> SteeringRead {
     let schema = Schema::Object(
         vec![
             (
@@ -308,7 +308,7 @@ pub fn parse_members(members: Vec<String>, message_id: &str) -> SteeringRead {
                 // The serde message is fixed text: it must never quote the
                 // member, which may carry steer text.
                 log::warn!(
-                    message_id,
+                    generation_id,
                     err = "payload is not valid JSON";
                     "malformed steering entry skipped"
                 );
@@ -325,13 +325,13 @@ pub fn parse_members(members: Vec<String>, message_id: &str) -> SteeringRead {
             let detail = first.detail();
             if steering_id.is_empty() {
                 log::warn!(
-                    message_id,
+                    generation_id,
                     err:% = detail;
                     "malformed steering entry skipped"
                 );
             } else {
                 log::warn!(
-                    message_id,
+                    generation_id,
                     steering_id:% = steering_id,
                     err:% = detail;
                     "malformed steering entry skipped"

@@ -86,7 +86,7 @@ pub struct InferenceLeg {
     pub served_model: Option<String>,
     pub served_provider: Option<String>,
     pub request_id: Option<String>,
-    pub generation_id: Option<String>,
+    pub provider_generation_id: Option<String>,
     pub fallback_reason: Option<String>,
     pub cost_estimated: bool,
     pub outcome: LegOutcome,
@@ -127,8 +127,8 @@ pub struct AttemptStart<'a> {
     pub interface_id: &'a str,
     pub outlet_service: &'a str,
     pub agent_name: Option<&'a str>,
-    pub message_id: &'a str,
-    pub message_text: &'a str,
+    pub generation_id: &'a str,
+    pub prompt: &'a str,
     pub ambient: Option<&'a Value>,
     pub system_message: Option<&'a str>,
     pub attachments: Option<&'a [tessera_core::envelope::AttachmentSummary]>,
@@ -348,7 +348,7 @@ impl Tracer {
                 narrative = "ambient-facts",
                 agent_id = start.agent_id,
                 interface_id = start.interface_id,
-                message_id = start.message_id,
+                generation_id = start.generation_id,
                 ambient:? = ambient;
                 "ambient facts carried — the members and values the push rode into the ambient block"
             );
@@ -357,7 +357,7 @@ impl Tracer {
             return Attempt { inner: None };
         };
         let mut input = serde_json::Map::new();
-        input.insert("message".into(), Value::String(start.message_text.into()));
+        input.insert("message".into(), Value::String(start.prompt.into()));
         if let Some(ambient) = start.ambient {
             input.insert("ambient".into(), ambient.clone());
         }
@@ -382,8 +382,8 @@ impl Tracer {
             ),
             KeyValue::new(INPUT, Value::Object(input).to_string()),
             json_attr(
-                "langfuse.trace.metadata.messageId",
-                &Value::String(start.message_id.into()),
+                "langfuse.trace.metadata.generationId",
+                &Value::String(start.generation_id.into()),
             ),
             json_attr(
                 "langfuse.trace.metadata.agentId",
@@ -491,8 +491,8 @@ impl Tracer {
                 &Value::String(context.interface_id.clone()),
             ));
             span.set_attribute(json_attr(
-                "langfuse.trace.metadata.messageId",
-                &Value::String(context.message_id.clone()),
+                "langfuse.trace.metadata.generationId",
+                &Value::String(context.generation_id.clone()),
             ));
         }
         span.set_attribute(json_attr(
@@ -547,10 +547,10 @@ impl Tracer {
                 ));
             }
         }
-        if let Some(generation_id) = write.generation_id {
+        if let Some(provider_generation_id) = write.provider_generation_id {
             span.set_attribute(json_attr(
-                "langfuse.observation.metadata.generationId",
-                &Value::String(generation_id.into()),
+                "langfuse.observation.metadata.providerGenerationId",
+                &Value::String(provider_generation_id.into()),
             ));
         }
         if let Some(gate) = write.gate {
@@ -581,7 +581,7 @@ fn resource(config: &LangfuseConfig) -> Resource {
 /// terminal response, and the billed cost in USD when measured.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct TerminalOutcome {
-    generation_id: Option<String>,
+    provider_generation_id: Option<String>,
     cost_usd: Option<f64>,
 }
 
@@ -661,7 +661,7 @@ pub struct CompactionPromptMeta {
 pub struct CompactionTraceContext {
     pub agent_id: String,
     pub interface_id: String,
-    pub message_id: String,
+    pub generation_id: String,
 }
 
 /// One compaction span write: the outcome plus the model, prompt, usage,
@@ -676,7 +676,7 @@ pub struct CompactionWrite<'a> {
     pub model: Option<&'a str>,
     pub prompt: Option<CompactionPromptMeta>,
     pub usage: Option<&'a Usage>,
-    pub generation_id: Option<&'a str>,
+    pub provider_generation_id: Option<&'a str>,
     /// Why a skip (or failure) happened: `under-cap`, `non-delivered`,
     /// `no-route`, `no-key`, `inference-timeout`, ...
     pub gate: Option<&'a str>,
@@ -877,12 +877,16 @@ impl Attempt {
     }
 
     /// Stages the terminal turn's provider generation id and measured spend:
-    /// `settle` reports them as `generationId` (both outcomes) and `costUsd`
+    /// `settle` reports them as `providerGenerationId` (both outcomes) and `costUsd`
     /// (delivered). The loop owner calls this before settling.
-    pub fn set_terminal_outcome(&self, generation_id: Option<String>, cost_usd: Option<f64>) {
+    pub fn set_terminal_outcome(
+        &self,
+        provider_generation_id: Option<String>,
+        cost_usd: Option<f64>,
+    ) {
         if let Some(inner) = &self.inner {
             *inner.terminal.lock().unwrap() = Some(TerminalOutcome {
-                generation_id,
+                provider_generation_id,
                 cost_usd,
             });
         }
@@ -987,10 +991,10 @@ impl Attempt {
                 &Value::from(boundary),
             ));
         }
-        if let Some(generation_id) = &terminal.generation_id {
+        if let Some(provider_generation_id) = &terminal.provider_generation_id {
             metadata.push(json_attr(
-                "langfuse.observation.metadata.generationId",
-                &Value::String(generation_id.clone()),
+                "langfuse.observation.metadata.providerGenerationId",
+                &Value::String(provider_generation_id.clone()),
             ));
         }
         match &settlement.outcome {
@@ -1050,8 +1054,11 @@ fn leg_json(leg: &InferenceLeg) -> Value {
     if let Some(request_id) = &leg.request_id {
         leg_json.insert("requestId".into(), Value::String(request_id.clone()));
     }
-    if let Some(generation_id) = &leg.generation_id {
-        leg_json.insert("generationId".into(), Value::String(generation_id.clone()));
+    if let Some(provider_generation_id) = &leg.provider_generation_id {
+        leg_json.insert(
+            "providerGenerationId".into(),
+            Value::String(provider_generation_id.clone()),
+        );
     }
     if let Some(reason) = &leg.fallback_reason {
         leg_json.insert("fallbackReason".into(), Value::String(reason.clone()));

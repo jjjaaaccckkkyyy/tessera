@@ -160,7 +160,7 @@ pub(super) async fn build_sse_response(
                         }
                         sig = subscription.recv() => match sig {
                             Some(LiveSignal::DurableWake { .. }) => break,
-                            Some(LiveSignal::Delta { message_id, kind, text }) => {
+                            Some(LiveSignal::Delta { generation_id: message_id, kind, text }) => {
                                 // Ephemeral deltas intentionally omit SSE `id:` so
                                 // `Last-Event-ID` stays anchored on durable stream IDs.
                                 let payload = json!({

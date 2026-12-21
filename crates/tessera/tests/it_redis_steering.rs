@@ -1541,7 +1541,10 @@ async fn production_path_trace_carries_tools_steering_and_spend() {
     let roots = exporter.roots("tessera.generation");
     assert_eq!(roots.len(), 1, "one root span per attempt");
     assert_eq!(trace_meta(&roots[0], "steeringApplied"), json!(["s-trace"]));
-    assert_eq!(trace_meta(&roots[0], "generationId"), json!("gen-mock-1"));
+    assert_eq!(
+        trace_meta(&roots[0], "providerGenerationId"),
+        json!("gen-mock-1")
+    );
     assert_eq!(trace_meta(&roots[0], "costUsd"), json!(0.000123));
     let tools = exporter.roots(tessera::observability::TOOL_SPAN_NAME);
     assert_eq!(tools.len(), 1, "one observation span per executed call");

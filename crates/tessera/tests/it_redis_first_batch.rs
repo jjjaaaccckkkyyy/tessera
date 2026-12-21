@@ -332,7 +332,7 @@ async fn one_agents_list_never_joins_anothers_entries() {
     assert_eq!(
         listed
             .iter()
-            .map(|item| item.message_id.as_str())
+            .map(|item| item.generation_id.as_str())
             .collect::<Vec<_>>(),
         vec!["msg-a"],
         "no cross-agent join"

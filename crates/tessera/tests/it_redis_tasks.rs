@@ -145,7 +145,7 @@ async fn a_configured_threshold_is_honored() {
     registry.write(&above, &reg("t", 6)).await.unwrap();
     let listed = registry.list(&at).await.unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].message_id, "msg-above");
+    assert_eq!(listed[0].generation_id, "msg-above");
     h.teardown().await;
 }
 
@@ -164,7 +164,7 @@ async fn a_below_threshold_revision_removes_atomically_beside_a_live_sibling() {
             .await
             .unwrap()
             .iter()
-            .any(|e| e.message_id == "msg-2")
+            .any(|e| e.generation_id == "msg-2")
     );
     assert!(
         !registry
@@ -172,7 +172,7 @@ async fn a_below_threshold_revision_removes_atomically_beside_a_live_sibling() {
             .await
             .unwrap()
             .iter()
-            .any(|e| e.message_id == "msg-1")
+            .any(|e| e.generation_id == "msg-1")
     );
     assert_eq!(h.hash("agent-7", "msg-1").await.len(), 0);
     let sibling_ttl = h.ttl(&h.keys.task_entry("agent-7", "msg-2")).await;
@@ -192,7 +192,7 @@ async fn a_below_threshold_revision_removes_atomically_beside_a_live_sibling() {
             .await
             .unwrap()
             .iter()
-            .any(|e| e.message_id == "msg-1")
+            .any(|e| e.generation_id == "msg-1")
     );
     h.teardown().await;
 }
@@ -231,7 +231,7 @@ async fn the_register_upsert_writes_the_hash_ttls_and_the_index() {
         RegisterOutcome::Fresh
     );
     let hash = h.hash("agent-7", "msg-1").await;
-    assert_eq!(hash["messageId"], "msg-1");
+    assert_eq!(hash["generationId"], "msg-1");
     assert_eq!(hash["interfaceId"], "web");
     assert_eq!(hash["agentName"], "Atlas");
     assert_eq!(hash["description"], "write the report");
@@ -435,8 +435,8 @@ async fn list_returns_newest_first_capped_at_list_max() {
     }
     let listed = registry.list_by_agent("agent-7").await.unwrap();
     assert_eq!(listed.len(), 2);
-    assert_eq!(listed[0].message_id, "msg-3");
-    assert_eq!(listed[1].message_id, "msg-2");
+    assert_eq!(listed[0].generation_id, "msg-3");
+    assert_eq!(listed[1].generation_id, "msg-2");
     assert_eq!(listed[0].agent_name.as_deref(), Some("Atlas"));
     h.teardown().await;
 }
@@ -484,7 +484,7 @@ async fn list_skips_settling_and_done_prunes_dead_hashes_and_drops_malformed() {
     assert_eq!(
         listed
             .iter()
-            .map(|e| e.message_id.as_str())
+            .map(|e| e.generation_id.as_str())
             .collect::<Vec<_>>(),
         ["live"]
     );
@@ -566,8 +566,8 @@ async fn list_filters_before_the_slice_and_sorts_equal_timestamps_by_steers() {
     let listed = registry.list_by_agent("agent-7").await.unwrap();
     let tied: Vec<_> = listed
         .iter()
-        .filter(|e| e.message_id == "first" || e.message_id == "second")
-        .map(|e| (e.message_id.as_str(), e.steers, e.estimated_turns))
+        .filter(|e| e.generation_id == "first" || e.generation_id == "second")
+        .map(|e| (e.generation_id.as_str(), e.steers, e.estimated_turns))
         .collect();
     assert_eq!(tied, [("second", 10, 5), ("first", 2, 5)]);
     h.teardown().await;
@@ -651,7 +651,7 @@ async fn estimate_provenance_round_trips_and_unknown_is_dropped() {
         .unwrap();
     let listed = registry.list(&model).await.unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].message_id, "msg-system");
+    assert_eq!(listed[0].generation_id, "msg-system");
     h.teardown().await;
 }
 
@@ -663,7 +663,7 @@ async fn provider_message_ids_round_trip() {
     registry.write(&env, &registration(None)).await.unwrap();
     let listed = registry.list(&env).await.unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].message_id, "provider/a:b?c#d%");
+    assert_eq!(listed[0].generation_id, "provider/a:b?c#d%");
     h.teardown().await;
 }
 

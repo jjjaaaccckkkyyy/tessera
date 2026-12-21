@@ -152,7 +152,7 @@ async fn cross_agent_delivery_is_rejected_without_side_effects() {
 }
 
 #[tokio::test]
-async fn plan_allows_multiple_and_reply_is_terminal_and_idempotent_by_message_id() {
+async fn plan_allows_multiple_and_reply_is_terminal_and_idempotent_by_generation_id() {
     let streams = Streams::memory();
     let id = streams
         .register("agent-1", "sub-1", "client-1")
@@ -212,7 +212,7 @@ async fn plan_allows_multiple_and_reply_is_terminal_and_idempotent_by_message_id
         .unwrap();
     assert_eq!(retry_id, reply_id);
 
-    // A late plan for the already-replied message_id is rejected.
+    // A late plan for the already-replied generation_id is rejected.
     let late_plan_err = streams
         .publish(&id, "agent-1", "msg-1", "plan", &json!({"line": "stale"}))
         .await
@@ -222,7 +222,7 @@ async fn plan_allows_multiple_and_reply_is_terminal_and_idempotent_by_message_id
         Some(&TransportError::ReplyAlreadyPublished)
     );
 
-    // A second message_id on the same stream operates independently.
+    // A second generation_id on the same stream operates independently.
     let p3 = streams
         .publish(&id, "agent-1", "msg-2", "plan", &json!({"line": "next"}))
         .await
@@ -485,8 +485,8 @@ async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
         .ensure_for_agent("agent-1", "", "confidential-client")
         .await
         .unwrap();
-    let msg_outlet = streams
-        .ensure_for_message("agent-1", "sub-1", "client-a", "msg-1")
+    let gen_outlet = streams
+        .ensure_for_generation("agent-1", "sub-1", "client-a", "gen-1")
         .await
         .unwrap();
 
@@ -501,7 +501,7 @@ async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
         other_sub,
         other_client,
         client_creds,
-        msg_outlet,
+        gen_outlet,
     ]
     .into_iter()
     .collect();
@@ -509,14 +509,14 @@ async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
 }
 
 #[tokio::test]
-async fn ensure_for_message_is_idempotent_and_scoped_to_owner() {
+async fn ensure_for_generation_is_idempotent_and_scoped_to_owner() {
     let streams = Streams::memory();
     let first = streams
-        .ensure_for_message("agent-1", "sub-1", "client-a", "msg-1")
+        .ensure_for_generation("agent-1", "sub-1", "client-a", "gen-1")
         .await
         .unwrap();
     let retry = streams
-        .ensure_for_message("agent-1", "sub-1", "client-a", "msg-1")
+        .ensure_for_generation("agent-1", "sub-1", "client-a", "gen-1")
         .await
         .unwrap();
     assert_eq!(
@@ -535,11 +535,11 @@ async fn ensure_for_message_is_idempotent_and_scoped_to_owner() {
             .await
             .unwrap()
     );
-    let other_msg = streams
-        .ensure_for_message("agent-1", "sub-1", "client-a", "msg-2")
+    let other_gen = streams
+        .ensure_for_generation("agent-1", "sub-1", "client-a", "gen-2")
         .await
         .unwrap();
-    assert_ne!(first, other_msg);
+    assert_ne!(first, other_gen);
 }
 
 #[tokio::test]
@@ -554,7 +554,7 @@ async fn subscribe_receives_live_deltas_and_durable_wakes() {
     assert!(sub.is_live());
 
     streams
-        .publish_delta(&outlet, "agent-1", "msg-1", "delta", "hello ")
+        .publish_delta(&outlet, "agent-1", "gen-1", "delta", "hello ")
         .await
         .unwrap();
     let sig = tokio::time::timeout(std::time::Duration::from_secs(1), sub.recv())
@@ -564,7 +564,7 @@ async fn subscribe_receives_live_deltas_and_durable_wakes() {
     assert_eq!(
         sig,
         LiveSignal::Delta {
-            message_id: "msg-1".into(),
+            generation_id: "gen-1".into(),
             kind: "delta".into(),
             text: "hello ".into(),
         }

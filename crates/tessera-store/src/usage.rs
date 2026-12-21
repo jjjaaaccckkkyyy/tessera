@@ -1,4 +1,4 @@
-//! The usage ledger: one Redis hash per messageId accumulating every billed
+//! The usage ledger: one Redis hash per generationId accumulating every billed
 //! model step, failed attempts included. Cost accrues as integer nanodollars
 //! so redeliveries cannot drift a float sum, and the settled total is
 //! reported only when every executed step carried a usage frame.
@@ -39,7 +39,7 @@ pub struct UsageTotal {
     pub cost_estimated: Option<bool>,
 }
 
-/// The ledger behind `tessera:usage:<messageId>`. Memory is the hermetic
+/// The ledger behind `tessera:gen:<generationId>`. Memory is the hermetic
 /// stand-in; Redis is production (one MULTI per step, the same presence
 /// rule on both).
 #[derive(Clone)]
@@ -60,34 +60,34 @@ impl UsageLedger {
         Self::Memory(MemoryUsageLedger::default())
     }
 
-    /// Fails open: a Redis write error WARNs naming the messageId and taints
+    /// Fails open: a Redis write error WARNs naming the generationId and taints
     /// it, so no later read can emit an unverified sum. The total rides the
     /// write's own MULTI: `None` when the write failed, the id is tainted,
     /// or the counters never parse whole.
     pub async fn record_step(
         &self,
-        message_id: &str,
+        generation_id: &str,
         step: Option<UsageFrame>,
     ) -> Option<UsageTotal> {
         match self {
-            Self::Redis(ledger) => ledger.record_step(message_id, step).await,
-            Self::Memory(ledger) => ledger.record_step(message_id, step).await,
+            Self::Redis(ledger) => ledger.record_step(generation_id, step).await,
+            Self::Memory(ledger) => ledger.record_step(generation_id, step).await,
         }
     }
 
     /// `None` when no step recorded, when any step lacked a frame, when the
-    /// message was tainted by a write error, or when the counters are
+    /// generation was tainted by a write error, or when the counters are
     /// corrupt. Served from the write path's own snapshot — no extra I/O.
-    pub async fn read_total(&self, message_id: &str) -> Option<UsageTotal> {
+    pub async fn read_total(&self, generation_id: &str) -> Option<UsageTotal> {
         match self {
-            Self::Redis(ledger) => ledger.read_total(message_id).await,
-            Self::Memory(ledger) => ledger.read_total(message_id).await,
+            Self::Redis(ledger) => ledger.read_total(generation_id).await,
+            Self::Memory(ledger) => ledger.read_total(generation_id).await,
         }
     }
 }
 
 /// The production ledger over the generation record: one hash per
-/// messageId, shared with pending steering and settle status, so the total
+/// generationId, shared with pending steering and settle status, so the total
 /// read is field-scoped — never the whole hash.
 #[derive(Clone)]
 pub struct RedisUsageLedger {
@@ -109,17 +109,17 @@ impl RedisUsageLedger {
         }
     }
 
-    fn key(&self, message_id: &str) -> String {
-        format!("{}gen:{message_id}", self.key_prefix)
+    fn key(&self, generation_id: &str) -> String {
+        format!("{}gen:{generation_id}", self.key_prefix)
     }
 
     pub async fn record_step(
         &self,
-        message_id: &str,
+        generation_id: &str,
         step: Option<UsageFrame>,
     ) -> Option<UsageTotal> {
         let step_present = step.is_some();
-        let key = self.key(message_id);
+        let key = self.key(generation_id);
         let mut pipe = redis::pipe();
         pipe.atomic();
         match step {
@@ -203,10 +203,10 @@ impl RedisUsageLedger {
                 self.tainted
                     .lock()
                     .expect("usage taint lock")
-                    .insert(message_id.to_owned());
+                    .insert(generation_id.to_owned());
                 log::warn!(
                     error:%,
-                    message_id;
+                    generation_id;
                     "usage ledger write failed — the settled usage stays absent"
                 );
                 return None;
@@ -216,14 +216,14 @@ impl RedisUsageLedger {
             .tainted
             .lock()
             .expect("usage taint lock")
-            .contains(message_id)
+            .contains(generation_id)
         {
             return None;
         }
         let total = total_from_fields(&values);
         if total.is_none() {
             log::warn!(
-                message_id;
+                generation_id;
                 "usage ledger total invalid — the settled usage stays absent"
             );
         }
@@ -231,10 +231,10 @@ impl RedisUsageLedger {
             self.last
                 .lock()
                 .expect("usage totals lock")
-                .insert(message_id.to_owned(), total);
+                .insert(generation_id.to_owned(), total);
         }
         log::debug!(
-            message_id,
+            generation_id,
             has_step = step_present,
             has_total = total.is_some();
             "usage step recorded"
@@ -242,19 +242,19 @@ impl RedisUsageLedger {
         total
     }
 
-    pub async fn read_total(&self, message_id: &str) -> Option<UsageTotal> {
+    pub async fn read_total(&self, generation_id: &str) -> Option<UsageTotal> {
         if self
             .tainted
             .lock()
             .expect("usage taint lock")
-            .contains(message_id)
+            .contains(generation_id)
         {
             return None;
         }
         self.last
             .lock()
             .expect("usage totals lock")
-            .get(message_id)
+            .get(generation_id)
             .cloned()
     }
 }
@@ -281,11 +281,11 @@ struct MemoryEntry {
 impl MemoryUsageLedger {
     pub async fn record_step(
         &self,
-        message_id: &str,
+        generation_id: &str,
         step: Option<UsageFrame>,
     ) -> Option<UsageTotal> {
         let mut totals = self.totals.lock().expect("usage totals lock");
-        let entry = totals.entry(message_id.to_owned()).or_default();
+        let entry = totals.entry(generation_id.to_owned()).or_default();
         entry.steps += 1;
         match step {
             Some(frame) => {
@@ -309,9 +309,9 @@ impl MemoryUsageLedger {
         total_from_entry(entry)
     }
 
-    pub async fn read_total(&self, message_id: &str) -> Option<UsageTotal> {
+    pub async fn read_total(&self, generation_id: &str) -> Option<UsageTotal> {
         let totals = self.totals.lock().expect("usage totals lock");
-        totals.get(message_id).and_then(total_from_entry)
+        totals.get(generation_id).and_then(total_from_entry)
     }
 }
 

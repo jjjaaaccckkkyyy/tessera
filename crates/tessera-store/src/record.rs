@@ -1,4 +1,4 @@
-//! One generation record per push: a Redis hash at `gen:<messageId>`
+//! One generation record per push: a Redis hash at `gen:<generationId>`
 //! holding the push's cross-attempt state — usage counters, pending
 //! steering, and settle status. Every record write carries the record TTL
 //! in the same MULTI, and readers fetch fields, never the whole hash
