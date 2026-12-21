@@ -16,9 +16,11 @@ use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::config::{
-    GrantType, PUBLIC_SCOPES, ValidatedConfig, redirect_uri_matches, resolve_requested_scopes,
+    GrantType, OPENID_SCOPE, PUBLIC_SCOPES, ValidatedConfig, redirect_uri_matches,
+    resolve_requested_scopes,
 };
-use crate::keys::{KeyRing, TokenSpec, now_epoch_secs};
+use crate::identity::IdentityStore;
+use crate::keys::{IdTokenSpec, KeyRing, TokenSpec, now_epoch_secs};
 use crate::session::{
     authenticate_bff_with_csrf, authenticate_browser_navigation, clear_bff_session_headers,
     random_token_b64,
@@ -31,6 +33,7 @@ use crate::store::{
 pub(crate) struct AuthCore {
     pub config: ValidatedConfig,
     pub store: AuthStore,
+    pub identity_store: IdentityStore,
     pub keyring: RwLock<KeyRing>,
 }
 
@@ -39,6 +42,10 @@ pub(crate) fn oauth_router(core: Arc<AuthCore>) -> Router {
         .route(
             "/.well-known/oauth-authorization-server",
             get(discovery_metadata),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(openid_configuration),
         )
         .route(
             "/.well-known/oauth-protected-resource",
@@ -157,6 +164,42 @@ async fn discovery_metadata(State(core): State<Arc<AuthCore>>) -> Response {
     (StatusCode::OK, Json(body)).into_response()
 }
 
+async fn openid_configuration(State(core): State<Arc<AuthCore>>) -> Response {
+    let iss = &core.config.issuer;
+    let body = json!({
+        "issuer": iss,
+        "authorization_endpoint": format!("{iss}/oauth/authorize"),
+        "token_endpoint": format!("{iss}/oauth/token"),
+        "device_authorization_endpoint": format!("{iss}/oauth/device_authorization"),
+        "revocation_endpoint": format!("{iss}/oauth/revoke"),
+        "jwks_uri": format!("{iss}/.well-known/jwks.json"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": [
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:device_code"
+        ],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["EdDSA"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "revocation_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": PUBLIC_SCOPES,
+        "claims_supported": [
+            "iss",
+            "sub",
+            "aud",
+            "exp",
+            "iat",
+            "nonce",
+            "name",
+            "agent_id",
+            "agent_name"
+        ],
+    });
+    (StatusCode::OK, Json(body)).into_response()
+}
+
 async fn protected_resource_metadata(State(core): State<Arc<AuthCore>>) -> Response {
     let body = json!({
         "resource": core.config.audience,
@@ -196,6 +239,8 @@ struct AuthorizeParams {
     scope: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
 }
 
 async fn authorize_get(
@@ -269,6 +314,7 @@ async fn authorize_post(
         code_challenge_method: form.get("code_challenge_method").cloned(),
         scope: form.get("scope").cloned(),
         state: form.get("state").cloned(),
+        nonce: form.get("nonce").cloned(),
     };
     handle_authorize(&core, &principal.sub, params, now).await
 }
@@ -288,6 +334,7 @@ fn parse_authorize_query(raw: &str) -> Result<AuthorizeParams, (&'static str, &'
         code_challenge_method: map.remove("code_challenge_method"),
         scope: map.remove("scope"),
         state: map.remove("state"),
+        nonce: map.remove("nonce"),
     })
 }
 
@@ -373,6 +420,17 @@ async fn handle_authorize(
         Err(desc) => return error_redirect("invalid_scope", desc),
     };
 
+    let nonce = match params.nonce {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return error_redirect("invalid_request", "nonce must not be empty");
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+
     let Ok(code) = random_token_b64() else {
         return oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -387,6 +445,7 @@ async fn handle_authorize(
         code_challenge: challenge.to_owned(),
         sub: sub.to_owned(),
         scopes,
+        nonce,
         family_id: uuid::Uuid::new_v4().to_string(),
         used: false,
         expires_at: now.saturating_add(core.config.auth_code_ttl_secs),
@@ -552,6 +611,7 @@ async fn token_authorization_code(core: &AuthCore, form: &HashMap<String, String
         &record.sub,
         &record.client_id,
         &record.scopes,
+        record.nonce.as_deref(),
         record.family_id,
         include_refresh,
         now,
@@ -853,6 +913,7 @@ async fn token_device_code(core: &AuthCore, form: &HashMap<String, String>) -> R
                 &sub,
                 &record.client_id,
                 &record.scopes,
+                None,
                 uuid::Uuid::new_v4().to_string(),
                 include_refresh,
                 now,
@@ -948,22 +1009,36 @@ async fn token_refresh(core: &AuthCore, form: &HashMap<String, String>) -> Respo
                     "failed to sign access token",
                 );
             };
+            let id_token = match maybe_mint_id_token(
+                core,
+                &sub,
+                client_id,
+                &effective_scopes,
+                None,
+                now,
+            )
+            .await
+            {
+                Ok(tok) => tok,
+                Err(resp) => return *resp,
+            };
             log::debug!(
                 client_id:% = client_id,
                 subject:% = sub,
                 scope_count = effective_scopes.len();
                 "refresh token rotated"
             );
-            no_store_json(
-                StatusCode::OK,
-                json!({
-                    "access_token": access_token,
-                    "token_type": "Bearer",
-                    "expires_in": core.config.access_token_ttl_secs,
-                    "refresh_token": new_refresh,
-                    "scope": effective_scopes.join(" "),
-                }),
-            )
+            let mut payload = json!({
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": core.config.access_token_ttl_secs,
+                "refresh_token": new_refresh,
+                "scope": effective_scopes.join(" "),
+            });
+            if let Some(id_token) = id_token {
+                payload["id_token"] = Value::String(id_token);
+            }
+            no_store_json(StatusCode::OK, payload)
         }
         Ok(RotateRefreshOutcome::InvalidScope) => {
             log::debug!(client_id:% = client_id, reason = "invalid_scope"; "refresh token rejected");
@@ -1003,11 +1078,61 @@ async fn token_refresh(core: &AuthCore, form: &HashMap<String, String>) -> Respo
     }
 }
 
+async fn maybe_mint_id_token(
+    core: &AuthCore,
+    sub: &str,
+    client_id: &str,
+    scopes: &[String],
+    nonce: Option<&str>,
+    now: u64,
+) -> Result<Option<String>, Box<Response>> {
+    if !scopes.iter().any(|s| s == OPENID_SCOPE) {
+        return Ok(None);
+    }
+    let display_name = match core.identity_store.get_user_by_sub(sub).await {
+        Ok(Some(user)) => user.display_name,
+        Ok(None) => None,
+        Err(err) => {
+            log::warn!(error:% = err; "failed to load user profile for id_token");
+            return Err(Box::new(oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to load user profile",
+            )));
+        }
+    };
+    let minted = {
+        let guard = core.keyring.read().expect("keyring read lock");
+        guard.mint_id_token(IdTokenSpec {
+            issuer: &core.config.issuer,
+            client_id,
+            sub,
+            nonce,
+            display_name: display_name.as_deref(),
+            ttl_secs: core.config.id_token_ttl_secs,
+            now,
+        })
+    };
+    match minted {
+        Ok(tok) => Ok(Some(tok)),
+        Err(err) => {
+            log::warn!(error:% = err; "failed to sign id_token");
+            Err(Box::new(oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to sign id_token",
+            )))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn issue_token_pair(
     core: &AuthCore,
     sub: &str,
     client_id: &str,
     scopes: &[String],
+    nonce: Option<&str>,
     family_id: String,
     include_refresh: bool,
     now: u64,
@@ -1032,12 +1157,20 @@ async fn issue_token_pair(
         );
     };
 
+    let id_token = match maybe_mint_id_token(core, sub, client_id, scopes, nonce, now).await {
+        Ok(tok) => tok,
+        Err(resp) => return *resp,
+    };
+
     let mut payload = json!({
         "access_token": access_token,
         "token_type": "Bearer",
         "expires_in": core.config.access_token_ttl_secs,
         "scope": scopes.join(" "),
     });
+    if let Some(id_token) = id_token {
+        payload["id_token"] = Value::String(id_token);
+    }
 
     if include_refresh {
         let Ok(refresh_token) = random_token_b64() else {

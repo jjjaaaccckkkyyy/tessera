@@ -2,22 +2,25 @@ use axum::Json;
 use axum::Router;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use serde::{Deserialize, Serialize};
+use axum::routing::{patch, post};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use webauthn_rs::prelude::{
     CreationChallengeResponse, PublicKeyCredential, RegisterPublicKeyCredential,
     RequestChallengeResponse,
 };
 
-use super::{Identity, IdentityError, SessionIssuer, now_unix_secs, otp, passkey};
+use super::{
+    Identity, IdentityError, RequestAuthenticator, SessionIssuer, now_unix_secs, otp, passkey,
+};
 
 #[derive(Clone)]
 struct RouteState {
     identity: Identity,
     session: SessionIssuer,
+    authenticate: RequestAuthenticator,
 }
 
 #[derive(Deserialize)]
@@ -106,8 +109,40 @@ struct FinishPasskeyLoginResponse {
     email: String,
 }
 
-pub(crate) fn build_router(identity: Identity, session: SessionIssuer) -> Router {
-    let state = RouteState { identity, session };
+fn deserialize_explicit_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct UpdateProfileRequest {
+    #[serde(default, deserialize_with = "deserialize_explicit_nullable_string")]
+    display_name: Option<Option<String>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserProfileResponse {
+    sub: String,
+    email: String,
+    display_name: Option<String>,
+}
+
+pub(crate) fn build_router(
+    identity: Identity,
+    session: SessionIssuer,
+    authenticate: RequestAuthenticator,
+) -> Router {
+    let state = RouteState {
+        identity,
+        session,
+        authenticate,
+    };
     Router::new()
         .route("/identity/otp/start", post(handle_otp_start))
         .route("/identity/otp/verify", post(handle_otp_verify))
@@ -127,6 +162,7 @@ pub(crate) fn build_router(identity: Identity, session: SessionIssuer) -> Router
             "/identity/passkey/login/finish",
             post(handle_passkey_login_finish),
         )
+        .route("/identity/profile", patch(handle_profile_update))
         .with_state(state)
 }
 
@@ -288,6 +324,49 @@ async fn handle_passkey_login_finish(
     Ok(response)
 }
 
+async fn handle_profile_update(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateProfileRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, IdentityError> {
+    let Some(principal) = (state.authenticate)(headers).await else {
+        return Err(IdentityError::Unauthorized {
+            code: "unauthorized",
+        });
+    };
+    let Json(req) = payload.map_err(bad_json)?;
+    let Some(explicit_display_name) = req.display_name else {
+        return Err(IdentityError::BadRequest {
+            code: "invalid_request",
+            message: "displayName field is required".to_owned(),
+        });
+    };
+    let display_name = match explicit_display_name {
+        Some(raw) => Some(passkey::validate_display_name(&raw)?),
+        None => None,
+    };
+    let Some(user) = state
+        .identity
+        .inner
+        .store
+        .update_user_display_name(&principal.sub, display_name.as_deref())
+        .await
+        .map_err(IdentityError::Internal)?
+    else {
+        return Err(IdentityError::NotFound {
+            code: "user_not_found",
+        });
+    };
+    Ok((
+        StatusCode::OK,
+        Json(UserProfileResponse {
+            sub: user.sub,
+            email: user.email,
+            display_name: user.display_name,
+        }),
+    ))
+}
+
 impl IntoResponse for IdentityError {
     fn into_response(self) -> Response {
         match self {
@@ -302,6 +381,10 @@ impl IntoResponse for IdentityError {
             Self::Unauthorized { code } => {
                 log::debug!(code; "identity request unauthorized");
                 (StatusCode::UNAUTHORIZED, Json(json!({ "error": code }))).into_response()
+            }
+            Self::NotFound { code } => {
+                log::debug!(code; "identity resource not found");
+                (StatusCode::NOT_FOUND, Json(json!({ "error": code }))).into_response()
             }
             Self::Conflict { code } => {
                 log::debug!(code; "identity request conflict");

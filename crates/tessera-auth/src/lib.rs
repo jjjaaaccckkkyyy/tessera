@@ -15,10 +15,13 @@ use axum::http::{HeaderMap, header};
 
 pub use config::{
     ACTOR_SCOPE, AuthConfig, DEFAULT_AUTH_TABLE, DEFAULT_SCOPES, GrantType, OAuthClientConfig,
-    PUBLIC_SCOPES, SigningKeyConfig, is_public_scope,
+    OPENID_SCOPE, PUBLIC_SCOPES, SigningKeyConfig, is_public_scope,
 };
 pub use store::ensure_auth_table;
-pub use verifier::{JwtVerifier, protected_resource_metadata_router, www_authenticate_header};
+pub use verifier::{
+    ID_TOKEN_HEADER, JwtVerifier, VerifiedIdentity, protected_resource_metadata_router,
+    www_authenticate_header,
+};
 
 use config::ValidatedConfig;
 use keys::{KeyRing, now_epoch_secs};
@@ -69,9 +72,18 @@ impl Auth {
     ) -> anyhow::Result<Self> {
         let validated = ValidatedConfig::parse(&config)?;
         let keyring = KeyRing::from_config(&config.signing_keys)?;
+        let id = identity::Identity::new(
+            config.origin.clone(),
+            config.rp_id.clone(),
+            config.mail_url.clone(),
+            config.mail_token.clone(),
+            optional_client,
+            config.table.clone(),
+        )?;
         let core = Arc::new(AuthCore {
             config: validated,
             store,
+            identity_store: id.store(),
             keyring: RwLock::new(keyring),
         });
 
@@ -83,15 +95,13 @@ impl Auth {
             )
         });
 
-        let id = identity::Identity::new(
-            config.origin.clone(),
-            config.rp_id.clone(),
-            config.mail_url.clone(),
-            config.mail_token.clone(),
-            optional_client,
-            config.table.clone(),
-        )?;
-        let identity_router = identity::router(id, session_issuer);
+        let core_for_auth = Arc::clone(&core);
+        let authenticator: identity::RequestAuthenticator = Arc::new(move |headers: HeaderMap| {
+            let core = Arc::clone(&core_for_auth);
+            Box::pin(async move { authenticate_request(&core, &headers).await })
+        });
+
+        let identity_router = identity::router(id, session_issuer, authenticator);
 
         Ok(Self {
             core,
@@ -113,79 +123,7 @@ impl Auth {
     /// - BFF cookie sessions require matching `Origin` (or `Referer` origin) and
     ///   double-submit `X-CSRF-Token` bound to the server-side session record.
     pub async fn authenticate(&self, headers: &HeaderMap) -> Option<Principal> {
-        let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
-        if let Some(authz) = credentials.next() {
-            if credentials.next().is_some() {
-                log::debug!(
-                    mode = "bearer",
-                    reason = "multiple_authorization_headers";
-                    "auth rejected"
-                );
-                return None;
-            }
-            let Some(raw) = authz.to_str().ok().map(str::trim) else {
-                log::debug!(
-                    mode = "bearer",
-                    reason = "non_utf8_authorization_header";
-                    "auth rejected"
-                );
-                return None;
-            };
-            let Some((scheme, token)) = raw.split_once(' ') else {
-                log::debug!(
-                    mode = "bearer",
-                    reason = "malformed_authorization_header";
-                    "auth rejected"
-                );
-                return None;
-            };
-            if !scheme.eq_ignore_ascii_case("bearer") {
-                log::debug!(
-                    mode = "bearer",
-                    reason = "unsupported_scheme";
-                    "auth rejected"
-                );
-                return None;
-            }
-            let token = token.trim();
-            if token.is_empty() {
-                log::debug!(mode = "bearer", reason = "empty_token"; "auth rejected");
-                return None;
-            }
-            let now = now_epoch_secs();
-            let guard = self.core.keyring.read().expect("keyring read lock");
-            let principal = guard.verify_access_token(
-                token,
-                &self.core.config.issuer,
-                &self.core.config.audience,
-                now,
-            );
-            if let Some(ref p) = principal {
-                log::debug!(
-                    mode = "bearer",
-                    subject:% = p.sub,
-                    client_id:% = p.client_id,
-                    scope_count = p.scopes.len();
-                    "auth accepted"
-                );
-            }
-            return principal;
-        }
-
-        let now = now_epoch_secs();
-        let result = authenticate_bff_with_csrf(&self.core.config, &self.core.store, headers, now)
-            .await
-            .map(|(principal, _)| principal);
-        if let Some(ref p) = result {
-            log::debug!(
-                mode = "bff",
-                subject:% = p.sub,
-                client_id:% = p.client_id,
-                scope_count = p.scopes.len();
-                "auth accepted"
-            );
-        }
-        result
+        authenticate_request(&self.core, headers).await
     }
 
     /// Installs a new active Ed25519 signing key while keeping existing verification keys
@@ -242,6 +180,78 @@ impl Auth {
     }
 }
 
+async fn authenticate_request(core: &AuthCore, headers: &HeaderMap) -> Option<Principal> {
+    let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
+    if let Some(authz) = credentials.next() {
+        if credentials.next().is_some() {
+            log::debug!(
+                mode = "bearer",
+                reason = "multiple_authorization_headers";
+                "auth rejected"
+            );
+            return None;
+        }
+        let Some(raw) = authz.to_str().ok().map(str::trim) else {
+            log::debug!(
+                mode = "bearer",
+                reason = "non_utf8_authorization_header";
+                "auth rejected"
+            );
+            return None;
+        };
+        let Some((scheme, token)) = raw.split_once(' ') else {
+            log::debug!(
+                mode = "bearer",
+                reason = "malformed_authorization_header";
+                "auth rejected"
+            );
+            return None;
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            log::debug!(
+                mode = "bearer",
+                reason = "unsupported_scheme";
+                "auth rejected"
+            );
+            return None;
+        }
+        let token = token.trim();
+        if token.is_empty() {
+            log::debug!(mode = "bearer", reason = "empty_token"; "auth rejected");
+            return None;
+        }
+        let now = now_epoch_secs();
+        let guard = core.keyring.read().expect("keyring read lock");
+        let principal =
+            guard.verify_access_token(token, &core.config.issuer, &core.config.audience, now);
+        if let Some(ref p) = principal {
+            log::debug!(
+                mode = "bearer",
+                subject:% = p.sub,
+                client_id:% = p.client_id,
+                scope_count = p.scopes.len();
+                "auth accepted"
+            );
+        }
+        return principal;
+    }
+
+    let now = now_epoch_secs();
+    let result = authenticate_bff_with_csrf(&core.config, &core.store, headers, now)
+        .await
+        .map(|(principal, _)| principal);
+    if let Some(ref p) = result {
+        log::debug!(
+            mode = "bff",
+            subject:% = p.sub,
+            client_id:% = p.client_id,
+            scope_count = p.scopes.len();
+            "auth accepted"
+        );
+    }
+    result
+}
+
 #[cfg(feature = "test-support")]
 mod test_support {
     use ed25519_dalek::SigningKey;
@@ -252,7 +262,7 @@ mod test_support {
         AuthConfig, DEFAULT_AUTH_TABLE, DEFAULT_SCOPES, GrantType, OAuthClientConfig,
         PUBLIC_SCOPES, SigningKeyConfig,
     };
-    use crate::keys::{KeyRing, TokenSpec, now_epoch_secs};
+    use crate::keys::{IdTokenSpec, KeyRing, TokenSpec, now_epoch_secs};
 
     const TEST_ORIGIN: &str = "https://tessera.test";
     const TEST_RP_ID: &str = "tessera.test";
@@ -286,6 +296,7 @@ mod test_support {
             session_cookie_name: "tessera_session".to_owned(),
             csrf_cookie_name: "tessera_csrf".to_owned(),
             access_token_ttl_secs: 900,
+            id_token_ttl_secs: 900,
             refresh_token_ttl_secs: 86_400,
             auth_code_ttl_secs: 120,
             device_code_ttl_secs: 600,
@@ -339,7 +350,48 @@ mod test_support {
             })
             .expect("sign test token")
     }
+
+    pub fn test_id_token(
+        sub: &str,
+        client_id: &str,
+        agent_name: Option<&str>,
+        nonce: Option<&str>,
+    ) -> String {
+        let cfg = test_auth_config();
+        let keyring = KeyRing::from_config(&cfg.signing_keys).expect("test keyring");
+        let now = now_epoch_secs();
+        keyring
+            .mint_id_token(IdTokenSpec {
+                issuer: TEST_ORIGIN,
+                client_id,
+                sub,
+                nonce,
+                display_name: agent_name,
+                ttl_secs: 900,
+                now,
+            })
+            .expect("sign test id_token")
+    }
+
+    pub fn test_expired_id_token(sub: &str, client_id: &str) -> String {
+        let cfg = test_auth_config();
+        let keyring = KeyRing::from_config(&cfg.signing_keys).expect("test keyring");
+        let now = now_epoch_secs().saturating_sub(120);
+        keyring
+            .mint_id_token(IdTokenSpec {
+                issuer: TEST_ORIGIN,
+                client_id,
+                sub,
+                nonce: None,
+                display_name: None,
+                ttl_secs: 60,
+                now,
+            })
+            .expect("sign expired test id_token")
+    }
 }
 
 #[cfg(feature = "test-support")]
-pub use test_support::{test_auth, test_auth_config, test_token};
+pub use test_support::{
+    test_auth, test_auth_config, test_expired_id_token, test_id_token, test_token,
+};
