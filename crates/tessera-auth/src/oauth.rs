@@ -36,6 +36,7 @@ pub(crate) struct AuthCore {
     pub store: AuthStore,
     pub identity_store: IdentityStore,
     pub keyring: RwLock<KeyRing>,
+    pub kms_client: Option<aws_sdk_kms::Client>,
 }
 
 pub(crate) fn oauth_router(core: Arc<AuthCore>) -> Router {
@@ -994,9 +995,9 @@ async fn token_refresh(core: &AuthCore, form: &HashMap<String, String>) -> Respo
             sub,
             effective_scopes,
         }) => {
-            let access_token = {
-                let guard = core.keyring.read().expect("keyring read lock");
-                guard.mint_access_token(TokenSpec {
+            let active = core.keyring.read().expect("keyring read lock").active_key();
+            let access_token = match active
+                .mint_access_token(TokenSpec {
                     issuer: &core.config.issuer,
                     audience: &core.config.audience,
                     sub: &sub,
@@ -1005,13 +1006,17 @@ async fn token_refresh(core: &AuthCore, form: &HashMap<String, String>) -> Respo
                     ttl_secs: core.config.access_token_ttl_secs,
                     now,
                 })
-            };
-            let Ok(access_token) = access_token else {
-                return oauth_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "failed to sign access token",
-                );
+                .await
+            {
+                Ok(tok) => tok,
+                Err(err) => {
+                    log::warn!(error:% = err; "failed to sign access token");
+                    return oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "failed to sign access token",
+                    );
+                }
             };
             let id_token = match maybe_mint_id_token(
                 core,
@@ -1105,9 +1110,9 @@ async fn maybe_mint_id_token(
             )));
         }
     };
-    let minted = {
-        let guard = core.keyring.read().expect("keyring read lock");
-        guard.mint_id_token(IdTokenSpec {
+    let active = core.keyring.read().expect("keyring read lock").active_key();
+    let minted = active
+        .mint_id_token(IdTokenSpec {
             issuer: &core.config.issuer,
             client_id,
             sub,
@@ -1116,7 +1121,7 @@ async fn maybe_mint_id_token(
             ttl_secs: core.config.id_token_ttl_secs,
             now,
         })
-    };
+        .await;
     match minted {
         Ok(tok) => Ok(Some(tok)),
         Err(err) => {
@@ -1141,9 +1146,9 @@ async fn issue_token_pair(
     include_refresh: bool,
     now: u64,
 ) -> Response {
-    let access_token = {
-        let guard = core.keyring.read().expect("keyring read lock");
-        guard.mint_access_token(TokenSpec {
+    let active = core.keyring.read().expect("keyring read lock").active_key();
+    let access_token = match active
+        .mint_access_token(TokenSpec {
             issuer: &core.config.issuer,
             audience: &core.config.audience,
             sub,
@@ -1152,13 +1157,17 @@ async fn issue_token_pair(
             ttl_secs: core.config.access_token_ttl_secs,
             now,
         })
-    };
-    let Ok(access_token) = access_token else {
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "failed to sign access token",
-        );
+        .await
+    {
+        Ok(tok) => tok,
+        Err(err) => {
+            log::warn!(error:% = err; "failed to sign access token");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to sign access token",
+            );
+        }
     };
 
     let id_token = match maybe_mint_id_token(core, sub, client_id, scopes, nonce, now).await {

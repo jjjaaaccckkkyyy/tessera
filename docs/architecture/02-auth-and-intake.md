@@ -6,7 +6,7 @@ Key design decisions live in [ADR-0002](../adr/0002-single-agent-identity.md), [
 
 ## Auth, OIDC `id_token`, and dual-token verification
 
-`tessera-auth` handles passwordless identity (including passkey `displayName` persistence on `finish_register` and `PATCH /identity/profile`), OAuth 2.1 token issuance, EdDSA OIDC `id_token` issuance (`id_token_ttl_secs`, default `900`), BFF browser sessions, and Ed25519 JWT verification. Standalone `tessera-http` embeds `Auth::router()` only. `tessera-mcp-server` verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>` statelessly through `JwtVerifier::authenticate_identity` against static public keys or `/.well-known/jwks.json`, holding zero signing keys and no user-identity write path.
+`tessera-auth` handles passwordless identity (including passkey `displayName` persistence on `finish_register` and `PATCH /identity/profile`), OAuth 2.1 token issuance, EdDSA OIDC `id_token` issuance (`id_token_ttl_secs`, default `900`), BFF browser sessions, and Ed25519 JWT verification. Signing keys can be backed either by AWS KMS Ed25519 `Sign` (`ED25519_SHA_512`, `MessageType::Raw` via `signingKeys[].kmsKeyId`, fetched via `GetPublicKey` at boot/rotation) or bare local Ed25519 PKCS#8 PEMs for dev/tests, keeping JWT headers, claims, Ed25519 signatures, and `/.well-known/jwks.json` byte-identical across both paths. Standalone `tessera-http` embeds `Auth::router()` only. `tessera-mcp-server` verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>` statelessly through `JwtVerifier::authenticate_identity` against static public keys or `/.well-known/jwks.json`, holding zero signing keys and no user-identity write path.
 
 ```mermaid
 flowchart TD

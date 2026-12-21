@@ -12,6 +12,7 @@ it-dynamodb = []
 [dependencies]
 anyhow.workspace = true
 aws-sdk-dynamodb.workspace = true
+aws-sdk-kms.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true

@@ -214,7 +214,17 @@ pub async fn run(args: HttpArgs) -> anyhow::Result<()> {
     let sdk = aws_loader.load().await;
     let db = aws_sdk_dynamodb::Client::new(&sdk);
 
-    let auth = tessera_auth::Auth::new(auth_config, db)?;
+    let kms = if let Some(kms_endpoint) = &config.kms_endpoint_url {
+        let kms_sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .endpoint_url(kms_endpoint)
+            .load()
+            .await;
+        aws_sdk_kms::Client::new(&kms_sdk)
+    } else {
+        aws_sdk_kms::Client::new(&sdk)
+    };
+
+    let auth = tessera_auth::Auth::new_with_kms(auth_config, db, kms).await?;
 
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;

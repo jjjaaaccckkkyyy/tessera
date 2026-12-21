@@ -56,6 +56,8 @@ pub struct SigningKeyConfig {
     pub kid: String,
     #[serde(default, alias = "private_key_pem")]
     pub private_key_pem: Option<String>,
+    #[serde(default, alias = "kms_key_id")]
+    pub kms_key_id: Option<String>,
     #[serde(default, alias = "public_key_pem")]
     pub public_key_pem: Option<String>,
     #[serde(default)]
@@ -70,6 +72,7 @@ impl fmt::Debug for SigningKeyConfig {
                 "private_key_pem",
                 &self.private_key_pem.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("kms_key_id", &self.kms_key_id)
             .field("has_public_key", &self.public_key_pem.is_some())
             .field("active", &self.active)
             .finish()

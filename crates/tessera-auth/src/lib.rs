@@ -56,22 +56,51 @@ impl Auth {
     /// key `pk` (no sort key) and TTL attribute `expires_at`.
     pub fn new(config: AuthConfig, client: aws_sdk_dynamodb::Client) -> anyhow::Result<Self> {
         let store = AuthStore::dynamodb(client.clone(), config.table.clone());
-        Self::build(config, store, Some(client))
+        let validated = ValidatedConfig::parse(&config)?;
+        let keyring = KeyRing::from_config(&config.signing_keys)?;
+        Self::build(config, validated, keyring, store, Some(client), None)
+    }
+
+    /// Constructs an [`Auth`] instance backed by a preprovisioned DynamoDB table
+    /// and an AWS KMS client for `kmsKeyId` signing keys.
+    pub async fn new_with_kms(
+        config: AuthConfig,
+        client: aws_sdk_dynamodb::Client,
+        kms: aws_sdk_kms::Client,
+    ) -> anyhow::Result<Self> {
+        let store = AuthStore::dynamodb(client.clone(), config.table.clone());
+        let validated = ValidatedConfig::parse(&config)?;
+        let keyring = KeyRing::from_config_with_kms(&config.signing_keys, Some(&kms)).await?;
+        Self::build(config, validated, keyring, store, Some(client), Some(kms))
     }
 
     /// Constructs a hermetic in-memory [`Auth`] instance for tests.
     pub fn memory(config: AuthConfig) -> anyhow::Result<Self> {
         let store = AuthStore::memory();
-        Self::build(config, store, None)
+        let validated = ValidatedConfig::parse(&config)?;
+        let keyring = KeyRing::from_config(&config.signing_keys)?;
+        Self::build(config, validated, keyring, store, None, None)
+    }
+
+    /// Constructs a hermetic in-memory [`Auth`] instance for tests with an AWS KMS client.
+    pub async fn memory_with_kms(
+        config: AuthConfig,
+        kms: aws_sdk_kms::Client,
+    ) -> anyhow::Result<Self> {
+        let store = AuthStore::memory();
+        let validated = ValidatedConfig::parse(&config)?;
+        let keyring = KeyRing::from_config_with_kms(&config.signing_keys, Some(&kms)).await?;
+        Self::build(config, validated, keyring, store, None, Some(kms))
     }
 
     fn build(
         config: AuthConfig,
+        validated: ValidatedConfig,
+        keyring: KeyRing,
         store: AuthStore,
         optional_client: Option<aws_sdk_dynamodb::Client>,
+        kms_client: Option<aws_sdk_kms::Client>,
     ) -> anyhow::Result<Self> {
-        let validated = ValidatedConfig::parse(&config)?;
-        let keyring = KeyRing::from_config(&config.signing_keys)?;
         let id = identity::Identity::new(
             config.origin.clone(),
             config.rp_id.clone(),
@@ -85,6 +114,7 @@ impl Auth {
             store,
             identity_store: id.store(),
             keyring: RwLock::new(keyring),
+            kms_client,
         });
 
         let core_for_session = Arc::clone(&core);
@@ -138,6 +168,58 @@ impl Auth {
         let res = guard.rotate_signing_key(kid.clone(), private_key_pem);
         if res.is_ok() {
             log::debug!(kid:% = kid; "signing key rotated");
+        }
+        res
+    }
+
+    /// Installs a new active AWS KMS Ed25519 signing key while keeping existing
+    /// verification keys in the JWKS so non-expired tokens remain valid during rotation.
+    pub async fn rotate_kms_signing_key(
+        &self,
+        kid: impl Into<String>,
+        kms_key_id: impl Into<String>,
+    ) -> anyhow::Result<()> {
+        let kid = kid.into();
+        let kid_trimmed = kid.trim().to_owned();
+        if kid_trimmed.is_empty() {
+            anyhow::bail!("new signing key kid must not be empty");
+        }
+        let kms_key_id = kms_key_id.into();
+        let key_id_trimmed = kms_key_id.trim().to_owned();
+        if key_id_trimmed.is_empty() {
+            anyhow::bail!("signing key {kid_trimmed} kmsKeyId must not be empty");
+        }
+        let kms_client = self
+            .core
+            .kms_client
+            .clone()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Auth instance has no KMS client configured (use Auth::new_with_kms or Auth::memory_with_kms)"
+                )
+            })?;
+        // Check duplicate kid before remote KMS call; install_rotated_key re-checks under lock.
+        if self
+            .core
+            .keyring
+            .read()
+            .expect("keyring read lock")
+            .has_kid(&kid_trimmed)
+        {
+            anyhow::bail!("signing key kid {kid_trimmed} already exists in keyring");
+        }
+        let vk = keys::fetch_kms_verifying_key(&kms_client, &key_id_trimmed).await?;
+        let mut guard = self.core.keyring.write().expect("keyring write lock");
+        let res = guard.install_rotated_key(
+            kid_trimmed.clone(),
+            keys::ActiveSigner::Kms {
+                client: kms_client,
+                key_id: key_id_trimmed,
+            },
+            vk,
+        );
+        if res.is_ok() {
+            log::debug!(kid:% = kid_trimmed; "kms signing key rotated");
         }
         res
     }
@@ -292,6 +374,7 @@ mod test_support {
             signing_keys: vec![SigningKeyConfig {
                 kid: TEST_KID.to_owned(),
                 private_key_pem: Some(test_private_key_pem()),
+                kms_key_id: None,
                 public_key_pem: None,
                 active: true,
             }],
@@ -342,7 +425,7 @@ mod test_support {
             .collect();
         let now = now_epoch_secs();
         keyring
-            .mint_access_token(TokenSpec {
+            .mint_access_token_local(TokenSpec {
                 issuer: TEST_ORIGIN,
                 audience: TEST_ORIGIN,
                 sub,
@@ -364,7 +447,7 @@ mod test_support {
         let keyring = KeyRing::from_config(&cfg.signing_keys).expect("test keyring");
         let now = now_epoch_secs();
         keyring
-            .mint_id_token(IdTokenSpec {
+            .mint_id_token_local(IdTokenSpec {
                 issuer: TEST_ORIGIN,
                 client_id,
                 sub,
@@ -381,7 +464,7 @@ mod test_support {
         let keyring = KeyRing::from_config(&cfg.signing_keys).expect("test keyring");
         let now = now_epoch_secs().saturating_sub(120);
         keyring
-            .mint_id_token(IdTokenSpec {
+            .mint_id_token_local(IdTokenSpec {
                 issuer: TEST_ORIGIN,
                 client_id,
                 sub,

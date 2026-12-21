@@ -14,6 +14,8 @@ Options:
           HTTP listen port; 0 asks the kernel for one [env: INTAKE_PORT=] [default: 8090]
       --run-sqs-s3-endpoint-url <RUN_SQS_S3_ENDPOINT_URL>
           Endpoint override for DynamoDB (LocalStack) [env: RUN_SQS_S3_ENDPOINT_URL=]
+      --kms-endpoint-url <KMS_ENDPOINT_URL>
+          Endpoint override for AWS KMS (LocalStack or mock KMS) [env: KMS_ENDPOINT_URL=]
   -h, --help
           Print help
 ```
@@ -288,6 +290,7 @@ Key `AuthConfig` JSON fields (`AUTH_CONFIG_FILE`) and scopes:
 
 | Field or scope | Default | Purpose |
 | --- | --- | --- |
+| `signingKeys[].kmsKeyId` / `kms_key_id` | unset | AWS KMS Ed25519 key ID/ARN used via `Sign` (`ED25519_SHA_512`, `RAW`) instead of `privateKeyPem`. Mutually exclusive with `privateKeyPem`. |
 | `idTokenTtlSecs` / `id_token_ttl_secs` | `900` | EdDSA OIDC `id_token` lifetime in seconds (must be `>= 1`). |
 | `openid` | Public scope | Grants OIDC `id_token` issuance carrying `agent_id` (`sub`) and optional `agent_name` (`display_name`). |
 | `prompts:write` | Public scope | Required by MCP `send_prompt`. Replaces retired `envelopes:write`. |
@@ -301,7 +304,7 @@ Retired scopes `envelopes:write` and `agents:write` are removed.
 
 ## tessera-http environment variables
 
-The standalone OAuth 2.1 / OIDC server (`crates/tessera-http/src/config.rs`) accepts `AUTH_CONFIG_FILE`, `INTAKE_PORT`, and `RUN_SQS_S3_ENDPOINT_URL`. It holds no LLM credentials and no outbound Outlet sink secrets.
+The standalone OAuth 2.1 / OIDC server (`crates/tessera-http/src/config.rs`) accepts `AUTH_CONFIG_FILE`, `INTAKE_PORT`, `RUN_SQS_S3_ENDPOINT_URL`, and `KMS_ENDPOINT_URL` (optional AWS KMS endpoint override for `signingKeys[].kmsKeyId`). It holds no LLM credentials and no outbound Outlet sink secrets.
 
 ## tessera-mcp-server environment variables
 

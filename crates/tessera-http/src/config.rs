@@ -13,6 +13,9 @@ pub struct HttpArgs {
     /// Endpoint override for DynamoDB (LocalStack).
     #[arg(long, env = "RUN_SQS_S3_ENDPOINT_URL")]
     pub run_sqs_s3_endpoint_url: Option<String>,
+    /// Endpoint override for AWS KMS (LocalStack or mock KMS).
+    #[arg(long, env = "KMS_ENDPOINT_URL")]
+    pub kms_endpoint_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -20,6 +23,7 @@ pub struct HttpConfig {
     pub auth_config_file: String,
     pub port: u16,
     pub endpoint_url: Option<String>,
+    pub kms_endpoint_url: Option<String>,
 }
 
 impl HttpConfig {
@@ -33,6 +37,10 @@ impl HttpConfig {
             port: args.port,
             endpoint_url: args
                 .run_sqs_s3_endpoint_url
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            kms_endpoint_url: args
+                .kms_endpoint_url
                 .clone()
                 .filter(|s| !s.trim().is_empty()),
         })

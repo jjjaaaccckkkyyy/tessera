@@ -12,13 +12,15 @@ Run `cargo test -p tessera-auth --features test-support` for local identity and 
 
 ## Public Rust interface
 
-- `AuthConfig`: Deserializable operator JSON configuration with redacted `Debug` (`mail_token`, `signing_keys[].private_key_pem`, and `cookie_secret` never print).
-- `Auth::new(config: AuthConfig, client: aws_sdk_dynamodb::Client) -> anyhow::Result<Self>`: Synchronous boot against a preprovisioned DynamoDB table.
-- `Auth::memory(config: AuthConfig) -> anyhow::Result<Self>`: Hermetic in-memory backend for unit and integration tests.
+- `AuthConfig`: Deserializable operator JSON configuration with redacted `Debug` (`mail_token`, `signing_keys[].private_key_pem`, and `cookie_secret` never print; `signing_keys[].kms_key_id` is non-secret and printed).
+- `Auth::new(config: AuthConfig, client: aws_sdk_dynamodb::Client) -> anyhow::Result<Self>`: Synchronous boot for bare-key configs against a preprovisioned DynamoDB table.
+- `Auth::new_with_kms(config: AuthConfig, client: aws_sdk_dynamodb::Client, kms: aws_sdk_kms::Client) -> anyhow::Result<Self>`: Async boot supporting AWS KMS Ed25519 signing keys (`kmsKeyId`) against a preprovisioned DynamoDB table.
+- `Auth::memory(config: AuthConfig) -> anyhow::Result<Self>`: Hermetic in-memory backend for bare-key unit and integration tests.
+- `Auth::memory_with_kms(config: AuthConfig, kms: aws_sdk_kms::Client) -> anyhow::Result<Self>`: Hermetic in-memory backend with an AWS KMS client for `kmsKeyId` tests.
 - `Auth::router(&self) -> axum::Router`: State-resolved Axum router combining OAuth 2.1, discovery, JWKS, BFF session, and `identity::router` routes.
 - `Auth::authenticate(&self, headers: &axum::http::HeaderMap) -> Option<Principal>`: Authenticates `Authorization: Bearer <jwt>` statelessly (zero DynamoDB calls) or BFF session cookies with Origin/Referer and double-submit `X-CSRF-Token` validation.
 - `JwtVerifier::authenticate_identity(&self, headers: &axum::http::HeaderMap) -> Option<VerifiedIdentity>`: Verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>`, rejecting `typ: "at+jwt"` on `X-Id-Token` and enforcing `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, and `id_token.agent_id == access_token.sub`.
-- `Auth::rotate_signing_key(&self, kid, private_key_pem)` and `Auth::retire_verifying_key(&self, kid)`: Live Ed25519 signing key rotation and verification key retirement.
+- `Auth::rotate_signing_key(&self, kid, private_key_pem)`, `Auth::rotate_kms_signing_key(&self, kid, kms_key_id)`, and `Auth::retire_verifying_key(&self, kid)`: Live Ed25519 signing key rotation (local PEM or AWS KMS) and verification key retirement.
 - `Principal`: `{ sub: String, client_id: String, exp: u64, scopes: Vec<String> }` with `Principal::has_scope(&self, scope: &str) -> bool`.
 - `AUTH_SUB_GSI_NAME`: Constant `"sub-pk-index"` naming the GSI used for per-user listing and revocation.
 - `ensure_auth_table(client, table_name)`: Test/setup helper provisioning the DynamoDB table with `sub-pk-index` (and idempotently upgrading legacy tables missing the GSI).
@@ -115,7 +117,7 @@ Configuration invariants enforced at boot:
 
 - `origin` must be an HTTPS origin with no path, query or fragment. WebAuthn permits plain HTTP only for `localhost`.
 - `issuer` defaults to normalized `origin`; `audience` defaults to `issuer`.
-- `signingKeys` must contain at least one Ed25519 PKCS#8 key; at most one key may set `active: true`.
+- `signingKeys` must contain at least one Ed25519 key (`privateKeyPem` or `kmsKeyId`); an entry cannot set both, and at most one key may set `active: true`. KMS keys use AWS KMS `GetPublicKey` at boot/rotation and `Sign` (`ED25519_SHA_512`, `RAW`) per token while producing byte-identical JWKS and JWT output.
 - `cookieSecret` is optional; when non-empty, it must be at least 32 bytes.
 - `redirectUris` forbid fragments and non-loopback `http://` schemes; RFC 8252 loopback dynamic ports are permitted only when the registered URI uses `127.0.0.1` or `[::1]` without an explicit port.
 
