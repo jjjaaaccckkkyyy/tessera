@@ -6,7 +6,7 @@ This reference page documents server-owned Agent context storage, post-SQS hydra
 
 Tessera owns conversation history rather than carrying it on envelopes, as recorded in [ADR-0001](../adr/0001-tessera-owns-context.md). Storage moved from Redis to DynamoDB in [ADR-0008](../adr/0008-dynamodb-agent-context.md), which superseded the Redis storage decisions in [ADR-0001](../adr/0001-tessera-owns-context.md) and [ADR-0005](../adr/0005-context-store-schema.md).
 
-Partition keying also evolved. [ADR-0007](../adr/0007-context-keyed-by-interface.md) keyed context by `agentId` plus `interfaceId`. [ADR-0011](../adr/0011-session-scoped-context-hydration.md) superseded [ADR-0007](../adr/0007-context-keyed-by-interface.md) and now keys DynamoDB partitions by `ContextKey { agent_id, session_id }`. Optional `sessionId` values default to `"default"` (`DEFAULT_SESSION_ID`), while `interfaceId` returns to prompt and trace metadata.
+Partition keying also evolved. [ADR-0007](../adr/0007-context-keyed-by-interface.md) keyed context by `agentId` plus `interfaceId`. [ADR-0011](../adr/0011-session-scoped-context-hydration.md) superseded [ADR-0007](../adr/0007-context-keyed-by-interface.md) and now keys DynamoDB partitions by `ContextKey { agent_id, session_id }`. Optional `sessionId` values default to `"default"` (`DEFAULT_SESSION_ID`), while `interfaceId` returns to prompt and trace metadata. Under [ADR-0012](../adr/0012-oidc-identity-mcp-gateway-and-generation-id.md), `agent_id` is derived strictly from the verified OIDC `id_token`.
 
 ## Post-SQS hydration and delivered-only persistence
 
@@ -113,7 +113,7 @@ The live source contains several comments that predate [ADR-0008](../adr/0008-dy
 
 - `crates/tessera-worker/src/compaction.rs` describes `ContextStore::compact_rewrite` as "atomic Lua" and `Compactor::compact_settled` as compacting the "agent + interface conversation". The live code keys DynamoDB by `ContextKey::new(envelope.agent_id(), envelope.session_id())` and uses a conditional `update_item` check on `epoch`, `revision`, and `head_seq`.
 - `crates/tessera-core/src/keys.rs` describes its helpers as a "Redis key layout", even though `Keys::context` generates DynamoDB partition keys (`{prefix}context:{agent_id}:{session_id}`).
-- `crates/tessera-store/src/usage.rs` documents `UsageLedger` as living behind `tessera:usage:<messageId>`, while `RedisUsageLedger::key` actually formats `{}gen:{message_id}` so usage counters share the generation record hash.
+- `crates/tessera-store/src/usage.rs` writes usage counters into the shared `{}gen:{generation_id}` hash.
 - [ADR-0001](../adr/0001-tessera-owns-context.md) describes an out-of-band postprocess consumer. In live code, post-settle compaction runs in-process at the tail of `resume_post_finish_settle` (`crates/tessera-worker/src/drain/settle.rs`).
 
 ## Constants and schema

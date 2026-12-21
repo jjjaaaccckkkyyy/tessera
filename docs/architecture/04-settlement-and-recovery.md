@@ -37,8 +37,8 @@ When `disposition` is `Disposition::KeepForRedrive` (the 9th-delivery cap settle
 - `HMGET` reads `steeringJson` so the drained entry count reflects entries rather than deleted hash fields.
 - `HSET` writes `status = "settled"`, `verdict`, and `settledAtMs`.
 - `HDEL` removes `steeringCount` and `steeringJson`.
-- `SREM` removes `messageId` from `task:<agentId>`.
-- `DEL` removes `task:<agentId>:<messageId>`.
+- `SREM` removes `generationId` from `task:<agentId>`.
+- `DEL` removes `task:<agentId>:<generationId>`.
 - `EXPIRE` refreshes the generation record TTL (`record_ttl_seconds`, default `3600`).
 
 ## Settle-once commit and crash recovery sequence
@@ -63,7 +63,7 @@ sequenceDiagram
         Outlet-->>Drain: "TerminalReceipt (canonical)"
         Drain->>Redis: "MULTI HSETNX terminalBodyJson + EXPIRE"
     else Crash resume (terminalBodyJson already latched)
-        Drain->>Redis: "HMGET gen:<messageId> status terminalBodyJson"
+        Drain->>Redis: "HMGET gen:<generationId> status terminalBodyJson"
         Redis-->>Drain: "status != settled, canonical JSON"
         Note over Drain,Outlet: "Skips LLM generation and stream.finish"
     end
@@ -86,7 +86,7 @@ If Redis stays down, `settle_marks` fails and leaves SQS for redelivery.
 
 ## Generation record status lifecycle
 
-`status` is absent until `settle()` or a poison path writes to `gen:<messageId>`.
+`status` is absent until `settle()` or a poison path writes to `gen:<generationId>`.
 `TaskDoneVerdict::of` maps `Outcome::Delivered` to `"accomplished"`, `STALE_ENVELOPE_DROPPED` to `"expired"`, and every other outcome to `"failed"`.
 
 ```mermaid

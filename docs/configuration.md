@@ -17,7 +17,7 @@ Options:
       --body-warn-bytes <BODY_WARN_BYTES>
           Request bodies above this size are logged at WARN and still processed [env: INTAKE_BODY_WARN_BYTES=] [default: 1048576]
       --message-state-ttl-seconds <MESSAGE_STATE_TTL_SECONDS>
-          How long a committed messageId absorbs retries [env: MESSAGE_STATE_TTL_SECONDS=] [default: 3600]
+          How long a committed generationId absorbs retries [env: MESSAGE_STATE_TTL_SECONDS=] [default: 3600]
       --intake-queue-depth-limit <INTAKE_QUEUE_DEPTH_LIMIT>
           Queue depth at which intake answers 503; derived from the drain tier when unset [env: INTAKE_QUEUE_DEPTH_LIMIT=]
       --generation-concurrency <GENERATION_CONCURRENCY>
@@ -216,13 +216,60 @@ Options:
           Print help
 ```
 
+## Service split and OIDC auth settings
+
+Tessera separates identity issuance from caller gateway traffic:
+
+- **`tessera-http`** serves strictly OAuth 2.1 / OIDC identity, discovery, JWKS, BFF sessions, `PATCH /identity/profile`, `/healthz`, and `/readyz`. It holds Ed25519 signing keys (`AUTH_CONFIG_FILE`) and requires no LLM credentials, queue URLs, or outbound Outlet sink secrets.
+- **`tessera-mcp-server`** serves `/mcp` (`send_prompt`, `steer_generation`, `list_tasks`), canonical `GET /v1/events`, `GET /v1/outlets/{outlet_id}/events`, `/.well-known/oauth-protected-resource`, `/healthz`, and `/readyz`. It verifies Bearer access tokens and `X-Id-Token` JWTs statelessly via `JwtVerifier`.
+- **`tessera run`** merges `Auth::router()` with `tessera_mcp_server::server::build_embedded_router` (omitting duplicate PRM, `/healthz`, and `/readyz` routes) alongside the drain worker.
+
+Key `AuthConfig` JSON fields (`AUTH_CONFIG_FILE`) and scopes:
+
+| Field or scope | Default | Purpose |
+| --- | --- | --- |
+| `idTokenTtlSecs` / `id_token_ttl_secs` | `900` | EdDSA OIDC `id_token` lifetime in seconds (must be `>= 1`). |
+| `openid` | Public scope | Grants OIDC `id_token` issuance carrying `agent_id` (`sub`) and optional `agent_name` (`display_name`). |
+| `prompts:write` | Public scope | Required by MCP `send_prompt`. Replaces retired `envelopes:write`. |
+| `tasks:read` | Public scope | Required by MCP `list_tasks`. |
+| `steering:write` | Public scope | Required by MCP `steer_generation`. |
+| `outlets:read` | Public scope | Required by `GET /v1/events` and `GET /v1/outlets/{outlet_id}/events`. |
+| `outlets:write` | Public scope | Retained public scope for outlet management. |
+| `actor` | Privileged (explicit only) | Never granted by default or to BFF cookie sessions. |
+
+Retired scopes `envelopes:write` and `agents:write` are removed.
+
 ## tessera-http environment variables
 
-The standalone HTTP Intake binary (`crates/tessera-http/src/config.rs`) holds no LLM credentials and no outbound Outlet sink secrets. The built-in `sse` service is always enabled.
+The standalone OAuth 2.1 / OIDC server (`crates/tessera-http/src/config.rs`) accepts `AUTH_CONFIG_FILE`, `INTAKE_PORT`, and `RUN_SQS_S3_ENDPOINT_URL`. It holds no LLM credentials and no outbound Outlet sink secrets.
+
+## tessera-mcp-server environment variables
+
+The standalone MCP + canonical SSE gateway (`crates/tessera-mcp-server/src/config.rs`) owns `SqsInlet`, `Owners`, and `JwtVerifier`.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
-| `OUTLET_CATALOG_JSON` | unset (`sse` only) | Secret-free JSON array declaring additional non-`sse` outlet services and target key rules, such as `[{"service":"push","requiredTargetKeys":["channel"],"optionalTargetKeys":["topic"]}]`. Target keys named `url`, `callbackUrl`, `webhookUrl`, or `replyTo` are rejected. |
+| `MCP_SERVER_PORT` | `8091` | Listen port for `/mcp` and SSE endpoints. |
+| `MCP_PUBLIC_URL` | `http://localhost:8091` | Public URL advertised in RFC 9728 protected-resource metadata. |
+| `OAUTH_ISSUER_URL` | `http://localhost:8090` | Expected JWT `iss` claim for access tokens and `id_token`. |
+| `OAUTH_AUDIENCE` | `http://localhost:8090` | Expected access token `aud` claim. |
+| `OAUTH_JWKS_URL` | `http://localhost:8090/.well-known/jwks.json` | Remote JWKS endpoint used by `JwtVerifier`. |
+| `MCP_ALLOWED_ORIGINS` | unset | Optional comma-separated Origin allowlist for `/mcp`. |
+| `AUTH_TABLE_NAME` | `tessera-auth` | DynamoDB table holding `generation#<sha256>` ownership bindings. |
+| `ENVELOPE_QUEUE_URL` | unset | SQS Standard queue URL for prepared envelopes. |
+| `S3_CLAIM_CHECK_BUCKET` | unset | Optional S3 bucket for envelopes larger than 1 MiB. |
+| `RUN_SQS_S3_ENDPOINT_URL` | unset | Endpoint override for SQS, S3, and DynamoDB (LocalStack). |
+| `REDIS_URI` | `redis://:password@localhost:6382/24` | Redis connection URI for SSE streams, seen marks, steering, and tasks. |
+| `REDIS_KEY_PREFIX` | `tessera:` | Prefix applied to Redis keys. |
+| `MESSAGE_STATE_TTL_SECONDS` | `3600` | How long a committed `generationId` absorbs retries. |
+| `INTAKE_QUEUE_DEPTH_LIMIT` | `100` | Approximate queue depth at which admission returns `503`. |
+| `OPENROUTER_MODEL` | default model | Default route passed to `prepare_envelope`. |
+| `INTAKE_ENABLED_PROVIDERS` | `openrouter` | Enabled provider slugs for route admission. |
+| `TASK_LIST_MAX` | `20` | Maximum live tasks returned by MCP `list_tasks`. |
+| `STEERING_MAX_TEXT_BYTES` | `4096` | UTF-8 byte bound for MCP `steer_generation` text. |
+| `STEERING_TTL_SECONDS` | `300` | Post-settlement steering rejection window in seconds. |
+
+Shared `OutletCatalog` configuration (`crates/tessera-http/src/config.rs`, used for internal non-SSE `OutletDescriptor` admission) also defines `OUTLET_CATALOG_JSON` (unset = `sse` only; rejects target keys `url`, `callbackUrl`, `webhookUrl`, `replyTo`).
 
 ## tessera-worker environment variables
 

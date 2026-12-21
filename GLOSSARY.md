@@ -32,16 +32,16 @@ The process rewriting stored Agent context into a fresh summary. It trims messag
 _Avoid_: Summarizer, memory consolidation
 
 **Envelope**:
-The v1 payload a producer submits through HTTP intake for one reply. It carries ids only (agent, session, interface, and message), an **Outlet** descriptor, triage and retry metadata, and optional selections. It never carries context; tessera hydrates that from its store.
+The internal-only v1 SQS payload built by `prepare_envelope` from a verified **Agent** identity (`AgentIdentity`) and minimal caller/internal input (`PrepareEnvelopeInput`). It carries `generationId`, string `prompt`, optional `systemPromptTemplate`, `sessionId`, `interfaceId`, an **Outlet** descriptor, triage and retry metadata, and optional selections. It is never submitted directly over HTTP and never carries context; tessera hydrates that from its store.
 _Avoid_: Message, job, task
 
-**Message id**:
-The caller's non-empty `messageId` string identifying one push. It need not be a UUID. It keys steering, claim-check pointers, and outcomes.
-_Avoid_: Request id
+**Generation id**:
+The non-empty `generationId` string identifying one push (generated as a UUID v4 when omitted on `send_prompt`). It need not be a UUID when caller-supplied. It keys steering, claim-check pointers, **Generation records**, idempotent SSE reply pointers, and outcomes. Distinct from `providerGenerationId`, which records the LLM provider's completion ID.
+_Avoid_: Message id, request id
 
 **Intake**:
-The authenticated HTTP entry point built into the daemon. It checks the OAuth credential, required scope and ownership before sending an Envelope to the Inlet.
-_Avoid_: Intake command
+The shared admission and enqueue substrate (`tessera-http::intake`) used by `tessera-mcp-server` and all-in-one `tessera run`. It checks the Bearer access token, `X-Id-Token` identity token, required scope, and generation ownership before calling `prepare_envelope` and sending the Envelope to the Inlet.
+_Avoid_: Intake command, REST envelope door
 
 **Inlet**:
 The service's SQS Standard envelope queue and fixed long-poll receive loops. A receive discovers work. Visibility expiry makes abandoned work eligible for recovery. Redis holds marks, not envelopes.
@@ -56,7 +56,7 @@ The path that receives an envelope, opens its **Outlet** stream, hydrates **Agen
 _Avoid_: Consume loop, processing loop
 
 **Outlet**:
-The stream delivery target selected by an **Envelope** (`outlet.service` plus routing target), defaulting to the built-in `sse` **Outlet service** with 24-hour replay.
+The stream delivery target selected by an **Envelope** (`outlet.service` plus routing target), defaulting to the built-in `sse` **Outlet service** with a canonical per-agent stream (`Streams::ensure_for_agent`, served at `GET /v1/events`) and 24-hour replay. Non-SSE **Outlet** descriptors remain supported internally via `prepare_envelope`.
 _Avoid_: Poster, callback client
 
 **Outlet service**:
@@ -74,7 +74,7 @@ The `x-timestamp` and `x-digest` headers authenticating a private loopback outco
 _Avoid_: Salted hash, API-key hash
 
 **Owner**:
-The combination of the authenticated subject (`sub`) and OAuth client (`client_id`). Only the Owner may register or read an Agent's Outlets, submit messages, steer them or list tasks. Each operation also requires its own scope.
+The combination of the authenticated subject (`sub`) and OAuth client (`client_id`), verified from both the Bearer access token and `X-Id-Token` (where `agent_id == sub`). Only the Owner may submit prompts, steer a generation, list tasks, or read its canonical SSE stream. Each operation also requires its own scope. There is no separate Agent registration step.
 
 **Invisibility**:
 The visibility window after a drain loop receives a message from SQS. Other receives cannot normally obtain that message until the window expires. A holder refreshes the window while working; an abandoned message becomes eligible for redelivery after expiry.
@@ -97,7 +97,7 @@ The envelope queue's approximate count of unsettled work, visible and invisible.
 _Avoid_: Conversation backlog
 
 **Steering**:
-Caller text submitted while a push is generating, stored per message id and delivered to the model at its next processing boundary. An intake `202` means accepted, not applied.
+Caller text submitted while a push is generating (via MCP `steer_generation`), stored per `generationId` and delivered to the model at its next processing boundary. An accepted response means stored, not applied.
 _Avoid_: Interrupt, live edit, mid-turn message
 
 **Steering entry**:
@@ -109,7 +109,7 @@ The generation record's `status` (`settling`, then `settled` with `verdict` and 
 _Avoid_: Done marker, tombstone
 
 **Generation record**:
-One Redis hash per push (`tessera:gen:<messageId>`) holding its cross-attempt state: usage counters, pending steering, and settle status. One TTL (the seen TTL, refreshed on every write) replaces the old per-key expiries.
+One Redis hash per push (`tessera:gen:<generationId>`) holding its cross-attempt state: usage counters, pending steering, `terminalBodyJson`, and settle status. One TTL (the seen TTL, refreshed on every write) replaces the old per-key expiries.
 _Avoid_: Push hash, envelope record
 
 **Claim-check**:
@@ -121,7 +121,7 @@ A live generation the daemon records in Redis because its model-supplied work es
 _Avoid_: Task as a synonym for envelope
 
 **Task registry**:
-The per-agent Redis index of running tasks and their details. The intake task-list route reads the requested agent's index.
+The per-agent Redis index (`tessera:task:<agentId>`) of active `generationId` entries and their details. The MCP `list_tasks` tool reads the verified agent's index.
 _Avoid_: Global live set, task cache
 
 **Generation bounds**:
