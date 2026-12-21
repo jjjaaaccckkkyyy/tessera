@@ -5,9 +5,12 @@ import {
   clearSilentAuthorizeAttempts,
   handleOAuthCallback,
   hasPendingOAuthCallback,
+  listOAuthSessions,
   recordSilentAuthorizeAttempt,
+  revokeAllOAuthSessions,
+  revokeOAuthSession,
 } from "./oauthFlow";
-import { clearTokens, getTokens } from "./tokenStore";
+import { clearTokens, getTokens, setTokensFromResponse } from "./tokenStore";
 
 function fakeJwt(expSecs: number): string {
   const header = btoa(JSON.stringify({ alg: "EdDSA", typ: "JWT" }))
@@ -170,5 +173,107 @@ describe("oauthFlow StrictMode callback handling", () => {
     // Resets explicitly.
     clearSilentAuthorizeAttempts();
     expect(canAttemptSilentAuthorize(t0 + 2000)).toBe(true);
+  });
+});
+
+describe("oauthFlow session management", () => {
+  const originalFetch = globalThis.fetch;
+  const originalDocument = globalThis.document;
+
+  beforeEach(() => {
+    __resetOAuthFlowForTests();
+    clearTokens();
+    Object.defineProperty(globalThis, "document", {
+      value: { cookie: "tessera_csrf=csrf-token-123" },
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    clearTokens();
+    __resetOAuthFlowForTests();
+    globalThis.fetch = originalFetch;
+    Object.defineProperty(globalThis, "document", { value: originalDocument, configurable: true });
+    vi.restoreAllMocks();
+  });
+
+  it("listOAuthSessions fetches /oauth/sessions with same-origin credentials and no-store cache", async () => {
+    const payload = {
+      sub: "user-1",
+      refreshFamilies: [
+        {
+          familyId: "fam-1",
+          clientId: "tessera-web",
+          scopes: ["openid", "prompts:write"],
+          generation: 2,
+          createdAt: 1766350000,
+          expiresAt: 1768942000,
+        },
+      ],
+      activeBrowserSessions: 1,
+    };
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await listOAuthSessions();
+    expect(result).toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledWith("/oauth/sessions", {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+  });
+
+  it("revokeOAuthSession URL-encodes familyId and sends X-CSRF-Token", async () => {
+    const payload = { revoked: true, familyId: "fam/1" };
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await revokeOAuthSession("fam/1");
+    expect(result).toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledWith("/oauth/sessions/fam%2F1", {
+      method: "DELETE",
+      headers: { "X-CSRF-Token": "csrf-token-123" },
+      credentials: "same-origin",
+    });
+  });
+
+  it("revokeAllOAuthSessions posts with X-CSRF-Token and clears in-memory tokens on success", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 900;
+    setTokensFromResponse({
+      access_token: fakeJwt(exp),
+      id_token: fakeJwt(exp),
+      refresh_token: "rt-active",
+      expires_in: 900,
+    });
+    expect(getTokens()?.refreshToken).toBe("rt-active");
+
+    const payload = { revokedFamilies: 2, revokedBrowserSessions: 1 };
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await revokeAllOAuthSessions();
+    expect(result).toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledWith("/oauth/sessions/revoke-all", {
+      method: "POST",
+      headers: { "X-CSRF-Token": "csrf-token-123" },
+      credentials: "same-origin",
+    });
+    expect(getTokens()).toBeNull();
   });
 });

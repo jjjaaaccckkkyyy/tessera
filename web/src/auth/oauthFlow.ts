@@ -8,9 +8,12 @@
 
 import type {
   OAuthSessionInfo,
+  OAuthSessionsResponse,
   OtpStartResponse,
   OtpVerifyResponse,
   ProfileResponse,
+  RevokeAllSessionsResponse,
+  RevokeSessionResponse,
   TokenResponse,
 } from "../types/api";
 import {
@@ -465,6 +468,58 @@ export async function updateDisplayName(displayName: string | null): Promise<Pro
     throw new Error(await parseJsonError(resp, `Failed to update profile (${resp.status})`));
   }
   return (await resp.json()) as ProfileResponse;
+}
+
+export async function listOAuthSessions(): Promise<OAuthSessionsResponse> {
+  const resp = await fetch("/oauth/sessions", {
+    method: "GET",
+    credentials: "same-origin",
+    cache: "no-store",
+  });
+  if (!resp.ok) {
+    throw new Error(await parseJsonError(resp, `Failed to load active sessions (${resp.status})`));
+  }
+  return (await resp.json()) as OAuthSessionsResponse;
+}
+
+export async function revokeOAuthSession(familyId: string): Promise<RevokeSessionResponse> {
+  const csrf = getCsrfToken();
+  const headers: Record<string, string> = {};
+  if (csrf) {
+    headers["X-CSRF-Token"] = csrf;
+  }
+  const resp = await fetch(`/oauth/sessions/${encodeURIComponent(familyId)}`, {
+    method: "DELETE",
+    headers,
+    credentials: "same-origin",
+  });
+  if (!resp.ok) {
+    throw new Error(await parseJsonError(resp, `Failed to revoke session (${resp.status})`));
+  }
+  return (await resp.json()) as RevokeSessionResponse;
+}
+
+export async function revokeAllOAuthSessions(): Promise<RevokeAllSessionsResponse> {
+  const csrf = getCsrfToken();
+  const headers: Record<string, string> = {};
+  if (csrf) {
+    headers["X-CSRF-Token"] = csrf;
+  }
+  const resp = await fetch("/oauth/sessions/revoke-all", {
+    method: "POST",
+    headers,
+    credentials: "same-origin",
+  });
+  if (!resp.ok) {
+    throw new Error(
+      await parseJsonError(resp, `Failed to sign out all devices (${resp.status})`),
+    );
+  }
+  const data = (await resp.json()) as RevokeAllSessionsResponse;
+  lastCallbackResult = null;
+  clearSilentAuthorizeAttempts();
+  clearTokens();
+  return data;
 }
 
 export async function logoutSession(): Promise<void> {

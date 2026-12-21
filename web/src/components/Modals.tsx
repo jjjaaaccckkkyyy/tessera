@@ -1,6 +1,8 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Plus, Trash2, X } from "lucide-react";
+import { listOAuthSessions, revokeOAuthSession } from "../auth/oauthFlow";
 import type {
+  ActiveRefreshFamily,
   BotInput,
   BotRecord,
   BotSkill,
@@ -722,18 +724,78 @@ export function RoutineFormModal({
   );
 }
 
+function formatSessionScopes(scopes: string[]): string {
+  if (scopes.length === 0) return "no scopes";
+  if (scopes.length <= 3) return scopes.join(", ");
+  return `${scopes.slice(0, 2).join(", ")} +${scopes.length - 2}`;
+}
+
+function formatSessionExpiry(expiresAtSecs: number): string {
+  if (!Number.isFinite(expiresAtSecs)) return "unknown";
+  return new Date(expiresAtSecs * 1000).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export function ProfileModal({
   initialName,
   onSave,
+  onRevokeAllSessions,
   onClose,
 }: {
   initialName: string;
   onSave: (displayName: string) => Promise<void>;
+  onRevokeAllSessions?: () => Promise<void>;
   onClose: () => void;
 }) {
   const [name, setName] = useState(initialName);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [sessionsNotice, setSessionsNotice] = useState<string | null>(null);
+  const [families, setFamilies] = useState<ActiveRefreshFamily[]>([]);
+  const [activeBrowserSessions, setActiveBrowserSessions] = useState<number | null>(null);
+  const [revokingFamilyId, setRevokingFamilyId] = useState<string | null>(null);
+  const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
+  const [revokeAllBusy, setRevokeAllBusy] = useState(false);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    setSessionsError(null);
+    setSessionsNotice(null);
+    try {
+      const res = await listOAuthSessions();
+      if (!mountedRef.current) return;
+      setFamilies(res.refreshFamilies);
+      setActiveBrowserSessions(res.activeBrowserSessions);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSessionsError(
+        err instanceof Error ? err.message : "Failed to load active sessions.",
+      );
+    } finally {
+      if (mountedRef.current) {
+        setSessionsLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -749,46 +811,236 @@ export function ProfileModal({
     }
   };
 
+  const handleRevokeSession = async (familyId: string) => {
+    setSessionsError(null);
+    setSessionsNotice(null);
+    setRevokingFamilyId(familyId);
+    try {
+      await revokeOAuthSession(familyId);
+      if (!mountedRef.current) return;
+      setFamilies((prev) => prev.filter((item) => item.familyId !== familyId));
+      setSessionsNotice("Session revoked");
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSessionsError(err instanceof Error ? err.message : "Failed to revoke session.");
+    } finally {
+      if (mountedRef.current) {
+        setRevokingFamilyId(null);
+      }
+    }
+  };
+
+  const handleRevokeAll = async () => {
+    if (!onRevokeAllSessions) return;
+    setSessionsError(null);
+    setSessionsNotice(null);
+    setRevokeAllBusy(true);
+    try {
+      await onRevokeAllSessions();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSessionsError(
+        err instanceof Error ? err.message : "Failed to sign out all devices.",
+      );
+      setConfirmRevokeAll(false);
+    } finally {
+      if (mountedRef.current) {
+        setRevokeAllBusy(false);
+      }
+    }
+  };
+
+  const browserCountLabel =
+    activeBrowserSessions === null
+      ? null
+      : `${activeBrowserSessions} browser ${activeBrowserSessions === 1 ? "session" : "sessions"}`;
+
   return (
-    <ModalShell title="Profile" onClose={onClose} maxWidth="max-w-sm">
-      <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
-        {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
-        <div>
-          <label htmlFor="profile-name" className={labelClass} style={{ color: "var(--text-secondary)" }}>
-            Display name
-          </label>
-          <input
-            id="profile-name"
-            autoFocus
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Your name"
-            className="w-full rounded-lg border px-2.5 py-1.5 text-[13px] outline-none"
-            style={inputStyle}
-          />
-        </div>
+    <ModalShell title="Profile" onClose={onClose} maxWidth="max-w-md">
+      <div className="space-y-4">
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
+          {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+          <div>
+            <label htmlFor="profile-name" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Display name
+            </label>
+            <input
+              id="profile-name"
+              autoFocus
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Your name"
+              className="w-full rounded-lg border px-2.5 py-1.5 text-[13px] outline-none"
+              style={inputStyle}
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border px-3 py-1.5 text-[12.5px]"
+              style={{ borderColor: "var(--border-hairline)", color: "var(--text-secondary)" }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium disabled:opacity-45"
+              style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+            >
+              {busy ? "Saving…" : "Save"}
+            </button>
+          </div>
+        </form>
+
         <div
-          className="flex justify-end gap-2 border-t pt-3"
+          className="space-y-3 border-t pt-4"
           style={{ borderColor: "var(--border-hairline)" }}
         >
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border px-3 py-1.5 text-[12.5px]"
-            style={{ borderColor: "var(--border-hairline)", color: "var(--text-secondary)" }}
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={busy}
-            className="rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium disabled:opacity-45"
-            style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
-          >
-            {busy ? "Saving…" : "Save"}
-          </button>
+          <div className="flex items-baseline justify-between gap-2">
+            <h3 className="m-0 text-[12.5px] font-semibold" style={{ color: "var(--text-primary)" }}>
+              Active sessions
+            </h3>
+            {browserCountLabel && (
+              <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                {browserCountLabel}
+              </span>
+            )}
+          </div>
+
+          {sessionsError && (
+            <ErrorBanner
+              message={sessionsError}
+              onRetry={() => void loadSessions()}
+              onDismiss={() => setSessionsError(null)}
+            />
+          )}
+
+          {sessionsNotice && (
+            <p className="m-0 text-[12px]" style={{ color: "var(--text-secondary)" }}>
+              {sessionsNotice}
+            </p>
+          )}
+
+          {sessionsLoading ? (
+            <p className="m-0 text-[12.5px]" style={{ color: "var(--text-muted)" }}>
+              Loading sessions…
+            </p>
+          ) : families.length === 0 ? (
+            <p className="m-0 text-[12.5px]" style={{ color: "var(--text-muted)" }}>
+              No active refresh tokens
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {families.map((family) => {
+                const isRevoking = revokingFamilyId === family.familyId;
+                return (
+                  <div
+                    key={family.familyId}
+                    className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2"
+                    style={{
+                      backgroundColor: "var(--bg-elevated)",
+                      borderColor: "var(--border-hairline)",
+                    }}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="truncate font-mono text-[12px] font-medium"
+                          style={{ color: "var(--text-primary)" }}
+                        >
+                          {family.clientId}
+                        </span>
+                        <span
+                          className="shrink-0 font-mono text-[10.5px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          gen {family.generation}
+                        </span>
+                      </div>
+                      <div
+                        className="truncate text-[11.5px]"
+                        style={{ color: "var(--text-secondary)" }}
+                        title={family.scopes.join(" ")}
+                      >
+                        {formatSessionScopes(family.scopes)}
+                      </div>
+                      <div
+                        className="font-mono text-[10.5px]"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        Expires {formatSessionExpiry(family.expiresAt)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isRevoking || revokeAllBusy}
+                      onClick={() => void handleRevokeSession(family.familyId)}
+                      className="shrink-0 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                      style={{
+                        borderColor: "var(--border-hairline)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      {isRevoking ? "Revoking…" : "Revoke"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {onRevokeAllSessions && (
+            <div className="flex items-center justify-end gap-2 pt-1">
+              {confirmRevokeAll ? (
+                <>
+                  <span className="mr-auto text-[12px]" style={{ color: "var(--text-secondary)" }}>
+                    Sign out everywhere?
+                  </span>
+                  <button
+                    type="button"
+                    disabled={revokeAllBusy}
+                    onClick={() => setConfirmRevokeAll(false)}
+                    className="rounded-lg border px-2.5 py-1 text-[12px] disabled:opacity-45"
+                    style={{
+                      borderColor: "var(--border-hairline)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={revokeAllBusy}
+                    onClick={() => void handleRevokeAll()}
+                    className="rounded-lg border px-2.5 py-1 text-[12px] font-medium disabled:opacity-45"
+                    style={{
+                      borderColor: "color-mix(in srgb, var(--status-error) 40%, transparent)",
+                      color: "var(--status-error)",
+                    }}
+                  >
+                    {revokeAllBusy ? "Signing out…" : "Confirm sign out"}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={revokeAllBusy}
+                  onClick={() => setConfirmRevokeAll(true)}
+                  className="rounded-lg border px-2.5 py-1 text-[12px] transition-colors disabled:opacity-45"
+                  style={{
+                    borderColor: "color-mix(in srgb, var(--status-error) 40%, transparent)",
+                    color: "var(--status-error)",
+                  }}
+                >
+                  Sign out all devices
+                </button>
+              )}
+            </div>
+          )}
         </div>
-      </form>
+      </div>
     </ModalShell>
   );
 }

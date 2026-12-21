@@ -151,6 +151,31 @@ export interface OAuthSessionInfo {
   scopes?: string[];
 }
 
+export interface ActiveRefreshFamily {
+  familyId: string;
+  clientId: string;
+  scopes: string[];
+  generation: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface OAuthSessionsResponse {
+  sub: string;
+  refreshFamilies: ActiveRefreshFamily[];
+  activeBrowserSessions: number;
+}
+
+export interface RevokeSessionResponse {
+  revoked: boolean;
+  familyId: string;
+}
+
+export interface RevokeAllSessionsResponse {
+  revokedFamilies: number;
+  revokedBrowserSessions: number;
+}
+
 export interface OtpStartResponse {
   challengeId: string;
   expiresInSeconds?: number;

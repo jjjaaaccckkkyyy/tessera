@@ -10,6 +10,7 @@ import {
   isOAuthCallbackPath,
   logoutSession,
   recordSilentAuthorizeAttempt,
+  revokeAllOAuthSessions,
   updateDisplayName,
 } from "./auth/oauthFlow";
 import { getTokens, subscribeTokens } from "./auth/tokenStore";
@@ -649,8 +650,7 @@ export function App() {
     [showToast],
   );
 
-  const handleLogout = useCallback(async () => {
-    await logoutSession();
+  const resetWorkspaceState = useCallback(() => {
     setAuthPhase("signed-out");
     setMe(null);
     setBots([]);
@@ -660,6 +660,17 @@ export function App() {
     setActiveThreadId(null);
     setThreadState(createEmptyThreadState());
   }, []);
+
+  const handleLogout = useCallback(async () => {
+    await logoutSession();
+    resetWorkspaceState();
+  }, [resetWorkspaceState]);
+
+  const handleRevokeAllSessions = useCallback(async () => {
+    await revokeAllOAuthSessions();
+    setProfileModalOpen(false);
+    resetWorkspaceState();
+  }, [resetWorkspaceState]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -925,6 +936,7 @@ export function App() {
         <ProfileModal
           initialName={displayNameOverride || me?.agentName || ""}
           onSave={handleUpdateProfile}
+          onRevokeAllSessions={handleRevokeAllSessions}
           onClose={() => setProfileModalOpen(false)}
         />
       )}
