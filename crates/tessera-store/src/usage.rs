@@ -110,7 +110,7 @@ impl RedisUsageLedger {
     }
 
     fn key(&self, generation_id: &str) -> String {
-        format!("{}gen:{generation_id}", self.key_prefix)
+        tessera_core::keys::Keys::with_prefix(&self.key_prefix).generation_record(generation_id)
     }
 
     pub async fn record_step(

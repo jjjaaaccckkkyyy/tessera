@@ -591,7 +591,14 @@ async fn canonical_events<I: Inlet>(
         .await
     {
         Ok(id) => id,
-        Err(_) => return service_unavailable(),
+        Err(error) => {
+            log::warn!(
+                error:%,
+                agent_id:% = identity.agent_id;
+                "failed to ensure canonical outlet stream"
+            );
+            return service_unavailable();
+        }
     };
     let mut resp = stream_outlet_sse(
         state.deps.streams.clone(),
@@ -636,7 +643,15 @@ async fn outlet_events<I: Inlet>(
     {
         Ok(Some(registered_agent)) if registered_agent == identity.agent_id => {}
         Ok(Some(_)) | Ok(None) => return forbidden_json("outlet not owned by principal"),
-        Err(_) => return service_unavailable(),
+        Err(error) => {
+            log::warn!(
+                error:%,
+                outlet_id:% = outlet_id,
+                agent_id:% = identity.agent_id;
+                "failed to check outlet ownership"
+            );
+            return service_unavailable();
+        }
     }
     stream_outlet_sse(
         state.deps.streams.clone(),
@@ -648,6 +663,26 @@ async fn outlet_events<I: Inlet>(
     .await
 }
 
+async fn subscribe_or_fallback(
+    streams: &Streams,
+    outlet_id: &str,
+) -> tessera_transport::LiveSubscription {
+    match streams.subscribe(outlet_id).await {
+        Ok(sub) => sub,
+        Err(error) => {
+            log::warn!(
+                error:%,
+                outlet_id;
+                "outlet live subscribe failed; falling back to polling"
+            );
+            Streams::memory()
+                .subscribe("")
+                .await
+                .expect("empty memory stream subscribe cannot fail")
+        }
+    }
+}
+
 async fn stream_outlet_sse(
     streams: Streams,
     outlet_id: String,
@@ -656,10 +691,7 @@ async fn stream_outlet_sse(
     shutdown: CancellationToken,
 ) -> Response {
     // Subscribe BEFORE reading durable history so zero live signals or fast writes are missed.
-    let mut sub = streams
-        .subscribe(&outlet_id)
-        .await
-        .unwrap_or_else(|_| futures::executor::block_on(Streams::memory().subscribe("")).unwrap());
+    let mut sub = subscribe_or_fallback(&streams, &outlet_id).await;
     let poll = if sub.is_live() {
         Duration::from_secs(5)
     } else {
@@ -762,11 +794,27 @@ async fn handle_resource_read<I: Inlet>(
     {
         Ok(Some(registered_agent)) if registered_agent == identity.agent_id => {}
         Ok(Some(_)) | Ok(None) => return forbidden_json("outlet not owned by principal"),
-        Err(_) => return service_unavailable(),
+        Err(error) => {
+            log::warn!(
+                error:%,
+                outlet_id,
+                agent_id:% = identity.agent_id;
+                "failed to check outlet ownership for resource read"
+            );
+            return service_unavailable();
+        }
     }
     let events = match state.deps.streams.read(outlet_id, "0-0").await {
         Ok(ev) => ev,
-        Err(_) => return service_unavailable(),
+        Err(error) => {
+            log::warn!(
+                error:%,
+                outlet_id,
+                agent_id:% = identity.agent_id;
+                "failed to read outlet stream for resource read"
+            );
+            return service_unavailable();
+        }
     };
     let body = json!({
         "contents": [{
@@ -824,7 +872,14 @@ async fn handle_tool_call<I: Inlet>(
                     items.truncate(*max);
                     tool_json_ok(id, json!({ "tasks": items }))
                 }
-                Err(_) => service_unavailable(),
+                Err(error) => {
+                    log::warn!(
+                        error:%,
+                        agent_id:% = identity.agent_id;
+                        "failed to list live tasks"
+                    );
+                    service_unavailable()
+                }
             }
         }
         "steer_generation" => {
@@ -861,9 +916,22 @@ async fn handle_tool_call<I: Inlet>(
             {
                 Ok(true) => {}
                 Ok(false) => return forbidden_json("generation not owned by principal"),
-                Err(_) => return service_unavailable(),
+                Err(error) => {
+                    log::warn!(
+                        error:%,
+                        generation_id,
+                        agent_id:% = identity.agent_id;
+                        "failed to verify generation ownership for steering"
+                    );
+                    return service_unavailable();
+                }
             }
             let Some(deps) = &state.deps.steering else {
+                log::warn!(
+                    generation_id,
+                    agent_id:% = identity.agent_id;
+                    "steering store is not configured"
+                );
                 return service_unavailable();
             };
             let entry = match validate_steering_body(
@@ -888,7 +956,15 @@ async fn handle_tool_call<I: Inlet>(
                 ),
                 Ok(AppendOutcome::Settled) => tool_error(id, "generation already settled"),
                 Ok(AppendOutcome::Overflow) => tool_error(id, "steering cap exceeded"),
-                Err(_) => service_unavailable(),
+                Err(error) => {
+                    log::warn!(
+                        error:%,
+                        generation_id,
+                        agent_id:% = identity.agent_id;
+                        "failed to append steering entry"
+                    );
+                    service_unavailable()
+                }
             }
         }
         "send_prompt" => handle_send_prompt(state, identity, session, id, &args, wants_sse).await,
@@ -1077,7 +1153,15 @@ async fn handle_send_prompt<I: Inlet>(
                 (explicit, url)
             }
             Ok(false) => return forbidden_json("outlet not owned by principal"),
-            Err(_) => return service_unavailable(),
+            Err(error) => {
+                log::warn!(
+                    error:%,
+                    outlet_id:% = explicit,
+                    agent_id:% = agent_id;
+                    "failed to verify explicit outlet ownership"
+                );
+                return service_unavailable();
+            }
         }
     } else {
         match state
@@ -1091,7 +1175,14 @@ async fn handle_send_prompt<I: Inlet>(
             .await
         {
             Ok(oid) => (oid, "/v1/events".to_owned()),
-            Err(_) => return service_unavailable(),
+            Err(error) => {
+                log::warn!(
+                    error:%,
+                    agent_id:% = agent_id;
+                    "failed to ensure canonical outlet stream"
+                );
+                return service_unavailable();
+            }
         }
     };
 
@@ -1108,7 +1199,15 @@ async fn handle_send_prompt<I: Inlet>(
     {
         Ok(true) => {}
         Ok(false) => return forbidden_json("generationId belongs to another principal"),
-        Err(_) => return service_unavailable(),
+        Err(error) => {
+            log::warn!(
+                error:%,
+                generation_id:% = generation_id,
+                agent_id:% = agent_id;
+                "failed to bind generation ownership"
+            );
+            return service_unavailable();
+        }
     }
 
     envelope.set_sse_outlet_id(outlet_id.clone());
@@ -1129,14 +1228,7 @@ async fn handle_send_prompt<I: Inlet>(
         ],
         async move {
             // Subscribe BEFORE enqueue so zero live deltas or fast replies are missed.
-            let mut sub = state
-                .deps
-                .streams
-                .subscribe(&outlet_id)
-                .await
-                .unwrap_or_else(|_| {
-                    futures::executor::block_on(Streams::memory().subscribe("")).unwrap()
-                });
+            let mut sub = subscribe_or_fallback(&state.deps.streams, &outlet_id).await;
 
             let push = Push {
                 generation_id: generation_id.clone(),

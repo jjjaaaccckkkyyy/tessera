@@ -540,7 +540,14 @@ fn outlet_descriptor_and_session_id_defaults_bounds_and_accessors() {
     assert!(validate_envelope(&blank, &route).is_err());
 
     // Removed legacy keys fail with pointed messages.
-    for key in ["outletId", "PreferredOutlet", "preferredOutlet", "replyTo"] {
+    for key in [
+        "messageId",
+        "messageText",
+        "outletId",
+        "PreferredOutlet",
+        "preferredOutlet",
+        "replyTo",
+    ] {
         let mut wire = base();
         wire[key] = json!("legacy");
         let err = validate_envelope(&wire, &route).unwrap_err();

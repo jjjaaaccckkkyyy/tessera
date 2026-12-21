@@ -54,11 +54,11 @@ pub struct PrepareEnvelopeInput {
 /// Constructs and validates a v1 SQS [`Envelope`] from a verified
 /// [`AgentIdentity`] and minimal [`PrepareEnvelopeInput`].
 ///
-/// Rejects blank `agent_id` or blank `prompt`, generates a UUID v4
-/// `generationId` when omitted or blank, defaults `interfaceId` to `"mcp"`,
-/// defaults `outlet` to built-in `sse` (while preserving operator-registered
-/// non-SSE [`OutletDescriptor`]s per ADR-0010), and validates the result
-/// through [`validate_envelope`].
+/// Rejects blank `agent_id`, blank `prompt`, or explicit blank `generationId`,
+/// generates a UUID v4 `generationId` when omitted, defaults `interfaceId` to
+/// `"mcp"`, defaults `outlet` to built-in `sse` (while preserving
+/// operator-registered non-SSE [`OutletDescriptor`]s per ADR-0010), and
+/// validates the result through [`validate_envelope`].
 pub fn prepare_envelope(
     identity: &AgentIdentity,
     input: PrepareEnvelopeInput,
@@ -72,10 +72,11 @@ pub fn prepare_envelope(
         return Err("prompt must not be blank".into());
     }
 
-    let generation_id = input
-        .generation_id
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let generation_id = match input.generation_id {
+        None => uuid::Uuid::new_v4().to_string(),
+        Some(id) if !id.trim().is_empty() => id,
+        Some(_) => return Err("generationId: must be a non-empty string".into()),
+    };
     let interface_id = input
         .interface_id
         .unwrap_or_else(|| DEFAULT_MCP_INTERFACE_ID.to_owned());

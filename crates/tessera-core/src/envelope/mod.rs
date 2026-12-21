@@ -47,7 +47,9 @@ pub const MCP_PROTOCOL_VERSIONS: &[&str] = &[
     "2024-11-05",
 ];
 
-const REMOVED_ROOT_KEYS: [(&str, &str); 9] = [
+const REMOVED_ROOT_KEYS: [(&str, &str); 11] = [
+    ("messageId", "was removed; use generationId"),
+    ("messageText", "was removed; use prompt"),
     ("bundle", "was removed; use fetch.off to opt out of fetch"),
     ("provider", "was removed; use openrouter_provider"),
     ("persona", "was removed; use systemPromptTemplate"),
