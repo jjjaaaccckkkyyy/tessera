@@ -35,6 +35,16 @@ pub(crate) struct TokenSpec<'a> {
     pub now: u64,
 }
 
+pub(crate) struct IdTokenSpec<'a> {
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    pub sub: &'a str,
+    pub nonce: Option<&'a str>,
+    pub display_name: Option<&'a str>,
+    pub ttl_secs: u64,
+    pub now: u64,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct JwtHeader {
     alg: String,
@@ -187,8 +197,38 @@ impl KeyRing {
             "jti": uuid::Uuid::new_v4().to_string(),
         });
 
-        let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
-        let claims_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
+        self.sign_jwt(&header, &claims)
+    }
+
+    pub fn mint_id_token(&self, spec: IdTokenSpec<'_>) -> anyhow::Result<String> {
+        let header = JwtHeader {
+            alg: "EdDSA".to_owned(),
+            typ: Some("JWT".to_owned()),
+            kid: self.active.kid.clone(),
+        };
+        let exp = spec.now.saturating_add(spec.ttl_secs);
+        let mut claims = json!({
+            "iss": spec.issuer,
+            "aud": spec.client_id,
+            "sub": spec.sub,
+            "agent_id": spec.sub,
+            "iat": spec.now,
+            "exp": exp,
+        });
+        if let Some(nonce) = spec.nonce.filter(|s| !s.is_empty()) {
+            claims["nonce"] = json!(nonce);
+        }
+        if let Some(name) = spec.display_name.map(str::trim).filter(|s| !s.is_empty()) {
+            claims["name"] = json!(name);
+            claims["agent_name"] = json!(name);
+        }
+
+        self.sign_jwt(&header, &claims)
+    }
+
+    fn sign_jwt(&self, header: &JwtHeader, claims: &serde_json::Value) -> anyhow::Result<String> {
+        let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header)?);
+        let claims_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
         let signing_input = format!("{header_b64}.{claims_b64}");
         let sig = self.active.signing.sign(signing_input.as_bytes());
         let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());

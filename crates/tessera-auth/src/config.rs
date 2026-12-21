@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub const PUBLIC_SCOPES: &[&str] = &[
+    "openid",
+    "prompts:write",
     "envelopes:write",
     "tasks:read",
     "steering:write",
@@ -16,6 +18,8 @@ pub const PUBLIC_SCOPES: &[&str] = &[
 ];
 
 pub const DEFAULT_SCOPES: &[&str] = &[
+    "openid",
+    "prompts:write",
     "envelopes:write",
     "tasks:read",
     "steering:write",
@@ -24,12 +28,14 @@ pub const DEFAULT_SCOPES: &[&str] = &[
     "agents:write",
 ];
 
+pub const OPENID_SCOPE: &str = "openid";
 pub const ACTOR_SCOPE: &str = "actor";
 pub const DEFAULT_AUTH_TABLE: &str = "tessera-auth";
 
 const DEFAULT_SESSION_COOKIE_NAME: &str = "tessera_session";
 const DEFAULT_CSRF_COOKIE_NAME: &str = "tessera_csrf";
 const DEFAULT_ACCESS_TOKEN_TTL_SECS: u64 = 900;
+const DEFAULT_ID_TOKEN_TTL_SECS: u64 = 900;
 const DEFAULT_REFRESH_TOKEN_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 const DEFAULT_AUTH_CODE_TTL_SECS: u64 = 120;
 const DEFAULT_DEVICE_CODE_TTL_SECS: u64 = 600;
@@ -118,6 +124,8 @@ pub struct AuthConfig {
         alias = "access_token_ttl_secs"
     )]
     pub access_token_ttl_secs: u64,
+    #[serde(default = "default_id_token_ttl_secs", alias = "id_token_ttl_secs")]
+    pub id_token_ttl_secs: u64,
     #[serde(
         default = "default_refresh_token_ttl_secs",
         alias = "refresh_token_ttl_secs"
@@ -163,6 +171,7 @@ impl fmt::Debug for AuthConfig {
             .field("session_cookie_name", &self.session_cookie_name)
             .field("csrf_cookie_name", &self.csrf_cookie_name)
             .field("access_token_ttl_secs", &self.access_token_ttl_secs)
+            .field("id_token_ttl_secs", &self.id_token_ttl_secs)
             .field("refresh_token_ttl_secs", &self.refresh_token_ttl_secs)
             .field("auth_code_ttl_secs", &self.auth_code_ttl_secs)
             .field("device_code_ttl_secs", &self.device_code_ttl_secs)
@@ -187,6 +196,10 @@ fn default_csrf_cookie_name() -> String {
 
 fn default_access_token_ttl_secs() -> u64 {
     DEFAULT_ACCESS_TOKEN_TTL_SECS
+}
+
+fn default_id_token_ttl_secs() -> u64 {
+    DEFAULT_ID_TOKEN_TTL_SECS
 }
 
 fn default_refresh_token_ttl_secs() -> u64 {
@@ -227,6 +240,7 @@ pub(crate) struct ValidatedConfig {
     pub csrf_cookie_name: String,
     pub cookie_secret: Vec<u8>,
     pub access_token_ttl_secs: u64,
+    pub id_token_ttl_secs: u64,
     pub refresh_token_ttl_secs: u64,
     pub auth_code_ttl_secs: u64,
     pub device_code_ttl_secs: u64,
@@ -280,6 +294,7 @@ impl ValidatedConfig {
 
         for (name, val) in [
             ("access_token_ttl_secs", config.access_token_ttl_secs),
+            ("id_token_ttl_secs", config.id_token_ttl_secs),
             ("refresh_token_ttl_secs", config.refresh_token_ttl_secs),
             ("auth_code_ttl_secs", config.auth_code_ttl_secs),
             ("device_code_ttl_secs", config.device_code_ttl_secs),
@@ -340,6 +355,7 @@ impl ValidatedConfig {
             csrf_cookie_name: config.csrf_cookie_name.clone(),
             cookie_secret: config.cookie_secret.as_bytes().to_vec(),
             access_token_ttl_secs: config.access_token_ttl_secs,
+            id_token_ttl_secs: config.id_token_ttl_secs,
             refresh_token_ttl_secs: config.refresh_token_ttl_secs,
             auth_code_ttl_secs: config.auth_code_ttl_secs,
             device_code_ttl_secs: config.device_code_ttl_secs,

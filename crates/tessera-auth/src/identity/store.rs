@@ -19,6 +19,7 @@ pub(crate) const IDENTITY_PK_PREFIX: &str = "identity#";
 pub(crate) struct UserRecord {
     pub sub: String,
     pub email: String,
+    pub display_name: Option<String>,
     pub email_verified_at: u64,
     pub created_at: u64,
     pub cred_ids: Vec<String>,
@@ -49,6 +50,7 @@ pub(crate) struct PasskeyRegChallenge {
     pub challenge_id: String,
     pub sub: String,
     pub email: String,
+    pub display_name: Option<String>,
     pub enrollment_token_hash: String,
     pub state_json: String,
     pub consumed: bool,
@@ -437,6 +439,7 @@ impl IdentityStore {
                 let user = UserRecord {
                     sub: sub.clone(),
                     email: email.to_owned(),
+                    display_name: None,
                     email_verified_at: now,
                     created_at: now,
                     cred_ids: Vec::new(),
@@ -495,6 +498,7 @@ impl IdentityStore {
                     Ok(_) => Ok(UserRecord {
                         sub,
                         email: email.to_owned(),
+                        display_name: None,
                         email_verified_at: now,
                         created_at: now,
                         cred_ids: Vec::new(),
@@ -562,6 +566,51 @@ impl IdentityStore {
                     return Ok(None);
                 };
                 parse_user_item(item).map(Some)
+            }
+        }
+    }
+
+    pub async fn update_user_display_name(
+        &self,
+        sub: &str,
+        display_name: Option<&str>,
+    ) -> anyhow::Result<Option<UserRecord>> {
+        match self {
+            Self::Memory(mem) => {
+                let mut state = mem.lock().expect("memory store lock poisoned");
+                let Some(user) = state.users.get_mut(sub) else {
+                    return Ok(None);
+                };
+                user.display_name = display_name.map(str::to_owned);
+                Ok(Some(user.clone()))
+            }
+            Self::Dynamo { client, table } => {
+                let mut req = client
+                    .update_item()
+                    .table_name(table)
+                    .key("pk", AttributeValue::S(pk_user(sub)))
+                    .condition_expression("attribute_exists(pk)")
+                    .return_values(ReturnValue::AllNew);
+                if let Some(name) = display_name {
+                    req = req
+                        .update_expression("SET displayName = :display_name")
+                        .expression_attribute_values(
+                            ":display_name",
+                            AttributeValue::S(name.to_owned()),
+                        );
+                } else {
+                    req = req.update_expression("REMOVE displayName");
+                }
+                match req.send().await {
+                    Ok(out) => {
+                        let attrs = out
+                            .attributes()
+                            .context("updated user item missing attributes")?;
+                        parse_user_item(attrs).map(Some)
+                    }
+                    Err(err) if is_update_conditional_failed(&err) => Ok(None),
+                    Err(err) => Err(err).context("updating user displayName in DynamoDB"),
+                }
             }
         }
     }
@@ -660,7 +709,7 @@ impl IdentityStore {
                 Ok(())
             }
             Self::Dynamo { client, table } => {
-                client
+                let mut req = client
                     .put_item()
                     .table_name(table)
                     .item("pk", AttributeValue::S(pk_pkreg(&challenge.challenge_id)))
@@ -677,8 +726,11 @@ impl IdentityStore {
                         "expires_at",
                         AttributeValue::N(challenge.expires_at.to_string()),
                     )
-                    .condition_expression("attribute_not_exists(pk)")
-                    .send()
+                    .condition_expression("attribute_not_exists(pk)");
+                if let Some(display_name) = challenge.display_name {
+                    req = req.item("displayName", AttributeValue::S(display_name));
+                }
+                req.send()
                     .await
                     .context("putting passkey registration challenge in DynamoDB")?;
                 Ok(())
@@ -733,6 +785,7 @@ impl IdentityStore {
                             email: attr_s(attrs, "email")
                                 .context("pkreg missing email")?
                                 .to_owned(),
+                            display_name: attr_s(attrs, "displayName").map(str::to_owned),
                             enrollment_token_hash: attr_s(attrs, "enrollmentTokenHash")
                                 .context("pkreg missing enrollmentTokenHash")?
                                 .to_owned(),
@@ -756,6 +809,7 @@ impl IdentityStore {
         &self,
         enrollment_token_hash: &str,
         cred: StoredCredential,
+        display_name: Option<&str>,
         max_passkeys_per_user: usize,
         now: u64,
     ) -> anyhow::Result<SaveCredentialOutcome> {
@@ -783,12 +837,11 @@ impl IdentityStore {
                     .get_mut(enrollment_token_hash)
                     .expect("enrollment checked above")
                     .consumed = true;
-                state
-                    .users
-                    .get_mut(&cred.sub)
-                    .expect("user checked above")
-                    .cred_ids
-                    .push(cred.cred_id.clone());
+                let user = state.users.get_mut(&cred.sub).expect("user checked above");
+                user.cred_ids.push(cred.cred_id.clone());
+                if let Some(name) = display_name {
+                    user.display_name = Some(name.to_owned());
+                }
                 state.credentials.insert(cred.cred_id.clone(), cred);
                 Ok(SaveCredentialOutcome::Saved)
             }
@@ -821,12 +874,9 @@ impl IdentityStore {
                     .build()
                     .context("building DynamoDB credential Put")?;
 
-                let user_update = Update::builder()
+                let mut user_update = Update::builder()
                     .table_name(table)
                     .key("pk", AttributeValue::S(pk_user(&cred.sub)))
-                    .update_expression(
-                        "SET credIds = list_append(if_not_exists(credIds, :empty), :new_cred)",
-                    )
                     .condition_expression("attribute_exists(pk) AND size(credIds) < :max_creds")
                     .expression_attribute_values(":empty", AttributeValue::L(Vec::new()))
                     .expression_attribute_values(
@@ -836,7 +886,22 @@ impl IdentityStore {
                     .expression_attribute_values(
                         ":max_creds",
                         AttributeValue::N(max_passkeys_per_user.to_string()),
-                    )
+                    );
+                if let Some(name) = display_name {
+                    user_update = user_update
+                        .update_expression(
+                            "SET credIds = list_append(if_not_exists(credIds, :empty), :new_cred), displayName = :display_name",
+                        )
+                        .expression_attribute_values(
+                            ":display_name",
+                            AttributeValue::S(name.to_owned()),
+                        );
+                } else {
+                    user_update = user_update.update_expression(
+                        "SET credIds = list_append(if_not_exists(credIds, :empty), :new_cred)",
+                    );
+                }
+                let user_update = user_update
                     .build()
                     .context("building DynamoDB user credIds Update")?;
 
@@ -1123,6 +1188,7 @@ fn parse_user_item(item: &HashMap<String, AttributeValue>) -> anyhow::Result<Use
     let email = attr_s(item, "email")
         .context("user item missing email")?
         .to_owned();
+    let display_name = attr_s(item, "displayName").map(str::to_owned);
     let email_verified_at = attr_u64(item, "emailVerifiedAt").unwrap_or(0);
     let created_at = attr_u64(item, "createdAt").unwrap_or(0);
     let cred_ids = item
@@ -1137,6 +1203,7 @@ fn parse_user_item(item: &HashMap<String, AttributeValue>) -> anyhow::Result<Use
     Ok(UserRecord {
         sub,
         email,
+        display_name,
         email_verified_at,
         created_at,
         cred_ids,

@@ -17,11 +17,15 @@ use webauthn_rs::prelude::Webauthn;
 
 use self::otp::MailSender;
 use self::passkey::{build_webauthn, derive_decoy_key};
-use self::store::IdentityStore;
+pub(crate) use self::store::IdentityStore;
+use crate::Principal;
 
 pub(crate) type SessionIssuer = Arc<
     dyn Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<HeaderMap>> + Send>> + Send + Sync,
 >;
+
+pub(crate) type RequestAuthenticator =
+    Arc<dyn Fn(HeaderMap) -> Pin<Box<dyn Future<Output = Option<Principal>> + Send>> + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct Identity {
@@ -48,6 +52,7 @@ impl fmt::Debug for Identity {
 pub(crate) enum IdentityError {
     BadRequest { code: &'static str, message: String },
     Unauthorized { code: &'static str },
+    NotFound { code: &'static str },
     Conflict { code: &'static str },
     TooManyRequests { retry_after_seconds: u64 },
     MailDeliveryFailed,
@@ -79,10 +84,18 @@ impl Identity {
             }),
         })
     }
+
+    pub(crate) fn store(&self) -> IdentityStore {
+        self.inner.store.clone()
+    }
 }
 
-pub(crate) fn router(identity: Identity, session: SessionIssuer) -> Router {
-    routes::build_router(identity, session)
+pub(crate) fn router(
+    identity: Identity,
+    session: SessionIssuer,
+    authenticate: RequestAuthenticator,
+) -> Router {
+    routes::build_router(identity, session, authenticate)
 }
 
 pub(crate) fn now_unix_secs() -> u64 {
@@ -163,6 +176,24 @@ mod tests {
                 Ok(headers)
             })
         })
+    }
+
+    fn test_authenticator() -> RequestAuthenticator {
+        Arc::new(|headers: HeaderMap| {
+            Box::pin(async move {
+                let sub = headers.get("x-test-sub")?.to_str().ok()?.to_owned();
+                Some(Principal {
+                    sub,
+                    client_id: "test-client".to_owned(),
+                    exp: now_unix_secs() + 300,
+                    scopes: Vec::new(),
+                })
+            })
+        })
+    }
+
+    fn test_router(id: Identity) -> Router {
+        router(id, test_session_issuer(), test_authenticator())
     }
 
     async fn post_json(app: &Router, uri: &str, body: Value) -> (StatusCode, HeaderMap, Value) {
@@ -413,7 +444,7 @@ mod tests {
             "unused".into(),
         )
         .unwrap();
-        let app = router(id, test_session_issuer());
+        let app = test_router(id);
 
         // 1. Register new user via OTP
         let (status, _, body) = post_json(
@@ -506,7 +537,7 @@ mod tests {
             "unused".into(),
         )
         .unwrap();
-        let app = router(id, test_session_issuer());
+        let app = test_router(id);
 
         // 3 allowed OTP requests per 5-minute window, 4th is throttled (429 + Retry-After)
         let mut last_challenge = String::new();
@@ -583,7 +614,7 @@ mod tests {
             "unused".into(),
         )
         .unwrap();
-        let app = router(id, test_session_issuer());
+        let app = test_router(id);
 
         let (status, _, body) = post_json(
             &app,
@@ -672,7 +703,7 @@ mod tests {
             table,
         )
         .unwrap();
-        let app = router(id, test_session_issuer());
+        let app = test_router(id);
 
         let (alice_sub, alice_enroll) = issue_otp_for(&app, &mails, "alice@example.com").await;
 
@@ -1097,6 +1128,16 @@ mod tests {
                                         updated["lastUsedAt"] =
                                             body["ExpressionAttributeValues"][":now"].clone();
                                     }
+                                    if expr.contains("SET displayName = :display_name") {
+                                        updated["displayName"] =
+                                            body["ExpressionAttributeValues"][":display_name"]
+                                                .clone();
+                                    }
+                                    if expr.contains("REMOVE displayName")
+                                        && let Some(obj) = updated.as_object_mut()
+                                    {
+                                        obj.remove("displayName");
+                                    }
                                     if throttled {
                                         (
                                             StatusCode::BAD_REQUEST,
@@ -1106,8 +1147,17 @@ mod tests {
                                             }),
                                         )
                                     } else {
+                                        let returned = if body
+                                            .get("ReturnValues")
+                                            .and_then(|v| v.as_str())
+                                            == Some("ALL_NEW")
+                                        {
+                                            updated.clone()
+                                        } else {
+                                            existing
+                                        };
                                         st.items.insert(pk, updated);
-                                        (StatusCode::OK, json!({ "Attributes": existing }))
+                                        (StatusCode::OK, json!({ "Attributes": returned }))
                                     }
                                 }
                             } else {
@@ -1182,6 +1232,11 @@ mod tests {
                                             let new_cred = upd["ExpressionAttributeValues"][":new_cred"]["L"][0].clone();
                                             item["credIds"]["L"].as_array_mut().unwrap().push(new_cred);
                                         }
+                                        if expr.contains("displayName = :display_name") {
+                                            item["displayName"] =
+                                                upd["ExpressionAttributeValues"][":display_name"]
+                                                    .clone();
+                                        }
                                     }
                                 }
                                 (StatusCode::OK, json!({}))
@@ -1222,7 +1277,7 @@ mod tests {
             "tessera-auth".into(),
         )
         .unwrap();
-        let app = router(id, test_session_issuer());
+        let app = test_router(id);
 
         let (status, _, start_body) = post_json(
             &app,
@@ -1346,17 +1401,88 @@ mod tests {
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 
         // Verify TTL items carry `expires_at` and all keys use `identity#` prefix
-        let st = state.lock().unwrap();
-        assert!(st.items.keys().all(|k| k.starts_with("identity#")));
+        {
+            let st = state.lock().unwrap();
+            assert!(st.items.keys().all(|k| k.starts_with("identity#")));
+            assert!(
+                st.items
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("identity#otp#")
+                        || k.starts_with("identity#enroll#")
+                        || k.starts_with("identity#pkreg#")
+                        || k.starts_with("identity#pkauth#")
+                        || k.starts_with("identity#throttle#"))
+                    .all(|(_, item)| item.get("expires_at").is_some())
+            );
+        }
+
+        // Passkey registration with displayName persists it onto DynamoDB user item only on finish
+        let (dn_sub, dn_enroll) = issue_otp_for(&app, &mails, "dn@example.com").await;
+        let (status, _, dn_start) = post_json(
+            &app,
+            "/identity/passkey/register/start",
+            json!({ "enrollmentToken": dn_enroll, "displayName": "Grace Hopper" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let dn_key = SoftPasskey::generate(b"ddb-cred-dn".to_vec());
+        let dn_cred = dn_key.build_registration(
+            &dn_start["options"],
+            "https://app.example.com",
+            "example.com",
+        );
+        let (status, _, _) = post_json(
+            &app,
+            "/identity/passkey/register/finish",
+            json!({ "challengeId": dn_start["challengeId"], "credential": dn_cred }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.items[&store::pk_user(&dn_sub)]["displayName"]["S"],
+                "Grace Hopper"
+            );
+        }
+
+        // PATCH /identity/profile updates and clears displayName over DynamoDB wire
+        let patch_profile = |app: &Router, sub: &str, body: Value| {
+            let app = app.clone();
+            let sub = sub.to_owned();
+            async move {
+                let req = Request::builder()
+                    .method("PATCH")
+                    .uri("/identity/profile")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-test-sub", sub)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        let (status, updated) = patch_profile(
+            &app,
+            &dn_sub,
+            json!({ "displayName": "Rear Admiral Hopper" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["displayName"], "Rear Admiral Hopper");
+
+        let (status, cleared) = patch_profile(&app, &dn_sub, json!({ "displayName": null })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cleared["displayName"], Value::Null);
         assert!(
-            st.items
-                .iter()
-                .filter(|(k, _)| k.starts_with("identity#otp#")
-                    || k.starts_with("identity#enroll#")
-                    || k.starts_with("identity#pkreg#")
-                    || k.starts_with("identity#pkauth#")
-                    || k.starts_with("identity#throttle#"))
-                .all(|(_, item)| item.get("expires_at").is_some())
+            state.lock().unwrap().items[&store::pk_user(&dn_sub)]
+                .get("displayName")
+                .is_none()
         );
     }
 
@@ -1372,7 +1498,7 @@ mod tests {
             "unused".into(),
         )
         .unwrap();
-        let app = router(id, test_session_issuer());
+        let app = test_router(id);
 
         for bad in ["", "not-an-email", "a@localhost", "a@b..c", ".a@b.com"] {
             let (status, _, body) =

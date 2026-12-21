@@ -35,6 +35,7 @@ pub(crate) struct AuthCodeRecord {
     pub code_challenge: String,
     pub sub: String,
     pub scopes: Vec<String>,
+    pub nonce: Option<String>,
     pub family_id: String,
     pub used: bool,
     pub expires_at: u64,
@@ -284,7 +285,7 @@ impl AuthStore {
                 Ok(())
             }
             Self::Dynamo { client, table } => {
-                client
+                let mut req = client
                     .put_item()
                     .table_name(table)
                     .item("pk", AttributeValue::S(auth_code_pk(code_hash)))
@@ -299,10 +300,11 @@ impl AuthStore {
                         "expires_at",
                         AttributeValue::N(record.expires_at.to_string()),
                     )
-                    .condition_expression("attribute_not_exists(pk)")
-                    .send()
-                    .await
-                    .context("dynamodb put_auth_code")?;
+                    .condition_expression("attribute_not_exists(pk)");
+                if let Some(nonce) = record.nonce {
+                    req = req.item("nonce", AttributeValue::S(nonce));
+                }
+                req.send().await.context("dynamodb put_auth_code")?;
                 Ok(())
             }
         }
@@ -1141,6 +1143,7 @@ fn parse_auth_code_item(item: &HashMap<String, AttributeValue>) -> anyhow::Resul
             .to_owned(),
         sub: attr_s(item, "sub").context("missing sub")?.to_owned(),
         scopes: parse_scopes_field(attr_s(item, "scopes").unwrap_or("")),
+        nonce: attr_s(item, "nonce").map(str::to_owned),
         family_id: attr_s(item, "family_id")
             .context("missing family_id")?
             .to_owned(),
