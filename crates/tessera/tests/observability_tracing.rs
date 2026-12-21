@@ -87,8 +87,8 @@ fn start(agent: &str) -> AttemptStart<'_> {
         interface_id: "web",
         outlet_service: "sse",
         agent_name: Some("Atlas"),
-        message_id: "m-1",
-        message_text: "hello",
+        generation_id: "m-1",
+        prompt: "hello",
         ambient: None,
         system_message: None,
         attachments: None,
@@ -151,7 +151,7 @@ fn one_trace_per_attempt_with_user_identity_and_settlement_metadata() {
         Some(Attr::String("agent-1:web".into()))
     );
     assert_eq!(attr(root, "user.id"), Some(Attr::String("agent-1".into())));
-    assert_eq!(meta(root, "messageId"), json!("m-1"));
+    assert_eq!(meta(root, "generationId"), json!("m-1"));
     assert_eq!(meta(root, "agentId"), json!("agent-1"));
     assert_eq!(meta(root, "interfaceId"), json!("web"));
     assert_eq!(meta(root, "agentName"), json!("Atlas"));
@@ -238,7 +238,7 @@ fn a_failed_attempt_is_an_error_trace_with_the_status_message() {
             served_model: None,
             served_provider: None,
             request_id: None,
-            generation_id: None,
+            provider_generation_id: None,
             fallback_reason: None,
             cost_estimated: false,
             outcome: LegOutcome::FailedRetryable,
@@ -321,7 +321,7 @@ fn inference_legs_include_tool_count_and_bytes_only_when_present() {
                 served_model: None,
                 served_provider: None,
                 request_id: None,
-                generation_id: None,
+                provider_generation_id: None,
                 fallback_reason: None,
                 cost_estimated: false,
                 outcome: LegOutcome::FailedRetryable,
@@ -339,7 +339,7 @@ fn inference_legs_include_tool_count_and_bytes_only_when_present() {
                 served_model: Some("fallback/model".into()),
                 served_provider: None,
                 request_id: None,
-                generation_id: None,
+                provider_generation_id: None,
                 fallback_reason: Some("http 503".into()),
                 cost_estimated: false,
                 outcome: LegOutcome::Completed,
@@ -482,7 +482,7 @@ fn the_mask_off_posture_exports_ambient_values_verbatim() {
         json!({"timezone": "Europe/Paris", "locale": "fr-FR", "location": {"city": "Paris"}});
     let attempt = tracer.begin_attempt(&AttemptStart {
         ambient: Some(&ambient),
-        message_text: "ambient hello",
+        prompt: "ambient hello",
         ..start("agent-5")
     });
     attempt.settle(delivered("ambient reply"));
@@ -674,7 +674,7 @@ fn settlement_carries_steering_ids_cost_and_generation_id() {
         json!(["steer-1", "steer-2"])
     );
     assert_eq!(own_meta(&roots[0], "steeringBoundary"), json!(0));
-    assert_eq!(own_meta(&roots[0], "generationId"), json!("gen-1"));
+    assert_eq!(own_meta(&roots[0], "providerGenerationId"), json!("gen-1"));
     assert_eq!(own_meta(&roots[0], "costUsd"), json!(0.001));
 }
 
@@ -700,7 +700,7 @@ fn a_failed_attempt_carries_the_generation_id_but_no_steering() {
 
     let roots = exporter.roots("tessera.generation");
     assert_eq!(roots.len(), 1);
-    assert_eq!(own_meta(&roots[0], "generationId"), json!("gen-9"));
+    assert_eq!(own_meta(&roots[0], "providerGenerationId"), json!("gen-9"));
     assert!(
         attr(&roots[0], "langfuse.observation.metadata.costUsd").is_none(),
         "no cost without a measured spend"
@@ -732,7 +732,7 @@ fn compaction_writes_an_outcome_span_parented_on_the_attempt() {
             is_fallback: true,
         }),
         usage: None,
-        generation_id: Some("gen-10"),
+        provider_generation_id: Some("gen-10"),
         gate: None,
     });
     tracer.flush();
@@ -757,7 +757,7 @@ fn compaction_writes_an_outcome_span_parented_on_the_attempt() {
         json!("tessera-bundled-compaction")
     );
     assert_eq!(own_meta(&spans[0], "promptIsFallback"), json!(true));
-    assert_eq!(own_meta(&spans[0], "generationId"), json!("gen-10"));
+    assert_eq!(own_meta(&spans[0], "providerGenerationId"), json!("gen-10"));
 }
 
 #[test]
@@ -776,7 +776,7 @@ fn a_failed_compaction_ends_error_with_gate_metadata() {
         model: Some("glm-5.3-flash"),
         prompt: None,
         usage: None,
-        generation_id: None,
+        provider_generation_id: None,
         gate: Some("inference-timeout"),
     });
     tracer.flush();
@@ -806,13 +806,13 @@ fn a_parentless_compaction_write_roots_its_own_trace() {
         trace_context: Some(CompactionTraceContext {
             agent_id: "agent-12".into(),
             interface_id: "web".into(),
-            message_id: "m-12".into(),
+            generation_id: "m-12".into(),
         }),
         outcome: CompactionOutcome::Skipped,
         model: None,
         prompt: None,
         usage: None,
-        generation_id: None,
+        provider_generation_id: None,
         gate: Some("under-cap"),
     });
     tracer.flush();

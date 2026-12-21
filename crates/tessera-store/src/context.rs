@@ -1546,7 +1546,7 @@ pub async fn append_settled_pair(
 ) -> Result<Option<u64>, ContextError> {
     if body.outcome != Outcome::Delivered {
         log::debug!(
-            message_id:% = envelope.message_id(),
+            generation_id:% = envelope.generation_id(),
             outcome:? = body.outcome;
             "context append skipped for non-delivered outcome"
         );
@@ -1554,20 +1554,20 @@ pub async fn append_settled_pair(
     }
     let Some(reply) = body.reply_text.as_deref() else {
         log::debug!(
-            message_id:% = envelope.message_id();
+            generation_id:% = envelope.generation_id();
             "context append skipped: missing reply text"
         );
         return Ok(None);
     };
     let count = store
-        .append_delivered(key, envelope.message_text(), reply)
+        .append_delivered(key, envelope.prompt(), reply)
         .await?;
     log::debug!(
-        message_id:% = envelope.message_id(),
+        generation_id:% = envelope.generation_id(),
         agent_id:% = key.agent_id,
         session_id:% = key.session_id,
         interface_id:% = envelope.interface_id(),
-        human_bytes = envelope.message_text().len(),
+        human_bytes = envelope.prompt().len(),
         ai_bytes = reply.len(),
         live_messages = count;
         "context pair appended"
@@ -1586,8 +1586,8 @@ mod tests {
                 "v": 1,
                 "agentId": "agent-1",
                 "interfaceId": "web",
-                "messageText": "hi",
-                "messageId": "m-1",
+                "prompt": "hi",
+                "generationId": "m-1",
                 "triage": {"confidence": 1, "gate": 0.5, "questions": []},
                 "queuedAt": "2026-11-20T00:00:00.000Z",
             }),

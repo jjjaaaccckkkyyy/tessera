@@ -137,7 +137,7 @@ async fn a_delivered_tool_turn_carries_the_tool_report() {
         reply.extra
     );
     assert_eq!(
-        reply.extra.get("generationId"),
+        reply.extra.get("providerGenerationId"),
         Some(&json!("gen-mock-1")),
         "the provider generation id rides the delivered outcome: {:?}",
         reply.extra
@@ -219,7 +219,10 @@ async fn a_tool_free_delivery_omits_the_tool_report() {
     assert_eq!(reply.reply_text, "Hello world");
     assert_eq!(reply.extra.get("tools"), None);
     assert_eq!(reply.extra.get("toolTurns"), None);
-    assert_eq!(reply.extra.get("generationId"), Some(&json!("gen-mock-1")));
+    assert_eq!(
+        reply.extra.get("providerGenerationId"),
+        Some(&json!("gen-mock-1"))
+    );
 }
 
 /// A scripted tool that always succeeds, so the loop-level report covers

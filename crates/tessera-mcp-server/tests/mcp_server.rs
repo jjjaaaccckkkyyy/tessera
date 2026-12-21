@@ -197,7 +197,7 @@ impl TaskLister for RecordingTaskLister {
         Box::pin(async move {
             seen.lock().unwrap().push(agent_id.clone());
             Ok(vec![TaskListItem {
-                message_id: "gen-task-1".into(),
+                generation_id: "gen-task-1".into(),
                 interface_id: "mcp".into(),
                 agent_name: Some("Ada".into()),
                 description: format!("task for {agent_id}"),

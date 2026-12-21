@@ -94,7 +94,7 @@ impl Provenance {
     }
 }
 
-/// Shape the delivered callback `extra` map (bounds, prompt, steering, tool report, toolTurns, generationId).
+/// Shape the delivered callback `extra` map (bounds, prompt, steering, tool report, toolTurns, providerGenerationId).
 pub(super) fn build_delivered_extra(
     envelope: &crate::envelope::Envelope,
     served: &crate::generation::ResolvedPrompts,
@@ -106,7 +106,7 @@ pub(super) fn build_delivered_extra(
     if let Some(bounds) = bounds_json {
         extra.insert("generation".into(), bounds.clone());
     }
-    if envelope.prompt_selection().is_some() {
+    if envelope.system_prompt_template().is_some() {
         extra.insert(
             "prompt".into(),
             serde_json::json!({"name": served.core.name, "version": served.core.version}),
@@ -166,8 +166,11 @@ pub(super) fn build_delivered_extra(
     if generated.tool_turns > 0 {
         extra.insert("toolTurns".into(), Value::from(generated.tool_turns));
     }
-    if let Some(generation_id) = generated.generation_id.as_deref() {
-        extra.insert("generationId".into(), Value::from(generation_id));
+    if let Some(provider_generation_id) = generated.generation_id.as_deref() {
+        extra.insert(
+            "providerGenerationId".into(),
+            Value::from(provider_generation_id),
+        );
     }
     extra
 }

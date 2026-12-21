@@ -333,7 +333,7 @@ async fn an_oversize_envelope_uploads_to_s3_and_queues_a_claim_check_pointer() {
         pointer,
         json!({
             "v": 1, "claimCheck": true, "bucket": infra.bucket.clone().unwrap(),
-            "key": claim_check_key(id), "messageId": id, "agentId": "agent-it",
+            "key": claim_check_key(id), "generationId": id, "agentId": "agent-it",
             "interfaceId": "web", "bytes": want_bytes.len()
         })
     );

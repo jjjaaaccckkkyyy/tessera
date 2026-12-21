@@ -246,7 +246,7 @@ impl SqsInlet {
                     claim_check: true,
                     bucket: store.bucket().to_owned(),
                     key: key.clone(),
-                    message_id: push.message_id.clone(),
+                    generation_id: push.message_id.clone(),
                     agent_id: push.agent_id.clone(),
                     interface_id: push.interface_id.clone(),
                     bytes,
