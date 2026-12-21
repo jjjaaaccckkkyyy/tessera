@@ -284,12 +284,18 @@ def mint_oauth_token(email, client_id="tessera-mcp-client"):
         }
     )
     cookie_hdr = f"tessera_session={cookies['tessera_session']}; tessera_csrf={cookies['tessera_csrf']}"
+    auth_origin = HTTP_BASE
+    if AUTH_CONFIG_FILE.exists():
+        try:
+            auth_origin = json.loads(AUTH_CONFIG_FILE.read_text(encoding="utf-8")).get("origin") or HTTP_BASE
+        except (OSError, json.JSONDecodeError):
+            auth_origin = HTTP_BASE
     st, hdrs, body, _ = req_raw(
         "POST",
         f"{HTTP_BASE}/oauth/authorize",
         headers={
             "Content-Type": "application/x-www-form-urlencoded",
-            "Origin": HTTP_BASE,
+            "Origin": auth_origin,
             "Cookie": cookie_hdr,
             "X-CSRF-Token": cookies["tessera_csrf"],
         },

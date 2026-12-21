@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-OUT_PATH="${AUTH_CONFIG_OUT:-${ROOT_DIR}/.local/bootstrap/auth-config.json}"
-HTTP_PORT="${TESSERA_HTTP_PORT:-8090}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+ENV_FILE="${TESSERA_ENV_FILE:-${ROOT_DIR}/.env}"
+if [ "${TESSERA_NO_DOTENV:-0}" != "1" ] && [ -f "${ENV_FILE}" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}"
+  set +a
+fi
+
+OUT_PATH="${AUTH_CONFIG_OUT:-${AUTH_CONFIG_FILE:-${ROOT_DIR}/.local/bootstrap/auth-config.json}}"
+if [[ "${OUT_PATH}" != /* ]]; then
+  OUT_PATH="${ROOT_DIR}/${OUT_PATH}"
+fi
+HTTP_PORT="${TESSERA_HTTP_PORT:-${INTAKE_PORT:-18090}}"
 MAIL_BRIDGE_PORT="${TESSERA_MAIL_BRIDGE_PORT:-8026}"
-PUBLIC_HTTP_ORIGIN="${PUBLIC_HTTP_ORIGIN:-http://localhost:${HTTP_PORT}}"
+OAUTH_ISSUER_URL="${OAUTH_ISSUER_URL:-http://localhost:${HTTP_PORT}}"
+OAUTH_AUDIENCE="${OAUTH_AUDIENCE:-${OAUTH_ISSUER_URL}}"
+PUBLIC_HTTP_ORIGIN="${PUBLIC_HTTP_ORIGIN:-${DEV_WEB_ORIGIN:-http://localhost:5173}}"
 PUBLIC_RP_ID="${PUBLIC_RP_ID:-localhost}"
 AUTH_TABLE_NAME="${AUTH_TABLE_NAME:-tessera-auth}"
 MAIL_BRIDGE_URL="${MAIL_BRIDGE_URL:-http://127.0.0.1:${MAIL_BRIDGE_PORT}/send}"
@@ -26,7 +40,8 @@ openssl genpkey -algorithm ED25519 -out "${tmp_dir}/priv.pem" 2>/dev/null
 openssl pkey -in "${tmp_dir}/priv.pem" -pubout -out "${tmp_dir}/pub.pem" 2>/dev/null
 
 python3 - "${tmp_dir}/priv.pem" "${tmp_dir}/pub.pem" "${OUT_PATH}" \
-  "${PUBLIC_HTTP_ORIGIN}" "${PUBLIC_RP_ID}" "${AUTH_TABLE_NAME}" "${MAIL_BRIDGE_URL}" <<'PY'
+  "${PUBLIC_HTTP_ORIGIN}" "${OAUTH_ISSUER_URL}" "${OAUTH_AUDIENCE}" \
+  "${PUBLIC_RP_ID}" "${AUTH_TABLE_NAME}" "${MAIL_BRIDGE_URL}" <<'PY'
 import json
 import os
 import secrets
@@ -36,13 +51,13 @@ from pathlib import Path
 priv_pem = Path(sys.argv[1]).read_text(encoding="ascii")
 pub_pem = Path(sys.argv[2]).read_text(encoding="ascii")
 out_path = Path(sys.argv[3])
-origin, rp_id, auth_table, mail_url = sys.argv[4:8]
+origin, issuer, audience, rp_id, auth_table, mail_url = sys.argv[4:10]
 
 config = {
     "origin": origin,
     "rpId": rp_id,
-    "issuer": origin,
-    "audience": origin,
+    "issuer": issuer,
+    "audience": audience,
     "table": auth_table,
     "mailUrl": mail_url,
     "mailToken": f"local-mail-{secrets.token_hex(16)}",

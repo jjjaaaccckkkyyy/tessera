@@ -42,7 +42,7 @@ def default_config_path() -> Path:
     return repo_root / ".local" / "bootstrap" / "auth-config.json"
 
 
-def ensure_web_client(config_path: Path) -> str:
+def ensure_web_client(config_path: Path, web_origin: str | None = None) -> tuple[str, bool]:
     if not config_path.exists():
         config_path.parent.mkdir(parents=True, exist_ok=True)
         print(
@@ -60,6 +60,20 @@ def ensure_web_client(config_path: Path) -> str:
         )
         raise SystemExit(1)
 
+    origin_changed = False
+    if web_origin:
+        normalized = web_origin.rstrip("/")
+        current_origin = data.get("origin")
+        if current_origin and not data.get("issuer"):
+            data["issuer"] = current_origin
+            origin_changed = True
+        if current_origin and not data.get("audience"):
+            data["audience"] = data.get("issuer", current_origin)
+            origin_changed = True
+        if current_origin != normalized:
+            data["origin"] = normalized
+            origin_changed = True
+
     clients = data.get("clients")
     if clients is None:
         clients = []
@@ -74,19 +88,21 @@ def ensure_web_client(config_path: Path) -> str:
     for idx, entry in enumerate(clients):
         if isinstance(entry, dict) and entry.get("clientId") == CLIENT_ID:
             if entry == WEB_CLIENT:
-                return "unchanged"
-            clients[idx] = dict(WEB_CLIENT)
-            status = "updated"
+                status = "unchanged"
+            else:
+                clients[idx] = dict(WEB_CLIENT)
+                status = "updated"
             break
     else:
         clients.append(dict(WEB_CLIENT))
         status = "registered"
 
-    tmp_path = config_path.with_suffix(config_path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp_path, 0o600)
-    tmp_path.replace(config_path)
-    return status
+    if status != "unchanged" or origin_changed:
+        tmp_path = config_path.with_suffix(config_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp_path, 0o600)
+        tmp_path.replace(config_path)
+    return status, origin_changed
 
 
 def main() -> int:
@@ -99,9 +115,15 @@ def main() -> int:
         default=default_config_path(),
         help="Path to auth-config.json (defaults to AUTH_CONFIG_OUT, AUTH_CONFIG_FILE, or .local/bootstrap/auth-config.json)",
     )
+    parser.add_argument(
+        "--web-origin",
+        default=os.environ.get("DEV_WEB_ORIGIN", "http://localhost:5173"),
+        help="Browser origin for WebAuthn/CSRF checks (defaults to DEV_WEB_ORIGIN or http://localhost:5173)",
+    )
     args = parser.parse_args()
-    status = ensure_web_client(args.config)
-    print(f"[bootstrap-web-auth] {CLIENT_ID} {status} in {args.config}")
+    status, origin_changed = ensure_web_client(args.config, args.web_origin)
+    suffix = " (origin updated)" if origin_changed else ""
+    print(f"[bootstrap-web-auth] {CLIENT_ID} {status}{suffix} in {args.config}")
     return 0
 
 

@@ -24,8 +24,15 @@ services:
     environment:
       SERVICES: sqs,s3,dynamodb
       PERSISTENCE: "0"
+      AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
+      QUEUE_NAME: ${QUEUE_NAME:-tessera-envelopes}
+      CLAIM_BUCKET_NAME: ${S3_CLAIM_CHECK_BUCKET:-tessera-claim-check}
+      AUTH_TABLE_NAME: ${AUTH_TABLE_NAME:-tessera-auth}
+      CONTEXT_TABLE: ${CONTEXT_TABLE:-tessera-context}
     ports:
       - "127.0.0.1:${TESSERA_LOCALSTACK_PORT:-14566}:4566"
+    volumes:
+      - ./docker/localstack-init.sh:/etc/localstack/init/ready.d/10-init-tessera.sh:ro
     healthcheck:
       test:
         [

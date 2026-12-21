@@ -36,10 +36,12 @@ EOF
   esac
 done
 
-HTTP_PORT="${DEV_HTTP_PORT:-18090}"
-MCP_PORT="${DEV_MCP_PORT:-18091}"
-WORKER_HEALTH_PORT="${DEV_WORKER_HEALTH_PORT:-18092}"
+HTTP_PORT="${DEV_HTTP_PORT:-${INTAKE_PORT:-18090}}"
+MCP_PORT="${DEV_MCP_PORT:-${MCP_SERVER_PORT:-18091}}"
+WORKER_HEALTH_PORT="${DEV_WORKER_HEALTH_PORT:-${WORKER_HEALTH_PORT:-18092}}"
 WEB_ORIGIN="${DEV_WEB_ORIGIN:-http://localhost:5173}"
+export TESSERA_HTTP_URL="${TESSERA_HTTP_URL:-http://localhost:${HTTP_PORT}}"
+export TESSERA_MCP_URL="${TESSERA_MCP_URL:-http://localhost:${MCP_PORT}}"
 
 AUTH_CONFIG_FILE="${AUTH_CONFIG_FILE:-${ROOT_DIR}/.local/bootstrap/auth-config.json}"
 if [[ "${AUTH_CONFIG_FILE}" != /* ]]; then
@@ -72,16 +74,37 @@ fi
 
 AUTH_CONFIG_OUT="${AUTH_CONFIG_FILE}" python3 "${SCRIPT_DIR}/bootstrap-web-auth.py"
 
-if [ -n "${ISOQUANT_API_KEY:-}" ]; then
-  export INTAKE_ENABLED_PROVIDERS="isoquant"
-  export GENERATION_INFERENCE_ROUTING='[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]'
+if [ -n "${INTAKE_ENABLED_PROVIDERS:-}" ] && [ -n "${GENERATION_INFERENCE_ROUTING:-}" ]; then
+  echo "[dev-stack] provider: from env (INTAKE_ENABLED_PROVIDERS=${INTAKE_ENABLED_PROVIDERS})"
+elif [ -n "${ISOQUANT_API_KEY:-}" ]; then
+  export INTAKE_ENABLED_PROVIDERS="${INTAKE_ENABLED_PROVIDERS:-isoquant}"
+  export GENERATION_INFERENCE_ROUTING="${GENERATION_INFERENCE_ROUTING:-[{\"service\":\"isoquant\",\"model\":\"deepseek-v4.1-flash\",\"effort\":\"low\"}]}"
   echo "[dev-stack] provider: isoquant (model=deepseek-v4.1-flash, effort=low)"
 elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
-  export INTAKE_ENABLED_PROVIDERS="openrouter"
+  export INTAKE_ENABLED_PROVIDERS="${INTAKE_ENABLED_PROVIDERS:-openrouter}"
   export OPENROUTER_MODEL="${OPENROUTER_MODEL:-deepseek/deepseek-v4.1-flash-1017}"
   echo "[dev-stack] provider: openrouter (model=${OPENROUTER_MODEL})"
 else
   echo "[dev-stack] error: neither ISOQUANT_API_KEY nor OPENROUTER_API_KEY is set" >&2
+  exit 1
+fi
+
+if ! curl -sf "${RUN_SQS_S3_ENDPOINT_URL}/_localstack/health" >/dev/null 2>&1; then
+  echo "[dev-stack] error: LocalStack is not reachable at ${RUN_SQS_S3_ENDPOINT_URL}; run: docker compose up -d --wait && ./scripts/local/setup.sh" >&2
+  exit 1
+fi
+
+if ! python3 - "${REDIS_URI}" <<'PY'
+import socket, sys
+from urllib.parse import urlparse
+u = urlparse(sys.argv[1])
+host = u.hostname or "127.0.0.1"
+port = u.port or 6379
+with socket.create_connection((host, port), timeout=2):
+    pass
+PY
+then
+  echo "[dev-stack] error: Redis is not reachable at ${REDIS_URI}; run: docker compose up -d --wait && ./scripts/local/setup.sh" >&2
   exit 1
 fi
 

@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+ENV_FILE="${TESSERA_ENV_FILE:-${ROOT_DIR}/.env}"
+if [ "${TESSERA_NO_DOTENV:-0}" != "1" ] && [ -f "${ENV_FILE}" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}"
+  set +a
+fi
+
 LOCALSTACK_PORT="${TESSERA_LOCALSTACK_PORT:-14566}"
 LOCALSTACK_ENDPOINT="${LOCALSTACK_ENDPOINT:-http://127.0.0.1:${LOCALSTACK_PORT}}"
-AWS_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
+AWS_REGION="${AWS_DEFAULT_REGION:-${AWS_REGION:-us-east-1}}"
 QUEUE_NAME="${QUEUE_NAME:-tessera-envelopes}"
-CLAIM_BUCKET_NAME="${CLAIM_BUCKET_NAME:-tessera-claim-check}"
+CLAIM_BUCKET_NAME="${CLAIM_BUCKET_NAME:-${S3_CLAIM_CHECK_BUCKET:-tessera-claim-check}}"
 AUTH_TABLE_NAME="${AUTH_TABLE_NAME:-tessera-auth}"
-CONTEXT_TABLE_NAME="${CONTEXT_TABLE_NAME:-tessera-context}"
+CONTEXT_TABLE_NAME="${CONTEXT_TABLE_NAME:-${CONTEXT_TABLE:-tessera-context}}"
 
 export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-test}"
 export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-test}"
