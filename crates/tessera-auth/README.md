@@ -17,6 +17,7 @@ Run `cargo test -p tessera-auth --features test-support` for local identity and 
 - `Auth::memory(config: AuthConfig) -> anyhow::Result<Self>`: Hermetic in-memory backend for unit and integration tests.
 - `Auth::router(&self) -> axum::Router`: State-resolved Axum router combining OAuth 2.1, discovery, JWKS, BFF session, and `identity::router` routes.
 - `Auth::authenticate(&self, headers: &axum::http::HeaderMap) -> Option<Principal>`: Authenticates `Authorization: Bearer <jwt>` statelessly (zero DynamoDB calls) or BFF session cookies with Origin/Referer and double-submit `X-CSRF-Token` validation.
+- `JwtVerifier::authenticate_identity(&self, headers: &axum::http::HeaderMap) -> Option<VerifiedIdentity>`: Verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>`, rejecting `typ: "at+jwt"` on `X-Id-Token` and enforcing `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, and `id_token.agent_id == access_token.sub`.
 - `Auth::rotate_signing_key(&self, kid, private_key_pem)` and `Auth::retire_verifying_key(&self, kid)`: Live Ed25519 signing key rotation and verification key retirement.
 - `Principal`: `{ sub: String, client_id: String, exp: u64, scopes: Vec<String> }` with `Principal::has_scope(&self, scope: &str) -> bool`.
 - `ensure_auth_table(client, table_name)`: Test/setup helper provisioning the single-key DynamoDB table.
@@ -31,8 +32,8 @@ Run `cargo test -p tessera-auth --features test-support` for local identity and 
 
 Key namespaces in `config.table`:
 
-- `identity#*`: Email verification, user records, passkeys, challenges and throttling. See [the identity API](IDENTITY.md).
-- `agent#<agentId>` and `message#<sha256>`: Intake's persistent owner bindings. The client ID `bff-session` is reserved for server-managed browser sessions.
+- `identity#*`: Email verification, user records (including optional `display_name`), passkeys, challenges and throttling. See [the identity API](IDENTITY.md).
+- `generation#<sha256>`: Persistent owner bindings for generations (`crates/tessera-http/src/intake/ownership.rs`). The client ID `bff-session` is reserved for server-managed browser sessions.
 - `auth_code#<sha256>`: Single-use PKCE S256 authorization code record (tracks `used` and `family_id` for replay detection).
 - `device_code#<sha256>`: Device authorization state machine (`pending`, `approved`, `denied`, `consumed`).
 - `user_code#<normalized>`: Single-use normalized user code lookup pointing to `device_code_hash`.
@@ -57,6 +58,7 @@ Both camelCase and snake_case field names are accepted on deserialization.
   "sessionCookieName": "tessera_session",
   "csrfCookieName": "tessera_csrf",
   "accessTokenTtlSecs": 900,
+  "idTokenTtlSecs": 900,
   "refreshTokenTtlSecs": 2592000,
   "authCodeTtlSecs": 120,
   "deviceCodeTtlSecs": 600,
@@ -157,6 +159,12 @@ Omitting `scope` in authorization requests grants the client's `allowedScopes` e
 - Presenting any previously rotated-out refresh token revokes the entire `refresh_family#<family_id>` so even the latest token stops working (`invalid_grant`).
 - `POST /oauth/revoke` (`token`, `client_id`) revokes the token's family.
 - `grant_type=password` and `grant_type=client_credentials` are rejected with `400 unsupported_grant_type`.
+- `PATCH /identity/profile` updates the authenticated user's persisted `displayName`, surfaced as `agent_name` in subsequent OIDC `id_token` JWTs.
+
+### OIDC `id_token` and dual-token verification
+
+- When `openid` is granted, `POST /oauth/token` also issues a short-lived EdDSA `id_token` (`typ: "JWT"`, TTL configured by `idTokenTtlSecs` / `id_token_ttl_secs`, default `900` seconds) carrying `agent_id` (`sub`) and optional `agent_name` (`display_name`).
+- `JwtVerifier::authenticate_identity` verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>`, rejecting `typ: "at+jwt"` on `X-Id-Token` to prevent token confusion, and enforcing `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, `id_token.agent_id == access_token.sub`, `now < exp`, and `nbf <= now`.
 
 ### BFF cookie sessions
 

@@ -19,14 +19,14 @@ The wire shape of `ClaimCheckPointer` uses camelCase keys.
   "claimCheck": true,
   "bucket": "example-bucket",
   "key": "tessera-envelopes/<encoded-or-sha256>.json",
-  "messageId": "msg-123",
+  "generationId": "gen-123",
   "agentId": "agent-1",
   "interfaceId": "web",
   "bytes": 1572864
 }
 ```
 
-`claim_check_key` encodes the `messageId` with URI-component escaping, or switches to `sha256-<hex>` when the encoded string exceeds `512` bytes (`ENCODED_ID_MAX`) or equals `"."` or `".."`.
+`claim_check_key` encodes the `generationId` with URI-component escaping, or switches to `sha256-<hex>` when the encoded string exceeds `512` bytes (`ENCODED_ID_MAX`) or equals `"."` or `".."`.
 
 ```mermaid
 flowchart TD
@@ -50,9 +50,9 @@ flowchart TD
 
 In `process_pointer`, Drain handles claim-check pointer and fetch failures with four distinct outcomes.
 
-- Schema failures (`parse_pointer` returns `None`) and key mismatches (`pointer.key != claim_check_key(&pointer.message_id)`) delete the SQS pointer immediately.
+- Schema failures (`parse_pointer` returns `None`) and key mismatches (`pointer.key != claim_check_key(&pointer.generation_id)`) delete the SQS pointer immediately.
 - Missing `shared.store` or bucket mismatch abandons the SQS message with no delete so a correctly configured worker can redrive it.
-- Oversize objects (`ClaimCheckFetchError::Oversize`) and hydration failures (byte-length mismatch, invalid JSON, invalid envelope, or `messageId`/`agentId`/`interfaceId` mismatch) delete both the S3 object (best-effort `5s` timeout) and the SQS message.
+- Oversize objects (`ClaimCheckFetchError::Oversize`) and hydration failures (byte-length mismatch, invalid JSON, invalid envelope, or `generationId`/`agentId`/`interfaceId` mismatch) delete both the S3 object (best-effort `5s` timeout) and the SQS message.
 - Transient fetch failures (`ClaimCheckFetchError::Transient`, including `CLAIM_CHECK_FETCH_TIMEOUT` at `15s`) abandon the SQS message while `delivery <= DELIVERY_CAP`, and call `mark_poison` once `delivery > DELIVERY_CAP`.
 
 `mark_poison` writes `status = "settled"`, `verdict = "failed"`, `settledAtMs`, and `EXPIRE` directly to Redis.
@@ -76,7 +76,7 @@ flowchart TD
     L5 -->|Yes| L6["9th receive settles delivery-cap-exceeded (KeepForRedrive)"]
     L5 -->|No| L7["If delivery > 1, clear_stale_steering"]
     L7 --> L8["Start Hold (beat 10s, deadline 210s, cancel token)"]
-    L8 --> L9["HMGET gen:<messageId> status terminalBodyJson"]
+    L8 --> L9["HMGET gen:<generationId> status terminalBodyJson"]
     L9 --> L10{"Redelivery state?"}
     L10 -->|"status == settled"| L11["Delete S3 (if any) and SQS only"]
     L10 -->|"terminalBodyJson valid"| L12["resume_post_finish_settle (skip LLM)"]
@@ -158,10 +158,10 @@ All Redis keys use `DEFAULT_KEY_PREFIX` (`"tessera:"`) in production.
 
 | Key or hash field | Pattern or name | Purpose | Source file |
 | --- | --- | --- | --- |
-| `seen` | `<prefix>intake:seen:<messageId>` | Intake dedupe claim (`claim:<token>`) or committed mark (`1`) | `crates/tessera-core/src/keys.rs` |
-| `generation_record` | `<prefix>gen:<messageId>` | Per-push hash for usage, steering, and settle state | `crates/tessera-core/src/keys.rs` |
-| `task_index` | `<prefix>task:<agentId>` | Set of active `messageId` values for an agent | `crates/tessera-core/src/keys.rs` |
-| `task_entry` | `<prefix>task:<agentId>:<messageId>` | Per-task metadata entry retired at settle | `crates/tessera-core/src/keys.rs` |
+| `seen` | `<prefix>intake:seen:<generationId>` | Intake dedupe claim (`claim:<token>`) or committed mark (`1`) | `crates/tessera-core/src/keys.rs` |
+| `generation_record` | `<prefix>gen:<generationId>` | Per-push hash for usage, steering, and settle state | `crates/tessera-core/src/keys.rs` |
+| `task_index` | `<prefix>task:<agentId>` | Set of active `generationId` values for an agent | `crates/tessera-core/src/keys.rs` |
+| `task_entry` | `<prefix>task:<agentId>:<generationId>` | Per-task metadata entry retired at settle | `crates/tessera-core/src/keys.rs` |
 | `context` | `<prefix>context:<agentId>:<sessionId>` | Session-scoped agent context key | `crates/tessera-core/src/keys.rs` |
 | `GENERATION_RECORD_USAGE_FIELDS` | `inputTokens`, `outputTokens`, `totalTokens`, `steps`, `costNanoUsd`, `costedSteps`, `cachedInputTokens`, `estimatedSteps`, `missingSteps` | Nine usage counter fields | `crates/tessera-store/src/record.rs` |
 | `GENERATION_RECORD_STEERING_COUNT_FIELD` | `steeringCount` | Pending steering entry count | `crates/tessera-store/src/record.rs` |

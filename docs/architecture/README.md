@@ -8,8 +8,8 @@ Each page covers one bounded runtime flow, including failure, retry, cancellatio
 
 | Page | Focus | Primary crates | Diagrams |
 | --- | --- | --- | --- |
-| [01. Topology and crates](01-topology-and-crates.md) | Runtime topology across 5 binaries, privilege boundaries, and exact 14-crate workspace DAG | All 14 workspace crates | 2 |
-| [02. Auth and intake](02-auth-and-intake.md) | OAuth 2.1, PKCE, device flow, email OTP, passkeys, browser sessions, JWKS, ownership, and envelope admission | `tessera-auth`, `tessera-http`, `tessera-mcp-server`, `tessera-core` | 3 |
+| [01. Topology and crates](01-topology-and-crates.md) | Runtime topology across 5 binaries, privilege boundaries, and exact 14-crate workspace DAG (43 edges) | All 14 workspace crates | 2 |
+| [02. Auth and intake](02-auth-and-intake.md) | OAuth 2.1, OIDC `id_token`, PKCE, device flow, email OTP, passkeys (`displayName`), `PATCH /identity/profile`, dual-token verification, MCP gateway (`send_prompt`, `steer_generation`, `list_tasks`), and internal `prepare_envelope` | `tessera-auth`, `tessera-http`, `tessera-mcp-server`, `tessera-core` | 3 |
 | [03. Queue and drain](03-queue-and-drain.md) | SQS Standard, S3 claim-check, visibility `Hold`, receive-count cap, `open_stream`, and context hydration gate | `tessera-queue`, `tessera-worker`, `tessera-store`, `tessera-core` | 3 |
 | [04. Settlement and recovery](04-settlement-and-recovery.md) | `settle()` decision tree, `terminalBodyJson` latching, `OutletError` handling, and post-finish durability order | `tessera-worker`, `tessera-store`, `tessera-core` | 3 |
 | [05. Context and compaction](05-context-and-compaction.md) | Session-scoped DynamoDB context, idle TTL, 3 MiB pair cap, inline compaction, and post-settle compaction | `tessera-store`, `tessera-worker`, `tessera-generation`, `tessera-llm` | 3 |
@@ -32,11 +32,11 @@ Every page quotes Mermaid labels that contain spaces, parentheses, brackets, or 
 
 Reading raw source code surfaced a few places where older comments or docs lagged behind live behavior.
 
-- `ARCHITECTURE.md` section 2 previously included a phantom `tessera --> tessera-mcp-server` edge absent from `cargo metadata --no-deps --format-version 1`. That edge is removed in the same update.
+- `tessera` now depends directly on `tessera-mcp-server` (43 normal workspace edges) so `tessera run` mounts `build_embedded_router` alongside `Auth::router()` per [ADR-0012](../adr/0012-oidc-identity-mcp-gateway-and-generation-id.md).
 - `ARCHITECTURE.md` section 1 omits outbound MCP (`McpHandle` in `crates/tessera/src/daemon.rs`) and built-in `web_search` and `web_fetch` tools from the `tessera` (`tessera run`) row.
 - `crates/tessera-worker/src/compaction.rs` comments still mention atomic Lua and agent-plus-interface conversations, while code writes to DynamoDB keyed by `ContextKey { agent_id, session_id }` per [ADR-0011](../adr/0011-session-scoped-context-hydration.md).
 - `crates/tessera-core/src/keys.rs` says "Redis key layout" in its module comment, though `Keys::context` produces DynamoDB partition keys since [ADR-0008](../adr/0008-dynamodb-agent-context.md).
-- `crates/tessera-store/src/usage.rs` doc comments mention `tessera:usage:<messageId>`, while `RedisUsageLedger::key` actually writes to the shared `{}gen:{message_id}` hash.
+- `crates/tessera-store/src/usage.rs` writes to the shared `{}gen:{generation_id}` hash.
 - [ADR-0001](../adr/0001-tessera-owns-context.md) describes an out-of-band postprocess consumer, while live code runs post-settle compaction in-process inside `resume_post_finish_settle` in `crates/tessera-worker/src/drain/settle.rs`.
 
 ## Verification commands
