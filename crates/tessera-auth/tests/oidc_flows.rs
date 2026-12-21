@@ -679,6 +679,21 @@ async fn passkey_registration_commits_display_name_only_on_success() {
 
     let (sub, enroll, set_cookies) = enroll_via_otp(&app, &mails, "bob@example.com").await;
 
+    // Invalid explicit displayName values must be rejected with 400 rather than ignored
+    let overlong = "a".repeat(129);
+    for bad_name in ["", "   ", overlong.as_str()] {
+        let (status, _, body) = send_json(
+            &app,
+            Method::POST,
+            "/identity/passkey/register/start",
+            HeaderMap::new(),
+            json!({ "enrollmentToken": enroll, "displayName": bad_name }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "displayName={bad_name:?}");
+        assert_eq!(body["error"], "invalid_display_name");
+    }
+
     // Start registration with displayName "Mallory", then fail attestation (wrong origin)
     let (status, _, start_bad) = send_json(
         &app,

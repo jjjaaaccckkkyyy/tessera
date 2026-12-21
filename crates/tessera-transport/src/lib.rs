@@ -933,7 +933,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_for_generation_is_idempotent_and_live_signal_dual_accepts_generation_id() {
+    async fn ensure_for_generation_is_idempotent_and_live_signal_rejects_message_id() {
         let streams = Streams::memory();
         let first = streams
             .ensure_for_generation("agent-1", "sub-1", "client-1", "gen-1")

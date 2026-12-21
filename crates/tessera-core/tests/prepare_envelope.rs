@@ -114,7 +114,7 @@ fn prepare_envelope_omits_absent_or_blank_agent_name() {
 }
 
 #[test]
-fn prepare_envelope_preserves_explicit_generation_id_and_regenerates_when_blank() {
+fn prepare_envelope_preserves_explicit_generation_id_and_rejects_blank() {
     let explicit = prepare_envelope(
         &identity("agent-1", None),
         PrepareEnvelopeInput {
@@ -128,19 +128,20 @@ fn prepare_envelope_preserves_explicit_generation_id_and_regenerates_when_blank(
     .unwrap();
     assert_eq!(explicit.generation_id(), "caller-gen-123");
 
-    let blank = prepare_envelope(
-        &identity("agent-1", None),
-        PrepareEnvelopeInput {
-            prompt: "fresh id".into(),
-            generation_id: Some("   ".into()),
-            ..Default::default()
-        },
-        &default_route(),
-        fixed_time(),
-    )
-    .unwrap();
-    let parsed = uuid::Uuid::parse_str(blank.generation_id()).expect("uuid parses");
-    assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+    for blank_id in ["", "   ", "\t\n"] {
+        let err = prepare_envelope(
+            &identity("agent-1", None),
+            PrepareEnvelopeInput {
+                prompt: "fresh id".into(),
+                generation_id: Some(blank_id.into()),
+                ..Default::default()
+            },
+            &default_route(),
+            fixed_time(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "generationId: must be a non-empty string");
+    }
 }
 
 #[test]
@@ -294,7 +295,7 @@ fn validate_envelope_accepts_canonical_shape_and_rejects_legacy_wire_keys() {
         "queuedAt": "2026-12-21T03:45:12.000Z"
     });
     let err = validate_envelope(&legacy_wire, &route).unwrap_err();
-    assert!(err.contains("prompt"), "unexpected error: {err}");
+    assert_eq!(err, "messageId: was removed; use generationId");
 
     let mut legacy_msg_id = new_wire.clone();
     legacy_msg_id
@@ -303,12 +304,17 @@ fn validate_envelope_accepts_canonical_shape_and_rejects_legacy_wire_keys() {
         .remove("generationId");
     legacy_msg_id["messageId"] = json!("msg-1");
     let err = validate_envelope(&legacy_msg_id, &route).unwrap_err();
-    assert!(err.contains("generationId"), "unexpected error: {err}");
+    assert_eq!(err, "messageId: was removed; use generationId");
 
     let mut legacy_msg_text = new_wire.clone();
     legacy_msg_text.as_object_mut().unwrap().remove("prompt");
     legacy_msg_text["messageText"] = json!("legacy hello");
     let err = validate_envelope(&legacy_msg_text, &route).unwrap_err();
+    assert_eq!(err, "messageText: was removed; use prompt");
+
+    let mut object_prompt = new_wire.clone();
+    object_prompt["prompt"] = json!({ "name": "core-v1", "label": "production" });
+    let err = validate_envelope(&object_prompt, &route).unwrap_err();
     assert!(err.contains("prompt"), "unexpected error: {err}");
 
     // Invalid empty generationId rejected.

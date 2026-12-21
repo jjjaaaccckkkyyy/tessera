@@ -269,11 +269,11 @@ The standalone MCP + canonical SSE gateway (`crates/tessera-mcp-server/src/confi
 | `STEERING_MAX_TEXT_BYTES` | `4096` | UTF-8 byte bound for MCP `steer_generation` text. |
 | `STEERING_TTL_SECONDS` | `300` | Post-settlement steering rejection window in seconds. |
 
-Shared `OutletCatalog` configuration (`crates/tessera-http/src/config.rs`, used for internal non-SSE `OutletDescriptor` admission) also defines `OUTLET_CATALOG_JSON` (unset = `sse` only; rejects target keys `url`, `callbackUrl`, `webhookUrl`, `replyTo`).
+`OutletCatalog` (`crates/tessera-core/src/outlet/catalog.rs`) supports `OUTLET_CATALOG_JSON` parsing for internal catalog validation (unset = `sse` only; rejects target keys `url`, `callbackUrl`, `webhookUrl`, `replyTo`), but `OUTLET_CATALOG_JSON` and `OutletCatalog` are no longer wired into `crates/tessera-http/src/config.rs` or `crates/tessera/src/daemon.rs`.
 
 ## tessera-worker environment variables
 
-The standalone worker binary (`crates/tessera-worker/src/config.rs`) owns `OutletRegistry`, shared `StreamKnobs`, and opt-in `CallbackService` registration. The `sse` service is always enabled. All-in-one `tessera run` derives its `OutletCatalog` from its `OutletRegistry` and uses the `CALLBACK_*` and `OUTLET_*` flags listed under `tessera run`.
+The standalone worker binary (`crates/tessera-worker/src/config.rs`) owns `OutletRegistry`, shared `StreamKnobs`, and opt-in `CallbackService` registration. The `sse` service is always enabled. All-in-one `tessera run` wires `OutletRegistry` directly and uses the `CALLBACK_*` and `OUTLET_*` flags listed under `tessera run`.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |

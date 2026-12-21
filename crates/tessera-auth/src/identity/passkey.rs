@@ -160,10 +160,7 @@ pub(crate) async fn start_register(
         Some(exclude)
     };
 
-    let persisted_display_name = display_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.chars().count() <= MAX_DISPLAY_NAME_CHARS)
-        .map(str::to_owned);
+    let persisted_display_name = display_name.map(validate_display_name).transpose()?;
     let clean_display = persisted_display_name.as_deref().unwrap_or_else(|| {
         user.email
             .split('@')
