@@ -108,7 +108,7 @@ async fn a_delivered_attempt_traces_its_tool_round_and_terminal_spend() {
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
     let wire = json!({
         "v": 1, "agentId": "agent-t1", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "triage everything", "messageId": "m-t1-tools",
+        "prompt": "triage everything", "generationId": "m-t1-tools",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": "mock/search-then-answer"}],
@@ -189,8 +189,8 @@ async fn a_tool_free_attempt_omits_tool_count_and_definition_bytes_on_legs() {
         "v": 1,
         "agentId": "agent-no-tools",
         "interfaceId": "web",
-        "messageText": "just say hello",
-        "messageId": "msg-no-tools-1",
+        "prompt": "just say hello",
+        "generationId": "msg-no-tools-1",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T12:00:00.000Z"
     });

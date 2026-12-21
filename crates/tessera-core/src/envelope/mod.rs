@@ -1,4 +1,4 @@
-//! The v1 Envelope: ids only (agent, interface, message) plus triage, retry
+//! The v1 Envelope: ids only (agent, interface, generation) plus triage, retry
 //! metadata, and optional selections. Validation mirrors the source daemon's
 //! `EnvelopeV1` field for field, with Tessera's identity changes (ADR-0001,
 //! 0002, 0006, 0007): `agentId` / `agentName?` / `interfaceId` replace the mind
@@ -50,7 +50,7 @@ pub const MCP_PROTOCOL_VERSIONS: &[&str] = &[
 const REMOVED_ROOT_KEYS: [(&str, &str); 9] = [
     ("bundle", "was removed; use fetch.off to opt out of fetch"),
     ("provider", "was removed; use openrouter_provider"),
-    ("persona", "was removed; use prompt"),
+    ("persona", "was removed; use systemPromptTemplate"),
     (
         "context",
         "was removed; Tessera loads Agent context from its store by agentId + sessionId",
@@ -501,23 +501,9 @@ impl Envelope {
         self.json[key].as_str().unwrap_or_default()
     }
 
-    /// Primary per-push generation identifier (`generationId`, falling back to
-    /// legacy `messageId` during the expand phase).
+    /// Per-push generation identifier (`generationId`).
     pub fn generation_id(&self) -> &str {
-        self.json
-            .get("generationId")
-            .or_else(|| self.json.get("messageId"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    }
-
-    /// Temporary legacy accessor; delegates to `messageId` or `generationId`.
-    pub fn message_id(&self) -> &str {
-        self.json
-            .get("messageId")
-            .or_else(|| self.json.get("generationId"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
+        self.str_field("generationId")
     }
 
     pub fn agent_id(&self) -> &str {
@@ -532,23 +518,9 @@ impl Envelope {
         self.str_field("queuedAt")
     }
 
-    /// Primary caller prompt text (string `prompt`, falling back to legacy
-    /// `messageText` during the expand phase).
+    /// Caller prompt text (`prompt`).
     pub fn prompt(&self) -> &str {
-        self.json
-            .get("prompt")
-            .and_then(Value::as_str)
-            .or_else(|| self.json.get("messageText").and_then(Value::as_str))
-            .unwrap_or_default()
-    }
-
-    /// Temporary legacy accessor; delegates to `messageText` or string `prompt`.
-    pub fn message_text(&self) -> &str {
-        self.json
-            .get("messageText")
-            .and_then(Value::as_str)
-            .or_else(|| self.json.get("prompt").and_then(Value::as_str))
-            .unwrap_or_default()
+        self.str_field("prompt")
     }
 
     pub fn agent_name(&self) -> Option<&str> {
@@ -769,13 +741,9 @@ impl Envelope {
         policy_routes(self.json.get("inference").unwrap_or(&Value::Null))
     }
 
-    /// Optional Langfuse system prompt template selector (`systemPromptTemplate`,
-    /// falling back to legacy object `prompt` during the expand phase).
+    /// Optional Langfuse system prompt template selector (`systemPromptTemplate`).
     pub fn system_prompt_template(&self) -> Option<PromptSelection> {
-        let prompt = self
-            .json
-            .get("systemPromptTemplate")
-            .or_else(|| self.json.get("prompt").filter(|v| v.is_object()))?;
+        let prompt = self.json.get("systemPromptTemplate")?;
         Some(PromptSelection {
             name: prompt.get("name")?.as_str()?.to_owned(),
             label: prompt
@@ -783,11 +751,6 @@ impl Envelope {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         })
-    }
-
-    /// Temporary legacy accessor; delegates to [`Self::system_prompt_template`].
-    pub fn prompt_selection(&self) -> Option<PromptSelection> {
-        self.system_prompt_template()
     }
 
     /// The inlet-selected dynamic prompt level, when the producer chose one.
@@ -908,8 +871,7 @@ pub struct PlanEvent {
     pub ephemeral: bool,
     pub agent_id: String,
     pub interface_id: String,
-    #[serde(alias = "generationId")]
-    pub message_id: String,
+    pub generation_id: String,
     pub attempt_id: String,
     pub iteration: u64,
     pub next_iteration: u64,
@@ -927,11 +889,6 @@ pub enum PlanEventKind {
 }
 
 impl PlanEvent {
-    /// Per-push generation identifier (temporary accessor during the expand phase).
-    pub fn generation_id(&self) -> &str {
-        &self.message_id
-    }
-
     /// Builds a plan event, checking the text and source rules. `Err` names
     /// the first violation; the caller skips the POST (best-effort: a bad
     /// line never fails generation).
@@ -939,7 +896,7 @@ impl PlanEvent {
     pub fn new(
         agent_id: impl Into<String>,
         interface_id: impl Into<String>,
-        message_id: impl Into<String>,
+        generation_id: impl Into<String>,
         attempt_id: impl Into<String>,
         iteration: u64,
         emitted_at: impl Into<String>,
@@ -983,7 +940,7 @@ impl PlanEvent {
             ephemeral: true,
             agent_id: agent_id.into(),
             interface_id: interface_id.into(),
-            message_id: message_id.into(),
+            generation_id: generation_id.into(),
             attempt_id: attempt_id.into(),
             iteration,
             next_iteration: iteration + 1,
@@ -1000,29 +957,7 @@ pub fn validate_envelope(
     wire: &Value,
     default_route: &[InferenceRoute],
 ) -> Result<Envelope, String> {
-    let parsed = if let Some(map) = wire.as_object() {
-        let has_gen_id = map.contains_key("generationId");
-        let has_msg_id = map.contains_key("messageId");
-        let has_str_prompt = map.get("prompt").is_some_and(Value::is_string);
-        let has_msg_text = map.contains_key("messageText");
-        let has_sys_tmpl = map.contains_key("systemPromptTemplate");
-        // Keep the exact static schema for legacy payloads so oracle fixture
-        // error details and normalized field order match byte-for-byte.
-        if has_gen_id || has_str_prompt || has_sys_tmpl {
-            envelope_schema_expanded(
-                has_gen_id,
-                has_msg_id,
-                has_str_prompt,
-                has_msg_text,
-                map.contains_key("prompt"),
-            )
-            .run(Some(wire))
-        } else {
-            ENVELOPE.run(Some(wire))
-        }
-    } else {
-        ENVELOPE.run(Some(wire))
-    };
+    let parsed = ENVELOPE.run(Some(wire));
     if let Some(issue) = parsed.issues.first() {
         return Err(issue.detail());
     }
@@ -1641,16 +1576,6 @@ fn ambient() -> Schema {
 }
 
 fn envelope_schema() -> Schema {
-    envelope_schema_expanded(false, true, false, true, true)
-}
-
-fn envelope_schema_expanded(
-    has_gen_id: bool,
-    has_msg_id: bool,
-    has_str_prompt: bool,
-    has_msg_text: bool,
-    has_any_prompt_field: bool,
-) -> Schema {
     let triage = Schema::Object(
         vec![
             req("confidence", n(vec![])),
@@ -1704,7 +1629,7 @@ fn envelope_schema_expanded(
             format!("assertion must be at most {ACTOR_ASSERTION_CAP} bytes"),
         )]),
     )]);
-    let mut shape = vec![
+    let shape = vec![
         req("v", Schema::Literal(json!(1))),
         req(
             "agentId",
@@ -1715,24 +1640,8 @@ fn envelope_schema_expanded(
         ),
         opt("agentName", non_empty()),
         req("interfaceId", non_empty()),
-    ];
-    if has_str_prompt {
-        if has_msg_text {
-            shape.push(opt("messageText", s(vec![])));
-        }
-        shape.push(req("prompt", s(vec![])));
-    } else {
-        shape.push(req("messageText", s(vec![])));
-    }
-    if has_gen_id {
-        if has_msg_id {
-            shape.push(opt("messageId", non_empty()));
-        }
-        shape.push(req("generationId", non_empty()));
-    } else {
-        shape.push(req("messageId", non_empty()));
-    }
-    shape.extend([
+        req("prompt", s(vec![])),
+        req("generationId", non_empty()),
         req("triage", triage),
         ("retries", Presence::Default(json!(0)), int_min(0.0)),
         req(
@@ -1748,12 +1657,7 @@ fn envelope_schema_expanded(
         opt("openrouter_provider", openrouter_provider()),
         opt("search", search()),
         opt("fetch", fetch()),
-    ]);
-    if !has_str_prompt && has_any_prompt_field {
-        shape.push(opt("prompt", prompt_template()));
-    }
-    shape.push(opt("systemPromptTemplate", prompt_template()));
-    shape.extend([
+        opt("systemPromptTemplate", prompt_template()),
         opt("dynamicPrompt", dynamic_prompt),
         opt(
             "systemMessage",
@@ -1811,7 +1715,7 @@ fn envelope_schema_expanded(
                 ),
             ]),
         ),
-    ]);
+    ];
     pre(removed_root_keys, Schema::Object(shape, Keys::Strip, None))
 }
 

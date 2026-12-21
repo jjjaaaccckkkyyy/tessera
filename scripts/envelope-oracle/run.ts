@@ -8,8 +8,8 @@ const base = {
   agentId: 'agent-1',
   agentName: 'Atlas',
   interfaceId: 'web',
-  messageText: 'hello there',
-  messageId: 'msg-1',
+  prompt: 'hello there',
+  generationId: 'msg-1',
   triage: { confidence: 1, gate: 0.5, questions: [] },
   retries: 0,
   queuedAt: '2026-11-20T12:00:00.000Z'
@@ -50,12 +50,12 @@ const cases: Case[] = [
   { name: 'agentName is not null', patch: { agentName: null } },
   { name: 'interfaceId is required', remove: ['interfaceId'] },
   { name: 'interfaceId is non-empty', patch: { interfaceId: '' } },
-  { name: 'messageText is required', remove: ['messageText'] },
-  { name: 'messageText may be empty', patch: { messageText: '' } },
-  { name: 'messageText is a string', patch: { messageText: 3 } },
-  { name: 'messageId is required', remove: ['messageId'] },
-  { name: 'messageId is non-empty', patch: { messageId: '' } },
-  { name: 'messageId accepts slashes and unicode', patch: { messageId: 'provider/id:é/..' } },
+  { name: 'prompt is required', remove: ['prompt'] },
+  { name: 'prompt may be empty', patch: { prompt: '' } },
+  { name: 'prompt is a string', patch: { prompt: 3 } },
+  { name: 'generationId is required', remove: ['generationId'] },
+  { name: 'generationId is non-empty', patch: { generationId: '' } },
+  { name: 'generationId accepts slashes and unicode', patch: { generationId: 'provider/id:é/..' } },
   { name: 'triage is required', remove: ['triage'] },
   { name: 'triage.confidence is a number', patch: { triage: { confidence: 'high', gate: 0.5, questions: [] } } },
   { name: 'triage.questions is an array', patch: { triage: { confidence: 1, gate: 0.5, questions: 'none' } } },
@@ -140,9 +140,9 @@ const cases: Case[] = [
   { name: 'fetch off', patch: { fetch: { off: true } } },
   { name: 'fetch maxRounds was removed', patch: { fetch: { maxRounds: 0 } } },
   { name: 'fetch field issue reports before unknown keys', patch: { fetch: { extra: 1, methods: [] } } },
-  { name: 'prompt name non-empty', patch: { prompt: { name: '' } } },
-  { name: 'prompt is strict', patch: { prompt: { name: 'x', extra: 1 } } },
-  { name: 'prompt with label', patch: { prompt: { name: 'tessera-core', label: 'production' } } },
+  { name: 'systemPromptTemplate name non-empty', patch: { systemPromptTemplate: { name: '' } } },
+  { name: 'systemPromptTemplate is strict', patch: { systemPromptTemplate: { name: 'x', extra: 1 } } },
+  { name: 'systemPromptTemplate with label', patch: { systemPromptTemplate: { name: 'tessera-core', label: 'production' } } },
   { name: 'dynamicPrompt non-empty', patch: { dynamicPrompt: '' } },
   { name: 'dynamicPrompt pattern', patch: { dynamicPrompt: '-bad' } },
   { name: 'dynamicPrompt length', patch: { dynamicPrompt: 'a'.repeat(129) } },
@@ -191,8 +191,8 @@ const cases: Case[] = [
   { name: 'ambient location needs a member', patch: { ambient: { location: {} } } },
   { name: 'ambient location is strict', patch: { ambient: { location: { city: 'x', y: 1 } } } },
   { name: 'ambient facts', patch: { ambient: { timezone: 'Asia/Hong_Kong', locale: 'en-HK', location: { city: 'Hong Kong', country: 'HK' } } } },
-  { name: 'first issue follows field order', patch: { messageId: '', agentId: '' } },
-  { name: 'multiple unknown keys in a strict object', patch: { prompt: { name: 'x', a: 1, b: 2 } } }
+  { name: 'first issue follows field order', patch: { generationId: '', agentId: '' } },
+  { name: 'multiple unknown keys in a strict object', patch: { systemPromptTemplate: { name: 'x', a: 1, b: 2 } } }
 ];
 
 const defaultRoute = [route('deepseek/deepseek-v4.1-flash-1017')] as [ReturnType<typeof route>];

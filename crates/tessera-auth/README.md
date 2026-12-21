@@ -76,12 +76,12 @@ Both camelCase and snake_case field names are accepted on deserialization.
       "redirectUris": ["https://auth.tessera.example/callback"],
       "allowedGrants": ["authorization_code", "refresh_token"],
       "allowedScopes": [
-        "envelopes:write",
+        "openid",
+        "prompts:write",
         "tasks:read",
         "steering:write",
         "outlets:write",
-        "outlets:read",
-        "agents:write"
+        "outlets:read"
       ]
     },
     {
@@ -94,13 +94,13 @@ Both camelCase and snake_case field names are accepted on deserialization.
         "refresh_token"
       ],
       "allowedScopes": [
-        "envelopes:write",
+        "openid",
+        "prompts:write",
         "tasks:read",
         "steering:write",
         "actor",
         "outlets:write",
-        "outlets:read",
-        "agents:write"
+        "outlets:read"
       ]
     }
   ]
@@ -119,13 +119,13 @@ Configuration invariants enforced at boot:
 
 Public scopes:
 
-- `envelopes:write`
+- `openid`
+- `prompts:write`
 - `tasks:read`
 - `steering:write`
 - `actor` (privileged; never granted by default and never granted to BFF cookie sessions)
 - `outlets:write`
 - `outlets:read`
-- `agents:write`
 
 Omitting `scope` in authorization requests grants the client's `allowedScopes` excluding `actor`. Obtaining `actor` requires explicit `actor` in both `client.allowedScopes` and the requested `scope` parameter.
 

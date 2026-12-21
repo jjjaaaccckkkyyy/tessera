@@ -8,24 +8,20 @@ use url::Url;
 pub const PUBLIC_SCOPES: &[&str] = &[
     "openid",
     "prompts:write",
-    "envelopes:write",
     "tasks:read",
     "steering:write",
     "actor",
     "outlets:write",
     "outlets:read",
-    "agents:write",
 ];
 
 pub const DEFAULT_SCOPES: &[&str] = &[
     "openid",
     "prompts:write",
-    "envelopes:write",
     "tasks:read",
     "steering:write",
     "outlets:write",
     "outlets:read",
-    "agents:write",
 ];
 
 pub const OPENID_SCOPE: &str = "openid";

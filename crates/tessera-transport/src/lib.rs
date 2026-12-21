@@ -81,7 +81,7 @@ pub enum LiveSignal {
         kind: String,
     },
     Delta {
-        #[serde(rename = "generationId", alias = "messageId")]
+        #[serde(rename = "generationId")]
         generation_id: String,
         kind: String,
         text: String,
@@ -491,18 +491,6 @@ impl Streams {
         };
         log::debug!(outlet_id:% = id, agent_id, generation_id, subject = sub, client_id; "outlet ensured for generation");
         Ok(id)
-    }
-
-    /// Temporary legacy alias for [`Self::ensure_for_generation`].
-    pub async fn ensure_for_message(
-        &self,
-        agent_id: &str,
-        sub: &str,
-        client_id: &str,
-        message_id: &str,
-    ) -> anyhow::Result<String> {
-        self.ensure_for_generation(agent_id, sub, client_id, message_id)
-            .await
     }
 
     /// Publishes an ephemeral live agent delta (`"delta"`, `"reasoning"`, or
@@ -966,14 +954,15 @@ mod tests {
         .unwrap();
         assert_eq!(from_gen.generation_id(), Some("gen-42"));
 
-        let from_msg: LiveSignal = serde_json::from_value(json!({
-            "type": "delta",
-            "messageId": "msg-42",
-            "kind": "delta",
-            "text": "hi"
-        }))
-        .unwrap();
-        assert_eq!(from_msg.generation_id(), Some("msg-42"));
+        assert!(
+            serde_json::from_value::<LiveSignal>(json!({
+                "type": "delta",
+                "messageId": "msg-42",
+                "kind": "delta",
+                "text": "hi"
+            }))
+            .is_err()
+        );
 
         let wake = LiveSignal::DurableWake {
             id: "1-0".into(),

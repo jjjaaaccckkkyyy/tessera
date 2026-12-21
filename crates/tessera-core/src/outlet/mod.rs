@@ -45,13 +45,13 @@ pub enum Outcome {
 /// The outcome callback body. Failure bodies carry only the ids and the
 /// error; `extra` holds the delivered-only report fields (usage, effective
 /// generation bounds, prompt, steering, tools) in the order they were added.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallbackBody {
     pub v: u8,
     pub agent_id: String,
     pub interface_id: String,
-    pub message_id: String,
+    pub generation_id: String,
     pub outcome: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_text: Option<String>,
@@ -61,70 +61,13 @@ pub struct CallbackBody {
     pub extra: Map<String, Value>,
 }
 
-impl<'de> Deserialize<'de> for CallbackBody {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct RawCallbackBody {
-            v: u8,
-            agent_id: String,
-            interface_id: String,
-            #[serde(default)]
-            message_id: Option<String>,
-            outcome: Outcome,
-            #[serde(default)]
-            reply_text: Option<String>,
-            #[serde(default)]
-            error: Option<String>,
-            #[serde(flatten)]
-            extra: Map<String, Value>,
-        }
-
-        let mut raw = RawCallbackBody::deserialize(deserializer)?;
-        // Delivered callbacks already carry an LLM provider `generationId` inside
-        // `extra` (from `settler.rs`). Only promote `generationId` into the push
-        // identifier when legacy `messageId` is absent so both shapes coexist
-        // cleanly without clobbering `extra["generationId"]`.
-        let message_id = match raw.message_id {
-            Some(id) => id,
-            None => match raw.extra.remove("generationId") {
-                Some(Value::String(id)) => id,
-                Some(_) => {
-                    return Err(serde::de::Error::custom(
-                        "generationId must be a string when messageId is absent",
-                    ));
-                }
-                None => return Err(serde::de::Error::missing_field("messageId")),
-            },
-        };
-        Ok(Self {
-            v: raw.v,
-            agent_id: raw.agent_id,
-            interface_id: raw.interface_id,
-            message_id,
-            outcome: raw.outcome,
-            reply_text: raw.reply_text,
-            error: raw.error,
-            extra: raw.extra,
-        })
-    }
-}
-
 impl CallbackBody {
-    /// Per-push generation identifier (temporary accessor during the expand phase).
-    pub fn generation_id(&self) -> &str {
-        &self.message_id
-    }
-
     pub fn delivered(envelope: &Envelope, reply_text: String, extra: Map<String, Value>) -> Self {
         Self {
             v: 1,
             agent_id: envelope.agent_id().to_owned(),
             interface_id: envelope.interface_id().to_owned(),
-            message_id: envelope.generation_id().to_owned(),
+            generation_id: envelope.generation_id().to_owned(),
             outcome: Outcome::Delivered,
             reply_text: Some(reply_text),
             error: None,
@@ -137,7 +80,7 @@ impl CallbackBody {
             v: 1,
             agent_id: envelope.agent_id().to_owned(),
             interface_id: envelope.interface_id().to_owned(),
-            message_id: envelope.generation_id().to_owned(),
+            generation_id: envelope.generation_id().to_owned(),
             outcome: Outcome::FailedDeterministic,
             reply_text: None,
             error: Some(error.into()),
@@ -261,8 +204,8 @@ impl OutletTarget {
 }
 
 /// Per-attempt identity and policy passed when opening a stream.
-/// Carries `attempt_id` (not `message_id`) so intermediate deltas correlate by
-/// attempt while terminal delivery uses `CallbackBody.message_id`.
+/// Carries `attempt_id` (not `generation_id`) so intermediate deltas correlate by
+/// attempt while terminal delivery uses `CallbackBody.generation_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamOpen {
     pub agent_id: String,

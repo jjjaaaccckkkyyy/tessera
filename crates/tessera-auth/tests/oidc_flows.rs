@@ -282,8 +282,12 @@ async fn enroll_via_otp(
 async fn openid_configuration_and_scopes_advertise_oidc_surface() {
     assert!(PUBLIC_SCOPES.contains(&"openid"));
     assert!(PUBLIC_SCOPES.contains(&"prompts:write"));
+    assert!(!PUBLIC_SCOPES.contains(&"envelopes:write"));
+    assert!(!PUBLIC_SCOPES.contains(&"agents:write"));
     assert!(DEFAULT_SCOPES.contains(&"openid"));
     assert!(DEFAULT_SCOPES.contains(&"prompts:write"));
+    assert!(!DEFAULT_SCOPES.contains(&"envelopes:write"));
+    assert!(!DEFAULT_SCOPES.contains(&"agents:write"));
 
     let mut cfg = test_auth_config();
     assert_eq!(cfg.id_token_ttl_secs, 900);

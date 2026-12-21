@@ -97,20 +97,20 @@ mod tests {
         with_fields(
             [
                 ("request_id", "req-1".into()),
-                ("message_id", "msg-1".into()),
+                ("generation_id", "gen-1".into()),
             ],
             async {
                 assert_eq!(
                     current_fields(),
                     vec![
                         ("request_id", "req-1".into()),
-                        ("message_id", "msg-1".into()),
+                        ("generation_id", "gen-1".into()),
                     ]
                 );
 
                 with_fields(
                     [
-                        ("message_id", "msg-2".into()),
+                        ("generation_id", "gen-2".into()),
                         ("outlet_id", "out-1".into()),
                     ],
                     async {
@@ -121,7 +121,7 @@ mod tests {
                             spawned,
                             vec![
                                 ("request_id", "req-1".into()),
-                                ("message_id", "msg-2".into()),
+                                ("generation_id", "gen-2".into()),
                                 ("outlet_id", "out-1".into()),
                             ]
                         );
@@ -133,7 +133,7 @@ mod tests {
                     current_fields(),
                     vec![
                         ("request_id", "req-1".into()),
-                        ("message_id", "msg-1".into()),
+                        ("generation_id", "gen-1".into()),
                     ]
                 );
             },

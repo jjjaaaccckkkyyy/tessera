@@ -75,8 +75,8 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
     };
     let handle = McpHandle::new(config, redis.clone(), prefix.clone());
     let wire = serde_json::json!({
-        "v": 1, "agentId": "agent-7", "interfaceId": "web", "messageText": "hi",
-        "messageId": "msg-trim-1",
+        "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
+        "generationId": "msg-trim-1",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         "mcp": {"tools": ["t2"]},
@@ -99,8 +99,8 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
             .collect::<Vec<_>>()
     );
     let open = serde_json::json!({
-        "v": 1, "agentId": "agent-7", "interfaceId": "web", "messageText": "hi",
-        "messageId": "msg-trim-2",
+        "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
+        "generationId": "msg-trim-2",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
     });
@@ -125,10 +125,10 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
 
 const ASSERTION: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJjYWxsZXIiLCJtaW5kIjoiYWdlbnQtNyJ9.c2ln";
 
-fn actor_envelope(message_id: &str, assertion: Option<&str>) -> tessera::envelope::Envelope {
+fn actor_envelope(generation_id: &str, assertion: Option<&str>) -> tessera::envelope::Envelope {
     let mut wire = serde_json::json!({
-        "v": 1, "agentId": "agent-7", "interfaceId": "web", "messageText": "hi",
-        "messageId": message_id,
+        "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
+        "generationId": generation_id,
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
@@ -292,8 +292,8 @@ async fn concurrent_pushes_share_one_live_discovery() {
     };
     let handle = std::sync::Arc::new(McpHandle::new(config, redis.clone(), prefix.clone()));
     let wire = serde_json::json!({
-        "v": 1, "agentId": "agent-7", "interfaceId": "web", "messageText": "hi",
-        "messageId": "msg-shared-discovery",
+        "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
+        "generationId": "msg-shared-discovery",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });

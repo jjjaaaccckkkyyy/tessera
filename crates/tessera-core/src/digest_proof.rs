@@ -1,7 +1,7 @@
 //! The Digest proof on every outcome POST: `x-timestamp` (decimal unix
 //! seconds) and `x-digest`, the lowercase hex HMAC-SHA3-512 under the shared
 //! secret of `"<timestamp>:<hex(SHA3-512(body))>"`. Receivers accept proofs
-//! within ±300 s; replays inside the window rely on messageId idempotency.
+//! within ±300 s; replays inside the window rely on generationId idempotency.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

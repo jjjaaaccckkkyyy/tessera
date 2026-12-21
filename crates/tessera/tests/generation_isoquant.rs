@@ -183,7 +183,7 @@ async fn missing_isoquant_config_falls_back_to_the_openrouter_route() {
     let server = mock_openai::start().await;
     let wire = json!({
         "v": 1, "agentId": "agent-i2", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "hello", "messageId": "m-iq-no-config",
+        "prompt": "hello", "generationId": "m-iq-no-config",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [
@@ -369,7 +369,7 @@ fn config() -> GenerationConfig {
 fn resolve_orders_routes_across_services() {
     let wire = json!({
         "v": 1, "agentId": "agent-i2", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "hello", "messageId": "m-iq-order",
+        "prompt": "hello", "generationId": "m-iq-order",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [
@@ -407,7 +407,7 @@ async fn a_failed_openrouter_leg_falls_back_to_the_isoquant_route() {
     let server = mock_openai::start().await;
     let wire = json!({
         "v": 1, "agentId": "agent-i2", "agentName": "Atlas", "interfaceId": "web",
-        "messageText": "hello", "messageId": "m-iq-fallback",
+        "prompt": "hello", "generationId": "m-iq-fallback",
         "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [

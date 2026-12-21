@@ -1,5 +1,5 @@
 //! Isolated contract test for structured debug logging:
-//! - Single-`message_id`/`generation_id` JSON timeline reconstruction across
+//! - Single-`generation_id` JSON timeline reconstruction across
 //!   MCP gateway intake, transport, worker attempt/responder, LLM turn/tool
 //!   execution, and outlet delivery.
 //! - Zero leakage of sentinel secrets or payload text at `RUST_LOG=trace`.
@@ -55,7 +55,6 @@ impl Inlet for PipelineInlet {
         log_context::with_fields(
             [
                 ("generation_id", envelope.generation_id().to_owned()),
-                ("message_id", envelope.message_id().to_owned()),
                 ("agent_id", envelope.agent_id().to_owned()),
                 ("session_id", envelope.session_id().to_owned()),
                 ("interface_id", envelope.interface_id().to_owned()),
@@ -253,25 +252,18 @@ async fn run_one_pipeline_request(
 }
 
 fn event_matches_generation(ev: &Value, generation_id: &str) -> bool {
-    for key in ["generation_id", "message_id"] {
-        if ev
-            .pointer(&format!("/fields/{key}"))
-            .and_then(Value::as_str)
-            == Some(generation_id)
-        {
-            return true;
-        }
-        if ev.pointer(&format!("/span/{key}")).and_then(Value::as_str) == Some(generation_id) {
-            return true;
-        }
+    if ev.pointer("/fields/generation_id").and_then(Value::as_str) == Some(generation_id) {
+        return true;
+    }
+    if ev.pointer("/span/generation_id").and_then(Value::as_str) == Some(generation_id) {
+        return true;
     }
     ev.get("spans")
         .and_then(Value::as_array)
         .is_some_and(|spans| {
-            spans.iter().any(|s| {
-                s.get("generation_id").and_then(Value::as_str) == Some(generation_id)
-                    || s.get("message_id").and_then(Value::as_str) == Some(generation_id)
-            })
+            spans
+                .iter()
+                .any(|s| s.get("generation_id").and_then(Value::as_str) == Some(generation_id))
         })
 }
 

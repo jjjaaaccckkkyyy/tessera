@@ -281,7 +281,7 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                             served_model = served_model.as_deref().unwrap_or(""),
                             provider = provider.as_deref().unwrap_or(""),
                             request_id = request_id.as_deref().unwrap_or(""),
-                            generation_id = generation_id.as_deref().unwrap_or(""),
+                            provider_generation_id = generation_id.as_deref().unwrap_or(""),
                             input_tokens = usage.input_tokens,
                             output_tokens = usage.output_tokens,
                             text_bytes = text.len(),
