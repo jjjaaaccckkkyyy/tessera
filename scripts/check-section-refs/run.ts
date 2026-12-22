@@ -28,7 +28,7 @@ export function findSectionFindings(): string[] {
   const mdFiles: string[] = [];
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir)) {
-      if (entry === '.git' || entry === 'node_modules' || entry === 'target') continue;
+      if (entry === '.git' || entry === '.local' || entry === 'node_modules' || entry === 'target') continue;
       const full = join(dir, entry);
       if (statSync(full).isDirectory()) walk(full);
       else if (entry.endsWith('.md')) mdFiles.push(full);

@@ -28,7 +28,7 @@ const isExempt = (file: string): boolean => file.startsWith('docs/adr/');
 
 function walk(dir: string, out: string[]): void {
   for (const entry of readdirSync(dir)) {
-    if (entry === '.git' || entry === 'node_modules' || entry === 'target' || entry === 'dist') continue;
+    if (entry === '.git' || entry === '.local' || entry === 'node_modules' || entry === 'target' || entry === 'dist') continue;
     const full = join(dir, entry);
     if (statSync(full).isDirectory()) {
       walk(full, out);

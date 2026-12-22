@@ -23,7 +23,7 @@ export function checkMermaid(): Promise<void> {
       return;
     }
     for (const e of readdirSync(p)) {
-      if (e === 'node_modules' || e === 'target' || e === '.git') continue;
+      if (e === 'node_modules' || e === 'target' || e === '.git' || e === '.local') continue;
       walk(join(p, e));
     }
   };

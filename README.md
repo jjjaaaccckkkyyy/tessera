@@ -83,6 +83,8 @@ Give the queue a dead-letter queue and set `maxReceiveCount` to 9. The Drain set
 
 For the Grok Bot workspace ([ADR-0014](docs/adr/0014-grokbot-workspace-and-web-frontend.md)), first bootstrap Redis/LocalStack and `.local/bootstrap/auth-config.json` (via `scripts/local/setup.sh`), then run:
 
+`scripts/local/setup.sh` runs `scripts/local/setup-localstack.sh`, which applies the declarative OpenTofu stack in [infra/opentofu/](infra/opentofu/README.md) against LocalStack (`enable_kms_signing = false`, state stored under `.local/opentofu/`). The same stack provisions real AWS resources with `enable_kms_signing = true`.
+
 ```sh
 # .env defaults: set ISOQUANT_API_KEY (preferred) or OPENROUTER_API_KEY
 ./scripts/local/dev-stack.sh                 # starts http:18090, mcp:18091, worker:18092 + web/ (when present)
