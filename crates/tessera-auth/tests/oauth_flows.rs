@@ -8,8 +8,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::pkcs8::EncodePrivateKey;
-use ed25519_dalek::{Signer, SigningKey};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use p256::pkcs8::EncodePrivateKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "it-dynamodb")]
@@ -28,7 +29,8 @@ fn now_secs() -> u64 {
 }
 
 fn gen_pem_from_seed(seed: [u8; 32]) -> String {
-    SigningKey::from_bytes(&seed)
+    SigningKey::from_bytes(&seed.into())
+        .unwrap()
         .to_pkcs8_pem(Default::default())
         .unwrap()
         .to_string()
@@ -136,8 +138,9 @@ fn mint_custom_jwt(spec: CustomJwt<'_>) -> String {
     let sig_b64 = if spec.alg == "none" {
         String::new()
     } else {
-        let sk = SigningKey::from_bytes(&spec.seed);
-        URL_SAFE_NO_PAD.encode(sk.sign(input.as_bytes()).to_bytes())
+        let sk = SigningKey::from_bytes(&spec.seed.into()).unwrap();
+        let sig: Signature = sk.sign(input.as_bytes());
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
     };
     format!("{input}.{sig_b64}")
 }
@@ -220,10 +223,24 @@ async fn discovery_and_jwks_advertise_oauth21_surface() {
     let jwks = json_body(&bytes).await;
     let keys = jwks["keys"].as_array().unwrap();
     assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0]["kty"], "OKP");
-    assert_eq!(keys[0]["crv"], "Ed25519");
-    assert_eq!(keys[0]["alg"], "EdDSA");
+    assert_eq!(keys[0]["kty"], "EC");
+    assert_eq!(keys[0]["crv"], "P-256");
+    assert_eq!(keys[0]["alg"], "ES256");
     assert_eq!(keys[0]["kid"], "test-key-1");
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(keys[0]["x"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(keys[0]["y"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        32
+    );
 }
 
 #[test]
@@ -761,7 +778,7 @@ async fn rejects_password_and_client_credentials_grants() {
 }
 
 #[tokio::test]
-async fn stateless_ed25519_jwt_verification_and_key_rotation_no_db() {
+async fn stateless_p256_jwt_verification_and_key_rotation_no_db() {
     // Point DynamoDB client to an unreachable local port (1) to prove Bearer
     // JWT verification never touches DynamoDB.
     let sdk_cfg = aws_config::defaults(aws_config::BehaviorVersion::latest())
@@ -791,7 +808,7 @@ async fn stateless_ed25519_jwt_verification_and_key_rotation_no_db() {
     // Reject alg=none, wrong kid, wrong iss, wrong aud, expired, future nbf.
     let base = || CustomJwt {
         seed: [0x42; 32],
-        alg: "EdDSA",
+        alg: "ES256",
         kid: Some("test-key-1"),
         iss: "https://tessera.test",
         aud: "https://tessera.test",
@@ -853,7 +870,7 @@ async fn stateless_ed25519_jwt_verification_and_key_rotation_no_db() {
 
     let t2 = mint_custom_jwt(CustomJwt {
         seed: [0x77; 32],
-        alg: "EdDSA",
+        alg: "ES256",
         kid: Some("key-2"),
         iss: "https://tessera.test",
         aud: "https://tessera.test",

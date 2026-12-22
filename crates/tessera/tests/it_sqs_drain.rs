@@ -553,7 +553,9 @@ impl DaemonFixture {
             AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
         };
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
+        use p256::ecdsa::signature::Signer;
+        use p256::ecdsa::{Signature, SigningKey};
+        use p256::pkcs8::EncodePrivateKey;
         let db = aws_sdk_dynamodb::Client::new(&localstack_config().await);
         let table = format!("tessera-it-auth-{}", uuid::Uuid::new_v4());
         let context = format!("tessera-it-context-{}", uuid::Uuid::new_v4());
@@ -585,7 +587,7 @@ impl DaemonFixture {
         for chunk in seed.chunks_mut(16) {
             chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         }
-        let key = SigningKey::from_bytes(&seed);
+        let key = SigningKey::from_bytes(&seed.into()).unwrap();
         let origin = "https://example.test";
         let pem = key.to_pkcs8_pem(Default::default()).unwrap();
         serde_json::to_writer(&mut config, &json!({
@@ -598,11 +600,12 @@ impl DaemonFixture {
         let now = chrono::Utc::now().timestamp();
         let sign_jwt = |typ: &str, claims: Value| {
             let header = URL_SAFE_NO_PAD.encode(
-                serde_json::to_vec(&json!({"alg":"EdDSA","typ":typ,"kid":"test"})).unwrap(),
+                serde_json::to_vec(&json!({"alg":"ES256","typ":typ,"kid":"test"})).unwrap(),
             );
             let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
             let input = format!("{header}.{claims}");
-            let signature = URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()).to_bytes());
+            let sig: Signature = key.sign(input.as_bytes());
+            let signature = URL_SAFE_NO_PAD.encode(sig.to_bytes());
             format!("{input}.{signature}")
         };
         let token = sign_jwt(

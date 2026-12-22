@@ -6,8 +6,9 @@ use aws_sdk_kms::primitives::Blob;
 use aws_sdk_kms::types::{KeyUsageType, MessageType, SigningAlgorithmSpec};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use p256::ecdsa::signature::{Signer, Verifier};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p256::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -26,28 +27,29 @@ pub(crate) enum ActiveSigner {
 impl ActiveSigner {
     pub(crate) async fn sign(&self, message: &[u8]) -> anyhow::Result<[u8; 64]> {
         match self {
-            Self::Local(sk) => Ok(sk.sign(message).to_bytes()),
+            Self::Local(sk) => {
+                let sig: Signature = sk.sign(message);
+                Ok(sig.to_bytes().into())
+            }
             Self::Kms { client, key_id } => {
                 let resp = client
                     .sign()
                     .key_id(key_id)
                     .message(Blob::new(message))
                     .message_type(MessageType::Raw)
-                    .signing_algorithm(SigningAlgorithmSpec::Ed25519Sha512)
+                    .signing_algorithm(SigningAlgorithmSpec::EcdsaSha256)
                     .send()
                     .await
                     .with_context(|| format!("AWS KMS Sign failed for key {key_id}"))?;
                 let sig = resp
                     .signature()
                     .with_context(|| format!("AWS KMS Sign returned no signature for {key_id}"))?;
-                let sig_bytes: [u8; 64] = sig.as_ref().try_into().map_err(|_| {
-                    anyhow::anyhow!(
-                        "AWS KMS Sign returned invalid Ed25519 signature length {} for key {key_id}",
-                        sig.as_ref().len()
+                let parsed = Signature::from_der(sig.as_ref()).with_context(|| {
+                    format!(
+                        "AWS KMS Sign returned invalid ASN.1 DER P-256 signature for key {key_id}"
                     )
                 })?;
-                let _ = Signature::from_bytes(&sig_bytes);
-                Ok(sig_bytes)
+                Ok(parsed.to_bytes().into())
             }
         }
     }
@@ -93,15 +95,15 @@ pub(crate) async fn fetch_kms_verifying_key(
     }
 
     let algorithms = resp.signing_algorithms();
-    if !algorithms.is_empty() && !algorithms.contains(&SigningAlgorithmSpec::Ed25519Sha512) {
-        bail!("AWS KMS key {key_id} does not support ED25519_SHA_512 (got {algorithms:?})");
+    if !algorithms.is_empty() && !algorithms.contains(&SigningAlgorithmSpec::EcdsaSha256) {
+        bail!("AWS KMS key {key_id} does not support ECDSA_SHA_256 (got {algorithms:?})");
     }
 
     let der = resp
         .public_key()
         .with_context(|| format!("AWS KMS GetPublicKey returned no public key for {key_id}"))?;
     VerifyingKey::from_public_key_der(der.as_ref())
-        .with_context(|| format!("invalid Ed25519 SPKI DER public key from KMS key {key_id}"))
+        .with_context(|| format!("invalid P-256 SPKI DER public key from KMS key {key_id}"))
 }
 
 #[derive(Clone)]
@@ -189,7 +191,7 @@ enum PendingKey {
 
 fn parse_pending_keys(configs: &[SigningKeyConfig]) -> anyhow::Result<Vec<PendingKey>> {
     if configs.is_empty() {
-        bail!("AuthConfig.signing_keys must contain at least one Ed25519 key");
+        bail!("AuthConfig.signing_keys must contain at least one P-256 key");
     }
 
     let mut seen = HashMap::with_capacity(configs.len());
@@ -215,7 +217,7 @@ fn parse_pending_keys(configs: &[SigningKeyConfig]) -> anyhow::Result<Vec<Pendin
             .as_deref()
             .map(|pem| {
                 VerifyingKey::from_public_key_pem(pem.trim())
-                    .with_context(|| format!("invalid Ed25519 SPKI public key for kid {kid}"))
+                    .with_context(|| format!("invalid P-256 SPKI public key for kid {kid}"))
             })
             .transpose()?;
 
@@ -237,7 +239,7 @@ fn parse_pending_keys(configs: &[SigningKeyConfig]) -> anyhow::Result<Vec<Pendin
             });
         } else if let Some(pem) = cfg.private_key_pem.as_deref() {
             let signing = SigningKey::from_pkcs8_pem(pem.trim())
-                .with_context(|| format!("invalid Ed25519 PKCS#8 private key for kid {kid}"))?;
+                .with_context(|| format!("invalid P-256 PKCS#8 private key for kid {kid}"))?;
             has_signing = true;
             entries.push(PendingKey::Local {
                 kid: kid.to_owned(),
@@ -274,7 +276,7 @@ fn cross_check_verifying_key(
     explicit: Option<VerifyingKey>,
 ) -> anyhow::Result<VerifyingKey> {
     if let Some(evk) = explicit
-        && derived.to_bytes() != evk.to_bytes()
+        && derived.to_encoded_point(false).as_bytes() != evk.to_encoded_point(false).as_bytes()
     {
         bail!("private/KMS and public keys do not match for kid {kid}");
     }
@@ -324,7 +326,7 @@ fn encode_signing_input(header: &JwtHeader, claims: &serde_json::Value) -> anyho
 
 pub(crate) fn build_access_token_input(kid: &str, spec: TokenSpec<'_>) -> anyhow::Result<String> {
     let header = JwtHeader {
-        alg: "EdDSA".to_owned(),
+        alg: "ES256".to_owned(),
         typ: Some("at+jwt".to_owned()),
         kid: kid.to_owned(),
     };
@@ -345,7 +347,7 @@ pub(crate) fn build_access_token_input(kid: &str, spec: TokenSpec<'_>) -> anyhow
 
 pub(crate) fn build_id_token_input(kid: &str, spec: IdTokenSpec<'_>) -> anyhow::Result<String> {
     let header = JwtHeader {
-        alg: "EdDSA".to_owned(),
+        alg: "ES256".to_owned(),
         typ: Some("JWT".to_owned()),
         kid: kid.to_owned(),
     };
@@ -387,7 +389,7 @@ impl KeyRing {
                 } => {
                     let vk = cross_check_verifying_key(
                         &kid,
-                        signing.verifying_key(),
+                        *signing.verifying_key(),
                         explicit_verifying,
                     )?;
                     resolved.push((kid, vk, Some(ActiveSigner::Local(signing)), active));
@@ -439,7 +441,7 @@ impl KeyRing {
                 } => {
                     let vk = cross_check_verifying_key(
                         &kid,
-                        signing.verifying_key(),
+                        *signing.verifying_key(),
                         explicit_verifying,
                     )?;
                     resolved.push((kid, vk, Some(ActiveSigner::Local(signing)), active));
@@ -476,7 +478,7 @@ impl KeyRing {
     fn sign_local(&self, signing_input: &str) -> anyhow::Result<String> {
         match &self.active.signer {
             ActiveSigner::Local(sk) => {
-                let sig = sk.sign(signing_input.as_bytes());
+                let sig: Signature = sk.sign(signing_input.as_bytes());
                 let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
                 Ok(format!("{signing_input}.{sig_b64}"))
             }
@@ -514,7 +516,7 @@ impl KeyRing {
             log::debug!(reason = "invalid_header_json"; "jwt verification rejected");
             return None;
         };
-        if header.alg != "EdDSA" {
+        if header.alg != "ES256" {
             log::debug!(reason = "invalid_alg", alg:% = header.alg; "jwt verification rejected");
             return None;
         }
@@ -544,7 +546,7 @@ impl KeyRing {
         };
         let signing_input_len = header_b64.len() + 1 + claims_b64.len();
         let signing_input = token.get(..signing_input_len)?;
-        if vk.verify_strict(signing_input.as_bytes(), &sig).is_err() {
+        if vk.verify(signing_input.as_bytes(), &sig).is_err() {
             log::debug!(reason = "bad_signature", kid:% = header.kid; "jwt verification rejected");
             return None;
         }
@@ -617,13 +619,18 @@ impl KeyRing {
             .iter()
             .filter_map(|kid| {
                 let vk = self.verifying.get(kid)?;
+                let point = vk.to_encoded_point(false);
+                let (Some(x), Some(y)) = (point.x(), point.y()) else {
+                    return None;
+                };
                 Some(json!({
-                    "kty": "OKP",
-                    "crv": "Ed25519",
-                    "alg": "EdDSA",
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "alg": "ES256",
                     "use": "sig",
                     "kid": kid,
-                    "x": URL_SAFE_NO_PAD.encode(vk.to_bytes()),
+                    "x": URL_SAFE_NO_PAD.encode(x),
+                    "y": URL_SAFE_NO_PAD.encode(y),
                 }))
             })
             .collect();
@@ -655,8 +662,8 @@ impl KeyRing {
 
     pub fn rotate_signing_key(&mut self, kid: String, private_key_pem: &str) -> anyhow::Result<()> {
         let sk = SigningKey::from_pkcs8_pem(private_key_pem.trim())
-            .context("invalid Ed25519 PKCS#8 private key")?;
-        let vk = sk.verifying_key();
+            .context("invalid P-256 PKCS#8 private key")?;
+        let vk = *sk.verifying_key();
         self.install_rotated_key(kid, ActiveSigner::Local(sk), vk)
     }
 

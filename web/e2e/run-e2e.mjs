@@ -505,7 +505,7 @@ function generateAuthConfig({
   idTokenTtlSecs,
   previewPort,
 }) {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
   const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" });
   const publicKeyPem = publicKey.export({ type: "spki", format: "pem" });
   return {
@@ -520,7 +520,7 @@ function generateAuthConfig({
     refreshTokenTtlSecs: 3600,
     signingKeys: [
       {
-        kid: `e2e-ed25519-${RUN_ID}`,
+        kid: `e2e-p256-${RUN_ID}`,
         privateKeyPem,
         publicKeyPem,
         active: true,

@@ -22,7 +22,7 @@ services:
   localstack:
     image: localstack/localstack:4.14.0
     environment:
-      SERVICES: sqs,s3,dynamodb,iam,sts
+      SERVICES: sqs,s3,dynamodb,iam,sts,kms
       PERSISTENCE: "0"
       AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
     ports:
@@ -31,7 +31,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "curl -sf http://localhost:4566/_localstack/health | grep -q '\"sqs\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"s3\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"dynamodb\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"iam\": \"\\(running\\|available\\)\"'",
+          "curl -sf http://localhost:4566/_localstack/health | grep -q '\"sqs\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"s3\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"dynamodb\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"iam\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"kms\": \"\\(running\\|available\\)\"'",
         ]
       interval: 2s
       timeout: 3s

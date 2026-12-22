@@ -53,7 +53,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
+p256.workspace = true
 tempfile = "3"
 tessera-auth = { workspace = true, features = ["test-support"] }
 aws-sdk-s3.workspace = true

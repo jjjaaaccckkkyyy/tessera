@@ -7,9 +7,10 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::pkcs8::EncodePublicKey;
-use ed25519_dalek::{Signer, SigningKey};
 use futures::StreamExt;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use p256::pkcs8::EncodePublicKey;
 use serde_json::{Value, json};
 use tessera_auth::{
     Auth, JwtVerifier, test_auth, test_expired_id_token, test_id_token, test_token,
@@ -34,16 +35,16 @@ fn now_epoch_secs() -> u64 {
 }
 
 fn sign_jwt(header_json: &Value, claims_json: &Value) -> String {
-    let sk = SigningKey::from_bytes(&TEST_SEED);
+    let sk = SigningKey::from_bytes(&TEST_SEED.into()).unwrap();
     let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header_json).unwrap());
     let c = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims_json).unwrap());
     let input = format!("{h}.{c}");
-    let sig = sk.sign(input.as_bytes());
+    let sig: Signature = sk.sign(input.as_bytes());
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
 }
 
 fn custom_verifier() -> JwtVerifier {
-    let sk = SigningKey::from_bytes(&TEST_SEED);
+    let sk = SigningKey::from_bytes(&TEST_SEED.into()).unwrap();
     let pk_pem = sk
         .verifying_key()
         .to_public_key_pem(Default::default())
@@ -58,7 +59,7 @@ fn custom_verifier() -> JwtVerifier {
 
 fn mint_access(sub: &str, client_id: &str, scopes: &str, exp: u64) -> String {
     sign_jwt(
-        &json!({"alg": "EdDSA", "typ": "at+jwt", "kid": TEST_KID}),
+        &json!({"alg": "ES256", "typ": "at+jwt", "kid": TEST_KID}),
         &json!({
             "iss": ISSUER,
             "aud": ISSUER,
@@ -90,7 +91,7 @@ fn mint_id(
         claims["agent_name"] = json!(name);
     }
     sign_jwt(
-        &json!({"alg": "EdDSA", "typ": typ, "kid": TEST_KID}),
+        &json!({"alg": "ES256", "typ": typ, "kid": TEST_KID}),
         &claims,
     )
 }

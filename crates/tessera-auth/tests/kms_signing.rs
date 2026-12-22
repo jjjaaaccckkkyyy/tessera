@@ -12,8 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ed25519_dalek::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use ed25519_dalek::{Signer, SigningKey};
+use p256::ecdsa::signature::{Signer, Verifier};
+use p256::ecdsa::{Signature, SigningKey};
+use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tessera_auth::{
@@ -32,19 +33,19 @@ struct MockKmsKey {
 }
 
 impl MockKmsKey {
-    fn ed25519(seed: [u8; 32]) -> Self {
-        let signing_key = SigningKey::from_bytes(&seed);
+    fn p256(seed: [u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(&seed.into()).expect("valid P-256 test seed");
         let public_key_der = signing_key
             .verifying_key()
             .to_public_key_der()
-            .expect("encode Ed25519 SPKI DER")
+            .expect("encode P-256 SPKI DER")
             .as_bytes()
             .to_vec();
         Self {
             signing_key,
             key_usage: "SIGN_VERIFY".to_owned(),
-            signing_algorithms: vec!["ED25519_SHA_512".to_owned()],
-            key_spec: "ECC_NIST_EDWARDS25519".to_owned(),
+            signing_algorithms: vec!["ECDSA_SHA_256".to_owned()],
+            key_spec: "ECC_NIST_P256".to_owned(),
             public_key_der,
         }
     }
@@ -157,10 +158,10 @@ async fn handle_kms(
                     json!({ "__type": "ValidationException", "message": "MessageType must be RAW" }),
                 );
             }
-            if req.get("SigningAlgorithm").and_then(Value::as_str) != Some("ED25519_SHA_512") {
+            if req.get("SigningAlgorithm").and_then(Value::as_str) != Some("ECDSA_SHA_256") {
                 return kms_json_resp(
                     StatusCode::BAD_REQUEST,
-                    json!({ "__type": "ValidationException", "message": "SigningAlgorithm must be ED25519_SHA_512" }),
+                    json!({ "__type": "ValidationException", "message": "SigningAlgorithm must be ECDSA_SHA_256" }),
                 );
             }
             let Some(msg_b64) = req.get("Message").and_then(Value::as_str) else {
@@ -185,13 +186,13 @@ async fn handle_kms(
                     json!({ "__type": "NotFoundException", "message": format!("unknown key {key_id}") }),
                 );
             };
-            let sig = key.signing_key.sign(&msg);
+            let sig: Signature = key.signing_key.sign(&msg);
             kms_json_resp(
                 StatusCode::OK,
                 json!({
                     "KeyId": key_id,
-                    "Signature": STANDARD.encode(sig.to_bytes()),
-                    "SigningAlgorithm": "ED25519_SHA_512",
+                    "Signature": STANDARD.encode(sig.to_der().as_bytes()),
+                    "SigningAlgorithm": "ECDSA_SHA_256",
                 }),
             )
         }
@@ -237,7 +238,8 @@ fn kms_auth_config(kid: &str, kms_key_id: &str, public_key_pem: Option<String>) 
 }
 
 fn gen_pem_from_seed(seed: [u8; 32]) -> String {
-    SigningKey::from_bytes(&seed)
+    SigningKey::from_bytes(&seed.into())
+        .unwrap()
         .to_pkcs8_pem(Default::default())
         .unwrap()
         .to_string()
@@ -391,11 +393,11 @@ async fn pkce_exchange(
 }
 
 #[tokio::test]
-async fn kms_and_bare_key_jwks_and_jwt_signatures_are_byte_identical() {
+async fn kms_and_bare_key_jwks_are_byte_identical_and_tokens_cross_verify() {
     let seed = [0x42; 32];
-    let key_id = "arn:aws:kms:us-east-1:123456789012:key/ed25519-test-1";
+    let key_id = "arn:aws:kms:us-east-1:123456789012:key/p256-test-1";
     let state = MockKmsState::default();
-    state.insert_key(key_id, MockKmsKey::ed25519(seed));
+    state.insert_key(key_id, MockKmsKey::p256(seed));
     let (kms_client, server) = start_mock_kms(state.clone()).await;
 
     let bare_auth = Auth::memory(test_auth_config()).unwrap();
@@ -455,22 +457,30 @@ async fn kms_and_bare_key_jwks_and_jwt_signatures_are_byte_identical() {
     assert_eq!(kms_status, StatusCode::OK);
     assert_eq!(state.sign_calls(), 2);
 
-    let local_sk = SigningKey::from_bytes(&seed);
+    let local_sk = SigningKey::from_bytes(&seed.into()).unwrap();
+    let local_vk = *local_sk.verifying_key();
     for field in ["access_token", "id_token"] {
         let kms_jwt = kms_tok[field].as_str().unwrap();
         let bare_jwt = bare_tok[field].as_str().unwrap();
 
-        let (kms_input, kms_header, kms_claims, _) = decode_jwt_parts(kms_jwt);
+        let (kms_input, kms_header, kms_claims, kms_sig_b64) = decode_jwt_parts(kms_jwt);
         let (_, bare_header, bare_claims, _) = decode_jwt_parts(bare_jwt);
 
-        let local_sig = URL_SAFE_NO_PAD.encode(local_sk.sign(kms_input.as_bytes()).to_bytes());
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(&kms_sig_b64)
+            .expect("valid base64url signature");
         assert_eq!(
-            format!("{kms_input}.{local_sig}"),
-            kms_jwt,
-            "{field} KMS JWT must be byte-identical to local bare-key signing"
+            sig_bytes.len(),
+            64,
+            "{field} ES256 signature must be 64-byte raw r||s"
+        );
+        let sig = Signature::from_slice(&sig_bytes).expect("valid 64-byte P-256 signature");
+        assert!(
+            local_vk.verify(kms_input.as_bytes(), &sig).is_ok(),
+            "{field} KMS signature must verify with local bare P-256 key"
         );
         assert_eq!(kms_header, bare_header, "{field} header mismatch");
-        assert_eq!(kms_header["alg"], "EdDSA");
+        assert_eq!(kms_header["alg"], "ES256");
         assert_eq!(kms_header["kid"], "test-key-1");
 
         let kms_keys: BTreeSet<&str> = kms_claims
@@ -639,12 +649,12 @@ async fn enroll_via_otp(
 async fn kms_oauth_refresh_device_profile_and_live_rotation() {
     let seed1 = [0x42; 32];
     let seed2 = [0x77; 32];
-    let key1_id = "arn:aws:kms:us-east-1:123456789012:key/ed25519-key-1";
-    let key2_id = "arn:aws:kms:us-east-1:123456789012:key/ed25519-key-2";
+    let key1_id = "arn:aws:kms:us-east-1:123456789012:key/p256-key-1";
+    let key2_id = "arn:aws:kms:us-east-1:123456789012:key/p256-key-2";
 
     let state = MockKmsState::default();
-    state.insert_key(key1_id, MockKmsKey::ed25519(seed1));
-    state.insert_key(key2_id, MockKmsKey::ed25519(seed2));
+    state.insert_key(key1_id, MockKmsKey::p256(seed1));
+    state.insert_key(key2_id, MockKmsKey::p256(seed2));
     let (kms_client, server) = start_mock_kms(state.clone()).await;
 
     let (mail_url, mails) = spawn_mail_server().await;
@@ -830,25 +840,25 @@ async fn kms_oauth_refresh_device_profile_and_live_rotation() {
 async fn kms_config_boundary_validation_and_error_handling() {
     let seed = [0x42; 32];
     let other_seed = [0x99; 32];
-    let valid_key_id = "kms-valid-ed25519";
+    let valid_key_id = "kms-valid-p256";
     let encrypt_key_id = "kms-encrypt-only";
-    let ecdsa_key_id = "kms-ecdsa-p256";
+    let wrong_alg_key_id = "kms-ed25519";
 
     let state = MockKmsState::default();
-    state.insert_key(valid_key_id, MockKmsKey::ed25519(seed));
+    state.insert_key(valid_key_id, MockKmsKey::p256(seed));
     state.insert_key(
         encrypt_key_id,
         MockKmsKey {
             key_usage: "ENCRYPT_DECRYPT".to_owned(),
-            ..MockKmsKey::ed25519(seed)
+            ..MockKmsKey::p256(seed)
         },
     );
     state.insert_key(
-        ecdsa_key_id,
+        wrong_alg_key_id,
         MockKmsKey {
-            key_spec: "ECC_NIST_P256".to_owned(),
-            signing_algorithms: vec!["ECDSA_SHA_256".to_owned()],
-            ..MockKmsKey::ed25519(seed)
+            key_spec: "ECC_NIST_EDWARDS25519".to_owned(),
+            signing_algorithms: vec!["ED25519_SHA_512".to_owned()],
+            ..MockKmsKey::p256(seed)
         },
     );
     let (kms_client, server) = start_mock_kms(state.clone()).await;
@@ -903,10 +913,10 @@ async fn kms_config_boundary_validation_and_error_handling() {
         .is_err()
     );
 
-    // 5. Key lacking ED25519_SHA_512 rejected.
+    // 5. Key lacking ECDSA_SHA_256 rejected.
     assert!(
         Auth::memory_with_kms(
-            kms_auth_config("p256", ecdsa_key_id, None),
+            kms_auth_config("ed25519", wrong_alg_key_id, None),
             kms_client.clone(),
         )
         .await
@@ -914,7 +924,8 @@ async fn kms_config_boundary_validation_and_error_handling() {
     );
 
     // 6. Mismatched publicKeyPem rejected.
-    let wrong_pub_pem = SigningKey::from_bytes(&other_seed)
+    let wrong_pub_pem = SigningKey::from_bytes(&other_seed.into())
+        .unwrap()
         .verifying_key()
         .to_public_key_pem(Default::default())
         .unwrap();
@@ -957,4 +968,122 @@ async fn kms_config_boundary_validation_and_error_handling() {
     assert_eq!(body["error"], "server_error");
 
     server.abort();
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "it-dynamodb"),
+    ignore = "requires LocalStack KMS + DynamoDB"
+)]
+async fn live_localstack_kms_p256_signing_and_jwks() {
+    use aws_sdk_kms::types::{KeySpec, KeyUsageType};
+    use tessera_auth::ensure_auth_table;
+
+    let endpoint = std::env::var("TEST_DYNAMODB_ENDPOINT_URL")
+        .expect("TEST_DYNAMODB_ENDPOINT_URL must be set for it-dynamodb");
+    let sdk_cfg = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-east-1"))
+        .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+            "test", "test", None, None, "it",
+        ))
+        .endpoint_url(endpoint)
+        .load()
+        .await;
+    let ddb_client = aws_sdk_dynamodb::Client::new(&sdk_cfg);
+    let kms_client = aws_sdk_kms::Client::new(&sdk_cfg);
+
+    let table = format!("tessera-auth-kms-it-{}", uuid::Uuid::new_v4().simple());
+    ensure_auth_table(&ddb_client, &table).await.unwrap();
+
+    let created = kms_client
+        .create_key()
+        .description("tessera live LocalStack P-256 test key")
+        .key_spec(KeySpec::EccNistP256)
+        .key_usage(KeyUsageType::SignVerify)
+        .send()
+        .await
+        .expect("create ECC_NIST_P256 KMS key in LocalStack");
+    let kms_key_id = created
+        .key_metadata()
+        .expect("KMS key metadata")
+        .key_id()
+        .to_owned();
+
+    let mut cfg = kms_auth_config("localstack-p256-1", &kms_key_id, None);
+    cfg.table = table.clone();
+    let auth = Auth::new_with_kms(cfg, ddb_client.clone(), kms_client.clone())
+        .await
+        .expect("Auth::new_with_kms with LocalStack P-256 key");
+    let app = auth.router();
+
+    let (status, jwks_bytes) = {
+        let (s, _, b) = send(
+            &app,
+            Method::GET,
+            "/.well-known/jwks.json",
+            HeaderMap::new(),
+            Body::empty(),
+        )
+        .await;
+        (s, b)
+    };
+    assert_eq!(status, StatusCode::OK);
+    let jwks: Value = serde_json::from_slice(&jwks_bytes).unwrap();
+    let key = &jwks["keys"][0];
+    assert_eq!(key["kty"], "EC");
+    assert_eq!(key["crv"], "P-256");
+    assert_eq!(key["alg"], "ES256");
+    assert_eq!(key["kid"], "localstack-p256-1");
+
+    let (tok_status, tok) = pkce_exchange(
+        &auth,
+        &app,
+        "user-localstack-kms",
+        "tessera-cli",
+        "http://127.0.0.1/callback",
+        "openid prompts:write tasks:read",
+        Some("nonce-ls"),
+    )
+    .await;
+    assert_eq!(tok_status, StatusCode::OK);
+
+    let access = tok["access_token"].as_str().unwrap();
+    let id = tok["id_token"].as_str().unwrap();
+
+    for (field, jwt) in [("access_token", access), ("id_token", id)] {
+        let (_, hdr, _, sig_b64) = decode_jwt_parts(jwt);
+        assert_eq!(hdr["alg"], "ES256", "{field} alg must be ES256");
+        assert_eq!(hdr["kid"], "localstack-p256-1");
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(&sig_b64)
+            .expect("valid base64url signature");
+        assert_eq!(
+            sig_bytes.len(),
+            64,
+            "{field} ES256 signature must be raw 64 bytes"
+        );
+    }
+
+    let principal = auth
+        .authenticate(&bearer_headers(access))
+        .await
+        .expect("Auth::authenticate should accept LocalStack KMS token");
+    assert_eq!(principal.sub, "user-localstack-kms");
+
+    let verifier =
+        JwtVerifier::from_jwks_value(auth.issuer(), vec![auth.audience().to_owned()], &jwks)
+            .unwrap();
+    let identity = verifier
+        .authenticate_identity(&dual_headers(access, id))
+        .await
+        .expect("JwtVerifier should accept LocalStack KMS tokens");
+    assert_eq!(identity.agent_id, "user-localstack-kms");
+
+    let _ = ddb_client.delete_table().table_name(&table).send().await;
+    let _ = kms_client
+        .schedule_key_deletion()
+        .key_id(&kms_key_id)
+        .pending_window_in_days(7)
+        .send()
+        .await;
 }

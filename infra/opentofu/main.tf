@@ -101,14 +101,14 @@ resource "aws_dynamodb_table" "context" {
 }
 
 # -----------------------------------------------------------------------------
-# Optional AWS KMS Ed25519 JWT Signing Key (disabled on LocalStack 4.14.0)
+# Optional AWS KMS P-256 (ES256) JWT Signing Key
 # -----------------------------------------------------------------------------
 
 resource "aws_kms_key" "auth_signing" {
   count = var.enable_kms_signing ? 1 : 0
 
-  description              = "Tessera Ed25519 JWT signing key (ADR-0012/ADR-0013)"
-  customer_master_key_spec = "ECC_NIST_EDWARDS25519"
+  description              = "Tessera P-256 (ES256) JWT signing key (ADR-0012/ADR-0013)"
+  customer_master_key_spec = "ECC_NIST_P256"
   key_usage                = "SIGN_VERIFY"
   enable_key_rotation      = false
   deletion_window_in_days  = var.kms_deletion_window_in_days

@@ -1,4 +1,4 @@
-//! Stateless Ed25519 JWT verification for resource servers (such as
+//! Stateless ECDSA P-256 (`ES256`) JWT verification for resource servers (such as
 //! `tessera-mcp-server`) that hold zero private signing keys and no DynamoDB
 //! auth store.
 
@@ -13,8 +13,10 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::pkcs8::DecodePublicKey;
-use ed25519_dalek::{Signature, VerifyingKey};
+use p256::EncodedPoint;
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature, VerifyingKey};
+use p256::pkcs8::DecodePublicKey;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -109,8 +111,8 @@ struct RemoteJwks {
     refresh_lock: Mutex<()>,
 }
 
-/// Stateless Ed25519 Bearer JWT verifier backed by static public keys or a
-/// remote `/.well-known/jwks.json` endpoint.
+/// Stateless ECDSA P-256 (`ES256`) Bearer JWT verifier backed by static public
+/// keys or a remote `/.well-known/jwks.json` endpoint.
 #[derive(Clone)]
 pub struct JwtVerifier {
     issuer: String,
@@ -127,12 +129,12 @@ impl JwtVerifier {
         keys: &[(String, String)],
     ) -> anyhow::Result<Self> {
         if keys.is_empty() {
-            bail!("JwtVerifier requires at least one Ed25519 public key");
+            bail!("JwtVerifier requires at least one P-256 public key");
         }
         let mut map = HashMap::with_capacity(keys.len());
         for (kid, pem) in keys {
             let vk = VerifyingKey::from_public_key_pem(pem.trim())
-                .with_context(|| format!("invalid Ed25519 public key PEM for kid {kid}"))?;
+                .with_context(|| format!("invalid P-256 public key PEM for kid {kid}"))?;
             map.insert(kid.clone(), vk);
         }
         Ok(Self {
@@ -164,7 +166,7 @@ impl JwtVerifier {
         })
     }
 
-    /// Creates a verifier that fetches and caches Ed25519 public keys from a
+    /// Creates a verifier that fetches and caches P-256 public keys from a
     /// remote JWKS URL (refreshing on TTL expiry or unknown `kid`).
     pub fn from_jwks_url(
         issuer: impl Into<String>,
@@ -364,7 +366,7 @@ impl JwtVerifier {
             log::debug!(reason = "invalid_header_json"; "jwt verifier rejected");
             return None;
         };
-        if header.alg != "EdDSA" {
+        if header.alg != "ES256" {
             log::debug!(reason = "invalid_alg", alg:% = header.alg; "jwt verifier rejected");
             return None;
         }
@@ -394,7 +396,7 @@ impl JwtVerifier {
         };
         let signing_input_len = header_b64.len() + 1 + claims_b64.len();
         let signing_input = token.get(..signing_input_len)?;
-        if vk.verify_strict(signing_input.as_bytes(), &sig).is_err() {
+        if vk.verify(signing_input.as_bytes(), &sig).is_err() {
             log::debug!(reason = "bad_signature", kid:% = header.kid; "jwt verifier rejected");
             return None;
         }
@@ -506,10 +508,10 @@ fn parse_jwks_keys(jwks: &Value) -> anyhow::Result<HashMap<String, VerifyingKey>
         .context("JWKS payload missing keys array")?;
     let mut out = HashMap::new();
     for entry in entries {
-        if entry.get("kty").and_then(Value::as_str) != Some("OKP") {
+        if entry.get("kty").and_then(Value::as_str) != Some("EC") {
             continue;
         }
-        if entry.get("crv").and_then(Value::as_str) != Some("Ed25519") {
+        if entry.get("crv").and_then(Value::as_str) != Some("P-256") {
             continue;
         }
         let Some(kid) = entry.get("kid").and_then(Value::as_str) else {
@@ -518,18 +520,28 @@ fn parse_jwks_keys(jwks: &Value) -> anyhow::Result<HashMap<String, VerifyingKey>
         let Some(x_b64) = entry.get("x").and_then(Value::as_str) else {
             continue;
         };
-        let bytes = URL_SAFE_NO_PAD
+        let Some(y_b64) = entry.get("y").and_then(Value::as_str) else {
+            continue;
+        };
+        let x_bytes = URL_SAFE_NO_PAD
             .decode(x_b64)
             .with_context(|| format!("invalid base64url x for kid {kid}"))?;
-        let raw: [u8; 32] = bytes
+        let y_bytes = URL_SAFE_NO_PAD
+            .decode(y_b64)
+            .with_context(|| format!("invalid base64url y for kid {kid}"))?;
+        let x: [u8; 32] = x_bytes
             .try_into()
-            .map_err(|_| anyhow::anyhow!("Ed25519 key for kid {kid} must be 32 bytes"))?;
-        let vk = VerifyingKey::from_bytes(&raw)
-            .with_context(|| format!("invalid Ed25519 point for kid {kid}"))?;
+            .map_err(|_| anyhow::anyhow!("P-256 x coordinate for kid {kid} must be 32 bytes"))?;
+        let y: [u8; 32] = y_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("P-256 y coordinate for kid {kid} must be 32 bytes"))?;
+        let point = EncodedPoint::from_affine_coordinates(&x.into(), &y.into(), false);
+        let vk = VerifyingKey::from_encoded_point(&point)
+            .with_context(|| format!("invalid P-256 point for kid {kid}"))?;
         out.insert(kid.to_owned(), vk);
     }
     if out.is_empty() {
-        bail!("JWKS contained no usable Ed25519 keys");
+        bail!("JWKS contained no usable P-256 keys");
     }
     Ok(out)
 }

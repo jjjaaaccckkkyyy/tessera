@@ -13,7 +13,7 @@ import {
 import { clearTokens, getTokens, setTokensFromResponse } from "./tokenStore";
 
 function fakeJwt(expSecs: number): string {
-  const header = btoa(JSON.stringify({ alg: "EdDSA", typ: "JWT" }))
+  const header = btoa(JSON.stringify({ alg: "ES256", typ: "JWT" }))
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/, "");

@@ -38,6 +38,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-ed25519-dalek.workspace = true
+p256.workspace = true
 tessera-auth = { path = "../tessera-auth", features = ["test-support"] }
 tower.workspace = true

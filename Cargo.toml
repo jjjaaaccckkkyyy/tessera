@@ -71,7 +71,7 @@ log = { version = "0.4.27", features = ["kv", "kv_std"] }
 opentelemetry = "0.33.0"
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-client", "reqwest-rustls", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["trace"] }
-p256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 pkcs8 = "0.10"
 redis = { version = "1.8.2", features = ["tokio-comp", "connection-manager"] }
 rsa = { version = "0.9", features = ["sha2"] }

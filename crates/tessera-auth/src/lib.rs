@@ -1,4 +1,4 @@
-//! First-party identity, OAuth 2.1 authorization server, BFF sessions, and stateless Ed25519 JWT verification.
+//! First-party identity, OAuth 2.1 authorization server, BFF sessions, and stateless ECDSA P-256 (`ES256`) JWT verification.
 
 mod config;
 mod identity;
@@ -147,8 +147,8 @@ impl Auth {
 
     /// Authenticates an incoming request from `headers`.
     ///
-    /// - `Authorization: Bearer <jwt>` is verified statelessly with Ed25519 against
-    ///   the in-memory JWKS keyring (pinned `iss`, `aud`, `kid`, `exp`, `alg=EdDSA`)
+    /// - `Authorization: Bearer <jwt>` is verified statelessly with ECDSA P-256 against
+    ///   the in-memory JWKS keyring (pinned `iss`, `aud`, `kid`, `exp`, `alg=ES256`)
     ///   without touching DynamoDB.
     /// - BFF cookie sessions require matching `Origin` (or `Referer` origin) and
     ///   double-submit `X-CSRF-Token` bound to the server-side session record.
@@ -156,7 +156,7 @@ impl Auth {
         authenticate_request(&self.core, headers).await
     }
 
-    /// Installs a new active Ed25519 signing key while keeping existing verification keys
+    /// Installs a new active P-256 signing key while keeping existing verification keys
     /// in the JWKS so non-expired tokens remain valid during rotation.
     pub fn rotate_signing_key(
         &self,
@@ -172,7 +172,7 @@ impl Auth {
         res
     }
 
-    /// Installs a new active AWS KMS Ed25519 signing key while keeping existing
+    /// Installs a new active AWS KMS P-256 signing key while keeping existing
     /// verification keys in the JWKS so non-expired tokens remain valid during rotation.
     pub async fn rotate_kms_signing_key(
         &self,
@@ -339,8 +339,8 @@ pub(crate) async fn authenticate_request(
 
 #[cfg(feature = "test-support")]
 mod test_support {
-    use ed25519_dalek::SigningKey;
-    use ed25519_dalek::pkcs8::EncodePrivateKey;
+    use p256::ecdsa::SigningKey;
+    use p256::pkcs8::EncodePrivateKey;
 
     use crate::Auth;
     use crate::config::{
@@ -356,9 +356,10 @@ mod test_support {
     const TEST_COOKIE_SECRET: &str = "tessera-test-cookie-secret-0123456789abcdef";
 
     fn test_private_key_pem() -> String {
-        let sk = SigningKey::from_bytes(&TEST_SEED);
+        let sk =
+            SigningKey::from_bytes(&TEST_SEED.into()).expect("valid deterministic test P-256 key");
         sk.to_pkcs8_pem(Default::default())
-            .expect("encode deterministic test Ed25519 key")
+            .expect("encode deterministic test P-256 key")
             .to_string()
     }
 
