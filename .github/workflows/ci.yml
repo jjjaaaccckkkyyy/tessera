@@ -60,7 +60,7 @@ jobs:
       - name: Start Redis and LocalStack
         run: |
           docker run -d --name tessera-redis -p 127.0.0.1:6379:6379 redis:7-alpine redis-server --databases 32
-          docker run -d --name tessera-localstack -p 127.0.0.1:4566:4566 -e SERVICES=sqs,s3,dynamodb localstack/localstack:4.14.0
+          docker run -d --name tessera-localstack -p 127.0.0.1:4566:4566 -e SERVICES=sqs,s3,dynamodb,kms localstack/localstack:4.14.0
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: taiki-e/install-action@v2
@@ -87,7 +87,7 @@ jobs:
 
             if [ "$localstack_ready" != "true" ]; then
               if health_json=$(curl -sf http://127.0.0.1:4566/_localstack/health 2>/dev/null); then
-                if python3 -c 'import json,sys; s=json.loads(sys.argv[1]).get("services",{}); sys.exit(0 if all(s.get(k) in ("running","available") for k in ("sqs","s3","dynamodb")) else 1)' "$health_json"; then
+                if python3 -c 'import json,sys; s=json.loads(sys.argv[1]).get("services",{}); sys.exit(0 if all(s.get(k) in ("running","available") for k in ("sqs","s3","dynamodb","kms")) else 1)' "$health_json"; then
                   localstack_ready=true
                 fi
               fi

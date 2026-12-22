@@ -20,7 +20,7 @@ cleanup() {
 trap cleanup EXIT
 
 docker run -d --name "$REDIS_CONTAINER" -p "127.0.0.1:${REDIS_PORT}:6379" redis:7-alpine redis-server --databases 32 >/dev/null
-docker run -d --name "$LOCALSTACK_CONTAINER" -p "127.0.0.1:${LOCALSTACK_PORT}:4566" -e SERVICES=sqs,s3,dynamodb localstack/localstack:4.14.0 >/dev/null
+docker run -d --name "$LOCALSTACK_CONTAINER" -p "127.0.0.1:${LOCALSTACK_PORT}:4566" -e SERVICES=sqs,s3,dynamodb,kms localstack/localstack:4.14.0 >/dev/null
 
 deadline=$((SECONDS + 60))
 redis_ready=false
@@ -34,7 +34,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
   fi
   if [ "$localstack_ready" != "true" ]; then
     if health_json="$(curl -sf "http://127.0.0.1:${LOCALSTACK_PORT}/_localstack/health" 2>/dev/null)"; then
-      if python3 -c 'import json,sys; s=json.loads(sys.argv[1]).get("services",{}); sys.exit(0 if all(s.get(k) in ("running","available") for k in ("sqs","s3","dynamodb")) else 1)' "$health_json"; then
+      if python3 -c 'import json,sys; s=json.loads(sys.argv[1]).get("services",{}); sys.exit(0 if all(s.get(k) in ("running","available") for k in ("sqs","s3","dynamodb","kms")) else 1)' "$health_json"; then
         localstack_ready=true
       fi
     fi
