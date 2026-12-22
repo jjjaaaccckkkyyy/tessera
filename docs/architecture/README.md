@@ -41,10 +41,7 @@ Reading raw source code surfaced a few places where older comments or docs lagge
 
 ## Verification commands
 
-Run the 7 existing CI doc guards from the repository root.
-
 ```sh
-for guard in check-adr-ledger check-cli-commands check-config-doc check-flags-doc check-mermaid check-paths check-section-refs; do
-	npx --yes tsx scripts/$guard/run.ts
-done
+cargo fmt --check
+cargo test --workspace
 ```

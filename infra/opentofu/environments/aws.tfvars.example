@@ -1,0 +1,37 @@
+# Example production overrides for real AWS.
+# Copy to a gitignored file (e.g. environments/prod.tfvars) and customize names/tags.
+#
+# Recommended remote state backend (configure in a separate backend.tf or via
+# `tofu init -backend-config=...`):
+#
+#   terraform {
+#     backend "s3" {
+#       bucket       = "my-org-opentofu-state"
+#       key          = "tessera/prod/terraform.tfstate"
+#       region       = "us-east-1"
+#       encrypt      = true
+#       use_lockfile = true # or dynamodb_table = "my-org-opentofu-locks"
+#     }
+#   }
+
+aws_region                 = "us-east-1"
+name_prefix                = "tessera-prod"
+queue_name                 = "tessera-prod-envelopes"
+claim_bucket_name          = "my-org-tessera-prod-claim-check"
+claim_bucket_force_destroy = false
+auth_table_name            = "tessera-prod-auth"
+context_table_name         = "tessera-prod-context"
+
+# Provision the AWS KMS Ed25519 JWT signing key (ADR-0012/ADR-0013).
+enable_kms_signing          = true
+kms_key_alias               = "alias/tessera-prod-auth-signing"
+kms_deletion_window_in_days = 30
+
+# Provision least-privilege IAM policies for http, mcp, and worker service roles.
+create_iam_policies = true
+
+tags = {
+  Project     = "tessera"
+  Environment = "prod"
+  ManagedBy   = "opentofu"
+}

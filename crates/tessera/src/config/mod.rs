@@ -1,7 +1,9 @@
 //! Operator configuration facade re-exporting the role-specific config
 //! modules from `tessera-http`, `tessera-mcp-server`, and `tessera-worker`.
 
-pub use tessera_http::config::{DEFAULT_INTAKE_PORT, HttpArgs, HttpConfig};
+pub use tessera_http::config::{
+    DEFAULT_AUTH_CONFIG_FILE, DEFAULT_INTAKE_PORT, DEFAULT_KMS_SIGNING_KID, HttpArgs, HttpConfig,
+};
 pub use tessera_mcp_server::config::{
     DEFAULT_MCP_PORT, DEFAULT_REDIS_URI, InferenceAdmission, IntakeConfig, McpServerArgs,
     McpServerConfig, intake_max_backlog_default,

@@ -3,10 +3,12 @@
 //! - exact-filename PDF and detail-free image `prompt_parts` splicing
 //! - route-gated OpenRouter `cache_control` breakpoints
 //! - OpenRouter `session_id` sticky routing
+//! - Isoquant `Isoquant-ZDR: required` header
 //!
 //! Transient `<system-reminder>` turn hints are injected onto the typed
 //! `CompletionRequest` before encoding and do not touch this wire wrapper.
 
+use reqwest::header::{HeaderName, HeaderValue};
 use rig_core::completion::CompletionRequest;
 use rig_core::error::EncodeError;
 use rig_core::providers::openai::wire::Chat;
@@ -46,6 +48,12 @@ impl Wire for TesseraWire {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let mut encoded = self.inner.encode(request, mode)?;
+        if self.service == RouteService::Isoquant {
+            encoded.request.headers_mut().insert(
+                HeaderName::from_static("isoquant-zdr"),
+                HeaderValue::from_static("required"),
+            );
+        }
         let needs_cache = self.cache_anchors.is_some()
             && supports_explicit_cache_control(self.service, &self.model);
         let needs_session = self.service == RouteService::OpenRouter && self.session_id.is_some();
@@ -119,5 +127,58 @@ fn patch_prompt_parts(body: &mut Value, parts: &[Value]) {
             arr.splice(pos..=pos, parts.iter().cloned());
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isoquant::Isoquant;
+    use rig_core::completion::Message;
+    use rig_core::providers::openai::OpenAIConfig;
+    use rig_core::providers::openai::wire::OPENROUTER;
+
+    fn wire_for(service: RouteService, model: &str) -> TesseraWire {
+        let inner = match service {
+            RouteService::Isoquant => Isoquant::new("sk-iq-test").completion(model).wire,
+            RouteService::OpenRouter => {
+                OpenAIConfig::with_key(&OPENROUTER, "sk-or-test")
+                    .client()
+                    .chat(model)
+                    .wire
+            }
+        };
+        TesseraWire {
+            inner,
+            service,
+            model: model.to_owned(),
+            prompt_parts: None,
+            session_id: None,
+            cache_anchors: None,
+        }
+    }
+
+    #[test]
+    fn encode_sets_isoquant_zdr_header_only_for_isoquant() {
+        let iq_req = CompletionRequest::new(std::sync::Arc::new(Message::user("hi")));
+        let iq = wire_for(RouteService::Isoquant, "deepseek-v4.1-flash")
+            .encode(iq_req, Mode::Streaming)
+            .expect("isoquant request encodes");
+        assert_eq!(
+            iq.request
+                .headers()
+                .get("isoquant-zdr")
+                .and_then(|v| v.to_str().ok()),
+            Some("required")
+        );
+
+        let or_req = CompletionRequest::new(std::sync::Arc::new(Message::user("hi")));
+        let or = wire_for(RouteService::OpenRouter, "anthropic/claude-sonnet-4.5")
+            .encode(or_req, Mode::Streaming)
+            .expect("openrouter request encodes");
+        assert!(
+            or.request.headers().get("isoquant-zdr").is_none(),
+            "openrouter requests must not send Isoquant-ZDR"
+        );
     }
 }

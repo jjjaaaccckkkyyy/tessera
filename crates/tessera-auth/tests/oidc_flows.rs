@@ -9,8 +9,8 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signer, SigningKey};
-use p256::ecdsa::SigningKey as P256SigningKey;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey as P256SigningKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tessera_auth::{
@@ -124,8 +124,9 @@ fn sign_custom_jwt(seed: [u8; 32], header_obj: Value, claims_obj: Value, alg_non
     let sig_b64 = if alg_none {
         String::new()
     } else {
-        let sk = SigningKey::from_bytes(&seed);
-        URL_SAFE_NO_PAD.encode(sk.sign(input.as_bytes()).to_bytes())
+        let sk = P256SigningKey::from_bytes(&seed.into()).unwrap();
+        let sig: Signature = sk.sign(input.as_bytes());
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
     };
     format!("{input}.{sig_b64}")
 }
@@ -322,7 +323,7 @@ async fn openid_configuration_and_scopes_advertise_oidc_surface() {
     );
     assert_eq!(
         meta["id_token_signing_alg_values_supported"],
-        json!(["EdDSA"])
+        json!(["ES256"])
     );
     assert_eq!(meta["subject_types_supported"], json!(["public"]));
     assert_eq!(meta["scopes_supported"], json!(PUBLIC_SCOPES));
@@ -463,7 +464,7 @@ async fn id_token_minting_across_all_grants_and_omission_without_openid() {
     let id_token = tok["id_token"].as_str().expect("id_token must be present");
 
     let (hdr, claims) = decode_jwt_parts(id_token);
-    assert_eq!(hdr["alg"], "EdDSA");
+    assert_eq!(hdr["alg"], "ES256");
     assert_eq!(hdr["typ"], "JWT");
     assert_eq!(hdr["kid"], auth.active_kid());
     assert_eq!(claims["iss"], "https://tessera.test");
@@ -978,7 +979,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
     // Absent typ is accepted when claims match
     let no_typ_id = sign_custom_jwt(
         [0x42; 32],
-        json!({ "alg": "EdDSA", "kid": "test-key-1" }),
+        json!({ "alg": "ES256", "kid": "test-key-1" }),
         json!({
             "iss": "https://tessera.test",
             "aud": "tessera-cli",
@@ -1059,7 +1060,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         // wrong typ (at+jwt) even with matching claims
         sign_custom_jwt(
             [0x42; 32],
-            json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": "test-key-1" }),
+            json!({ "alg": "ES256", "typ": "at+jwt", "kid": "test-key-1" }),
             base_claims(
                 "https://tessera.test",
                 json!("tessera-cli"),
@@ -1073,7 +1074,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         // wrong signature seed
         sign_custom_jwt(
             [0x99; 32],
-            json!({ "alg": "EdDSA", "typ": "JWT", "kid": "test-key-1" }),
+            json!({ "alg": "ES256", "typ": "JWT", "kid": "test-key-1" }),
             base_claims(
                 "https://tessera.test",
                 json!("tessera-cli"),
@@ -1087,7 +1088,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         // unknown kid
         sign_custom_jwt(
             [0x42; 32],
-            json!({ "alg": "EdDSA", "typ": "JWT", "kid": "unknown-kid" }),
+            json!({ "alg": "ES256", "typ": "JWT", "kid": "unknown-kid" }),
             base_claims(
                 "https://tessera.test",
                 json!("tessera-cli"),
@@ -1101,7 +1102,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         // issuer mismatch
         sign_custom_jwt(
             [0x42; 32],
-            json!({ "alg": "EdDSA", "typ": "JWT", "kid": "test-key-1" }),
+            json!({ "alg": "ES256", "typ": "JWT", "kid": "test-key-1" }),
             base_claims(
                 "https://evil.test",
                 json!("tessera-cli"),
@@ -1115,7 +1116,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         // sub mismatch
         sign_custom_jwt(
             [0x42; 32],
-            json!({ "alg": "EdDSA", "typ": "JWT", "kid": "test-key-1" }),
+            json!({ "alg": "ES256", "typ": "JWT", "kid": "test-key-1" }),
             base_claims(
                 "https://tessera.test",
                 json!("tessera-cli"),
@@ -1129,7 +1130,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         // aud mismatch
         sign_custom_jwt(
             [0x42; 32],
-            json!({ "alg": "EdDSA", "typ": "JWT", "kid": "test-key-1" }),
+            json!({ "alg": "ES256", "typ": "JWT", "kid": "test-key-1" }),
             base_claims(
                 "https://tessera.test",
                 json!("tessera-web"),
@@ -1143,7 +1144,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         // multi-audience array rejected
         sign_custom_jwt(
             [0x42; 32],
-            json!({ "alg": "EdDSA", "typ": "JWT", "kid": "test-key-1" }),
+            json!({ "alg": "ES256", "typ": "JWT", "kid": "test-key-1" }),
             base_claims(
                 "https://tessera.test",
                 json!(["tessera-cli", "other"]),
@@ -1157,7 +1158,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         // agent_id != sub rejected
         sign_custom_jwt(
             [0x42; 32],
-            json!({ "alg": "EdDSA", "typ": "JWT", "kid": "test-key-1" }),
+            json!({ "alg": "ES256", "typ": "JWT", "kid": "test-key-1" }),
             base_claims(
                 "https://tessera.test",
                 json!("tessera-cli"),
@@ -1171,7 +1172,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         // future nbf rejected
         sign_custom_jwt(
             [0x42; 32],
-            json!({ "alg": "EdDSA", "typ": "JWT", "kid": "test-key-1" }),
+            json!({ "alg": "ES256", "typ": "JWT", "kid": "test-key-1" }),
             base_claims(
                 "https://tessera.test",
                 json!("tessera-cli"),

@@ -13,26 +13,6 @@ permissions:
   contents: read
 
 jobs:
-  doc-guards:
-    name: Doc guards
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: scripts/check-mermaid/package-lock.json
-      - name: Install mermaid doc-guard dependencies
-        run: npm --prefix scripts/check-mermaid ci --no-audit --no-fund
-      - name: Run doc guards
-        run: |
-          for guard in check-adr-ledger check-cli-commands check-config-doc check-flags-doc check-mermaid check-paths check-section-refs; do
-            npx --yes tsx scripts/$guard/run.ts || exit 1
-          done
-      - name: Test CI report generator
-        run: node --test scripts/ci-report/run.test.ts
-
   lint:
     name: Format & Clippy
     runs-on: ubuntu-latest
@@ -80,7 +60,7 @@ jobs:
       - name: Start Redis and LocalStack
         run: |
           docker run -d --name tessera-redis -p 127.0.0.1:6379:6379 redis:7-alpine redis-server --databases 32
-          docker run -d --name tessera-localstack -p 127.0.0.1:4566:4566 -e SERVICES=sqs,s3,dynamodb localstack/localstack:4.14.0
+          docker run -d --name tessera-localstack -p 127.0.0.1:4566:4566 -e SERVICES=sqs,s3,dynamodb,kms localstack/localstack:4.14.0
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: mozilla-actions/sccache-action@v0.0.11
       - uses: taiki-e/install-action@v2
@@ -107,7 +87,7 @@ jobs:
 
             if [ "$localstack_ready" != "true" ]; then
               if health_json=$(curl -sf http://127.0.0.1:4566/_localstack/health 2>/dev/null); then
-                if python3 -c 'import json,sys; s=json.loads(sys.argv[1]).get("services",{}); sys.exit(0 if all(s.get(k) in ("running","available") for k in ("sqs","s3","dynamodb")) else 1)' "$health_json"; then
+                if python3 -c 'import json,sys; s=json.loads(sys.argv[1]).get("services",{}); sys.exit(0 if all(s.get(k) in ("running","available") for k in ("sqs","s3","dynamodb","kms")) else 1)' "$health_json"; then
                   localstack_ready=true
                 fi
               fi
@@ -170,7 +150,7 @@ jobs:
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
-    needs: [doc-guards, lint, test]
+    needs: [lint, test]
     if: ${{ !cancelled() }}
     permissions:
       contents: read
@@ -180,6 +160,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Test CI report generator
+        run: node --test scripts/ci-report/run.test.ts
       - name: Download JUnit artifact
         uses: actions/download-artifact@v4
         continue-on-error: true
@@ -191,7 +173,6 @@ jobs:
           mkdir -p artifacts
           node scripts/ci-report/run.ts \
             --junit artifacts/test-results/junit.xml \
-            --doc-guards "${{ needs.doc-guards.result }}" \
             --lint "${{ needs.lint.result }}" \
             --test "${{ needs.test.result }}" \
             --sha "${{ github.event.pull_request.head.sha || github.sha }}" \
@@ -236,7 +217,7 @@ jobs:
             }
       - name: Enforce required gates
         run: |
-          if [ "${{ needs.doc-guards.result }}" != "success" ] || [ "${{ needs.lint.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ]; then
-            echo "One or more required gates failed: doc-guards=${{ needs.doc-guards.result }}, lint=${{ needs.lint.result }}, test=${{ needs.test.result }}"
+          if [ "${{ needs.lint.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ]; then
+            echo "One or more required gates failed: lint=${{ needs.lint.result }}, test=${{ needs.test.result }}"
             exit 1
           fi

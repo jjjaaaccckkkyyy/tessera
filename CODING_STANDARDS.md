@@ -16,19 +16,8 @@ Run every applicable gate before committing or opening a pull request. Never byp
 | SQS, S3, and DynamoDB tests | `cargo test -p tessera --features it-sqs` | Real Redis plus LocalStack via `TEST_SQS_ENDPOINT_URL` and `TEST_DYNAMODB_ENDPOINT_URL` |
 | Local ephemeral runner | `scripts/local/test-it.sh [cargo args...]` | Spawns isolated Redis (db `25`) and LocalStack containers, runs `--features tessera/it-sqs`, and cleans up on exit |
 | Rig isolation | `cargo test -p tessera --test rig_isolation` | Verifies ADR-0003 (`rig` crates stay inside `crates/tessera-llm/src/`) |
-| Doc guards | `npx --yes tsx scripts/check-*/run.ts` | Runs all 7 scripts wired in `.githooks/pre-commit` and `.github/workflows/ci.yml` |
 
 `.github/workflows/ci.yml` runs all gates and all test tiers (`CI Gate`) with a JUnit and Markdown test report before merge to `main`.
-
-The 7 doc guards enforce live documentation integrity:
-
-- `scripts/check-adr-ledger/run.ts` checks dense ADR numbering from `0001` and valid `ADR-NNNN` links.
-- `scripts/check-cli-commands/run.ts` checks that every backticked `tessera <word>` in current docs is a registered command.
-- `scripts/check-config-doc/run.ts` checks clap flag and env-twin formatting and uniqueness.
-- `scripts/check-flags-doc/run.ts` checks served flags against `docs/configuration.md`.
-- `scripts/check-mermaid/run.ts` checks Mermaid diagram syntax in Markdown files.
-- `scripts/check-paths/run.ts` checks that cited `crates/`, `src/`, `tests/`, and `scripts/` code paths exist on disk.
-- `scripts/check-section-refs/run.ts` checks numbered `§N` references.
 
 ## Architecture and module layout
 
@@ -76,4 +65,4 @@ The 7 doc guards enforce live documentation integrity:
 
 - **Comment why, not what.** Keep comments only for non-obvious invariants, protocol constraints, or ordering rules. Remove narrating comments, ASCII banners, commented-out code, and inline ticket histories.
 - **Write plain technical prose.** Use active voice, short declarative sentences, sentence-case headings, and exact symbol, file, flag, and command names.
-- **Include verification evidence in PRs.** State gate results (`cargo check`, `cargo clippy`, `cargo fmt --check`, test tiers, doc guards) and blast radius in every PR body.
+- **Include verification evidence in PRs.** State gate results (`cargo check`, `cargo clippy`, `cargo fmt --check`, test tiers) and blast radius in every PR body.

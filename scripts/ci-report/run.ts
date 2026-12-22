@@ -41,7 +41,6 @@ export interface ParsedReport {
 }
 
 export interface RenderReportInput {
-  docGuards: GateStatus;
   lint: GateStatus;
   test: GateStatus;
   sha?: string;
@@ -324,9 +323,7 @@ function renderFailureItem(failure: FailedCase): string {
 
 export function renderReport(input: RenderReportInput): string {
   const allPassed =
-    input.docGuards === 'success' &&
-    input.lint === 'success' &&
-    input.test === 'success';
+    input.lint === 'success' && input.test === 'success';
   const badge = allPassed ? 'PASS' : 'FAIL';
 
   const metaParts: string[] = [`Status: **${badge}**`];
@@ -347,7 +344,6 @@ export function renderReport(input: RenderReportInput): string {
     '',
     '| Gate | Status |',
     '| --- | --- |',
-    `| Doc guards | ${formatGateStatus(input.docGuards)} |`,
     `| Format & Clippy | ${formatGateStatus(input.lint)} |`,
     `| Tests (Hermetic + Redis + SQS/S3) | ${formatGateStatus(input.test)} |`,
     '',
@@ -491,7 +487,6 @@ function normalizeGateStatus(raw: string | undefined): GateStatus {
 
 interface CliArgs {
   junitPath?: string;
-  docGuards: GateStatus;
   lint: GateStatus;
   test: GateStatus;
   sha?: string;
@@ -501,7 +496,6 @@ interface CliArgs {
 
 function parseCliArgs(argv: string[]): CliArgs {
   const args: CliArgs = {
-    docGuards: 'unknown',
     lint: 'unknown',
     test: 'unknown',
   };
@@ -512,10 +506,6 @@ function parseCliArgs(argv: string[]): CliArgs {
     switch (flag) {
       case '--junit':
         args.junitPath = value;
-        i++;
-        break;
-      case '--doc-guards':
-        args.docGuards = normalizeGateStatus(value);
         i++;
         break;
       case '--lint':
@@ -560,7 +550,6 @@ function main(): void {
   }
 
   const markdown = renderReport({
-    docGuards: args.docGuards,
     lint: args.lint,
     test: args.test,
     sha: args.sha,

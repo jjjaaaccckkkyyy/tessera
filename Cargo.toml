@@ -47,6 +47,7 @@ anyhow = "1.0.104"
 async-stream = "0.3"
 aws-config = { version = "1.13.3", features = ["behavior-version-latest"] }
 aws-sdk-dynamodb = "1.144.0"
+aws-sdk-kms = "1.137.0"
 aws-sdk-s3 = "1.161.0"
 aws-sdk-sqs = "1.122.0"
 axum = "0.8.9"
@@ -70,7 +71,7 @@ log = { version = "0.4.27", features = ["kv", "kv_std"] }
 opentelemetry = "0.33.0"
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-client", "reqwest-rustls", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["trace"] }
-p256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 pkcs8 = "0.10"
 redis = { version = "1.8.2", features = ["tokio-comp", "connection-manager"] }
 rsa = { version = "0.9", features = ["sha2"] }

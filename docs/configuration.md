@@ -9,11 +9,33 @@ Usage: tessera http [OPTIONS]
 
 Options:
       --auth-config-file <AUTH_CONFIG_FILE>
-          Path to the JSON OAuth/auth configuration file [env: AUTH_CONFIG_FILE=]
+          Path to the JSON OAuth/auth configuration file (clients, TTLs, cookie names, optional signing keys) [env: AUTH_CONFIG_FILE=] [default: config/auth.json]
       --port <PORT>
           HTTP listen port; 0 asks the kernel for one [env: INTAKE_PORT=] [default: 8090]
       --run-sqs-s3-endpoint-url <RUN_SQS_S3_ENDPOINT_URL>
           Endpoint override for DynamoDB (LocalStack) [env: RUN_SQS_S3_ENDPOINT_URL=]
+      --kms-endpoint-url <KMS_ENDPOINT_URL>
+          Endpoint override for AWS KMS (LocalStack or mock KMS) [env: KMS_ENDPOINT_URL=]
+      --public-http-origin <PUBLIC_HTTP_ORIGIN>
+          Public browser origin (overrides `origin` in AUTH_CONFIG_FILE) [env: PUBLIC_HTTP_ORIGIN=]
+      --public-rp-id <PUBLIC_RP_ID>
+          WebAuthn Relying Party ID (overrides `rpId` in AUTH_CONFIG_FILE) [env: PUBLIC_RP_ID=]
+      --oauth-issuer-url <OAUTH_ISSUER_URL>
+          Public OAuth 2.1 / OIDC issuer URL (overrides `issuer` in AUTH_CONFIG_FILE) [env: OAUTH_ISSUER_URL=]
+      --oauth-audience <OAUTH_AUDIENCE>
+          Expected JWT `aud` claim (overrides `audience` in AUTH_CONFIG_FILE) [env: OAUTH_AUDIENCE=]
+      --auth-table-name <AUTH_TABLE_NAME>
+          DynamoDB auth table name (overrides `table` in AUTH_CONFIG_FILE) [env: AUTH_TABLE_NAME=]
+      --mail-url <MAIL_URL>
+          Mail bridge HTTP endpoint URL for OTP delivery (overrides `mailUrl` in AUTH_CONFIG_FILE) [env: MAIL_URL=]
+      --mail-token <MAIL_TOKEN>
+          Bearer token for the mail bridge (overrides `mailToken` in AUTH_CONFIG_FILE) [env: MAIL_TOKEN=]
+      --cookie-secret <COOKIE_SECRET>
+          Session/CSRF cookie HMAC secret, at least 32 bytes (overrides `cookieSecret` in AUTH_CONFIG_FILE) [env: COOKIE_SECRET=]
+      --kms-signing-key-id <KMS_SIGNING_KEY_ID>
+          Active AWS KMS P-256 signing key ID, ARN, or alias (injects an active KMS entry into `signingKeys`) [env: KMS_SIGNING_KEY_ID=]
+      --kms-signing-kid <KMS_SIGNING_KID>
+          JWK `kid` for the active AWS KMS signing key configured via `--kms-signing-key-id` [env: KMS_SIGNING_KID=] [default: kms-active]
   -h, --help
           Print help
 ```
@@ -280,15 +302,24 @@ Options:
 
 Tessera separates identity issuance from caller gateway traffic:
 
-- **`tessera http`** (and standalone `tessera-http`) serves strictly OAuth 2.1 / OIDC identity, discovery, JWKS, BFF sessions, `PATCH /identity/profile`, `/healthz`, and `/readyz` via `tessera_http::run`. It holds Ed25519 signing keys (`AUTH_CONFIG_FILE`) and requires no LLM credentials, queue URLs, or outbound Outlet sink secrets.
+- **`tessera http`** (and standalone `tessera-http`) serves strictly OAuth 2.1 / OIDC identity, discovery, JWKS, BFF sessions, `PATCH /identity/profile`, `/healthz`, and `/readyz` via `tessera_http::run`. It loads the checked-in non-secret [`config/auth.json`](../config/auth.json) (default `AUTH_CONFIG_FILE`) with scalar/secret overrides from `.env` / CLI flags (`flag > env > JSON > default`), holds P-256 (`ES256`) signing keys (typically via AWS KMS `KMS_SIGNING_KEY_ID`), and requires no LLM credentials, queue URLs, or outbound Outlet sink secrets.
 - **`tessera mcp`** (and standalone `tessera-mcp-server`) serves `/mcp` (`send_prompt`, `steer_generation`, `list_tasks`), canonical `GET /v1/events`, `GET /v1/outlets/{outlet_id}/events`, `/.well-known/oauth-protected-resource`, `/healthz`, and `/readyz` via `tessera_mcp_server::run`. It verifies Bearer access tokens and `X-Id-Token` JWTs statelessly via `JwtVerifier`.
 - **`tessera worker`** (and standalone `tessera-worker`) runs the SQS Drain loop, LLM generation, outbound MCP, built-in search/fetch, compaction, `OutletRegistry`, and raw-TCP `/healthz` + `/readyz` probe via `tessera_worker::run`.
 
-Key `AuthConfig` JSON fields (`AUTH_CONFIG_FILE`) and scopes:
+Key `AuthConfig` JSON fields (`config/auth.json` default; full schema in [`config/auth.example.json`](../config/auth.example.json)) and scopes:
 
 | Field or scope | Default | Purpose |
 | --- | --- | --- |
-| `idTokenTtlSecs` / `id_token_ttl_secs` | `900` | EdDSA OIDC `id_token` lifetime in seconds (must be `>= 1`). |
+| `origin` (override: `PUBLIC_HTTP_ORIGIN`) | unset (required) | Public browser origin (`http://localhost` permitted for dev; HTTPS otherwise). |
+| `rpId` / `rp_id` (override: `PUBLIC_RP_ID`) | unset (required) | WebAuthn Relying Party ID. |
+| `issuer` (override: `OAUTH_ISSUER_URL`) | normalized `origin` | OAuth 2.1 / OIDC JWT `iss` claim. |
+| `audience` (override: `OAUTH_AUDIENCE`) | `issuer` | Expected OAuth 2.1 JWT `aud` claim. |
+| `table` (override: `AUTH_TABLE_NAME`) | `tessera-auth` | DynamoDB table holding auth/identity/session records. |
+| `mailUrl` / `mail_url` (override: `MAIL_URL`) | unset (required) | Mail bridge HTTP endpoint for OTP delivery. |
+| `mailToken` / `mail_token` (override: `MAIL_TOKEN`) | unset (required) | Bearer token sent to the mail bridge. |
+| `cookieSecret` / `cookie_secret` (override: `COOKIE_SECRET`) | unset (optional) | HMAC secret (`>= 32` bytes when set) for CSRF/session binding. |
+| `signingKeys[].kmsKeyId` / `kms_key_id` | unset | AWS KMS P-256 key ID/ARN/alias used via `Sign` (`ECDSA_SHA_256`, `RAW`) instead of `privateKeyPem`. Mutually exclusive with `privateKeyPem`. |
+| `idTokenTtlSecs` / `id_token_ttl_secs` | `900` | `ES256` OIDC `id_token` lifetime in seconds (must be `>= 1`). |
 | `openid` | Public scope | Grants OIDC `id_token` issuance carrying `agent_id` (`sub`) and optional `agent_name` (`display_name`). |
 | `prompts:write` | Public scope | Required by MCP `send_prompt`. Replaces retired `envelopes:write`. |
 | `tasks:read` | Public scope | Required by MCP `list_tasks`. |
@@ -301,7 +332,24 @@ Retired scopes `envelopes:write` and `agents:write` are removed.
 
 ## tessera-http environment variables
 
-The standalone OAuth 2.1 / OIDC server (`crates/tessera-http/src/config.rs`) accepts `AUTH_CONFIG_FILE`, `INTAKE_PORT`, and `RUN_SQS_S3_ENDPOINT_URL`. It holds no LLM credentials and no outbound Outlet sink secrets.
+The standalone OAuth 2.1 / OIDC server (`crates/tessera-http/src/config.rs`) merges CLI flags and environment variables over `AUTH_CONFIG_FILE` (precedence: flag > env > JSON > default). It holds no LLM credentials and no outbound Outlet sink secrets.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `AUTH_CONFIG_FILE` | `config/auth.json` | JSON file defining OAuth `clients`, optional TTLs/cookie names, and optional verify-only or local `signingKeys`. |
+| `INTAKE_PORT` | `8090` | HTTP listen port (`0` picks an ephemeral port). |
+| `RUN_SQS_S3_ENDPOINT_URL` | unset | Endpoint override for DynamoDB (LocalStack). |
+| `KMS_ENDPOINT_URL` | unset | Endpoint override for AWS KMS (LocalStack or mock KMS). |
+| `PUBLIC_HTTP_ORIGIN` | unset | Overrides `AuthConfig.origin`. |
+| `PUBLIC_RP_ID` | unset | Overrides `AuthConfig.rp_id`. |
+| `OAUTH_ISSUER_URL` | unset | Overrides `AuthConfig.issuer`. |
+| `OAUTH_AUDIENCE` | unset | Overrides `AuthConfig.audience`. |
+| `AUTH_TABLE_NAME` | unset (`tessera-auth` in `AuthConfig`) | Overrides `AuthConfig.table`. |
+| `MAIL_URL` | unset | Overrides `AuthConfig.mail_url`. |
+| `MAIL_TOKEN` | unset | Overrides `AuthConfig.mail_token` (redacted in `Debug`). |
+| `COOKIE_SECRET` | unset | Overrides `AuthConfig.cookie_secret` (redacted in `Debug`). |
+| `KMS_SIGNING_KEY_ID` | unset | Injects an active AWS KMS P-256 signing key entry into `AuthConfig.signing_keys` (deactivating prior entries). |
+| `KMS_SIGNING_KID` | `kms-active` | JWK `kid` for the key injected via `KMS_SIGNING_KEY_ID`. |
 
 ## tessera-mcp-server environment variables
 
@@ -328,6 +376,12 @@ The standalone MCP + canonical SSE gateway (`crates/tessera-mcp-server/src/confi
 | `TASK_LIST_MAX` | `20` | Maximum live tasks returned by MCP `list_tasks`. |
 | `STEERING_MAX_TEXT_BYTES` | `4096` | UTF-8 byte bound for MCP `steer_generation` text. |
 | `STEERING_TTL_SECONDS` | `300` | Post-settlement steering rejection window in seconds. |
+| `CONTEXT_TABLE` (`--context-table`) | `tessera-context` | DynamoDB table shared between `ContextStore` and `WorkspaceStore` (`ws:*` partitions for bots, threads, thread message metadata, and routines). |
+| `ROUTINE_POLL_INTERVAL_MS` (`--routine-poll-interval-ms`) | `15000` | Poll interval in milliseconds for the workspace routine scheduler on `tessera mcp`. |
+| `ROUTINE_MIN_INTERVAL_SECS` (`--routine-min-interval-secs`) | `60` | Minimum allowed cadence in seconds when creating or updating a workspace routine. |
+| `GENERATION_INFERENCE_ROUTING` (`--generation-inference-routing`) | unset | Optional JSON route list forwarded as the default inference policy (for example `[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]`). |
+
+Note: the four workspace/routine rows above (`--context-table`, `--routine-poll-interval-ms`, `--routine-min-interval-secs`, `--generation-inference-routing`) correspond to the `McpServerArgs` knobs added for the Grok Bot workspace ([ADR-0014](adr/0014-grokbot-workspace-and-web-frontend.md)).
 
 `OutletCatalog` (`crates/tessera-core/src/outlet/catalog.rs`) supports `OUTLET_CATALOG_JSON` parsing for internal catalog validation (unset = `sse` only; rejects target keys `url`, `callbackUrl`, `webhookUrl`, `replyTo`), but `OUTLET_CATALOG_JSON` and `OutletCatalog` are not wired into `crates/tessera-http/src/config.rs` or `crates/tessera-worker/src/run.rs`.
 
@@ -345,3 +399,5 @@ The worker runtime (`crates/tessera-worker/src/config/mod.rs` and `crates/tesser
 | `OUTLET_CHANNEL_CAPACITY` | `256` | Bounded FIFO channel capacity per open `OutletStream`. |
 | `CALLBACK_URL` | unset | Opt-in worker-only HTTP callback endpoint. Must be set together with `CALLBACK_SECRET` and must be a valid URL. Accepted on `tessera worker` / `tessera-worker` only; never on `tessera http` or `tessera mcp`. |
 | `CALLBACK_SECRET` | unset | Opt-in worker-only HMAC-SHA3-512 Digest proof secret for `CALLBACK_URL`. Must be non-empty and set together with `CALLBACK_URL`. Accepted on `tessera worker` / `tessera-worker` only; never on `tessera http` or `tessera mcp`. |
+
+On `isoquant` inference legs, `tessera-worker` sends the `Isoquant-ZDR: required` HTTP header (`crates/tessera-llm/src/wire.rs`) and serializes effort as top-level `reasoning_effort` (`crates/tessera-llm/src/providers.rs`), while `openrouter` legs omit `Isoquant-ZDR` and send `reasoning: { "effort": ... }`.

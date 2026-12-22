@@ -16,6 +16,9 @@ AUTH_CONFIG_PATH = Path(os.environ.get("AUTH_CONFIG_FILE", "/bootstrap/auth-conf
 
 
 def load_mail_token() -> str:
+    env_token = os.environ.get("MAIL_TOKEN", "").strip()
+    if env_token:
+        return env_token
     data = json.loads(AUTH_CONFIG_PATH.read_text(encoding="utf-8"))
     return data["mailToken"]
 

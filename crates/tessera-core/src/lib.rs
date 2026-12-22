@@ -10,3 +10,4 @@ pub mod log_context;
 pub mod outlet;
 pub mod tools;
 pub mod types;
+pub mod workspace;

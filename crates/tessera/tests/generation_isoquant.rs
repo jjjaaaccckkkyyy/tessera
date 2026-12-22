@@ -119,9 +119,15 @@ async fn isoquant_leg_posts_to_its_base_url_with_max_tokens() {
         .expect("the isoquant leg answers");
     assert_eq!(outcome.text, "Hello world");
     assert_eq!(outcome.reasoning, "Let me think.");
-    let (_, body) = server.recorded.last().await;
+    let (headers, body) = server.recorded.last().await;
+    assert_eq!(
+        headers.get("isoquant-zdr").and_then(|v| v.to_str().ok()),
+        Some("required")
+    );
     assert_eq!(body["model"], "glm-5.3-flash");
     assert_eq!(body["max_tokens"], 3500);
+    assert_eq!(body["reasoning_effort"], "high");
+    assert!(body.get("reasoning").is_none(), "{body}");
     assert!(body.get("max_completion_tokens").is_none(), "{body}");
     // Served-model attribution rides the wire `model` field on both services.
     assert_eq!(outcome.served_model.as_deref(), Some("mock"));

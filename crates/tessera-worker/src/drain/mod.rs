@@ -341,11 +341,15 @@ fn envelope_log_fields(envelope: &Envelope, delivery: u32) -> Vec<(&'static str,
 }
 
 fn stream_open_for(envelope: &Envelope) -> StreamOpen {
+    // SseSink forwards `open.attempt_id` directly as `LiveSignal::Delta.generation_id`.
+    // Keep `generation_id` here so SSE clients and workspace settlement watchers
+    // correlate live delta/reasoning/tool frames with the owning generation.
+    // `PlanReporter` still mints its own per-attempt UUID for plan events.
     StreamOpen {
         agent_id: envelope.agent_id().to_owned(),
         session_id: envelope.session_id().to_owned(),
         interface_id: envelope.interface_id().to_owned(),
-        attempt_id: uuid::Uuid::new_v4().to_string(),
+        attempt_id: envelope.generation_id().to_owned(),
         target: envelope.outlet().to_target(),
         envelope_report_plan: envelope.report_plan(),
     }

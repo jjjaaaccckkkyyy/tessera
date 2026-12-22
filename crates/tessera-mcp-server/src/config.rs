@@ -1,7 +1,7 @@
 //! Narrow MCP server CLI and environment configuration.
 
 use tessera_core::effort::Effort;
-use tessera_core::envelope::{InferencePolicy, openrouter_only};
+use tessera_core::envelope::{InferencePolicy, openrouter_only, parse_inference_policy};
 use tessera_core::keys::DEFAULT_KEY_PREFIX;
 use tessera_core::types::{DEFAULT_OPENROUTER_MODEL, DEFAULT_SEEN_TTL_SECONDS};
 use tessera_store::steering::SteeringKnobs;
@@ -109,6 +109,18 @@ pub struct McpServerArgs {
     pub steering_max_text_bytes: usize,
     #[arg(long, env = "STEERING_TTL_SECONDS", default_value_t = 300)]
     pub steering_ttl_seconds: u64,
+    /// Shared DynamoDB table storing conversation context and workspace metadata.
+    #[arg(long, env = "CONTEXT_TABLE", default_value = tessera_store::context::DEFAULT_CONTEXT_TABLE_NAME)]
+    pub context_table: String,
+    /// Background routine scheduler poll interval in milliseconds.
+    #[arg(long, env = "ROUTINE_POLL_INTERVAL_MS", default_value_t = 15_000)]
+    pub routine_poll_interval_ms: u64,
+    /// Minimum allowed interval (in seconds) for user-created routines.
+    #[arg(long, env = "ROUTINE_MIN_INTERVAL_SECS", default_value_t = 60)]
+    pub routine_min_interval_secs: u64,
+    /// Optional default inference routing JSON array (matches worker `GENERATION_INFERENCE_ROUTING`).
+    #[arg(long, env = "GENERATION_INFERENCE_ROUTING")]
+    pub generation_inference_routing: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +132,9 @@ pub struct McpServerConfig {
     pub oauth_jwks_url: String,
     pub allowed_origins: Vec<String>,
     pub auth_table_name: String,
+    pub context_table: String,
+    pub routine_poll_interval_ms: u64,
+    pub routine_min_interval_secs: u64,
     pub queue_url: String,
     pub claim_bucket: Option<String>,
     pub endpoint_url: Option<String>,
@@ -137,6 +152,8 @@ impl McpServerConfig {
             !args.envelope_queue_url.trim().is_empty(),
             "ENVELOPE_QUEUE_URL must not be empty"
         );
+        let context_table = args.context_table.trim().to_owned();
+        anyhow::ensure!(!context_table.is_empty(), "CONTEXT_TABLE must not be empty");
         let mut openrouter_enabled = false;
         let mut isoquant_enabled = false;
         for part in args.enabled_providers.split(',') {
@@ -147,6 +164,21 @@ impl McpServerConfig {
                 other => anyhow::bail!("unknown provider in INTAKE_ENABLED_PROVIDERS: {other}"),
             }
         }
+        let default_route = match args
+            .generation_inference_routing
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let value: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
+                    anyhow::anyhow!("invalid GENERATION_INFERENCE_ROUTING JSON: {err}")
+                })?;
+                parse_inference_policy(&value)
+                    .map_err(|err| anyhow::anyhow!("invalid GENERATION_INFERENCE_ROUTING: {err}"))?
+            }
+            None => openrouter_only(&args.openrouter_model),
+        };
         let allowed_origins = args
             .allowed_origins
             .split(',')
@@ -161,6 +193,9 @@ impl McpServerConfig {
             oauth_jwks_url: args.oauth_jwks_url.trim().to_owned(),
             allowed_origins,
             auth_table_name: args.auth_table_name.clone(),
+            context_table,
+            routine_poll_interval_ms: args.routine_poll_interval_ms.max(100),
+            routine_min_interval_secs: args.routine_min_interval_secs.max(1),
             queue_url: args.envelope_queue_url.clone(),
             claim_bucket: args
                 .s3_claim_check_bucket
@@ -179,7 +214,7 @@ impl McpServerConfig {
                 max_backlog: args.intake_queue_depth_limit.max(1),
             },
             inference: InferenceAdmission {
-                default_route: openrouter_only(&args.openrouter_model),
+                default_route,
                 openrouter_enabled,
                 isoquant_enabled,
                 effort_default: Effort::Medium,

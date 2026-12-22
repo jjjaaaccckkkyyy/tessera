@@ -6,7 +6,7 @@ Key design decisions live in [ADR-0002](../adr/0002-single-agent-identity.md), [
 
 ## Auth, OIDC `id_token`, and dual-token verification
 
-`tessera-auth` handles passwordless identity (including passkey `displayName` persistence on `finish_register` and `PATCH /identity/profile`), OAuth 2.1 token issuance, EdDSA OIDC `id_token` issuance (`id_token_ttl_secs`, default `900`), BFF browser sessions, and Ed25519 JWT verification. Standalone `tessera-http` embeds `Auth::router()` only. `tessera-mcp-server` verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>` statelessly through `JwtVerifier::authenticate_identity` against static public keys or `/.well-known/jwks.json`, holding zero signing keys and no user-identity write path.
+`tessera-auth` handles passwordless identity (including passkey `displayName` persistence on `finish_register` and `PATCH /identity/profile`), OAuth 2.1 token issuance, `ES256` OIDC `id_token` issuance (`id_token_ttl_secs`, default `900`), BFF browser sessions, and P-256 (`ES256`) JWT verification. Signing keys can be backed either by AWS KMS `Sign` (`ECDSA_SHA_256`, `MessageType::Raw` via `KMS_SIGNING_KEY_ID` or `signingKeys[].kmsKeyId`, fetched via `GetPublicKey` at boot/rotation, converting DER signatures to IEEE P1363 `r || s`) or bare local P-256 PKCS#8 PEMs for dev/tests, keeping JWT headers, claims, and `/.well-known/jwks.json` compatible across both paths. Standalone `tessera-http` embeds `Auth::router()` only. `tessera-mcp-server` verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>` statelessly through `JwtVerifier::authenticate_identity` against static public keys or `/.well-known/jwks.json`, holding zero signing keys and no user-identity write path.
 
 ```mermaid
 flowchart TD
@@ -19,7 +19,7 @@ flowchart TD
     OTP --> Store["AuthStore and IdentityStore (DynamoDB or memory)"]
     PK --> Store
     OAuth --> Store
-    OAuth --> Keys["KeyRing (Ed25519 EdDSA and /.well-known/jwks.json)"]
+    OAuth --> Keys["KeyRing (P-256 ES256 and /.well-known/jwks.json)"]
     Keys -->|"access_token + id_token (openid)"| Dual["Bearer access_token + X-Id-Token"]
     Dual --> Req["Protected MCP or SSE request"]
     Req --> VerifyJwt{"JwtVerifier::authenticate_identity valid?"}
@@ -33,7 +33,7 @@ Important enforcement invariants verified in source and tests include the follow
 
 - Presence of an `Authorization` header disables BFF cookie fallback even when the Bearer token fails verification.
 - Multiple `Authorization` or `X-Id-Token` headers are rejected with `401`.
-- Because `tessera-auth` signs both access tokens and `id_token` with the same Ed25519 `KeyRing`, `JwtVerifier::authenticate_identity` rejects `typ: "at+jwt"` on `X-Id-Token` and enforces `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, `id_token.agent_id == access_token.sub`, `now < exp`, and `nbf <= now`.
+- Because `tessera-auth` signs both access tokens and `id_token` with the same P-256 (`ES256`) `KeyRing`, `JwtVerifier::authenticate_identity` rejects `typ: "at+jwt"` on `X-Id-Token` and enforces `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, `id_token.agent_id == access_token.sub`, `now < exp`, and `nbf <= now`.
 - Passkey registration captures optional `display_name` on `PasskeyRegChallenge` during `start_register` and persists it on `UserRecord` only inside `finish_register` once WebAuthn attestation succeeds; `PATCH /identity/profile` updates it later.
 - BFF sessions use client namespace `"bff-session"`, which OAuth client registration forbids.
 - `actor` is never granted by default when `scope` is omitted or on BFF sessions.
@@ -138,7 +138,7 @@ Status codes below are verified directly from handler code and contract tests. I
 | Identity | `/identity/profile` | `PATCH` | `200`, `400`, `401`, `500` | Updates authenticated user's persisted `displayName`. |
 | OAuth | `/.well-known/oauth-authorization-server` | `GET` | `200` | Advertises S256 PKCE, device, and refresh grants. |
 | OAuth | `/.well-known/oauth-protected-resource` | `GET` | `200` | RFC 9728 metadata served by both `Auth` and MCP server. |
-| OAuth | `/.well-known/jwks.json` | `GET` | `200` | Public Ed25519 OKP keys (`max-age=300`). |
+| OAuth | `/.well-known/jwks.json` | `GET` | `200` | Public P-256 (`EC` / `ES256`) keys (`max-age=300`). |
 | OAuth | `/oauth/authorize` | `GET`, `POST` | `302`, `400`, `401`, `500` | Bad `client_id` or `redirect_uri` returns `400` directly. |
 | OAuth | `/oauth/token` | `POST` | `200`, `400`, `500`, `503` | `503` if replay family revocation fails. |
 | OAuth | `/oauth/device_authorization` | `POST` | `200`, `400`, `500` | Returns `device_code` and `user_code`. |

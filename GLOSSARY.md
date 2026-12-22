@@ -159,3 +159,18 @@ _Avoid_: Keepalive, stream timeout
 **Usage**:
 Token counts and cost reported for a push, including billed steps from earlier failed attempts. Missing accounting omits the field rather than reporting a partial total.
 _Avoid_: Estimate, partial spend
+
+**Bot**:
+A user-scoped workspace teammate (`BotRecord` in `crates/tessera-core/src/workspace.rs`) with a unique `@handle`, display name, role, instructions, reusable `BotSkill` templates, and optional route override. New users are seeded with `@chief`, `@researcher`, and `@builder` via `starter_bots`. Distinct from the authenticated **Agent** (`sub`), which owns all bots in the workspace.
+
+**Thread (Direct / Group)**:
+A workspace conversation (`ThreadRecord`) bound 1:1 to a **Session** (`session_id = thread_id` in `ContextStore`). Direct threads address one **Bot**; group threads contain 2 to 6 unique **Bots** and route `@mention` **Handoffs** with a bounded hop budget and per-root dispatch cap.
+
+**Handoff**:
+A bot-to-bot follow-up turn triggered when a group message mentions another participant **Bot** (or when a human sender uses `@everyone`). Guarded by `resolve_group_mentions` (stripping code blocks, inline code, URLs, and emails; excluding sender; human-only `@everyone`), `max_handoff_hops` (default `3`, ceiling `6`), `MAX_HANDOFF_DISPATCHES_PER_ROOT` (`12`), and deterministic `handoff_generation_id` (`hoff-<sha256>`).
+
+**Routine**:
+A scheduled recurring prompt (`RoutineRecord`) bound to one **Bot** and one **Thread (Direct / Group)** with a validated `interval_secs` cadence. Each tick computes a deterministic `routine_generation_id` (`rt-<sha256>`) from `(routine_id, tick_bucket)` so retries deduplicate cleanly via `generationId` idempotency.
+
+**WorkspaceStore**:
+The DynamoDB-backed (plus matching in-memory) metadata store (`crates/tessera-store/src/workspace.rs`) persisting **Bots**, **Threads**, `ThreadMessageMeta` (including pending human prompts for mid-stream reload recovery), and **Routines** inside the shared `CONTEXT_TABLE` under `{prefix}ws:*` partition keys with zero extra tables. See [ADR-0014](docs/adr/0014-grokbot-workspace-and-web-frontend.md).

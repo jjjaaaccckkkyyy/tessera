@@ -22,15 +22,16 @@ services:
   localstack:
     image: localstack/localstack:4.14.0
     environment:
-      SERVICES: sqs,s3,dynamodb
+      SERVICES: sqs,s3,dynamodb,iam,sts,kms
       PERSISTENCE: "0"
+      AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
     ports:
       - "127.0.0.1:${TESSERA_LOCALSTACK_PORT:-14566}:4566"
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "curl -sf http://localhost:4566/_localstack/health | grep -q '\"sqs\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"s3\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"dynamodb\": \"\\(running\\|available\\)\"'",
+          "curl -sf http://localhost:4566/_localstack/health | grep -q '\"sqs\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"s3\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"dynamodb\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"iam\": \"\\(running\\|available\\)\"' && curl -sf http://localhost:4566/_localstack/health | grep -q '\"kms\": \"\\(running\\|available\\)\"'",
         ]
       interval: 2s
       timeout: 3s
@@ -60,10 +61,9 @@ services:
       MAIL_BRIDGE_PORT: "8026"
       MAILPIT_SMTP_HOST: mailpit
       MAILPIT_SMTP_PORT: "1025"
-      AUTH_CONFIG_FILE: /bootstrap/auth-config.json
+      MAIL_TOKEN: ${MAIL_TOKEN:-local-dev-mail-token-0123456789abcdef}
     volumes:
       - ./docker/mail_bridge.py:/scripts/mail_bridge.py:ro
-      - ./.local/bootstrap:/bootstrap:ro
     healthcheck:
       test:
         [

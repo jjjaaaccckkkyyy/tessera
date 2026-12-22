@@ -305,6 +305,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-kms"
+version = "1.137.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16e101694d94c30d74974de7f2a1e3776cd06355f7f12007234a2809bae8d250"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-s3"
 version = "1.161.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4175,12 +4198,12 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
- "ed25519-dalek",
  "futures",
  "hex",
  "log",
  "opentelemetry",
  "opentelemetry_sdk",
+ "p256 0.13.2",
  "redis",
  "reqwest",
  "serde",
@@ -4215,11 +4238,11 @@ dependencies = [
  "anyhow",
  "aws-config",
  "aws-sdk-dynamodb",
+ "aws-sdk-kms",
  "axum",
  "base64 0.22.1",
  "chrono",
  "ciborium",
- "ed25519-dalek",
  "getrandom 0.3.4",
  "hex",
  "log",
@@ -4251,6 +4274,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sha3",
  "subtle",
  "tessera-transport",
@@ -4287,6 +4311,7 @@ dependencies = [
  "anyhow",
  "aws-config",
  "aws-sdk-dynamodb",
+ "aws-sdk-kms",
  "axum",
  "clap",
  "log",
@@ -4354,10 +4379,10 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
- "ed25519-dalek",
  "futures",
  "hex",
  "log",
+ "p256 0.13.2",
  "redis",
  "serde",
  "serde_json",

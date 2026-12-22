@@ -7,3 +7,4 @@ pub mod redis_client;
 pub mod steering;
 pub mod task;
 pub mod usage;
+pub mod workspace;

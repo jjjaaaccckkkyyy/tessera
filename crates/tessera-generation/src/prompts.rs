@@ -43,8 +43,7 @@ Answer questions about Minds from these notes. If they do not cover it, or it is
 - Mindprint (hellominds.ai/quiz/mindprint) is a 13-question quiz, under 2 minutes, that matches them to 1 of 16 archetypes and the Minds built for them.
 "#;
 
-/// The bundled persona body, synced from the live `production` label by
-/// `scripts/sync-fallback-prompts` (source: `generation/prompts.ts`
+/// The bundled persona body (source: `generation/prompts.ts`
 /// `BUNDLED_PERSONA_TEMPLATE`). The level still goes inert when the
 /// *resolved* body is blank — the off switch is empty upstream, not here.
 pub const BUNDLED_PERSONA_TEMPLATE: &str = r#"## Who you are

@@ -1,77 +1,83 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LOCALSTACK_PORT="${TESSERA_LOCALSTACK_PORT:-14566}"
-LOCALSTACK_ENDPOINT="${LOCALSTACK_ENDPOINT:-http://127.0.0.1:${LOCALSTACK_PORT}}"
-AWS_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
-QUEUE_NAME="${QUEUE_NAME:-tessera-envelopes}"
-CLAIM_BUCKET_NAME="${CLAIM_BUCKET_NAME:-tessera-claim-check}"
-AUTH_TABLE_NAME="${AUTH_TABLE_NAME:-tessera-auth}"
-CONTEXT_TABLE_NAME="${CONTEXT_TABLE_NAME:-tessera-context}"
-
-export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-test}"
-export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-test}"
-export AWS_DEFAULT_REGION="${AWS_REGION}"
-export AWS_EC2_METADATA_DISABLED=true
-export AWS_CONFIG_FILE=/dev/null
-export AWS_SHARED_CREDENTIALS_FILE=/dev/null
-
-aws_cmd() {
-  if command -v aws >/dev/null 2>&1; then
-    aws --no-cli-pager --region "${AWS_REGION}" --endpoint-url "${LOCALSTACK_ENDPOINT}" "$@"
-  else
-    docker compose exec -T localstack awslocal --region "${AWS_REGION}" "$@"
-  fi
-}
-
-echo "[setup-localstack] ensuring SQS queue ${QUEUE_NAME}..."
-queue_url="$(aws_cmd sqs create-queue \
-  --queue-name "${QUEUE_NAME}" \
-  --attributes VisibilityTimeout=60,ReceiveMessageWaitTimeSeconds=5 \
-  --query QueueUrl --output text)"
-echo "[setup-localstack] sqs ready: ${queue_url}"
-
-echo "[setup-localstack] ensuring S3 bucket ${CLAIM_BUCKET_NAME}..."
-if ! aws_cmd s3api head-bucket --bucket "${CLAIM_BUCKET_NAME}" >/dev/null 2>&1; then
-  aws_cmd s3api create-bucket --bucket "${CLAIM_BUCKET_NAME}" >/dev/null
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+ENV_FILE="${TESSERA_ENV_FILE:-${ROOT_DIR}/.env}"
+if [ "${TESSERA_NO_DOTENV:-0}" != "1" ] && [ -f "${ENV_FILE}" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${ENV_FILE}"
+  set +a
 fi
-echo "[setup-localstack] s3 ready: ${CLAIM_BUCKET_NAME}"
 
-ensure_table() {
-  local table_name="$1"
-  local has_sk="$2"
-  local ttl_attr="$3"
+LOCALSTACK_PORT="${TESSERA_LOCALSTACK_PORT:-14566}"
+AWS_REGION="${AWS_DEFAULT_REGION:-${AWS_REGION:-us-east-1}}"
+QUEUE_NAME="${QUEUE_NAME:-tessera-envelopes}"
+CLAIM_BUCKET_NAME="${CLAIM_BUCKET_NAME:-${S3_CLAIM_CHECK_BUCKET:-tessera-claim-check}}"
+AUTH_TABLE_NAME="${AUTH_TABLE_NAME:-tessera-auth}"
+CONTEXT_TABLE_NAME="${CONTEXT_TABLE_NAME:-${CONTEXT_TABLE:-tessera-context}}"
 
-  echo "[setup-localstack] ensuring DynamoDB table ${table_name}..."
-  if ! aws_cmd dynamodb describe-table --table-name "${table_name}" >/dev/null 2>&1; then
-    if [ "${has_sk}" = "true" ]; then
-      aws_cmd dynamodb create-table \
-        --table-name "${table_name}" \
-        --billing-mode PAY_PER_REQUEST \
-        --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
-        --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE >/dev/null
-    else
-      aws_cmd dynamodb create-table \
-        --table-name "${table_name}" \
-        --billing-mode PAY_PER_REQUEST \
-        --attribute-definitions AttributeName=pk,AttributeType=S \
-        --key-schema AttributeName=pk,KeyType=HASH >/dev/null
-    fi
-  fi
+TOFU_DIR="${ROOT_DIR}/infra/opentofu"
+STATE_DIR="${ROOT_DIR}/.local/opentofu"
+DATA_DIR="${STATE_DIR}/data"
+PLUGIN_CACHE_DIR="${STATE_DIR}/plugin-cache"
+STATE_FILE="${STATE_DIR}/localstack.tfstate"
+TOFU_IMAGE="${TESSERA_OPENTOFU_IMAGE:-ghcr.io/opentofu/opentofu:1.11}"
 
-  aws_cmd dynamodb wait table-exists --table-name "${table_name}"
+HEALTH_URL="http://127.0.0.1:${LOCALSTACK_PORT}/_localstack/health"
+if ! curl -sf "${HEALTH_URL}" >/dev/null 2>&1; then
+  echo "[setup-localstack] ERROR: LocalStack is not reachable at ${HEALTH_URL}." >&2
+  echo "[setup-localstack] Start it first with: docker compose up -d --wait" >&2
+  exit 1
+fi
 
-  local ttl_status
-  ttl_status="$(aws_cmd dynamodb describe-time-to-live \
-    --table-name "${table_name}" \
-    --query TimeToLiveDescription.TimeToLiveStatus --output text 2>/dev/null || true)"
-  if [ "${ttl_status}" != "ENABLED" ]; then
-    aws_cmd dynamodb update-time-to-live \
-      --table-name "${table_name}" \
-      --time-to-live-specification "Enabled=true,AttributeName=${ttl_attr}" >/dev/null
-  fi
-  echo "[setup-localstack] dynamodb ready: ${table_name} (ttl=${ttl_attr})"
-}
+mkdir -p "${DATA_DIR}" "${PLUGIN_CACHE_DIR}"
 
-ensure_table "${AUTH_TABLE_NAME}" "false" "expires_at"
-ensure_table "${CONTEXT_TABLE_NAME}" "true" "expires_at"
+INIT_ARGS=(-input=false -backend=false)
+WORK_MOUNT="${TOFU_DIR}:/work"
+if [ -f "${TOFU_DIR}/.terraform.lock.hcl" ]; then
+  INIT_ARGS+=(-lockfile=readonly)
+  WORK_MOUNT="${TOFU_DIR}:/work:ro"
+fi
+
+if command -v tofu >/dev/null 2>&1; then
+  LOCALSTACK_ENDPOINT="${LOCALSTACK_ENDPOINT:-http://127.0.0.1:${LOCALSTACK_PORT}}"
+  STATE_ARG="${STATE_FILE}"
+  run_tofu() {
+    TF_DATA_DIR="${DATA_DIR}" \
+    TF_PLUGIN_CACHE_DIR="${PLUGIN_CACHE_DIR}" \
+    tofu -chdir="${TOFU_DIR}" "$@"
+  }
+else
+  LOCALSTACK_ENDPOINT="${LOCALSTACK_ENDPOINT:-http://host.docker.internal:${LOCALSTACK_PORT}}"
+  STATE_ARG="${STATE_FILE}"
+  run_tofu() {
+    docker run --rm \
+      --add-host=host.docker.internal:host-gateway \
+      -u "$(id -u):$(id -g)" \
+      -e HOME="${STATE_DIR}" \
+      -e TF_DATA_DIR="${DATA_DIR}" \
+      -e TF_PLUGIN_CACHE_DIR="${PLUGIN_CACHE_DIR}" \
+      -v "${WORK_MOUNT}" \
+      -v "${STATE_DIR}:${STATE_DIR}" \
+      -w /work \
+      "${TOFU_IMAGE}" "$@"
+  }
+fi
+
+echo "[setup-localstack] initializing OpenTofu stack..."
+run_tofu init "${INIT_ARGS[@]}"
+
+echo "[setup-localstack] applying infra/opentofu to LocalStack (${LOCALSTACK_ENDPOINT})..."
+run_tofu apply -input=false -auto-approve \
+  -state="${STATE_ARG}" \
+  -var-file="environments/localstack.tfvars" \
+  -var="aws_region=${AWS_REGION}" \
+  -var="queue_name=${QUEUE_NAME}" \
+  -var="claim_bucket_name=${CLAIM_BUCKET_NAME}" \
+  -var="auth_table_name=${AUTH_TABLE_NAME}" \
+  -var="context_table_name=${CONTEXT_TABLE_NAME}" \
+  -var="localstack_endpoint=${LOCALSTACK_ENDPOINT}"
+
+echo "[setup-localstack] OpenTofu apply complete (state: ${STATE_FILE})."
