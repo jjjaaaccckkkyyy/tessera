@@ -23,6 +23,7 @@ For the agent loop, start in [the LLM runner](crates/tessera-llm/src/runner.rs).
 | [tessera-mcp](crates/tessera-mcp/README.md) | Remote tool discovery, outbound authentication and MCP calls |
 | [tessera-transport](crates/tessera-transport/README.md) | Outlet registration, event retention, deduplication and replay |
 | [tessera-observability](crates/tessera-observability/README.md) | OpenTelemetry traces, Langfuse export and masking |
+| `xtask/` | Local workspace task runner (`cargo xtask setup`, `setup-localstack`, `dev`, `test-it`) |
 | `web/` | Grok Bot–style workspace frontend over `tessera http` and `tessera mcp` ([ADR-0014](docs/adr/0014-grokbot-workspace-and-web-frontend.md); no voice-to-voice) |
 
 [Cargo.toml](Cargo.toml) lists workspace members and shared dependency versions. Run the commands in the crate guides from the workspace root. Many integration suites live under [the daemon's tests](crates/tessera/tests), even when they exercise another crate.
@@ -93,17 +94,17 @@ For the full step-by-step guide (prerequisites, ports, Mailpit login, test tiers
 ```sh
 cp .env.example .env                         # set ISOQUANT_API_KEY (preferred) or OPENROUTER_API_KEY
 docker compose up -d                         # Redis:16382, LocalStack:14566, Mailpit:8025, mail-bridge:8026
-./scripts/local/setup.sh                     # git hooks + OpenTofu LocalStack apply (DynamoDB, SQS, S3, KMS)
+cargo xtask setup                            # git hooks + OpenTofu LocalStack apply (DynamoDB, SQS, S3, KMS)
 cd web && npm install && cd ..               # first time only
-./scripts/local/dev-stack.sh                 # starts http:18090, mcp:18091, worker:18092 + web:5173
-DEV_SKIP_WEB=1 ./scripts/local/dev-stack.sh  # backend 3-service stack only
+cargo xtask dev                              # starts http:18090, mcp:18091, worker:18092 + web:5173
+cargo xtask dev --no-web                     # backend 3-service stack only
 ```
 
 Open `http://localhost:5173` and read OTP sign-in codes in Mailpit at `http://localhost:8025`.
 
-`scripts/local/setup.sh` runs `scripts/local/setup-localstack.sh`, which applies the declarative OpenTofu stack in [infra/opentofu/](infra/opentofu/README.md) against LocalStack (`enable_kms_signing = true`, state stored under `.local/opentofu/`), including the P-256 (`ECC_NIST_P256`) KMS signing key alias `alias/tessera-auth-signing`. The same stack provisions real AWS resources identically.
+`cargo xtask setup` configures `.githooks` and runs `setup-localstack`, which applies the declarative OpenTofu stack in [infra/opentofu/](infra/opentofu/README.md) against LocalStack (`enable_kms_signing = true`, state stored under `.local/opentofu/`), including the P-256 (`ECC_NIST_P256`) KMS signing key alias `alias/tessera-auth-signing`. The same stack provisions real AWS resources identically.
 
-`scripts/local/dev-stack.sh` loads `.env` if present, uses the checked-in non-secret [`config/auth.json`](config/auth.json) (with scalar/secret overrides such as `PUBLIC_HTTP_ORIGIN`, `MAIL_TOKEN`, `COOKIE_SECRET`, and `KMS_SIGNING_KEY_ID` supplied via `.env` / CLI flags), and selects **Isoquant** (`deepseek-v4.1-flash`, `effort: "low"`, `INTAKE_ENABLED_PROVIDERS=isoquant`, `GENERATION_INFERENCE_ROUTING='[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]'`) automatically whenever `ISOQUANT_API_KEY` is non-empty, falling back to **OpenRouter** when only `OPENROUTER_API_KEY` is set. Worker requests on `isoquant` legs automatically include `Isoquant-ZDR: required` (`crates/tessera-llm/src/wire.rs`) and top-level `reasoning_effort` (`crates/tessera-llm/src/providers.rs`).
+`cargo xtask dev` loads `.env` if present, uses the checked-in non-secret [`config/auth.json`](config/auth.json) (with scalar/secret overrides such as `PUBLIC_HTTP_ORIGIN`, `MAIL_TOKEN`, `COOKIE_SECRET`, and `KMS_SIGNING_KEY_ID` supplied via `.env` / CLI flags), and selects **Isoquant** (`deepseek-v4.1-flash`, `effort: "low"`, `INTAKE_ENABLED_PROVIDERS=isoquant`, `GENERATION_INFERENCE_ROUTING='[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]'`) automatically whenever `ISOQUANT_API_KEY` is non-empty, falling back to **OpenRouter** when only `OPENROUTER_API_KEY` is set. Worker requests on `isoquant` legs automatically include `Isoquant-ZDR: required` (`crates/tessera-llm/src/wire.rs`) and top-level `reasoning_effort` (`crates/tessera-llm/src/providers.rs`).
 
 ## Registering an Outlet
 

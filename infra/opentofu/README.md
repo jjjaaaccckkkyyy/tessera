@@ -18,10 +18,10 @@ Start LocalStack (and Redis/Mailpit) via Docker Compose, then apply the stack wi
 
 ```sh
 docker compose up -d --wait
-./scripts/local/setup-localstack.sh
+cargo xtask setup-localstack
 ```
 
-`scripts/local/setup-localstack.sh` runs `tofu` if installed on `PATH`, or falls back to the `ghcr.io/opentofu/opentofu:1.11` container. It stores state, `TF_DATA_DIR`, and the provider plugin cache under the gitignored `.local/opentofu/` directory so `infra/opentofu/` stays clean.
+`cargo xtask setup-localstack` runs `tofu` if installed on `PATH`, or falls back to the `ghcr.io/opentofu/opentofu:1.11` container. It stores state, `TF_DATA_DIR`, and the provider plugin cache under the gitignored `.local/opentofu/` directory so `infra/opentofu/` stays clean.
 
 `environments/localstack.tfvars` sets `enable_kms_signing = true` so local development uses the same AWS KMS `ECC_NIST_P256` (`ES256`) signing path as production, configured via `KMS_SIGNING_KEY_ID` / `KMS_SIGNING_KID` and `KMS_ENDPOINT_URL` alongside the checked-in `config/auth.json` client registry.
 
