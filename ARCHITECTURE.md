@@ -245,6 +245,5 @@ Detailed component and logic diagrams live under [docs/architecture/README.md](d
 
 Every pull request into `main` must pass `CI Gate` (`.github/workflows/ci.yml`):
 
-- **Doc guards:** `scripts/check-adr-ledger/run.ts`, `scripts/check-cli-commands/run.ts`, `scripts/check-config-doc/run.ts`, `scripts/check-flags-doc/run.ts`, `scripts/check-mermaid/run.ts`, `scripts/check-paths/run.ts`, and `scripts/check-section-refs/run.ts` mechanically validate this file, `README.md`, `docs/`, and Mermaid diagrams against live source code.
 - **Format and lint:** `cargo fmt --check`, `cargo check --workspace --all-targets`, and `cargo clippy --workspace --all-targets --features tessera/it-sqs -- -D warnings`.
 - **Tests:** `cargo nextest run --workspace --profile ci --features tessera/it-sqs` (hermetic + Redis + LocalStack SQS/S3/DynamoDB) and `cargo test --workspace --doc --features tessera/it-sqs`.

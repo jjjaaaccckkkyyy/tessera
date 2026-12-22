@@ -135,7 +135,6 @@ test('renderReport renders PASS report with tier totals and sticky marker', () =
   `);
 
   const md = renderReport({
-    docGuards: 'success',
     lint: 'success',
     test: 'success',
     sha: '1234567890abcdef',
@@ -147,7 +146,6 @@ test('renderReport renders PASS report with tier totals and sticky marker', () =
   assert.match(md, /## Tessera CI Report.*PASS/);
   assert.match(md, /`1234567`/);
   assert.match(md, /\[Workflow run\]\(https:\/\/github\.com\/jjjaaaccckkkyyy\/tessera\/actions\/runs\/42\)/);
-  assert.match(md, /\| Doc guards \| PASS \|/);
   assert.match(md, /\| Format & Clippy \| PASS \|/);
   assert.match(md, /\| Tests \(Hermetic \+ Redis \+ SQS\/S3\) \| PASS \|/);
   assert.match(md, /\| Hermetic \| 1 \| 2 \| 0 \| 0 \| 0\.12s \|/);
@@ -173,7 +171,6 @@ test('renderReport renders FAIL report with details and enforces 60,000-char cei
   `);
 
   const md = renderReport({
-    docGuards: 'success',
     lint: 'success',
     test: 'failure',
     sha: 'deadbeefcafebabe',
@@ -191,7 +188,6 @@ test('renderReport renders FAIL report with details and enforces 60,000-char cei
 
 test('renderReport renders clear fallback when junit is null', () => {
   const md = renderReport({
-    docGuards: 'success',
     lint: 'failure',
     test: 'failure',
     sha: 'abcdef123456',
@@ -215,8 +211,6 @@ test('CLI emits fallback report when --junit file is missing', () => {
         join(import.meta.dirname, 'run.ts'),
         '--junit',
         join(dir, 'does-not-exist.xml'),
-        '--doc-guards',
-        'success',
         '--lint',
         'success',
         '--test',

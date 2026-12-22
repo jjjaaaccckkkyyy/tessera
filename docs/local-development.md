@@ -6,7 +6,7 @@ Run the full Tessera stack locally (Redis, LocalStack provisioned via OpenTofu, 
 
 - **Rust** `1.98+` (`rustup` toolchain)
 - **Docker** with Compose v2 (`docker compose`)
-- **Node.js** `24+` (runs doc guards natively and builds `web/`)
+- **Node.js** `24+` (builds `web/` and runs `scripts/ci-report/run.test.ts`)
 - **Python 3** and **`openssl`** (used by local setup scripts)
 - **OpenTofu** `1.9+` (optional; `scripts/local/setup-localstack.sh` falls back automatically to `ghcr.io/opentofu/opentofu:1.11` in Docker when `tofu` is not on `PATH`)
 
@@ -128,7 +128,7 @@ TEST_DYNAMODB_ENDPOINT_URL=http://127.0.0.1:14566 \
 # Web frontend checks
 cd web && npm run typecheck && npm test && npm run build && npm run test:e2e
 
-# Formatting and all 7 native Node doc guards
+# Formatting check
 ./.githooks/pre-commit
 ```
 
