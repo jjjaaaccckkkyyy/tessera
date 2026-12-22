@@ -200,12 +200,13 @@ pub async fn run(args: HttpArgs) -> anyhow::Result<()> {
 
     tessera_observability::init_logging(tessera_observability::DEFAULT_LOG_FILTER)?;
 
-    let auth_config: tessera_auth::AuthConfig = serde_json::from_slice(
+    let mut auth_config: tessera_auth::AuthConfig = serde_json::from_slice(
         &tokio::fs::read(&config.auth_config_file)
             .await
             .context("reading AUTH_CONFIG_FILE")?,
     )
     .map_err(|_| anyhow::anyhow!("invalid AUTH_CONFIG_FILE"))?;
+    config.apply_overrides(&mut auth_config);
 
     let mut aws_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
     if let Some(endpoint) = &config.endpoint_url {

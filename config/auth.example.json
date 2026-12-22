@@ -1,0 +1,97 @@
+{
+  "origin": "https://auth.tessera.example",
+  "rpId": "auth.tessera.example",
+  "issuer": "https://auth.tessera.example",
+  "audience": "https://auth.tessera.example",
+  "table": "tessera-auth",
+  "mailUrl": "https://mail.tessera.example/send",
+  "mailToken": "replace-via-MAIL_TOKEN-env-or-cli",
+  "cookieSecret": "replace-via-COOKIE_SECRET-env-or-cli-min-32-bytes",
+  "sessionCookieName": "tessera_session",
+  "csrfCookieName": "tessera_csrf",
+  "accessTokenTtlSecs": 900,
+  "idTokenTtlSecs": 900,
+  "refreshTokenTtlSecs": 2592000,
+  "authCodeTtlSecs": 120,
+  "deviceCodeTtlSecs": 600,
+  "devicePollIntervalSecs": 5,
+  "sessionTtlSecs": 604800,
+  "signingKeys": [
+    {
+      "kid": "kms-2026-01",
+      "kmsKeyId": "alias/tessera-auth-signing",
+      "active": true
+    },
+    {
+      "kid": "verify-only-previous",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...\n-----END PUBLIC KEY-----\n",
+      "active": false
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "tessera-local-cli",
+      "name": "Tessera Local CLI",
+      "redirectUris": [
+        "http://localhost:8099/callback",
+        "http://127.0.0.1:8099/callback"
+      ],
+      "allowedGrants": [
+        "authorization_code",
+        "refresh_token",
+        "urn:ietf:params:oauth:grant-type:device_code"
+      ],
+      "allowedScopes": [
+        "openid",
+        "prompts:write",
+        "tasks:read",
+        "steering:write",
+        "outlets:write",
+        "outlets:read"
+      ]
+    },
+    {
+      "clientId": "tessera-mcp-client",
+      "name": "Tessera Local MCP Client",
+      "redirectUris": [
+        "http://localhost:8099/callback",
+        "http://127.0.0.1:8099/callback"
+      ],
+      "allowedGrants": [
+        "authorization_code",
+        "refresh_token",
+        "urn:ietf:params:oauth:grant-type:device_code"
+      ],
+      "allowedScopes": [
+        "openid",
+        "prompts:write",
+        "tasks:read",
+        "steering:write",
+        "outlets:write",
+        "outlets:read"
+      ]
+    },
+    {
+      "clientId": "tessera-web",
+      "name": "Tessera Web Workspace",
+      "redirectUris": [
+        "http://localhost:5173/callback",
+        "http://127.0.0.1:5173/callback",
+        "http://localhost:4173/callback",
+        "http://127.0.0.1:4173/callback"
+      ],
+      "allowedGrants": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "allowedScopes": [
+        "openid",
+        "prompts:write",
+        "tasks:read",
+        "steering:write",
+        "outlets:write",
+        "outlets:read"
+      ]
+    }
+  ]
+}

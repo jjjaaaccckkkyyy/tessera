@@ -210,8 +210,9 @@ async fn tessera_http_loads_auth_config_file_from_dotenv_and_skips_when_disabled
     assert!(!without_dotenv.status.success());
     let stderr_without = String::from_utf8_lossy(&without_dotenv.stderr);
     assert!(
-        stderr_without.contains("AUTH_CONFIG_FILE"),
-        "expected TESSERA_NO_DOTENV=1 to skip .env and fail on missing AUTH_CONFIG_FILE: {stderr_without}"
+        stderr_without.contains("reading AUTH_CONFIG_FILE")
+            && !stderr_without.contains("tessera-nonexistent-auth.json"),
+        "expected TESSERA_NO_DOTENV=1 to skip .env and fall back to default config/auth.json (absent in tempdir): {stderr_without}"
     );
 }
 

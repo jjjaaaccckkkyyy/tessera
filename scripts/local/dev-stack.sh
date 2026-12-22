@@ -43,7 +43,7 @@ WEB_ORIGIN="${DEV_WEB_ORIGIN:-http://localhost:5173}"
 export TESSERA_HTTP_URL="${TESSERA_HTTP_URL:-http://localhost:${HTTP_PORT}}"
 export TESSERA_MCP_URL="${TESSERA_MCP_URL:-http://localhost:${MCP_PORT}}"
 
-AUTH_CONFIG_FILE="${AUTH_CONFIG_FILE:-${ROOT_DIR}/.local/bootstrap/auth-config.json}"
+AUTH_CONFIG_FILE="${AUTH_CONFIG_FILE:-${ROOT_DIR}/config/auth.json}"
 if [[ "${AUTH_CONFIG_FILE}" != /* ]]; then
   AUTH_CONFIG_FILE="${ROOT_DIR}/${AUTH_CONFIG_FILE}"
 fi
@@ -52,6 +52,7 @@ export AWS_REGION="${AWS_REGION:-us-east-1}"
 export AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-test}"
 export AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-test}"
 export RUN_SQS_S3_ENDPOINT_URL="${RUN_SQS_S3_ENDPOINT_URL:-http://127.0.0.1:14566}"
+export KMS_ENDPOINT_URL="${KMS_ENDPOINT_URL:-${RUN_SQS_S3_ENDPOINT_URL}}"
 export ENVELOPE_QUEUE_URL="${ENVELOPE_QUEUE_URL:-http://127.0.0.1:14566/000000000000/tessera-envelopes}"
 export S3_CLAIM_CHECK_BUCKET="${S3_CLAIM_CHECK_BUCKET:-tessera-claim-check}"
 export REDIS_URI="${REDIS_URI:-redis://127.0.0.1:16382/24}"
@@ -60,15 +61,18 @@ export AUTH_TABLE_NAME="${AUTH_TABLE_NAME:-tessera-auth}"
 export CONTEXT_TABLE="${CONTEXT_TABLE:-tessera-context}"
 export AUTH_CONFIG_FILE
 
+export PUBLIC_HTTP_ORIGIN="${PUBLIC_HTTP_ORIGIN:-${WEB_ORIGIN}}"
+export PUBLIC_RP_ID="${PUBLIC_RP_ID:-localhost}"
 export OAUTH_ISSUER_URL="${OAUTH_ISSUER_URL:-http://localhost:${HTTP_PORT}}"
 export OAUTH_AUDIENCE="${OAUTH_AUDIENCE:-http://localhost:${HTTP_PORT}}"
 export OAUTH_JWKS_URL="${OAUTH_JWKS_URL:-http://localhost:${HTTP_PORT}/.well-known/jwks.json}"
+export MAIL_URL="${MAIL_URL:-http://127.0.0.1:${TESSERA_MAIL_BRIDGE_PORT:-8026}/send}"
+export MAIL_TOKEN="${MAIL_TOKEN:-local-dev-mail-token-0123456789abcdef}"
+export COOKIE_SECRET="${COOKIE_SECRET:-local-dev-cookie-secret-0123456789abcdef0123456789abcdef}"
+export KMS_SIGNING_KEY_ID="${KMS_SIGNING_KEY_ID:-alias/tessera-auth-signing}"
+export KMS_SIGNING_KID="${KMS_SIGNING_KID:-local-kms-1}"
 export MCP_PUBLIC_URL="${MCP_PUBLIC_URL:-http://localhost:${MCP_PORT}}"
 export MCP_ALLOWED_ORIGINS="${MCP_ALLOWED_ORIGINS:-http://localhost:${HTTP_PORT},http://localhost:${MCP_PORT},http://127.0.0.1:${HTTP_PORT},http://127.0.0.1:${MCP_PORT},${WEB_ORIGIN},http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173}"
-
-AUTH_CONFIG_OUT="${AUTH_CONFIG_FILE}" \
-  PUBLIC_HTTP_ORIGIN="${WEB_ORIGIN}" \
-  "${SCRIPT_DIR}/setup-auth-config.sh"
 
 if [ -n "${INTAKE_ENABLED_PROVIDERS:-}" ] && [ -n "${GENERATION_INFERENCE_ROUTING:-}" ]; then
   echo "[dev-stack] provider: from env (INTAKE_ENABLED_PROVIDERS=${INTAKE_ENABLED_PROVIDERS})"

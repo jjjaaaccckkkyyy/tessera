@@ -97,12 +97,13 @@ pub struct OAuthClientConfig {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthConfig {
+    #[serde(default)]
     pub origin: String,
-    #[serde(alias = "rp_id")]
+    #[serde(default, alias = "rp_id")]
     pub rp_id: String,
-    #[serde(alias = "mail_url")]
+    #[serde(default, alias = "mail_url")]
     pub mail_url: String,
-    #[serde(alias = "mail_token")]
+    #[serde(default, alias = "mail_token")]
     pub mail_token: String,
     #[serde(default = "default_table")]
     pub table: String,

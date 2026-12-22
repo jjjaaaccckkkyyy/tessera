@@ -13,4 +13,3 @@ fi
 
 git -C "${ROOT_DIR}" config core.hooksPath .githooks
 "${SCRIPT_DIR}/setup-localstack.sh"
-"${SCRIPT_DIR}/setup-auth-config.sh"

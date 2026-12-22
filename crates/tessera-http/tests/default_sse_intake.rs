@@ -8,8 +8,10 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use clap::Parser;
 use serde_json::{Value, json};
-use tessera_auth::{test_auth, test_id_token, test_token};
-use tessera_http::config::{HttpArgs, HttpConfig};
+use tessera_auth::{AuthConfig, SigningKeyConfig, test_auth, test_id_token, test_token};
+use tessera_http::config::{
+    DEFAULT_AUTH_CONFIG_FILE, DEFAULT_KMS_SIGNING_KID, HttpArgs, HttpConfig,
+};
 use tessera_http::server::{build_router, build_router_with_origin};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -171,6 +173,212 @@ fn http_config_requires_auth_config_file_and_keeps_endpoint_override() {
     ]);
     let cfg = HttpConfig::from_args(&blank_endpoint.args).unwrap();
     assert_eq!(cfg.endpoint_url, None);
+}
+
+#[test]
+fn http_config_defaults_and_checked_in_auth_json_files_deserialize() {
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: HttpArgs,
+    }
+
+    let cli = TestCli::try_parse_from(["tessera-http"]).unwrap();
+    let cfg = HttpConfig::from_args(&cli.args).unwrap();
+    assert_eq!(cfg.auth_config_file, DEFAULT_AUTH_CONFIG_FILE);
+    assert_eq!(cfg.auth_config_file, "config/auth.json");
+    assert_eq!(cfg.kms_signing_kid, DEFAULT_KMS_SIGNING_KID);
+    assert_eq!(cfg.kms_signing_key_id, None);
+    assert_eq!(cfg.mail_token, None);
+    assert_eq!(cfg.cookie_secret, None);
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for rel in ["config/auth.json", "config/auth.example.json"] {
+        let raw = std::fs::read_to_string(root.join(rel)).unwrap();
+        let parsed: AuthConfig =
+            serde_json::from_str(&raw).unwrap_or_else(|err| panic!("{rel} failed to parse: {err}"));
+        assert_eq!(parsed.clients.len(), 3, "{rel} should define 3 clients");
+    }
+
+    // Checked-in default config/auth.json keeps no secrets.
+    let default_raw = std::fs::read_to_string(root.join("config/auth.json")).unwrap();
+    let default_auth: AuthConfig = serde_json::from_str(&default_raw).unwrap();
+    assert!(default_auth.origin.is_empty());
+    assert!(default_auth.mail_token.is_empty());
+    assert!(default_auth.cookie_secret.is_empty());
+    assert!(default_auth.signing_keys.is_empty());
+}
+
+#[test]
+fn http_config_apply_overrides_precedence_and_kms_injection() {
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: HttpArgs,
+    }
+
+    let mut auth: AuthConfig = serde_json::from_value(json!({
+        "origin": "https://json.example",
+        "rpId": "json.example",
+        "issuer": "https://issuer-json.example",
+        "audience": "https://aud-json.example",
+        "table": "json-table",
+        "mailUrl": "https://mail-json.example/send",
+        "mailToken": "json-mail-token",
+        "cookieSecret": "json-cookie-secret-0123456789abcdef",
+        "signingKeys": [
+            {
+                "kid": "old-key",
+                "kmsKeyId": "alias/old",
+                "active": true
+            },
+            {
+                "kid": "kms-active",
+                "publicKeyPem": "old-pub",
+                "active": false
+            }
+        ],
+        "clients": []
+    }))
+    .unwrap();
+
+    // Unset overrides leave JSON values intact.
+    let empty_cli = TestCli::try_parse_from(["tessera-http", "--mail-url", "   "]).unwrap();
+    let empty_cfg = HttpConfig::from_args(&empty_cli.args).unwrap();
+    empty_cfg.apply_overrides(&mut auth);
+    assert_eq!(auth.origin, "https://json.example");
+    assert_eq!(auth.mail_url, "https://mail-json.example/send");
+    assert_eq!(auth.mail_token, "json-mail-token");
+    assert!(auth.signing_keys[0].active);
+
+    // Explicit overrides replace matching fields and inject KMS key matching kid.
+    let cli = TestCli::try_parse_from([
+        "tessera-http",
+        "--public-http-origin",
+        "http://localhost:5173",
+        "--public-rp-id",
+        "localhost",
+        "--oauth-issuer-url",
+        "http://localhost:18090",
+        "--oauth-audience",
+        "http://localhost:18090",
+        "--auth-table-name",
+        "override-table",
+        "--mail-url",
+        "http://127.0.0.1:8026/send",
+        "--mail-token",
+        "override-mail-token",
+        "--cookie-secret",
+        "override-cookie-secret-0123456789abcdef",
+        "--kms-signing-key-id",
+        "alias/new-kms",
+        "--kms-signing-kid",
+        "   ",
+    ])
+    .unwrap();
+    let cfg = HttpConfig::from_args(&cli.args).unwrap();
+    assert_eq!(cfg.kms_signing_kid, DEFAULT_KMS_SIGNING_KID);
+    cfg.apply_overrides(&mut auth);
+
+    assert_eq!(auth.origin, "http://localhost:5173");
+    assert_eq!(auth.rp_id, "localhost");
+    assert_eq!(auth.issuer.as_deref(), Some("http://localhost:18090"));
+    assert_eq!(auth.audience.as_deref(), Some("http://localhost:18090"));
+    assert_eq!(auth.table, "override-table");
+    assert_eq!(auth.mail_url, "http://127.0.0.1:8026/send");
+    assert_eq!(auth.mail_token, "override-mail-token");
+    assert_eq!(
+        auth.cookie_secret,
+        "override-cookie-secret-0123456789abcdef"
+    );
+
+    assert_eq!(auth.signing_keys.len(), 2);
+    assert!(!auth.signing_keys[0].active);
+    let replaced: &SigningKeyConfig = &auth.signing_keys[1];
+    assert_eq!(replaced.kid, DEFAULT_KMS_SIGNING_KID);
+    assert_eq!(replaced.kms_key_id.as_deref(), Some("alias/new-kms"));
+    assert!(replaced.private_key_pem.is_none());
+    assert!(replaced.public_key_pem.is_none());
+    assert!(replaced.active);
+
+    // A brand-new kid is appended and previous active key is deactivated.
+    let cli_new = TestCli::try_parse_from([
+        "tessera-http",
+        "--kms-signing-key-id",
+        "alias/next-kms",
+        "--kms-signing-kid",
+        "kms-next",
+    ])
+    .unwrap();
+    HttpConfig::from_args(&cli_new.args)
+        .unwrap()
+        .apply_overrides(&mut auth);
+    assert_eq!(auth.signing_keys.len(), 3);
+    assert!(!auth.signing_keys[0].active);
+    assert!(!auth.signing_keys[1].active);
+    assert_eq!(auth.signing_keys[2].kid, "kms-next");
+    assert_eq!(
+        auth.signing_keys[2].kms_key_id.as_deref(),
+        Some("alias/next-kms")
+    );
+    assert!(auth.signing_keys[2].active);
+}
+
+#[test]
+fn http_args_and_config_debug_redact_secrets() {
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: HttpArgs,
+    }
+
+    let unset_cli = TestCli::try_parse_from(["tessera-http"]).unwrap();
+    let unset_cfg = HttpConfig::from_args(&unset_cli.args).unwrap();
+    let unset_args_dbg = format!("{:?}", unset_cli.args);
+    let unset_cfg_dbg = format!("{unset_cfg:?}");
+    assert!(
+        unset_args_dbg.contains("mail_token: None"),
+        "{unset_args_dbg}"
+    );
+    assert!(
+        unset_args_dbg.contains("cookie_secret: None"),
+        "{unset_args_dbg}"
+    );
+    assert!(
+        unset_cfg_dbg.contains("mail_token: None"),
+        "{unset_cfg_dbg}"
+    );
+    assert!(
+        unset_cfg_dbg.contains("cookie_secret: None"),
+        "{unset_cfg_dbg}"
+    );
+
+    let cli = TestCli::try_parse_from([
+        "tessera-http",
+        "--mail-token",
+        "super-secret-mail-token",
+        "--cookie-secret",
+        "super-secret-cookie-value-0123456789",
+    ])
+    .unwrap();
+    let cfg = HttpConfig::from_args(&cli.args).unwrap();
+    let args_dbg = format!("{:?}", cli.args);
+    let cfg_dbg = format!("{cfg:?}");
+    for rendered in [&args_dbg, &cfg_dbg] {
+        assert!(!rendered.contains("super-secret-mail-token"), "{rendered}");
+        assert!(
+            !rendered.contains("super-secret-cookie-value"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("mail_token: Some(\"[REDACTED]\")"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("cookie_secret: Some(\"[REDACTED]\")"),
+            "{rendered}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -8,9 +8,9 @@ use std::time::Duration;
 use clap::Parser;
 use tessera::cli::{Cli, Command as Sub};
 use tessera::config::{
-    DEFAULT_CONTEXT_TABLE_NAME, DEFAULT_INTAKE_PORT, DEFAULT_MCP_PORT, DEFAULT_WORKER_HEALTH_PORT,
-    DEV_REDIS_URI, HttpConfig, McpServerConfig, WorkerConfig, heartbeat_stop_bound_ms,
-    intake_max_backlog_default,
+    DEFAULT_AUTH_CONFIG_FILE, DEFAULT_CONTEXT_TABLE_NAME, DEFAULT_INTAKE_PORT, DEFAULT_MCP_PORT,
+    DEFAULT_WORKER_HEALTH_PORT, DEV_REDIS_URI, HttpConfig, McpServerConfig, WorkerConfig,
+    heartbeat_stop_bound_ms, intake_max_backlog_default,
 };
 use tessera::envelope::InferenceRoute;
 
@@ -264,9 +264,10 @@ fn worker_accepts_callback_pair_and_refuses_half_configured_or_bad_outlet_knobs(
 }
 
 #[test]
-fn auth_config_file_is_mandatory_and_nonempty() {
-    let err = http_config(&[]).unwrap_err();
-    assert!(err.contains("--auth-config-file"), "{err}");
+fn auth_config_file_defaults_and_rejects_empty() {
+    let default_cfg = http_config(&[]).expect("HttpConfig defaults to config/auth.json");
+    assert_eq!(default_cfg.auth_config_file, DEFAULT_AUTH_CONFIG_FILE);
+    assert_eq!(default_cfg.auth_config_file, "config/auth.json");
     for blank in ["", "   "] {
         let err = http_config(&["--auth-config-file", blank]).unwrap_err();
         assert!(
@@ -519,11 +520,14 @@ fn the_environment_beats_the_default() {
 }
 
 #[test]
-fn http_without_auth_config_file_refuses_to_boot() {
-    let out = tessera_sub("http", &[], &[]);
+fn http_with_empty_auth_config_file_refuses_to_boot() {
+    let out = tessera_sub("http", &[("AUTH_CONFIG_FILE", "   ")], &[]);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("AUTH_CONFIG_FILE"), "{stderr}");
+    assert!(
+        stderr.contains("AUTH_CONFIG_FILE must not be empty"),
+        "{stderr}"
+    );
 }
 
 #[test]
