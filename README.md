@@ -81,15 +81,20 @@ Give the queue a dead-letter queue and set `maxReceiveCount` to 9. The Drain set
 
 ## Local 3-service workspace stack (`web/` + Isoquant default)
 
-For the Grok Bot workspace ([ADR-0014](docs/adr/0014-grokbot-workspace-and-web-frontend.md)), first bootstrap Redis/LocalStack and `.local/bootstrap/auth-config.json` (via `scripts/local/setup.sh`), then run:
-
-`scripts/local/setup.sh` runs `scripts/local/setup-localstack.sh`, which applies the declarative OpenTofu stack in [infra/opentofu/](infra/opentofu/README.md) against LocalStack (`enable_kms_signing = false`, state stored under `.local/opentofu/`). The same stack provisions real AWS resources with `enable_kms_signing = true`.
+For the full step-by-step guide (prerequisites, ports, Mailpit login, test tiers, and resets), see [docs/local-development.md](docs/local-development.md).
 
 ```sh
-# .env defaults: set ISOQUANT_API_KEY (preferred) or OPENROUTER_API_KEY
-./scripts/local/dev-stack.sh                 # starts http:18090, mcp:18091, worker:18092 + web/ (when present)
+cp .env.example .env                         # set ISOQUANT_API_KEY (preferred) or OPENROUTER_API_KEY
+docker compose up -d                         # Redis:16382, LocalStack:14566, Mailpit:8025, mail-bridge:8026
+./scripts/local/setup.sh                     # git hooks + OpenTofu LocalStack apply + auth-config.json
+cd web && npm install && cd ..               # first time only
+./scripts/local/dev-stack.sh                 # starts http:18090, mcp:18091, worker:18092 + web:5173
 DEV_SKIP_WEB=1 ./scripts/local/dev-stack.sh  # backend 3-service stack only
 ```
+
+Open `http://localhost:5173` and read OTP sign-in codes in Mailpit at `http://localhost:8025`.
+
+`scripts/local/setup.sh` runs `scripts/local/setup-localstack.sh`, which applies the declarative OpenTofu stack in [infra/opentofu/](infra/opentofu/README.md) against LocalStack (`enable_kms_signing = false`, state stored under `.local/opentofu/`). The same stack provisions real AWS resources with `enable_kms_signing = true`.
 
 `scripts/local/dev-stack.sh` loads `.env` if present, calls `scripts/local/setup-auth-config.sh` to idempotently bootstrap `.local/bootstrap/auth-config.json` with the public PKCE `tessera-web` client, and selects **Isoquant** (`deepseek-v4.1-flash`, `effort: "low"`, `INTAKE_ENABLED_PROVIDERS=isoquant`, `GENERATION_INFERENCE_ROUTING='[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]'`) automatically whenever `ISOQUANT_API_KEY` is non-empty, falling back to **OpenRouter** when only `OPENROUTER_API_KEY` is set. Worker requests on `isoquant` legs automatically include `Isoquant-ZDR: required` (`crates/tessera-llm/src/wire.rs`) and top-level `reasoning_effort` (`crates/tessera-llm/src/providers.rs`).
 
