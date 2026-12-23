@@ -17,3 +17,7 @@ Single-context: one GLOSSARY.md + docs/adr/ at the repo root. See `docs/agents/d
 ### Coding standards
 
 Project coding, layout, testing, and review rules live in `CODING_STANDARDS.md`.
+
+### Design tokens
+
+Web UI design tokens and visual rules live in `docs/design-tokens.md` (source of truth: `web/src/index.css`). Keep the UI daylight-only, pastel, and aligned with those tokens.
