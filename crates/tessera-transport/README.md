@@ -12,4 +12,4 @@ The [Redis backend](./src/redis.rs) enforces a rolling 24-hour replay window by 
 
 Live subscriptions on Redis share a single per-replica multiplexed [Pub/Sub actor](./src/redis/pubsub.rs) that fans out messages over per-channel broadcast queues, automatically reconnects with batched `SUBSCRIBE` and bounded backoff on drop, and emits a `"catchup"` `DurableWake` so consumers replay any missed durable events. Ephemeral deltas use [`Streams::open_delta_publisher`](./src/lib.rs) to validate ownership once at open time and issue lean `PUBLISH` calls without per-token TTL refreshes.
 
-Run `cargo test -p tessera-transport` for local checks. With [test Redis](../../README.md#test-tiers), run `cargo test -p tessera-transport --features it-redis`. The [HTTP tests](../tessera/tests/registered_outlets.rs) cover ownership and reconnects.
+Run `cargo test -p tessera-transport` for local checks. With [test Redis](../../README.md#test-tiers), run `cargo test -p tessera-transport --features it-redis`. The [HTTP tests](../tessera/tests/hermetic/registered_outlets.rs) cover ownership and reconnects.

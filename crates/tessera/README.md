@@ -12,6 +12,6 @@ The `tessera` binary is the unified CLI dispatcher over the three separated serv
 ## Other entry points
 
 - [tessera-spike](./src/bin/tessera-spike.rs) runs a single model request with canned context.
-- [Integration tests](./tests) cover the public HTTP and CLI interfaces. [Shared fixtures](./tests/support) provide loopback servers; [service fixtures](./tests/it_support) provision isolated Redis and LocalStack resources.
+- [Integration tests](./tests) are grouped by category folder: [hermetic](./tests/hermetic), [logging](./tests/logging), [it_redis](./tests/it_redis), [it_redis_logging](./tests/it_redis_logging), and [it_sqs](./tests/it_sqs), plus the standalone [rig_isolation](./tests/rig_isolation.rs) guard. [Shared fixtures](./tests/support) provide loopback servers; [service fixtures](./tests/it_support) provision isolated Redis and LocalStack resources.
 
-Run `cargo test -p tessera --test cli --test registered_outlets --test drain_units` without external services. For a live queue, see the [service tiers](../../README.md#test-tiers).
+Run `cargo test -p tessera --test hermetic` without external services. For a live queue, see the [service tiers](../../README.md#test-tiers).

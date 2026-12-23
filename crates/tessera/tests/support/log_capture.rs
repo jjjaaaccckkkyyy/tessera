@@ -1,8 +1,9 @@
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use tessera::observability::{
     EnvLogger, LogFormat, build_logger, format_record_json, format_record_text,
 };
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 struct ActiveCapture {
     filter: EnvLogger,
@@ -11,7 +12,7 @@ struct ActiveCapture {
 }
 
 static ACTIVE: LazyLock<RwLock<Option<ActiveCapture>>> = LazyLock::new(|| RwLock::new(None));
-static SERIAL: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static SERIAL: LazyLock<Arc<AsyncMutex<()>>> = LazyLock::new(|| Arc::new(AsyncMutex::new(())));
 static SWITCHABLE: SwitchableLogger = SwitchableLogger;
 static INSTALLED: LazyLock<()> = LazyLock::new(|| {
     log::set_logger(&SWITCHABLE).expect("install test log capture");
@@ -47,30 +48,27 @@ impl log::Log for SwitchableLogger {
 
 pub struct LogCapture {
     lines: Arc<Mutex<Vec<String>>>,
-    _serial: Option<MutexGuard<'static, ()>>,
+    _serial: OwnedMutexGuard<()>,
 }
 
 impl LogCapture {
-    /// Install capture for synchronous tests, serializing concurrent tests in
-    /// the same binary with a mutex.
+    /// Install capture for synchronous tests, serializing against both sync
+    /// and async log-capture tests in the same binary.
     #[allow(dead_code)]
     pub fn start_sync(filter_expr: &str, format: LogFormat) -> Self {
-        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        Self::install(filter_expr, format, Some(serial))
+        let serial = Arc::clone(&SERIAL).blocking_lock_owned();
+        Self::install(filter_expr, format, serial)
     }
 
-    /// Install capture for a single-test async binary (no `MutexGuard` held
-    /// across `.await` points).
+    /// Install capture for async tests, serializing across `.await` points
+    /// so concurrent tests in the same binary never overwrite each other.
     #[allow(dead_code)]
-    pub fn start_async(filter_expr: &str, format: LogFormat) -> Self {
-        Self::install(filter_expr, format, None)
+    pub async fn start_async(filter_expr: &str, format: LogFormat) -> Self {
+        let serial = Arc::clone(&SERIAL).lock_owned().await;
+        Self::install(filter_expr, format, serial)
     }
 
-    fn install(
-        filter_expr: &str,
-        format: LogFormat,
-        serial: Option<MutexGuard<'static, ()>>,
-    ) -> Self {
+    fn install(filter_expr: &str, format: LogFormat, serial: OwnedMutexGuard<()>) -> Self {
         LazyLock::force(&INSTALLED);
         let filter =
             build_logger(Some(filter_expr), "info", format, true).expect("valid test filter");

@@ -59,7 +59,11 @@ export function classifyTier(suiteName: string, testName?: string): TestTier {
     ? suiteName.slice(suiteName.lastIndexOf('::') + 2)
     : suiteName;
 
-  if (testName?.includes('it_sqs::') || testName?.includes('it_dynamodb::')) {
+  if (
+    testName?.includes('it_sqs::') ||
+    testName?.includes('it_dynamodb::') ||
+    testName?.includes('live_dynamodb_')
+  ) {
     return 'SQS + S3 (it-sqs)';
   }
   if (testName?.includes('it_redis::')) {
@@ -69,6 +73,7 @@ export function classifyTier(suiteName: string, testName?: string): TestTier {
     return 'Redis (it-redis)';
   }
   if (
+    target === 'it_sqs' ||
     target.startsWith('it_sqs_') ||
     target.startsWith('it_dynamodb_') ||
     target === 'it_postprocess_consumer' ||
