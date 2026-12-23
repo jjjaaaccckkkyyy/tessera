@@ -1,6 +1,8 @@
 //! Live DynamoDB ContextStore integration tests against LocalStack
 //! (`TEST_DYNAMODB_ENDPOINT_URL` or `TEST_SQS_ENDPOINT_URL`).
 
+#![cfg(feature = "it-dynamodb")]
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,7 +42,6 @@ fn unique_table(tag: &str) -> String {
 }
 
 #[tokio::test]
-#[cfg_attr(not(feature = "it-dynamodb"), ignore = "requires DynamoDB")]
 async fn prototype_layout_a_vs_layout_b_on_live_dynamodb() {
     let client = ddb_client(&ddb_endpoint()).await;
     let table_a = unique_table("layout-a");
@@ -179,7 +180,6 @@ async fn prototype_layout_a_vs_layout_b_on_live_dynamodb() {
 }
 
 #[tokio::test]
-#[cfg_attr(not(feature = "it-dynamodb"), ignore = "requires DynamoDB")]
 async fn transactional_concurrent_appends_allocate_contiguous_sequences_without_holes() {
     let client = ddb_client(&ddb_endpoint()).await;
     let table = unique_table("concurrent");
@@ -220,7 +220,6 @@ async fn transactional_concurrent_appends_allocate_contiguous_sequences_without_
 }
 
 #[tokio::test]
-#[cfg_attr(not(feature = "it-dynamodb"), ignore = "requires DynamoDB")]
 async fn oversized_individual_turns_over_400kb_and_paginated_reads_round_trip() {
     let client = ddb_client(&ddb_endpoint()).await;
     let table = unique_table("oversized");
@@ -284,7 +283,6 @@ async fn oversized_individual_turns_over_400kb_and_paginated_reads_round_trip() 
 }
 
 #[tokio::test]
-#[cfg_attr(not(feature = "it-dynamodb"), ignore = "requires DynamoDB")]
 async fn coherent_paginated_read_never_tears_under_compaction() {
     let client = ddb_client(&ddb_endpoint()).await;
     let table = unique_table("coherent");
@@ -345,7 +343,6 @@ async fn coherent_paginated_read_never_tears_under_compaction() {
 }
 
 #[tokio::test]
-#[cfg_attr(not(feature = "it-dynamodb"), ignore = "requires DynamoDB")]
 async fn live_turns_do_not_expire_on_refresh_and_aba_is_prevented_across_reaps() {
     let client = ddb_client(&ddb_endpoint()).await;
     let table = unique_table("ttl-aba");
@@ -460,7 +457,6 @@ async fn live_turns_do_not_expire_on_refresh_and_aba_is_prevented_across_reaps()
 }
 
 #[tokio::test]
-#[cfg_attr(not(feature = "it-dynamodb"), ignore = "requires DynamoDB")]
 async fn multi_session_context_isolation_on_live_dynamodb() {
     let client = ddb_client(&ddb_endpoint()).await;
     let table = unique_table("multi-session");

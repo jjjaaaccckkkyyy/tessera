@@ -32,5 +32,6 @@ webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"]
 
 [dev-dependencies]
 ciborium.workspace = true
+tessera-auth = { path = ".", features = ["test-support"] }
 tower.workspace = true
 aws-config.workspace = true

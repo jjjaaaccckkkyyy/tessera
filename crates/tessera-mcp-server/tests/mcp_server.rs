@@ -1536,7 +1536,7 @@ async fn sse_streams_close_cleanly_at_effective_exp() {
     // Case 1: id_token expires before access_token.
     let now = now_epoch_secs();
     let long_access = mint_access("alice", "mcp-client", "openid outlets:read", now + 300);
-    let short_id = mint_id(ISSUER, "alice", "mcp-client", "alice", None, now + 1, "JWT");
+    let short_id = mint_id(ISSUER, "alice", "mcp-client", "alice", None, now + 2, "JWT");
 
     let resp = app
         .clone()
@@ -1552,7 +1552,7 @@ async fn sse_streams_close_cleanly_at_effective_exp() {
     assert_eq!(resp.status(), StatusCode::OK);
     let outlet_id = resp.headers()["x-outlet-id"].to_str().unwrap().to_owned();
     let mut body = resp.into_body().into_data_stream();
-    let ended = tokio::time::timeout(Duration::from_secs(3), body.next()).await;
+    let ended = tokio::time::timeout(Duration::from_secs(4), body.next()).await;
     assert!(
         matches!(ended, Ok(None)),
         "expected /v1/events to close cleanly at id_token.exp, got: {ended:?}"
@@ -1560,7 +1560,7 @@ async fn sse_streams_close_cleanly_at_effective_exp() {
 
     // Case 2: access_token expires before id_token on explicit /v1/outlets/{id}/events.
     let now = now_epoch_secs();
-    let short_access = mint_access("alice", "mcp-client", "openid outlets:read", now + 1);
+    let short_access = mint_access("alice", "mcp-client", "openid outlets:read", now + 2);
     let long_id = mint_id(
         ISSUER,
         "alice",
@@ -1582,7 +1582,7 @@ async fn sse_streams_close_cleanly_at_effective_exp() {
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
     let mut body2 = resp2.into_body().into_data_stream();
-    let ended2 = tokio::time::timeout(Duration::from_secs(3), body2.next()).await;
+    let ended2 = tokio::time::timeout(Duration::from_secs(4), body2.next()).await;
     assert!(
         matches!(ended2, Ok(None)),
         "expected /v1/outlets/{{id}}/events to close cleanly at access_token.exp, got: {ended2:?}"

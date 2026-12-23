@@ -761,6 +761,7 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
         let generation_id = generation_id.clone();
         let auth = auth.clone();
         let id_tok = id_tok.clone();
+        let capture = harness.capture.clone();
         let body = json!({
             "jsonrpc": "2.0",
             "id": n,
@@ -783,8 +784,25 @@ async fn concurrent_posts_bound_at_64_with_exact_retries_accepted() {
                 .send()
                 .await
                 .unwrap();
-            let parsed: Value = response.json().await.unwrap();
-            parsed["result"]["isError"].as_bool() != Some(true)
+            let status = response.status();
+            let text = response.text().await.unwrap();
+            assert_eq!(
+                status,
+                reqwest::StatusCode::OK,
+                "steer_generation must answer 200 JSON-RPC, never 503; body={text}; warns={:?}",
+                capture.with_message("WARN", "failed to append steering entry")
+            );
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            if parsed["result"]["isError"] == json!(true) {
+                false
+            } else {
+                assert_eq!(
+                    DoorHarness::tool_ok_payload(&parsed)["accepted"],
+                    json!(true),
+                    "unexpected steer_generation response: {parsed}"
+                );
+                true
+            }
         }
     });
     let outcomes: Vec<bool> = futures::future::join_all(posts).await;

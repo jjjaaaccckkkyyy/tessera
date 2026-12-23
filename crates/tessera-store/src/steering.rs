@@ -8,6 +8,8 @@
 //! previous delivery's leftovers at claim (see `drain`), and a `settled`
 //! record status inside the settled window turns late posts into `409`.
 
+use std::sync::LazyLock;
+
 use redis::aio::ConnectionManager;
 use serde_json::{Value, json};
 
@@ -117,23 +119,86 @@ pub enum AppendOutcome {
     Overflow,
 }
 
-/// Serializes appends per process: the read-then-MULTI below is exact
-/// only while one append reads and writes at a time, which the pinned
-/// 80-way cap test asserts. Concurrent daemons still race like the
-/// original's single connection does; steering posts are human-rate, so one
-/// process-wide lock costs nothing.
-static APPEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Atomic Redis Lua append matching `settled_within_window` and
+/// `parse_steering_array`: checks the settled gate from `settledAtMs`,
+/// parses and validates `steeringJson`, deduplicates before checking the cap,
+/// writes `steeringCount` + `steeringJson`, and refreshes the record TTL in
+/// one atomic step so concurrent callers and daemons never exceed the cap.
+static APPEND_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| redis::Script::new(APPEND_LUA));
 
-/// Appends one entry to the push's record: read status first (the
-/// settled gate, enforced in code from the record's own timestamp), dedupe
-/// byte-identical reposts by scanning the array client-side — the dedupe
-/// runs before the cap check so retries never consume capacity — then write
-/// count and array in one MULTI with the record TTL refresh. A retried
-/// identical post refreshes the TTL in the same MULTI even though nothing
-/// is stored, so the dedupe never lets the record expire out from under a
-/// live push. A Redis failure — including a corrupt array the door cannot
-/// dedupe against, or a wrong-typed record — is an `Err` so the door fails
-/// closed with 503.
+const APPEND_LUA: &str = r#"
+local key = KEYS[1]
+local wire = ARGV[1]
+local cap = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local window_secs = tonumber(ARGV[4])
+local now_ms = tonumber(ARGV[5])
+local max_safe_int = 9007199254740991
+
+local vals = redis.call("HMGET", key, "status", "settledAtMs", "steeringJson")
+local status = vals[1]
+local settled_at = vals[2]
+local raw = vals[3]
+
+if status == "settled" then
+  if not settled_at or settled_at == "" then
+    return {"settled", 0}
+  end
+  if not string.match(settled_at, "^%-?%d+$") then
+    return {"settled", 0}
+  end
+  local at = tonumber(settled_at)
+  if not at or at < -max_safe_int or at > max_safe_int then
+    return {"settled", 0}
+  end
+  if (now_ms - at) <= (window_secs * 1000) then
+    return {"settled", 0}
+  end
+end
+
+local members = {}
+if raw and raw ~= "" then
+  local ok, decoded = pcall(cjson.decode, raw)
+  if not ok or type(decoded) ~= "table" then
+    return redis.error_reply("ERR invalid steering array payload")
+  end
+  local count = 0
+  for k, v in pairs(decoded) do
+    if type(k) ~= "number" or k < 1 or math.floor(k) ~= k or type(v) ~= "string" then
+      return redis.error_reply("ERR invalid steering array payload")
+    end
+    count = count + 1
+  end
+  if count ~= #decoded then
+    return redis.error_reply("ERR invalid steering array payload")
+  end
+  members = decoded
+end
+
+for _, member in ipairs(members) do
+  if member == wire then
+    redis.call("EXPIRE", key, ttl)
+    return {"duplicate", #members}
+  end
+end
+
+if #members >= cap then
+  return {"overflow", #members}
+end
+
+table.insert(members, wire)
+local after = #members
+redis.call("HSET", key, "steeringCount", after, "steeringJson", cjson.encode(members))
+redis.call("EXPIRE", key, ttl)
+return {"accepted", after}
+"#;
+
+/// Appends one entry to the push's record atomically via a Redis Lua script:
+/// checks the settled gate from `settledAtMs`, deduplicates byte-identical
+/// reposts before checking the cap (refreshing the TTL even on duplicates),
+/// then writes count, array, and TTL in one atomic step. A Redis failure,
+/// including a corrupt array or wrong-typed record, returns `Err` so the door
+/// fails closed with 503.
 pub async fn append(
     con: &mut ConnectionManager,
     keys: &Keys,
@@ -141,85 +206,66 @@ pub async fn append(
     entry: &SteeringEntry,
     knobs: &SteeringKnobs,
 ) -> Result<AppendOutcome, redis::RedisError> {
-    let _guard = APPEND_LOCK.lock().await;
     let key = keys.generation_record(generation_id);
-    let (status, settled_at, raw): (Option<String>, Option<String>, Option<String>) =
-        redis::cmd("HMGET")
-            .arg(&key)
-            .arg(crate::record::GENERATION_RECORD_STATUS_FIELD)
-            .arg(crate::record::GENERATION_RECORD_SETTLED_AT_FIELD)
-            .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
-            .query_async(con)
-            .await?;
-    if crate::record::settled_within_window(
-        status.as_deref(),
-        settled_at.as_deref(),
-        knobs.settled_window_seconds,
-        crate::record::now_ms(),
-    ) {
-        log::debug!(
-            generation_id,
-            steering_id:% = entry.steering_id,
-            bytes = entry.text.len(),
-            outcome = "settled";
-            "steering append"
-        );
-        return Ok(AppendOutcome::Settled);
-    }
-    let members = parse_steering_array(raw.as_deref())?;
     let wire = member_bytes(entry);
-    if members.iter().any(|member| member == &wire) {
-        let mut pipe = redis::pipe();
-        pipe.atomic()
-            .cmd("EXPIRE")
-            .arg(&key)
-            .arg(knobs.record_ttl_seconds);
-        pipe.query_async::<()>(con).await?;
-        log::debug!(
-            generation_id,
-            steering_id:% = entry.steering_id,
-            bytes = entry.text.len(),
-            members = members.len(),
-            outcome = "duplicate";
-            "steering append"
-        );
-        return Ok(AppendOutcome::Duplicate);
+    let (outcome, members): (String, usize) = APPEND_SCRIPT
+        .key(&key)
+        .arg(&wire)
+        .arg(STEERING_CAP)
+        .arg(knobs.record_ttl_seconds)
+        .arg(knobs.settled_window_seconds)
+        .arg(crate::record::now_ms())
+        .invoke_async(con)
+        .await?;
+    match outcome.as_str() {
+        "settled" => {
+            log::debug!(
+                generation_id,
+                steering_id:% = entry.steering_id,
+                bytes = entry.text.len(),
+                outcome = "settled";
+                "steering append"
+            );
+            Ok(AppendOutcome::Settled)
+        }
+        "duplicate" => {
+            log::debug!(
+                generation_id,
+                steering_id:% = entry.steering_id,
+                bytes = entry.text.len(),
+                members,
+                outcome = "duplicate";
+                "steering append"
+            );
+            Ok(AppendOutcome::Duplicate)
+        }
+        "overflow" => {
+            log::debug!(
+                generation_id,
+                steering_id:% = entry.steering_id,
+                bytes = entry.text.len(),
+                members,
+                outcome = "overflow";
+                "steering append"
+            );
+            Ok(AppendOutcome::Overflow)
+        }
+        "accepted" => {
+            log::debug!(
+                generation_id,
+                steering_id:% = entry.steering_id,
+                bytes = entry.text.len(),
+                members,
+                outcome = "accepted";
+                "steering append"
+            );
+            Ok(AppendOutcome::Accepted)
+        }
+        other => Err(redis::RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected steering append outcome: {other}"),
+        ))),
     }
-    if members.len() >= STEERING_CAP {
-        log::debug!(
-            generation_id,
-            steering_id:% = entry.steering_id,
-            bytes = entry.text.len(),
-            members = members.len(),
-            outcome = "overflow";
-            "steering append"
-        );
-        return Ok(AppendOutcome::Overflow);
-    }
-    let mut next = members;
-    next.push(wire);
-    let members_after = next.len();
-    let mut pipe = redis::pipe();
-    pipe.atomic()
-        .cmd("HSET")
-        .arg(&key)
-        .arg(GENERATION_RECORD_STEERING_COUNT_FIELD)
-        .arg(members_after)
-        .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
-        .arg(serde_json::to_string(&next).expect("member wires serialize"))
-        .cmd("EXPIRE")
-        .arg(&key)
-        .arg(knobs.record_ttl_seconds);
-    pipe.query_async::<()>(con).await?;
-    log::debug!(
-        generation_id,
-        steering_id:% = entry.steering_id,
-        bytes = entry.text.len(),
-        members = members_after,
-        outcome = "accepted";
-        "steering append"
-    );
-    Ok(AppendOutcome::Accepted)
 }
 
 /// Parses the record's steering array back into member wires. A corrupt

@@ -8,7 +8,7 @@ This crate authenticates users and first-party clients. It issues OAuth tokens, 
 - For grants and token rotation, start with the [OAuth handlers](./src/oauth.rs) and [grant store](./src/store.rs). [Signing keys](./src/keys.rs) and [browser sessions](./src/session.rs) have separate verification paths.
 - For outbound credentials used to call remote tools, see [tessera-mcp](../tessera-mcp/README.md).
 
-Run `cargo test -p tessera-auth --features test-support` for local identity and OAuth tests. Add `it-dynamodb` to the feature list to exercise a [DynamoDB test endpoint](../../README.md#test-tiers).
+Run `cargo test -p tessera-auth` for local identity, OAuth, OIDC, and KMS tests (`dev-dependencies` enables `test-support` automatically). Add `--features it-dynamodb` to exercise a [DynamoDB test endpoint](../../README.md#test-tiers).
 
 ## Public Rust interface
 
