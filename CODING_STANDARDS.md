@@ -8,12 +8,13 @@ Run every applicable gate before committing or opening a pull request. Never byp
 
 | Gate | Command | Scope |
 | --- | --- | --- |
-| Typecheck | `cargo check --workspace --all-targets --features tessera/it-sqs` | All workspace crates, binaries, and integration targets |
+| CI parity | `cargo xtask ci-check [cargo args...]` | Runs `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets --features tessera/it-sqs -- -D warnings`, and `cargo xtask test-it` |
+| Typecheck | `cargo check --workspace --all-targets` | All workspace crates, binaries, and integration targets (`rust-toolchain.toml` pins Rust `1.98.0` to match CI) |
 | Lint | `cargo clippy --workspace --all-targets --features tessera/it-sqs -- -D warnings` | Zero warnings allowed across all targets |
 | Formatting | `cargo fmt --check` | Standard rustfmt formatting across the tree |
 | Hermetic tests | `cargo test --workspace` | Pure tables, generation loop, intake, observability |
-| Redis tests | `cargo test -p tessera --features it-redis` | Real Redis via `TEST_REDIS_URL` (dbs `25..=31` only; dbs `0..=24` fail closed) |
-| SQS, S3, and DynamoDB tests | `cargo test -p tessera --features it-sqs` | Real Redis plus LocalStack via `TEST_SQS_ENDPOINT_URL` and `TEST_DYNAMODB_ENDPOINT_URL` |
+| Redis tests | `cargo nextest run -p tessera-transport --features it-redis` | Real Redis via `TEST_REDIS_URL` (dbs `25..=31` only; dbs `0..=24` fail closed); `.config/nextest.toml` isolates Pub/Sub introspection tests |
+| SQS, S3, and DynamoDB tests | `cargo nextest run --workspace --profile ci --features tessera/it-sqs` | Real Redis plus LocalStack via `TEST_SQS_ENDPOINT_URL` and `TEST_DYNAMODB_ENDPOINT_URL` (matches CI) |
 | Local ephemeral runner | `cargo xtask test-it [cargo args...]` | Spawns isolated Redis (db `25`) and LocalStack (including `kms`) containers, runs `--features tessera/it-sqs`, and cleans up on exit |
 | Rig isolation | `cargo test -p tessera --test rig_isolation` | Verifies ADR-0003 (`rig` crates stay inside `crates/tessera-llm/src/`) |
 
@@ -55,9 +56,9 @@ Run every applicable gate before committing or opening a pull request. Never byp
 
 ## Testing standards
 
-- **Test observable behavior at the module interface.** Assert outcomes that callers can observe so tests catch contract regressions and survive internal refactors. Avoid mock echoes, brittle wiring assertions, and tautologies.
+- **Test observable behavior at the module interface.** Assert outcomes that callers can observe so tests catch contract regressions and survive internal refactors. Avoid mock echoes, brittle wiring assertions, and tautologies. Assert a positive baseline (`before >= 1`) before asserting zero delta (`after == before`) so counter tests cannot pass vacuously.
 - **Pair hermetic tables with tiered service suites.** Keep pure decision tables hermetic (inside `src/` modules when touching `rig` types so `crates/tessera/tests/rig_isolation.rs` passes). Use `--features it-redis` and `--features it-sqs` for Redis and LocalStack SQS/S3 integration proofs.
-- **Isolate integration runs.** Never flush a shared Redis DB or purge a shared queue. Use unique per-run key prefixes (`tessera-test-<run>:`), dedicated queues and buckets cleaned in teardown, and Redis dbs `25..=31` only. Fail loudly rather than skipping when a selected service tier lacks its environment configuration.
+- **Isolate integration runs.** Never flush a shared Redis DB or purge a shared queue. Use unique per-run key prefixes (`tessera-test-<run>:`), dedicated queues and buckets cleaned in teardown, and Redis dbs `25..=31` only. Integration tests must pass under parallel `cargo nextest` without `--test-threads=1`; isolate server-global Redis introspection (`CLIENT LIST`, `INFO commandstats`) via per-harness scoping or `.config/nextest.toml` test groups. Fail loudly rather than skipping when a selected service tier lacks its environment configuration.
 - **Do not pin live-synced prompt prose.** Test prompt provenance, omission, and rendering invariants rather than exact substrings of Langfuse-synced bundled templates.
 - **Report verification gaps honestly.** State clearly in PR descriptions and verification reports any touched path that local checks did not exercise.
 

@@ -13,3 +13,10 @@ path = "junit.xml"
 report-name = "tessera"
 store-success-output = false
 store-failure-output = true
+
+[test-groups.redis-pubsub-introspection]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(tessera-transport) & test(/^(redis_pubsub_|redis_open_delta_publisher_)/)'
+test-group = 'redis-pubsub-introspection'

@@ -604,3 +604,175 @@ async fn subscribe_receives_live_deltas_and_durable_wakes() {
         }
     );
 }
+
+#[tokio::test]
+async fn none_subscription_is_not_live_and_returns_none() {
+    let mut sub = tessera_transport::LiveSubscription::none();
+    assert!(!sub.is_live());
+    assert_eq!(sub.recv().await, None);
+    assert!(!sub.is_live());
+}
+
+#[tokio::test]
+async fn open_delta_publisher_validates_owner_streams_deltas_without_durable_writes_and_preserves_direct_apis()
+ {
+    use tessera_transport::LiveSignal;
+
+    let streams = Streams::memory()
+        .with_ttls(Duration::from_millis(80), Duration::from_secs(60))
+        .unwrap();
+    let outlet = streams
+        .register("agent-1", "sub-1", "client-a")
+        .await
+        .unwrap();
+
+    // Rejects missing outletId.
+    let err = streams
+        .open_delta_publisher("missing-outlet", "agent-1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::StreamNotFound)
+    );
+
+    // Rejects empty outletId and empty agent_id.
+    let err = streams
+        .open_delta_publisher("", "agent-1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::StreamNotFound)
+    );
+    let err = streams.open_delta_publisher(&outlet, "").await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+
+    // Rejects cross-agent outletId.
+    let err = streams
+        .open_delta_publisher(&outlet, "agent-other")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::AgentMismatch)
+    );
+
+    // Succeeds for owning agent and delivers deltas to live subscribers.
+    let publisher = streams
+        .open_delta_publisher(&outlet, "agent-1")
+        .await
+        .unwrap();
+    let publisher_clone = publisher.clone();
+    let mut sub = streams.subscribe(&outlet).await.unwrap();
+
+    // Validates generation_id and kind on publish_delta.
+    let err = publisher
+        .publish_delta("", "delta", "ignored")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+    let err = publisher
+        .publish_delta("gen-1", "plan", "not-a-delta-kind")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+
+    // Empty valid text is a no-op.
+    publisher.publish_delta("gen-1", "delta", "").await.unwrap();
+
+    for (kind, text) in [
+        ("delta", "hello "),
+        ("reasoning", "thinking"),
+        ("tool", r#"{"name":"search"}"#),
+    ] {
+        publisher_clone
+            .publish_delta("gen-1", kind, text)
+            .await
+            .unwrap();
+        let sig = tokio::time::timeout(Duration::from_secs(1), sub.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig,
+            LiveSignal::Delta {
+                generation_id: "gen-1".into(),
+                kind: kind.into(),
+                text: text.into(),
+            }
+        );
+    }
+
+    // Never appends to the 24h durable stream.
+    assert!(streams.read(&outlet, "0-0").await.unwrap().is_empty());
+
+    // Direct Streams::publish_delta still checks ownership and refreshes TTL;
+    // wait past initial 80ms TTL without direct calls so lean publisher proves
+    // it does not refresh registration TTL.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let err = streams
+        .open_delta_publisher(&outlet, "agent-1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::StreamNotFound)
+    );
+
+    // Fresh outlet verifies direct Streams::publish_delta and Streams::publish stay unchanged.
+    let fresh = streams
+        .register("agent-1", "sub-1", "client-a")
+        .await
+        .unwrap();
+    let mut fresh_sub = streams.subscribe(&fresh).await.unwrap();
+    let err = streams
+        .publish_delta(&fresh, "agent-other", "gen-2", "delta", "blocked")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::AgentMismatch)
+    );
+    streams
+        .publish_delta(&fresh, "agent-1", "gen-2", "delta", "direct")
+        .await
+        .unwrap();
+    let sig = tokio::time::timeout(Duration::from_secs(1), fresh_sub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sig,
+        LiveSignal::Delta {
+            generation_id: "gen-2".into(),
+            kind: "delta".into(),
+            text: "direct".into(),
+        }
+    );
+    let reply_id = streams
+        .publish(&fresh, "agent-1", "gen-2", "reply", &json!({"ok": true}))
+        .await
+        .unwrap();
+    assert_eq!(streams.read(&fresh, "0-0").await.unwrap().len(), 1);
+    let wake = tokio::time::timeout(Duration::from_secs(1), fresh_sub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wake,
+        LiveSignal::DurableWake {
+            id: reply_id,
+            kind: "reply".into(),
+        }
+    );
+}

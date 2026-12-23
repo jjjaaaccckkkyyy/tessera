@@ -606,12 +606,18 @@ pub(crate) async fn subscribe_or_fallback(
                 outlet_id;
                 "outlet live subscribe failed; falling back to polling"
             );
-            Streams::memory()
-                .subscribe("")
-                .await
-                .expect("empty memory stream subscribe cannot fail")
+            tessera_transport::LiveSubscription::none()
         }
     }
+}
+
+pub(crate) fn fallback_poll_delay(base_ms: u64, jitter_ms: u64) -> Duration {
+    let jitter = if jitter_ms == 0 {
+        0
+    } else {
+        (uuid::Uuid::new_v4().as_u128() as u64) % jitter_ms
+    };
+    Duration::from_millis(base_ms + jitter)
 }
 
 async fn stream_outlet_sse(
@@ -622,12 +628,18 @@ async fn stream_outlet_sse(
     shutdown: CancellationToken,
 ) -> Response {
     // Subscribe BEFORE reading durable history so zero live signals or fast writes are missed.
-    let mut sub = subscribe_or_fallback(&streams, &outlet_id).await;
-    let poll = if sub.is_live() {
-        Duration::from_secs(5)
-    } else {
-        Duration::from_millis(250)
-    };
+    let sub = subscribe_or_fallback(&streams, &outlet_id).await;
+    stream_outlet_sse_with_sub(streams, sub, outlet_id, after, expires, shutdown)
+}
+
+fn stream_outlet_sse_with_sub(
+    streams: Streams,
+    mut sub: tessera_transport::LiveSubscription,
+    outlet_id: String,
+    after: String,
+    expires: u64,
+    shutdown: CancellationToken,
+) -> Response {
     let expiry_deadline = tokio::time::Instant::now().checked_add(remaining_until_expiry(expires));
     let events = async_stream::stream! {
         let mut after = after;
@@ -671,14 +683,13 @@ async fn stream_outlet_sse(
                                 );
                             }
                         },
-                        _ = tokio::time::sleep(poll) => break,
                     }
                 } else {
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break 'outer,
                         () = wait_for_expiry(expiry_deadline) => break 'outer,
-                        _ = tokio::time::sleep(poll) => break,
+                        _ = tokio::time::sleep(fallback_poll_delay(250, 50)) => break,
                     }
                 }
             }
@@ -1292,7 +1303,6 @@ async fn handle_send_prompt<I: Inlet>(
                                 }
                             }
                         }
-                        let poll = if sub.is_live() { Duration::from_secs(2) } else { Duration::from_millis(150) };
                         tokio::select! {
                             biased;
                             () = shutdown.cancelled() => break 'outer,
@@ -1315,7 +1325,7 @@ async fn handle_send_prompt<I: Inlet>(
                                 Some(LiveSignal::DurableWake { .. }) | None => {}
                                 _ => {}
                             },
-                            _ = tokio::time::sleep(poll) => {}
+                            _ = tokio::time::sleep(fallback_poll_delay(150, 30)), if !sub.is_live() => {}
                         }
                     }
                 };
@@ -1360,17 +1370,12 @@ async fn handle_send_prompt<I: Inlet>(
                         }
                     }
                 }
-                let poll = if sub.is_live() {
-                    Duration::from_secs(2)
-                } else {
-                    Duration::from_millis(150)
-                };
                 tokio::select! {
                     biased;
                     () = state.deps.shutdown.cancelled() => continue,
                     _ = tokio::time::sleep_until(deadline) => continue,
                     _sig = sub.recv(), if sub.is_live() => {}
-                    _ = tokio::time::sleep(poll) => {}
+                    _ = tokio::time::sleep(fallback_poll_delay(150, 30)), if !sub.is_live() => {}
                 }
             }
         },
@@ -1481,4 +1486,60 @@ pub(crate) fn service_unavailable() -> Response {
         Json(json!({"error": "service unavailable"})),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt as _;
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_outlet_sse_with_non_live_sub_delivers_reply_via_bounded_polling() {
+        let streams = Streams::memory();
+        let outlet_id = streams
+            .register("alice", "alice", "mcp-client")
+            .await
+            .unwrap();
+        let expires = chrono::Utc::now().timestamp().max(0) as u64 + 300;
+        let shutdown = CancellationToken::new();
+
+        let resp = stream_outlet_sse_with_sub(
+            streams.clone(),
+            tessera_transport::LiveSubscription::none(),
+            outlet_id.clone(),
+            "0-0".to_owned(),
+            expires,
+            shutdown.clone(),
+        );
+        let mut body = resp.into_body().into_data_stream();
+        let mut next_fut = std::pin::pin!(body.next());
+
+        // Advance past the initial read and first jittered fallback poll window (250..=299ms).
+        tokio::task::yield_now().await;
+        tokio::select! {
+            item = &mut next_fut => panic!("unexpected SSE frame before reply: {item:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(320)) => {}
+        }
+
+        streams
+            .publish(
+                &outlet_id,
+                "alice",
+                "gen-fallback-1",
+                "reply",
+                &json!({"generationId": "gen-fallback-1", "outcome": "delivered", "replyText": "polled-ok"}),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        let chunk = next_fut
+            .await
+            .expect("expected polled SSE stream item")
+            .expect("SSE body error");
+        let text = std::str::from_utf8(&chunk).unwrap();
+        assert!(text.contains("event: reply"), "got: {text}");
+        assert!(text.contains("\"replyText\":\"polled-ok\""), "got: {text}");
+        shutdown.cancel();
+    }
 }

@@ -10,4 +10,6 @@ This crate stores registered Outlet streams and the events clients can replay. I
 
 The [Redis backend](./src/redis.rs) enforces a rolling 24-hour replay window by default. Registration expiry is separate: successful ownership checks and publication refresh the registration, not the age of old events. The [memory backend](./src/memory.rs) supports tests without Redis.
 
+Live subscriptions on Redis share a single per-replica multiplexed [Pub/Sub actor](./src/redis/pubsub.rs) that fans out messages over per-channel broadcast queues, automatically reconnects with batched `SUBSCRIBE` and bounded backoff on drop, and emits a `"catchup"` `DurableWake` so consumers replay any missed durable events. Ephemeral deltas use [`Streams::open_delta_publisher`](./src/lib.rs) to validate ownership once at open time and issue lean `PUBLISH` calls without per-token TTL refreshes.
+
 Run `cargo test -p tessera-transport` for local checks. With [test Redis](../../README.md#test-tiers), run `cargo test -p tessera-transport --features it-redis`. The [HTTP tests](../tessera/tests/registered_outlets.rs) cover ownership and reconnects.

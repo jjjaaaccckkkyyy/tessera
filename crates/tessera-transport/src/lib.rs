@@ -38,10 +38,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use std::pin::Pin;
-
 use ::redis::aio::ConnectionManager;
-use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -89,6 +86,13 @@ pub enum LiveSignal {
 }
 
 impl LiveSignal {
+    pub(crate) fn catchup() -> Self {
+        Self::DurableWake {
+            id: String::new(),
+            kind: "catchup".to_owned(),
+        }
+    }
+
     /// Returns the generation identifier on a [`LiveSignal::Delta`].
     pub fn generation_id(&self) -> Option<&str> {
         match self {
@@ -105,7 +109,10 @@ pub struct LiveSubscription {
 
 enum LiveSubscriptionInner {
     Memory(tokio::sync::broadcast::Receiver<LiveSignal>),
-    Redis(Pin<Box<dyn Stream<Item = LiveSignal> + Send>>),
+    Mux {
+        rx: tokio::sync::broadcast::Receiver<LiveSignal>,
+        _guard: redis::MuxGuard,
+    },
     None,
 }
 
@@ -116,13 +123,17 @@ impl LiveSubscription {
         }
     }
 
-    pub(crate) fn redis(stream: Pin<Box<dyn Stream<Item = LiveSignal> + Send>>) -> Self {
+    pub(crate) fn mux(
+        rx: tokio::sync::broadcast::Receiver<LiveSignal>,
+        guard: redis::MuxGuard,
+    ) -> Self {
         Self {
-            inner: LiveSubscriptionInner::Redis(stream),
+            inner: LiveSubscriptionInner::Mux { rx, _guard: guard },
         }
     }
 
-    pub(crate) fn none() -> Self {
+    /// Creates a non-live subscription for callers falling back to bounded polling.
+    pub fn none() -> Self {
         Self {
             inner: LiveSubscriptionInner::None,
         }
@@ -136,24 +147,23 @@ impl LiveSubscription {
     /// Awaits the next live signal, or returns `None` when no live channel is active
     /// or the underlying channel closed.
     pub async fn recv(&mut self) -> Option<LiveSignal> {
-        use futures::StreamExt as _;
-        match &mut self.inner {
-            LiveSubscriptionInner::Memory(rx) => match rx.recv().await {
-                Ok(sig) => Some(sig),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    log::trace!(skipped; "live subscription lagged; emitting catchup wake");
-                    Some(LiveSignal::DurableWake {
-                        id: String::new(),
-                        kind: "catchup".to_owned(),
-                    })
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    log::trace!("live subscription closed");
-                    None
-                }
-            },
-            LiveSubscriptionInner::Redis(stream) => stream.next().await,
-            LiveSubscriptionInner::None => None,
+        let result = match &mut self.inner {
+            LiveSubscriptionInner::Memory(rx) | LiveSubscriptionInner::Mux { rx, .. } => {
+                rx.recv().await
+            }
+            LiveSubscriptionInner::None => return None,
+        };
+        match result {
+            Ok(sig) => Some(sig),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                log::trace!(skipped; "live subscription lagged; emitting catchup wake");
+                Some(LiveSignal::catchup())
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                log::trace!("live subscription closed");
+                self.inner = LiveSubscriptionInner::None;
+                None
+            }
         }
     }
 }
@@ -300,6 +310,68 @@ impl Config {
 
     pub(crate) fn reply_ttl_ms(self) -> u64 {
         self.registration_ttl_ms.max(self.event_retention_ms)
+    }
+}
+
+/// Verified handle for publishing ephemeral live deltas (`"delta"`,
+/// `"reasoning"`, or `"tool"`) to one outlet without repeating ownership
+/// checks or TTL writes on every token.
+///
+/// Obtained from [`Streams::open_delta_publisher`], which verifies outlet
+/// registration and owning `agent_id` once at open time.
+#[derive(Clone)]
+pub struct DeltaPublisher {
+    backend: DeltaPublisherBackend,
+}
+
+#[derive(Clone)]
+enum DeltaPublisherBackend {
+    Redis(redis::RedisDeltaPublisher),
+    Memory(memory::MemoryDeltaPublisher),
+}
+
+impl fmt::Debug for DeltaPublisher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match &self.backend {
+            DeltaPublisherBackend::Redis(_) => "redis",
+            DeltaPublisherBackend::Memory(_) => "memory",
+        };
+        f.debug_struct("DeltaPublisher")
+            .field("backend", &kind)
+            .finish()
+    }
+}
+
+impl DeltaPublisher {
+    /// Publishes an ephemeral live delta (`"delta"`, `"reasoning"`, or `"tool"`)
+    /// to connected SSE listeners without writing to the 24-hour replay stream.
+    ///
+    /// Empty `text` is ignored as a no-op after validating `generation_id` and `kind`.
+    pub async fn publish_delta(
+        &self,
+        generation_id: &str,
+        kind: &str,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        if generation_id.is_empty() {
+            return Err(TransportError::InvalidInput {
+                message: "generation_id must not be empty".into(),
+            }
+            .into());
+        }
+        validate_delta_kind(kind)?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        let signal = LiveSignal::Delta {
+            generation_id: generation_id.to_owned(),
+            kind: kind.to_owned(),
+            text: text.to_owned(),
+        };
+        match &self.backend {
+            DeltaPublisherBackend::Redis(r) => r.publish_delta(&signal).await,
+            DeltaPublisherBackend::Memory(m) => m.publish_delta(signal),
+        }
     }
 }
 
@@ -493,6 +565,28 @@ impl Streams {
         Ok(id)
     }
 
+    /// Verifies that `id` is registered to `agent_id` once and returns a lean
+    /// [`DeltaPublisher`] that emits ephemeral deltas without per-token
+    /// ownership checks or TTL refreshes.
+    pub async fn open_delta_publisher(
+        &self,
+        id: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<DeltaPublisher> {
+        validate_stream_target(id, agent_id)?;
+        match self.registered_agent(id).await? {
+            Some(owner) if owner == agent_id => {}
+            Some(_) => return Err(TransportError::AgentMismatch.into()),
+            None => return Err(TransportError::StreamNotFound.into()),
+        }
+        let backend = match &self.backend {
+            Backend::Redis(r) => DeltaPublisherBackend::Redis(r.delta_publisher(id)),
+            Backend::Memory(m) => DeltaPublisherBackend::Memory(m.delta_publisher(id)),
+        };
+        log::debug!(outlet_id = id, agent_id; "outlet delta publisher opened");
+        Ok(DeltaPublisher { backend })
+    }
+
     /// Publishes an ephemeral live agent delta (`"delta"`, `"reasoning"`, or
     /// `"tool"`) to connected SSE listeners without writing to the 24-hour
     /// replay stream.
@@ -633,15 +727,7 @@ impl Streams {
         kind: &str,
         payload: &Value,
     ) -> anyhow::Result<String> {
-        if id.is_empty() {
-            return Err(TransportError::StreamNotFound.into());
-        }
-        if agent_id.is_empty() {
-            return Err(TransportError::InvalidInput {
-                message: "agent_id must not be empty".into(),
-            }
-            .into());
-        }
+        validate_stream_target(id, agent_id)?;
         if generation_id.is_empty() {
             return Err(TransportError::InvalidInput {
                 message: "generation_id must not be empty".into(),
@@ -703,6 +789,30 @@ impl Streams {
             "outlet stream read"
         );
         Ok(events)
+    }
+}
+
+fn validate_stream_target(id: &str, agent_id: &str) -> anyhow::Result<()> {
+    if id.is_empty() {
+        return Err(TransportError::StreamNotFound.into());
+    }
+    if agent_id.is_empty() {
+        return Err(TransportError::InvalidInput {
+            message: "agent_id must not be empty".into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_delta_kind(kind: &str) -> Result<(), TransportError> {
+    match kind {
+        "delta" | "reasoning" | "tool" => Ok(()),
+        _ => Err(TransportError::InvalidInput {
+            message: format!(
+                "invalid delta kind {kind:?}; expected \"delta\", \"reasoning\", or \"tool\""
+            ),
+        }),
     }
 }
 
@@ -1035,5 +1145,19 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn closed_memory_subscription_transitions_to_not_live() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<LiveSignal>(4);
+        let mut sub = LiveSubscription::memory(rx);
+        assert!(sub.is_live());
+        drop(tx);
+        assert_eq!(sub.recv().await, None);
+        assert!(
+            !sub.is_live(),
+            "closed memory subscription must transition to non-live"
+        );
+        assert_eq!(sub.recv().await, None);
     }
 }

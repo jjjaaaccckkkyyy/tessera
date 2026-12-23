@@ -5,8 +5,9 @@ mod signal;
 mod test_it;
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
+use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -34,6 +35,43 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run CI parity checks (fmt, check, clippy -D warnings, and test-it).
+    CiCheck {
+        /// Arguments forwarded to `cargo xtask test-it`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+fn run_cargo_gate(root: &Path, args: &[&str]) -> anyhow::Result<()> {
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args(args)
+        .status()
+        .with_context(|| format!("running cargo {}", args.join(" ")))?;
+    if !status.success() {
+        bail!("cargo {} exited with {status}", args.join(" "));
+    }
+    Ok(())
+}
+
+fn run_ci_check(root: &Path, args: &[String]) -> anyhow::Result<()> {
+    run_cargo_gate(root, &["fmt", "--check"])?;
+    run_cargo_gate(root, &["check", "--workspace", "--all-targets"])?;
+    run_cargo_gate(
+        root,
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--features",
+            "tessera/it-sqs",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    test_it::run_test_it(root, std::env::vars().collect(), args)
 }
 
 fn workspace_root() -> PathBuf {
@@ -55,6 +93,7 @@ fn main() -> ExitCode {
         // Do not load `.env` for test-it: dev settings (KMS alias, origins, RUST_LOG)
         // must not leak into hermetic or integration tests.
         Cmd::TestIt { args } => test_it::run_test_it(&root, std::env::vars().collect(), &args),
+        Cmd::CiCheck { args } => run_ci_check(&root, &args),
     };
 
     match result {
