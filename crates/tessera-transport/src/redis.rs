@@ -182,6 +182,26 @@ return redis.call('XRANGE', KEYS[1], start_bound, '+', 'COUNT', tonumber(ARGV[4]
 });
 
 #[derive(Clone)]
+pub(crate) struct RedisDeltaPublisher {
+    redis: ConnectionManager,
+    channel: String,
+}
+
+impl RedisDeltaPublisher {
+    pub(crate) async fn publish_delta(&self, signal: &LiveSignal) -> anyhow::Result<()> {
+        let payload = serde_json::to_string(signal).context("serialize live delta signal")?;
+        let mut con = self.redis.clone();
+        redis::cmd("PUBLISH")
+            .arg(&self.channel)
+            .arg(&payload)
+            .query_async::<()>(&mut con)
+            .await
+            .context("publish live delta to redis")?;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct RedisBackend {
     redis: ConnectionManager,
     client: Option<::redis::Client>,
@@ -372,6 +392,13 @@ impl RedisBackend {
             .await
             .context("lookup registered outlet agent in redis")?;
         Ok(agent)
+    }
+
+    pub(crate) fn delta_publisher(&self, id: &str) -> RedisDeltaPublisher {
+        RedisDeltaPublisher {
+            redis: self.redis.clone(),
+            channel: self.live_channel(id),
+        }
     }
 
     pub(crate) async fn publish_delta(

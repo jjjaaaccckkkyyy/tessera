@@ -303,6 +303,68 @@ impl Config {
     }
 }
 
+/// Verified handle for publishing ephemeral live deltas (`"delta"`,
+/// `"reasoning"`, or `"tool"`) to one outlet without repeating ownership
+/// checks or TTL writes on every token.
+///
+/// Obtained from [`Streams::open_delta_publisher`], which verifies outlet
+/// registration and owning `agent_id` once at open time.
+#[derive(Clone)]
+pub struct DeltaPublisher {
+    backend: DeltaPublisherBackend,
+}
+
+#[derive(Clone)]
+enum DeltaPublisherBackend {
+    Redis(redis::RedisDeltaPublisher),
+    Memory(memory::MemoryDeltaPublisher),
+}
+
+impl fmt::Debug for DeltaPublisher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match &self.backend {
+            DeltaPublisherBackend::Redis(_) => "redis",
+            DeltaPublisherBackend::Memory(_) => "memory",
+        };
+        f.debug_struct("DeltaPublisher")
+            .field("backend", &kind)
+            .finish()
+    }
+}
+
+impl DeltaPublisher {
+    /// Publishes an ephemeral live delta (`"delta"`, `"reasoning"`, or `"tool"`)
+    /// to connected SSE listeners without writing to the 24-hour replay stream.
+    ///
+    /// Empty `text` is ignored as a no-op after validating `generation_id` and `kind`.
+    pub async fn publish_delta(
+        &self,
+        generation_id: &str,
+        kind: &str,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        if generation_id.is_empty() {
+            return Err(TransportError::InvalidInput {
+                message: "generation_id must not be empty".into(),
+            }
+            .into());
+        }
+        validate_delta_kind(kind)?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        let signal = LiveSignal::Delta {
+            generation_id: generation_id.to_owned(),
+            kind: kind.to_owned(),
+            text: text.to_owned(),
+        };
+        match &self.backend {
+            DeltaPublisherBackend::Redis(r) => r.publish_delta(&signal).await,
+            DeltaPublisherBackend::Memory(m) => m.publish_delta(signal),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Backend {
     Redis(redis::RedisBackend),
@@ -493,6 +555,28 @@ impl Streams {
         Ok(id)
     }
 
+    /// Verifies that `id` is registered to `agent_id` once and returns a lean
+    /// [`DeltaPublisher`] that emits ephemeral deltas without per-token
+    /// ownership checks or TTL refreshes.
+    pub async fn open_delta_publisher(
+        &self,
+        id: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<DeltaPublisher> {
+        validate_stream_target(id, agent_id)?;
+        match self.registered_agent(id).await? {
+            Some(owner) if owner == agent_id => {}
+            Some(_) => return Err(TransportError::AgentMismatch.into()),
+            None => return Err(TransportError::StreamNotFound.into()),
+        }
+        let backend = match &self.backend {
+            Backend::Redis(r) => DeltaPublisherBackend::Redis(r.delta_publisher(id)),
+            Backend::Memory(m) => DeltaPublisherBackend::Memory(m.delta_publisher(id)),
+        };
+        log::debug!(outlet_id = id, agent_id; "outlet delta publisher opened");
+        Ok(DeltaPublisher { backend })
+    }
+
     /// Publishes an ephemeral live agent delta (`"delta"`, `"reasoning"`, or
     /// `"tool"`) to connected SSE listeners without writing to the 24-hour
     /// replay stream.
@@ -633,15 +717,7 @@ impl Streams {
         kind: &str,
         payload: &Value,
     ) -> anyhow::Result<String> {
-        if id.is_empty() {
-            return Err(TransportError::StreamNotFound.into());
-        }
-        if agent_id.is_empty() {
-            return Err(TransportError::InvalidInput {
-                message: "agent_id must not be empty".into(),
-            }
-            .into());
-        }
+        validate_stream_target(id, agent_id)?;
         if generation_id.is_empty() {
             return Err(TransportError::InvalidInput {
                 message: "generation_id must not be empty".into(),
@@ -703,6 +779,30 @@ impl Streams {
             "outlet stream read"
         );
         Ok(events)
+    }
+}
+
+fn validate_stream_target(id: &str, agent_id: &str) -> anyhow::Result<()> {
+    if id.is_empty() {
+        return Err(TransportError::StreamNotFound.into());
+    }
+    if agent_id.is_empty() {
+        return Err(TransportError::InvalidInput {
+            message: "agent_id must not be empty".into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_delta_kind(kind: &str) -> Result<(), TransportError> {
+    match kind {
+        "delta" | "reasoning" | "tool" => Ok(()),
+        _ => Err(TransportError::InvalidInput {
+            message: format!(
+                "invalid delta kind {kind:?}; expected \"delta\", \"reasoning\", or \"tool\""
+            ),
+        }),
     }
 }
 
