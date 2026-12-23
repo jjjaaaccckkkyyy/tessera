@@ -1060,7 +1060,7 @@ async function main() {
           }
         }
         const stillStreaming = await page
-          .getByText(/Steering active turn|Turn running/i)
+          .getByText(/Guiding @|Reply in progress/i)
           .isVisible()
           .catch(() => false);
         if (aiTexts.length > 0 && !stillStreaming) {
@@ -1068,7 +1068,7 @@ async function main() {
           if (candidate.includes("online") || candidate.includes("Isoquant") || candidate.includes("failed") || candidate.length > 15) {
             await sleep(1500);
             const stillRunning2 = await page
-              .getByText(/Steering active turn|Turn running/i)
+              .getByText(/Guiding @|Reply in progress/i)
               .isVisible()
               .catch(() => false);
             if (!stillRunning2) {

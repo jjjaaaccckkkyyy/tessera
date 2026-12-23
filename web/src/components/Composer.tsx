@@ -323,13 +323,13 @@ export function Composer({
               : effectiveSteering
                 ? {
                     backgroundColor: "var(--status-warn)",
-                    color: "#FFFFFF",
+                    color: "var(--accent-ink)",
                     boxShadow: "var(--shadow-card)",
                   }
                 : {
                     backgroundColor: "var(--accent)",
                     backgroundImage: "var(--btn-primary-grad)",
-                    color: "#FFFFFF",
+                    color: "var(--accent-ink)",
                     boxShadow: "var(--shadow-btn-primary)",
                   }
           }
