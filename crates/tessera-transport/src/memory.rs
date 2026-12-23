@@ -11,6 +11,26 @@ use crate::{
 const BROADCAST_CAPACITY: usize = 512;
 
 #[derive(Clone)]
+pub(crate) struct MemoryDeltaPublisher {
+    backend: MemoryBackend,
+    id: String,
+}
+
+impl MemoryDeltaPublisher {
+    pub(crate) fn publish_delta(&self, signal: LiveSignal) -> anyhow::Result<()> {
+        let guard = self
+            .backend
+            .state
+            .lock()
+            .expect("memory stream lock poisoned");
+        if let Some(tx) = guard.channels.get(&self.id) {
+            let _ = tx.send(signal);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct MemoryBackend {
     state: Arc<Mutex<MemoryState>>,
     now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -239,6 +259,13 @@ impl MemoryBackend {
             return Ok(None);
         }
         Ok(Some(reg.agent_id.clone()))
+    }
+
+    pub(crate) fn delta_publisher(&self, id: &str) -> MemoryDeltaPublisher {
+        MemoryDeltaPublisher {
+            backend: self.clone(),
+            id: id.to_owned(),
+        }
     }
 
     pub(crate) fn publish_delta(

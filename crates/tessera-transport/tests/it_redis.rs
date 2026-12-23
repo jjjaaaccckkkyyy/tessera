@@ -12,7 +12,7 @@ use redis::aio::ConnectionManager;
 use serde_json::json;
 use tessera_transport::{
     DEFAULT_EVENT_RETENTION_SECONDS, DEFAULT_READ_LIMIT, DEFAULT_REGISTRATION_TTL_SECONDS, Event,
-    Streams, TransportError,
+    LiveSignal, Streams, TransportError,
 };
 
 const TESSERA_DBS: std::ops::RangeInclusive<i64> = 25..=31;
@@ -41,6 +41,7 @@ fn run_prefix() -> String {
 }
 
 struct Harness {
+    client: redis::Client,
     redis: ConnectionManager,
     prefix: String,
 }
@@ -53,6 +54,7 @@ impl Harness {
             .await
             .expect("connect to test redis");
         Self {
+            client,
             redis,
             prefix: run_prefix(),
         }
@@ -60,6 +62,74 @@ impl Harness {
 
     fn streams(&self) -> Streams {
         Streams::redis(self.redis.clone(), &self.prefix)
+    }
+
+    fn streams_with_pubsub(&self) -> Streams {
+        Streams::redis_with_pubsub(self.redis.clone(), self.client.clone(), &self.prefix)
+    }
+
+    async fn commandstat_calls(&self, cmd: &str) -> u64 {
+        let info: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(&mut self.redis.clone())
+            .await
+            .unwrap();
+        let prefix = format!("cmdstat_{cmd}:calls=");
+        info.lines()
+            .find_map(|line| {
+                line.strip_prefix(&prefix)
+                    .and_then(|rest| rest.split(',').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    fn live_channel(&self, id: &str) -> String {
+        format!("{}outlet:live:{id}", self.prefix)
+    }
+
+    async fn pubsub_numsub(&self, channel: &str) -> i64 {
+        let mut reply: Vec<redis::Value> = redis::cmd("PUBSUB")
+            .arg("NUMSUB")
+            .arg(channel)
+            .query_async(&mut self.redis.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply.len(), 2, "unexpected PUBSUB NUMSUB reply: {reply:?}");
+        redis::from_redis_value(reply.swap_remove(1)).unwrap()
+    }
+
+    async fn pubsub_client_count(&self) -> usize {
+        let raw: String = redis::cmd("CLIENT")
+            .arg("LIST")
+            .arg("TYPE")
+            .arg("pubsub")
+            .query_async(&mut self.redis.clone())
+            .await
+            .unwrap();
+        raw.lines().filter(|l| !l.trim().is_empty()).count()
+    }
+
+    async fn wait_for_numsub(&self, channel: &str, expected: i64, timeout: Duration) -> i64 {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let count = self.pubsub_numsub(channel).await;
+            if count == expected || tokio::time::Instant::now() >= deadline {
+                return count;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_for_pubsub_clients(&self, expected: usize, timeout: Duration) -> usize {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let count = self.pubsub_client_count().await;
+            if count == expected || tokio::time::Instant::now() >= deadline {
+                return count;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     fn reg_key(&self, id: &str) -> String {
@@ -614,6 +684,459 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
             .is_err()
     );
     assert!(streams.ensure_for_agent("agent-1", "", "").await.is_err());
+
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn redis_open_delta_publisher_uses_plain_publish_and_preserves_direct_and_durable_apis() {
+    use tessera_transport::LiveSignal;
+
+    let h = Harness::new().await;
+    let streams = h
+        .streams_with_pubsub()
+        .with_ttls(Duration::from_secs(2), Duration::from_secs(60))
+        .unwrap();
+
+    let id = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+
+    // Missing and cross-agent outlets fail closed at open time.
+    let err = streams
+        .open_delta_publisher("missing-outlet", "agent-1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::StreamNotFound)
+    );
+    let err = streams
+        .open_delta_publisher(&id, "agent-other")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::AgentMismatch)
+    );
+    let err = streams.open_delta_publisher(&id, "").await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+
+    let publisher = streams.open_delta_publisher(&id, "agent-1").await.unwrap();
+    let mut sub = streams.subscribe(&id).await.unwrap();
+    assert!(sub.is_live());
+
+    // Invalid delta arguments fail without publishing.
+    assert!(matches!(
+        publisher
+            .publish_delta("", "delta", "x")
+            .await
+            .unwrap_err()
+            .downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        publisher
+            .publish_delta("gen-1", "reply", "x")
+            .await
+            .unwrap_err()
+            .downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+
+    let publish_before = h.commandstat_calls("publish").await;
+
+    // Wait 1.2s before emitting through DeltaPublisher so an unintended EXPIRE
+    // would extend the 2s registration TTL past our follow-up check.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    for (kind, text) in [
+        ("delta", "hello "),
+        ("reasoning", "plan "),
+        ("tool", r#"{"name":"lookup"}"#),
+    ] {
+        publisher.publish_delta("gen-1", kind, text).await.unwrap();
+        let sig = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig,
+            LiveSignal::Delta {
+                generation_id: "gen-1".into(),
+                kind: kind.into(),
+                text: text.into(),
+            }
+        );
+    }
+
+    let publish_after = h.commandstat_calls("publish").await;
+    assert!(
+        publish_after >= publish_before + 3,
+        "expected plain PUBLISH calls >= 3 (before={publish_before}, after={publish_after})"
+    );
+
+    // Ephemeral deltas never append to the durable 24h Redis Stream.
+    assert_eq!(h.xlen(&h.stream_key(&id)).await, 0);
+
+    // Registration expires on schedule because DeltaPublisher does not execute EXPIRE.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(streams.registered_agent(&id).await.unwrap(), None);
+    let err = streams
+        .open_delta_publisher(&id, "agent-1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::StreamNotFound)
+    );
+
+    // Direct Streams::publish_delta and durable Streams::publish retain ownership & durability.
+    let id2 = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let mut sub2 = streams.subscribe(&id2).await.unwrap();
+    let err = streams
+        .publish_delta(&id2, "agent-other", "gen-2", "delta", "blocked")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::AgentMismatch)
+    );
+    streams
+        .publish_delta(&id2, "agent-1", "gen-2", "delta", "direct")
+        .await
+        .unwrap();
+    let sig = tokio::time::timeout(Duration::from_secs(2), sub2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sig,
+        LiveSignal::Delta {
+            generation_id: "gen-2".into(),
+            kind: "delta".into(),
+            text: "direct".into(),
+        }
+    );
+    assert_eq!(h.xlen(&h.stream_key(&id2)).await, 0);
+
+    let reply_id = streams
+        .publish(&id2, "agent-1", "gen-2", "reply", &json!({"ok": true}))
+        .await
+        .unwrap();
+    assert_eq!(h.xlen(&h.stream_key(&id2)).await, 1);
+    let wake = tokio::time::timeout(Duration::from_secs(2), sub2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wake,
+        LiveSignal::DurableWake {
+            id: reply_id,
+            kind: "reply".into(),
+        }
+    );
+
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn redis_pubsub_shares_single_connection_across_concurrent_subscriptions() {
+    let h = Harness::new().await;
+    let base_clients = h.pubsub_client_count().await;
+    let streams = h.streams_with_pubsub();
+
+    // Register 6 distinct outlets and open 2 subscribers per outlet concurrently (12 total).
+    let mut outlets = Vec::new();
+    for i in 0..6 {
+        let id = streams
+            .register(&format!("agent-{i}"), &format!("sub-{i}"), "client-web")
+            .await
+            .unwrap();
+        outlets.push((i, id));
+    }
+
+    let mut joins = Vec::new();
+    for (i, id) in &outlets {
+        for _ in 0..2 {
+            let s = streams.clone();
+            let oid = id.clone();
+            let idx = *i;
+            joins.push(tokio::spawn(async move {
+                let sub = s.subscribe(&oid).await.unwrap();
+                (idx, oid, sub)
+            }));
+        }
+    }
+
+    let mut subs = Vec::new();
+    for j in joins {
+        subs.push(j.await.unwrap());
+    }
+
+    // All 12 subscriptions across 6 distinct channels must share exactly 1 Redis Pub/Sub TCP connection.
+    let active_clients = h.pubsub_client_count().await;
+    assert_eq!(
+        active_clients,
+        base_clients + 1,
+        "expected exactly 1 Redis Pub/Sub connection for 12 subscriptions across 6 outlets"
+    );
+
+    // Every channel must have exactly 1 server-side Redis subscriber (ref-counted locally).
+    for (_, id) in &outlets {
+        assert_eq!(h.pubsub_numsub(&h.live_channel(id)).await, 1);
+    }
+
+    // Immediate post-subscribe publish must reach every subscriber (subscribe-before-read ordering).
+    for (i, id) in &outlets {
+        streams
+            .publish_delta(
+                id,
+                &format!("agent-{i}"),
+                &format!("gen-{i}"),
+                "delta",
+                &format!("hello-{i}"),
+            )
+            .await
+            .unwrap();
+    }
+    for (idx, _, sub) in &mut subs {
+        let sig = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("timed out waiting for immediate post-subscribe delta")
+            .expect("subscription closed unexpectedly");
+        assert_eq!(
+            sig,
+            LiveSignal::Delta {
+                generation_id: format!("gen-{idx}"),
+                kind: "delta".to_owned(),
+                text: format!("hello-{idx}"),
+            }
+        );
+    }
+
+    drop(subs);
+    for (_, id) in &outlets {
+        assert_eq!(
+            h.wait_for_numsub(&h.live_channel(id), 0, Duration::from_secs(2))
+                .await,
+            0
+        );
+    }
+
+    drop(streams);
+    assert_eq!(
+        h.wait_for_pubsub_clients(base_clients, Duration::from_secs(2))
+            .await,
+        base_clients
+    );
+
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn redis_pubsub_refcounts_local_fanout_and_unsubscribes_on_last_drop() {
+    let h = Harness::new().await;
+    let streams = h.streams_with_pubsub();
+    let id = streams
+        .register("agent-1", "sub-1", "client-web")
+        .await
+        .unwrap();
+    let channel = h.live_channel(&id);
+
+    let mut sub1 = streams.subscribe(&id).await.unwrap();
+    let mut sub2 = streams.clone().subscribe(&id).await.unwrap();
+    assert!(sub1.is_live());
+    assert!(sub2.is_live());
+    assert_eq!(h.pubsub_numsub(&channel).await, 1);
+
+    // Publish ephemeral delta + durable plan event; both local subscribers must receive both.
+    streams
+        .publish_delta(&id, "agent-1", "gen-1", "delta", "chunk-1")
+        .await
+        .unwrap();
+    let plan_id = streams
+        .publish(&id, "agent-1", "gen-1", "plan", &json!({"step": 1}))
+        .await
+        .unwrap();
+
+    for (name, sub) in [("sub1", &mut sub1), ("sub2", &mut sub2)] {
+        let delta = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{name} timed out waiting for delta"))
+            .unwrap_or_else(|| panic!("{name} closed before delta"));
+        assert_eq!(
+            delta,
+            LiveSignal::Delta {
+                generation_id: "gen-1".to_owned(),
+                kind: "delta".to_owned(),
+                text: "chunk-1".to_owned(),
+            }
+        );
+
+        let wake = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{name} timed out waiting for durable wake"))
+            .unwrap_or_else(|| panic!("{name} closed before durable wake"));
+        assert_eq!(
+            wake,
+            LiveSignal::DurableWake {
+                id: plan_id.clone(),
+                kind: "plan".to_owned(),
+            }
+        );
+    }
+
+    // Dropping one subscriber keeps the Redis subscription alive and delivery working for sub2.
+    drop(sub1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.pubsub_numsub(&channel).await, 1);
+
+    streams
+        .publish_delta(&id, "agent-1", "gen-1", "delta", "chunk-2")
+        .await
+        .unwrap();
+    let reply_id = streams
+        .publish(&id, "agent-1", "gen-1", "reply", &json!({"done": true}))
+        .await
+        .unwrap();
+
+    let delta2 = tokio::time::timeout(Duration::from_secs(2), sub2.recv())
+        .await
+        .expect("sub2 timed out waiting for chunk-2")
+        .expect("sub2 closed before chunk-2");
+    assert_eq!(
+        delta2,
+        LiveSignal::Delta {
+            generation_id: "gen-1".to_owned(),
+            kind: "delta".to_owned(),
+            text: "chunk-2".to_owned(),
+        }
+    );
+    let reply_wake = tokio::time::timeout(Duration::from_secs(2), sub2.recv())
+        .await
+        .expect("sub2 timed out waiting for reply wake")
+        .expect("sub2 closed before reply wake");
+    assert_eq!(
+        reply_wake,
+        LiveSignal::DurableWake {
+            id: reply_id,
+            kind: "reply".to_owned(),
+        }
+    );
+
+    // Dropping the final local subscriber unsubscribes from Redis.
+    drop(sub2);
+    assert_eq!(
+        h.wait_for_numsub(&channel, 0, Duration::from_secs(2)).await,
+        0
+    );
+
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn redis_pubsub_isolates_slow_consumer_with_catchup_wake() {
+    let h = Harness::new().await;
+    let streams = h.streams_with_pubsub();
+    let outlet_a = streams
+        .register("agent-a", "sub-a", "client-web")
+        .await
+        .unwrap();
+    let outlet_b = streams
+        .register("agent-b", "sub-b", "client-web")
+        .await
+        .unwrap();
+
+    let mut sub_a = streams.subscribe(&outlet_a).await.unwrap();
+    let mut sub_b = streams.subscribe(&outlet_b).await.unwrap();
+
+    // Flood >256 deltas on outlet_a without draining sub_a.
+    for i in 0..300 {
+        streams
+            .publish_delta(
+                &outlet_a,
+                "agent-a",
+                "gen-a",
+                "delta",
+                &format!("flood-{i}"),
+            )
+            .await
+            .unwrap();
+    }
+
+    // outlet_b must still receive its delta immediately without stalling.
+    streams
+        .publish_delta(&outlet_b, "agent-b", "gen-b", "delta", "fast-path")
+        .await
+        .unwrap();
+    let b_sig = tokio::time::timeout(Duration::from_secs(2), sub_b.recv())
+        .await
+        .expect("outlet_b stalled behind slow outlet_a consumer")
+        .expect("sub_b closed unexpectedly");
+    assert_eq!(
+        b_sig,
+        LiveSignal::Delta {
+            generation_id: "gen-b".to_owned(),
+            kind: "delta".to_owned(),
+            text: "fast-path".to_owned(),
+        }
+    );
+
+    // Reading sub_a must yield a catch-up DurableWake indicating lag.
+    let a_sig = tokio::time::timeout(Duration::from_secs(2), sub_a.recv())
+        .await
+        .expect("sub_a timed out waiting for catch-up wake")
+        .expect("sub_a closed unexpectedly");
+    assert_eq!(
+        a_sig,
+        LiveSignal::DurableWake {
+            id: String::new(),
+            kind: "catchup".to_owned(),
+        }
+    );
+
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn redis_pubsub_clean_shutdown_closes_connection_when_last_handle_drops() {
+    let h = Harness::new().await;
+    let base_clients = h.pubsub_client_count().await;
+
+    let streams = h.streams_with_pubsub();
+    let id = streams
+        .register("agent-1", "sub-1", "client-web")
+        .await
+        .unwrap();
+    let channel = h.live_channel(&id);
+
+    let sub = streams.subscribe(&id).await.unwrap();
+    assert_eq!(h.pubsub_client_count().await, base_clients + 1);
+    assert_eq!(h.pubsub_numsub(&channel).await, 1);
+
+    // Dropping Streams while LiveSubscription is still alive keeps the connection active.
+    drop(streams);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.pubsub_client_count().await, base_clients + 1);
+
+    // Dropping the final LiveSubscription exits the mux task and closes the Redis Pub/Sub connection.
+    drop(sub);
+    assert_eq!(
+        h.wait_for_numsub(&channel, 0, Duration::from_secs(2)).await,
+        0
+    );
+    assert_eq!(
+        h.wait_for_pubsub_clients(base_clients, Duration::from_secs(2))
+            .await,
+        base_clients
+    );
 
     h.teardown().await;
 }

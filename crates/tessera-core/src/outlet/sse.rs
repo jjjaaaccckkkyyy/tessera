@@ -1,5 +1,5 @@
 use serde_json::Value;
-use tessera_transport::{Streams, TransportError};
+use tessera_transport::{DeltaPublisher, Streams, TransportError};
 
 use super::{
     BoxFuture, CallbackBody, DEFAULT_OUTLET_SERVICE, OutletError, OutletEvent, OutletService,
@@ -63,32 +63,46 @@ impl OutletService for SseService {
                     reason: "outlet.target.outletId: sse target requires non-empty outletId".into(),
                 });
             };
-            match self.streams.registered_agent(outlet_id).await {
-                Ok(Some(owner)) if owner == open.agent_id => Ok(Box::new(SseSink {
-                    streams: self.streams.clone(),
-                    outlet_id: outlet_id.to_owned(),
-                    agent_id: open.agent_id.clone(),
-                    attempt_id: open.attempt_id.clone(),
-                })
-                    as Box<dyn OutletSink>),
-                Ok(Some(_)) => Err(OutletError::Permanent {
-                    code: "agent_mismatch",
-                    reason: format!(
-                        "outlet.target.outletId: stream {outlet_id:?} belongs to another agent"
-                    ),
-                }),
-                Ok(None) => Err(OutletError::Permanent {
-                    code: "stream_not_found",
-                    reason: format!("outlet.target.outletId: stream {outlet_id:?} not found"),
-                }),
-                Err(err) => Err(classify_transport_error(err)),
-            }
+            let delta_pub = match self
+                .streams
+                .open_delta_publisher(outlet_id, &open.agent_id)
+                .await
+            {
+                Ok(publisher) => publisher,
+                Err(err) => match err.downcast_ref::<TransportError>() {
+                    Some(TransportError::StreamNotFound) => {
+                        return Err(OutletError::Permanent {
+                            code: "stream_not_found",
+                            reason: format!(
+                                "outlet.target.outletId: stream {outlet_id:?} not found"
+                            ),
+                        });
+                    }
+                    Some(TransportError::AgentMismatch) => {
+                        return Err(OutletError::Permanent {
+                            code: "agent_mismatch",
+                            reason: format!(
+                                "outlet.target.outletId: stream {outlet_id:?} belongs to another agent"
+                            ),
+                        });
+                    }
+                    _ => return Err(classify_transport_error(err)),
+                },
+            };
+            Ok(Box::new(SseSink {
+                streams: self.streams.clone(),
+                delta_pub,
+                outlet_id: outlet_id.to_owned(),
+                agent_id: open.agent_id.clone(),
+                attempt_id: open.attempt_id.clone(),
+            }) as Box<dyn OutletSink>)
         })
     }
 }
 
 struct SseSink {
     streams: Streams,
+    delta_pub: DeltaPublisher,
     outlet_id: String,
     agent_id: String,
     attempt_id: String,
@@ -99,26 +113,14 @@ impl OutletSink for SseSink {
         Box::pin(async move {
             match event {
                 OutletEvent::Delta(text) => {
-                    self.streams
-                        .publish_delta(
-                            &self.outlet_id,
-                            &self.agent_id,
-                            &self.attempt_id,
-                            "delta",
-                            &text,
-                        )
+                    self.delta_pub
+                        .publish_delta(&self.attempt_id, "delta", &text)
                         .await
                         .map_err(classify_transport_error)?;
                 }
                 OutletEvent::Reasoning(text) => {
-                    self.streams
-                        .publish_delta(
-                            &self.outlet_id,
-                            &self.agent_id,
-                            &self.attempt_id,
-                            "reasoning",
-                            &text,
-                        )
+                    self.delta_pub
+                        .publish_delta(&self.attempt_id, "reasoning", &text)
                         .await
                         .map_err(classify_transport_error)?;
                 }
@@ -127,14 +129,8 @@ impl OutletSink for SseSink {
                         serde_json::to_string(&tool).map_err(|err| OutletError::Retryable {
                             reason: format!("tool event serialization failed: {err}"),
                         })?;
-                    self.streams
-                        .publish_delta(
-                            &self.outlet_id,
-                            &self.agent_id,
-                            &self.attempt_id,
-                            "tool",
-                            &payload,
-                        )
+                    self.delta_pub
+                        .publish_delta(&self.attempt_id, "tool", &payload)
                         .await
                         .map_err(classify_transport_error)?;
                 }
