@@ -73,14 +73,21 @@ struct Harness {
     interface: String,
 }
 
+const SHARED_CONTEXT_TABLE: &str = "tessera-it-context-shared";
+static SHARED_TABLE_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
 impl Harness {
     async fn new() -> Self {
         let ddb = dynamodb_client(&dynamodb_endpoint()).await;
         let suffix = run_suffix();
-        let table = format!("tessera-it-compact-{suffix}");
-        ensure_context_table(&ddb, &table)
-            .await
-            .expect("ensure context table");
+        let table = SHARED_CONTEXT_TABLE.to_owned();
+        SHARED_TABLE_INIT
+            .get_or_init(|| async {
+                ensure_context_table(&ddb, SHARED_CONTEXT_TABLE)
+                    .await
+                    .expect("ensure shared context table");
+            })
+            .await;
         let keys = Keys::with_prefix(&format!("tessera-test-{suffix}:"));
         let agent = format!("agent-{}", &suffix[..8]);
         Self {
@@ -122,7 +129,7 @@ impl Harness {
     }
 
     async fn teardown(self) {
-        let _ = self.ddb.delete_table().table_name(&self.table).send().await;
+        // Shared table stays live for sibling tests; items are isolated by unique prefix.
     }
 
     fn envelope(&self, generation_id: &str, text: &str, model: &str) -> Envelope {

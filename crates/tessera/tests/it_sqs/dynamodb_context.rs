@@ -44,14 +44,21 @@ struct Harness {
     interface: String,
 }
 
+const SHARED_CONTEXT_TABLE: &str = "tessera-it-context-shared";
+static SHARED_TABLE_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
 impl Harness {
     async fn new() -> Self {
         let ddb = dynamodb_client(&dynamodb_endpoint()).await;
         let suffix = run_suffix();
-        let table = format!("tessera-it-ctx-{suffix}");
-        ensure_context_table(&ddb, &table)
-            .await
-            .expect("ensure context table");
+        let table = SHARED_CONTEXT_TABLE.to_owned();
+        SHARED_TABLE_INIT
+            .get_or_init(|| async {
+                ensure_context_table(&ddb, SHARED_CONTEXT_TABLE)
+                    .await
+                    .expect("ensure shared context table");
+            })
+            .await;
         let keys = Keys::with_prefix(&format!("tessera-test-{suffix}:"));
         let agent = format!("agent-{}", &suffix[..8]);
         Self {
@@ -95,7 +102,7 @@ impl Harness {
     }
 
     async fn teardown(self) {
-        let _ = self.ddb.delete_table().table_name(&self.table).send().await;
+        // Shared table stays live for sibling tests; items are isolated by unique prefix.
     }
 
     fn envelope_with_session(
@@ -267,7 +274,7 @@ async fn sleep_until_epoch_secs(target_secs: u64) {
 #[tokio::test]
 async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
     let h = Harness::new().await;
-    let store = h.store(8);
+    let store = h.store(3);
     let key = h.default_key();
     let envelope = h.envelope("msg-1", "short-lived hi");
     let body = CallbackBody::delivered(&envelope, "short-lived reply".into(), Default::default());
@@ -277,8 +284,8 @@ async fn appends_refresh_the_idle_ttl_and_idle_keys_expire() {
     let meta1 = h.get_meta().await.expect("meta exists");
     let exp1 = meta1["expires_at"].as_n().unwrap().parse::<u64>().unwrap();
 
-    // Refresh well before the 8s TTL elapses; sleep past Turn 1's initial expiry and ensure live turns stay.
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    // Refresh before the 3s TTL elapses; wait past Turn 1's initial expiry and ensure live turns stay.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     let env2 = h.envelope("msg-2", "refreshed hi");
     let body2 = CallbackBody::delivered(&env2, "refreshed reply".into(), Default::default());
     append_settled_pair(&store, &key, &env2, &body2)

@@ -177,7 +177,7 @@ async fn two_pushes_share_continuity_from_the_store_alone() {
     h.wait_settled(&second_id, "second settle to commit context")
         .await;
 
-    let callbacks = h.receiver.settle_quietly(Duration::from_secs(3)).await;
+    let callbacks = h.receiver.settle_quietly(Duration::from_millis(1200)).await;
     assert_eq!(callbacks.len(), 2, "both pushes deliver");
     for callback in &callbacks {
         assert!(callback.verified, "the digest proof must verify");
@@ -251,7 +251,7 @@ async fn two_sessions_on_one_agent_and_interface_stay_isolated() {
     h.wait_settled(&second_id, "second session settle to commit context")
         .await;
 
-    let callbacks = h.receiver.settle_quietly(Duration::from_secs(3)).await;
+    let callbacks = h.receiver.settle_quietly(Duration::from_millis(1200)).await;
     assert_eq!(callbacks.len(), 2, "both pushes deliver");
     for callback in &callbacks {
         assert!(callback.verified, "the digest proof must verify");

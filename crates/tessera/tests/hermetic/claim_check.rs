@@ -5,35 +5,27 @@ use std::time::{Duration, Instant};
 
 use tessera::claim_check::{CLAIM_CHECK_DELETE_TIMEOUT, ClaimCheckStore};
 
+#[test]
+fn production_timeouts_stay_at_documented_bounds() {
+    use tessera::claim_check::CLAIM_CHECK_PUT_TIMEOUT;
+    assert_eq!(CLAIM_CHECK_PUT_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(CLAIM_CHECK_DELETE_TIMEOUT, Duration::from_secs(5));
+}
+
 #[tokio::test]
 async fn a_wedged_s3_delete_fails_fast() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((held, _)) => {
-                    tokio::spawn(async move {
-                        let _held = held;
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                    });
-                }
-                Err(_) => return,
-            }
-        }
-    });
-    let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .endpoint_url(format!("http://{addr}"))
-        .region(aws_config::Region::new("us-east-1"))
-        .credentials_provider(aws_sdk_s3::config::Credentials::new(
-            "test", "test", None, None, "static",
-        ))
-        .load()
-        .await;
-    let store = ClaimCheckStore::new(&sdk, "tessera-test-bucket", true);
+    let (_addr, sdk) = wedged_sdk().await;
+    let delete_cap = Duration::from_millis(300);
+    let store = ClaimCheckStore::with_timeouts(
+        &sdk,
+        "tessera-test-bucket",
+        true,
+        Duration::from_millis(600),
+        delete_cap,
+    );
     let started = Instant::now();
     let outcome = tokio::time::timeout(
-        CLAIM_CHECK_DELETE_TIMEOUT + Duration::from_secs(15),
+        delete_cap + Duration::from_secs(5),
         store.delete("tessera-envelopes/stuck.json"),
     )
     .await
@@ -41,7 +33,7 @@ async fn a_wedged_s3_delete_fails_fast() {
     let elapsed = started.elapsed();
     assert!(outcome.is_err(), "the wedged delete reports failure");
     assert!(
-        elapsed < CLAIM_CHECK_DELETE_TIMEOUT + Duration::from_secs(10),
+        elapsed < delete_cap + Duration::from_secs(2),
         "the delete gives up fast, not at the harness bound: {elapsed:?}"
     );
 }
@@ -67,13 +59,19 @@ async fn a_cancelled_put_fails_without_touching_s3() {
 
 #[tokio::test]
 async fn a_wedged_s3_put_gives_up_at_the_cap() {
-    use tessera::claim_check::CLAIM_CHECK_PUT_TIMEOUT;
     let (_addr, sdk) = wedged_sdk().await;
-    let store = ClaimCheckStore::new(&sdk, "tessera-test-bucket", true);
+    let put_cap = Duration::from_millis(600);
+    let store = ClaimCheckStore::with_timeouts(
+        &sdk,
+        "tessera-test-bucket",
+        true,
+        put_cap,
+        Duration::from_millis(300),
+    );
     let cancel = tokio_util::sync::CancellationToken::new();
     let started = Instant::now();
     let outcome = tokio::time::timeout(
-        CLAIM_CHECK_PUT_TIMEOUT + Duration::from_secs(15),
+        put_cap + Duration::from_secs(5),
         store.put("tessera-envelopes/stuck.json", vec![1, 2, 3], &cancel),
     )
     .await
@@ -82,11 +80,11 @@ async fn a_wedged_s3_put_gives_up_at_the_cap() {
     let error = format!("{:#}", outcome.expect_err("the wedged put reports failure"));
     assert!(error.contains("timed out"), "unexpected error: {error}");
     assert!(
-        elapsed >= CLAIM_CHECK_PUT_TIMEOUT - Duration::from_secs(5),
+        elapsed >= put_cap - Duration::from_millis(100),
         "the put rides the full cap, it does not fail fast: {elapsed:?}"
     );
     assert!(
-        elapsed < CLAIM_CHECK_PUT_TIMEOUT + Duration::from_secs(10),
+        elapsed < put_cap + Duration::from_secs(2),
         "the put gives up at the cap, not at the harness bound: {elapsed:?}"
     );
 }

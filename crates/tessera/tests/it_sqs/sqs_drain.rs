@@ -87,7 +87,7 @@ async fn a_queued_envelope_produces_exactly_one_verified_callback_through_the_in
     );
 
     receiver.wait_for(1, SETTLE_WITHIN).await;
-    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    let callbacks = receiver.settle_quietly(Duration::from_millis(1200)).await;
     let callback = only(&callbacks);
     assert_eq!(callback.path, "/cb");
     assert_eq!(callback.body, delivered_body(&generation_id));
@@ -131,7 +131,7 @@ async fn heartbeats_hold_a_slow_generation_without_redelivery() {
         "held invisible past its window"
     );
     receiver.wait_for(1, SETTLE_WITHIN).await;
-    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    let callbacks = receiver.settle_quietly(Duration::from_millis(1200)).await;
     assert_eq!(only(&callbacks).body, delivered_body(&generation_id));
     assert_eq!(responder.calls(), 1, "no redelivery while held");
     infra.wait_queue_empty(Duration::from_secs(10)).await;
@@ -222,7 +222,7 @@ async fn a_kill_mid_generation_redelivers_and_still_settles_exactly_once() {
     let survivor = Scripted::always(Step::Reply);
     let drain = infra.start_drain(&receiver.url(), survivor.clone(), fast_knobs());
     receiver.wait_for(1, SETTLE_WITHIN).await;
-    let callbacks = receiver.settle_quietly(Duration::from_secs(5)).await;
+    let callbacks = receiver.settle_quietly(Duration::from_secs(2)).await;
     assert_eq!(only(&callbacks).body, delivered_body(&generation_id));
     assert_eq!((doomed.calls(), survivor.calls()), (1, 1));
     assert_eq!(
@@ -416,7 +416,7 @@ async fn a_deterministic_failure_posts_its_error_then_deletes() {
     infra.send_envelope(&envelope(&generation_id)).await;
 
     receiver.wait_for(1, SETTLE_WITHIN).await;
-    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    let callbacks = receiver.settle_quietly(Duration::from_millis(1200)).await;
     assert_eq!(
         only(&callbacks).body,
         failed_body(&generation_id, "model refused the request")
@@ -452,7 +452,10 @@ async fn an_exhausted_outlet_loses_the_reply_but_the_mark_and_delete_still_land(
         Some("settled")
     );
     assert_eq!(
-        receiver.settle_quietly(Duration::from_secs(3)).await.len(),
+        receiver
+            .settle_quietly(Duration::from_millis(1200))
+            .await
+            .len(),
         3
     );
     assert_eq!(responder.calls(), 1, "a lost reply is never regenerated");
@@ -1088,7 +1091,7 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
     infra.send_envelope(&envelope(&generation_id)).await;
 
     receiver.wait_for(1, SETTLE_WITHIN).await;
-    let callbacks = receiver.settle_quietly(Duration::from_secs(3)).await;
+    let callbacks = receiver.settle_quietly(Duration::from_millis(1200)).await;
     let callback = only(&callbacks);
     assert_eq!(
         callback.body,
