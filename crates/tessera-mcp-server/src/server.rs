@@ -790,12 +790,13 @@ pub(crate) async fn subscribe_or_fallback(
                 outlet_id;
                 "outlet live subscribe failed; falling back to polling"
             );
-            Streams::memory()
-                .subscribe("")
-                .await
-                .expect("empty memory stream subscribe cannot fail")
+            tessera_transport::LiveSubscription::none()
         }
     }
+}
+
+fn fallback_poll_delay() -> Duration {
+    Duration::from_millis(250 + u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 50))
 }
 
 async fn stream_outlet_sse(
@@ -807,11 +808,6 @@ async fn stream_outlet_sse(
 ) -> Response {
     // Subscribe BEFORE reading durable history so zero live signals or fast writes are missed.
     let mut sub = subscribe_or_fallback(&streams, &outlet_id).await;
-    let poll = if sub.is_live() {
-        Duration::from_secs(5)
-    } else {
-        Duration::from_millis(250)
-    };
     let expiry_deadline = tokio::time::Instant::now().checked_add(remaining_until_expiry(expires));
     let events = async_stream::stream! {
         let mut after = after;
@@ -855,14 +851,13 @@ async fn stream_outlet_sse(
                                 );
                             }
                         },
-                        _ = tokio::time::sleep(poll) => break,
                     }
                 } else {
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break 'outer,
                         () = wait_for_expiry(expiry_deadline) => break 'outer,
-                        _ = tokio::time::sleep(poll) => break,
+                        _ = tokio::time::sleep(fallback_poll_delay()) => break,
                     }
                 }
             }
@@ -1459,7 +1454,6 @@ async fn handle_send_prompt<I: Inlet>(
                                 }
                             }
                         }
-                        let poll = if sub.is_live() { Duration::from_secs(2) } else { Duration::from_millis(150) };
                         tokio::select! {
                             biased;
                             () = shutdown.cancelled() => break 'outer,
@@ -1485,7 +1479,7 @@ async fn handle_send_prompt<I: Inlet>(
                                 Some(LiveSignal::DurableWake { .. }) | None => {}
                                 _ => {}
                             },
-                            _ = tokio::time::sleep(poll) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(150)), if !sub.is_live() => {}
                         }
                     }
                 };
@@ -1530,11 +1524,6 @@ async fn handle_send_prompt<I: Inlet>(
                         }
                     }
                 }
-                let poll = if sub.is_live() {
-                    Duration::from_secs(2)
-                } else {
-                    Duration::from_millis(150)
-                };
                 tokio::select! {
                     biased;
                     () = state.deps.shutdown.cancelled() => continue,
@@ -1555,7 +1544,7 @@ async fn handle_send_prompt<I: Inlet>(
                             }));
                         }
                     }
-                    _ = tokio::time::sleep(poll) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(150)), if !sub.is_live() => {}
                 }
             }
         },
@@ -1611,11 +1600,6 @@ async fn forward_outlet_to_session(
                 }
             }
         }
-        let poll = if sub.is_live() {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(150)
-        };
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
@@ -1637,7 +1621,7 @@ async fn forward_outlet_to_session(
                     }));
                 }
             }
-            _ = tokio::time::sleep(poll) => {}
+            _ = tokio::time::sleep(Duration::from_millis(150)), if !sub.is_live() => {}
         }
     }
 }
@@ -1745,4 +1729,63 @@ pub(crate) fn service_unavailable() -> Response {
         Json(json!({"error": "service unavailable"})),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn forward_outlet_to_session_with_non_live_sub_delivers_reply_via_bounded_polling() {
+        let streams = Streams::memory();
+        let outlet_id = streams
+            .register("alice", "alice", "mcp-client")
+            .await
+            .unwrap();
+        let registry = SessionRegistry::default();
+        let session = registry.create("alice", "mcp-client", "2025-03-26");
+        let mut rx = session.subscribe();
+        let shutdown = CancellationToken::new();
+
+        let task = tokio::spawn(forward_outlet_to_session(
+            streams.clone(),
+            tessera_transport::LiveSubscription::none(),
+            outlet_id.clone(),
+            "gen-fallback-1".to_owned(),
+            session,
+            shutdown,
+        ));
+
+        // Let the task execute its initial read and arm the 150ms fallback timer at t=0.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "must not emit anything before durable reply is published"
+        );
+        assert!(!task.is_finished(), "fallback poll loop must keep waiting");
+
+        streams
+            .publish(
+                &outlet_id,
+                "alice",
+                "gen-fallback-1",
+                "reply",
+                &json!({"generationId": "gen-fallback-1", "outcome": "delivered", "replyText": "polled-ok"}),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("fallback poll task should complete promptly after reply")
+            .unwrap();
+        let frame = rx.try_recv().expect("expected polled reply notification");
+        assert_eq!(
+            frame.payload["params"]["data"]["reply"]["replyText"],
+            "polled-ok"
+        );
+    }
 }

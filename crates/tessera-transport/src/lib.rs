@@ -125,7 +125,8 @@ impl LiveSubscription {
         }
     }
 
-    pub(crate) fn none() -> Self {
+    /// Creates a non-live subscription for callers falling back to bounded polling.
+    pub fn none() -> Self {
         Self {
             inner: LiveSubscriptionInner::None,
         }
@@ -1140,5 +1141,19 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn closed_memory_subscription_transitions_to_not_live() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<LiveSignal>(4);
+        let mut sub = LiveSubscription::memory(rx);
+        assert!(sub.is_live());
+        drop(tx);
+        assert_eq!(sub.recv().await, None);
+        assert!(
+            !sub.is_live(),
+            "closed memory subscription must transition to non-live"
+        );
+        assert_eq!(sub.recv().await, None);
     }
 }

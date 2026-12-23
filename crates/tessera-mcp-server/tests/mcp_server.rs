@@ -1424,3 +1424,342 @@ async fn sse_streams_close_cleanly_at_effective_exp() {
         "expected /v1/outlets/{{id}}/events to close cleanly at access_token.exp, got: {ended2:?}"
     );
 }
+
+struct ReadCounterLogger {
+    counts: Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl log::Log for ReadCounterLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Trace
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if record.args().to_string() != "outlet stream read" {
+            return;
+        }
+        let Some(outlet_id) = record.key_values().get("outlet_id".into()) else {
+            return;
+        };
+        *self
+            .counts
+            .lock()
+            .unwrap()
+            .entry(outlet_id.to_string())
+            .or_default() += 1;
+    }
+
+    fn flush(&self) {}
+}
+
+fn install_read_counter() -> &'static ReadCounterLogger {
+    static INSTALLED: std::sync::OnceLock<&'static ReadCounterLogger> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let logger: &'static ReadCounterLogger = Box::leak(Box::new(ReadCounterLogger {
+            counts: Mutex::new(std::collections::HashMap::new()),
+        }));
+        let _ = log::set_logger(logger);
+        log::set_max_level(log::LevelFilter::Trace);
+        logger
+    })
+}
+
+fn outlet_read_count(logger: &ReadCounterLogger, outlet_id: &str) -> usize {
+    logger
+        .counts
+        .lock()
+        .unwrap()
+        .get(outlet_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct SilentInlet;
+
+impl Inlet for SilentInlet {
+    fn claim_check_enabled(&self) -> bool {
+        false
+    }
+
+    async fn push(&self, _push: Push) -> InletOutcome {
+        InletOutcome::Accepted {
+            promote_failed: false,
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_sse_endpoints_replay_history_skip_idle_polls_and_wake_on_publish() {
+    let logger = install_read_counter();
+    let (app, streams, _owners, _captured, _auth) = setup();
+    let read_access = test_token("alice-idle", "mcp-client", "openid outlets:read");
+    let id_tok = test_id_token("alice-idle", "mcp-client", Some("Alice"), None);
+
+    // Pre-populate both canonical and explicit outlets.
+    let canon_outlet = streams
+        .ensure_for_agent("alice-idle", "alice-idle", "mcp-client")
+        .await
+        .unwrap();
+    let explicit_outlet = streams
+        .register("alice-idle", "alice-idle", "mcp-client")
+        .await
+        .unwrap();
+    streams
+        .publish(
+            &canon_outlet,
+            "alice-idle",
+            "gen-pre-1",
+            "reply",
+            &json!({"generationId": "gen-pre-1", "outcome": "delivered", "replyText": "pre-canon"}),
+        )
+        .await
+        .unwrap();
+    streams
+        .publish(
+            &explicit_outlet,
+            "alice-idle",
+            "gen-pre-2",
+            "reply",
+            &json!({"generationId": "gen-pre-2", "outcome": "delivered", "replyText": "pre-explicit"}),
+        )
+        .await
+        .unwrap();
+
+    for (path, outlet_id, expected_pre, wake_gen) in [
+        (
+            "/v1/events".to_owned(),
+            canon_outlet,
+            "pre-canon",
+            "gen-wake-1",
+        ),
+        (
+            format!("/v1/outlets/{explicit_outlet}/events"),
+            explicit_outlet,
+            "pre-explicit",
+            "gen-wake-2",
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header(header::AUTHORIZATION, format!("Bearer {read_access}"))
+                    .header("x-id-token", &id_tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body().into_data_stream();
+
+        // Pre-existing durable event replays immediately without waiting for a wake.
+        let chunk = body.next().await.unwrap().unwrap();
+        let text = std::str::from_utf8(&chunk).unwrap();
+        assert!(
+            text.contains(expected_pre),
+            "{path}: expected initial replay {expected_pre}, got: {text}"
+        );
+
+        // Drive the stream through its empty drain into the idle wait, then advance past 2x the old 5s poll timer.
+        let mut next_fut = std::pin::pin!(body.next());
+        tokio::select! {
+            _ = &mut next_fut => panic!("{path}: unexpected SSE item before idle"),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+        let reads_before_idle = outlet_read_count(logger, &outlet_id);
+        for _ in 0..3 {
+            tokio::select! {
+                _ = &mut next_fut => panic!("{path}: unexpected SSE item while idle"),
+                _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+            }
+        }
+        let reads_after_idle = outlet_read_count(logger, &outlet_id);
+        assert_eq!(
+            reads_after_idle, reads_before_idle,
+            "{path}: healthy live SSE must not execute periodic idle Streams::read polls"
+        );
+
+        // Publish a live delta and a durable reply while parked; both must arrive immediately.
+        streams
+            .publish_delta(&outlet_id, "alice-idle", wake_gen, "delta", "hi ")
+            .await
+            .unwrap();
+        let delta_chunk = next_fut.await.unwrap().unwrap();
+        assert!(
+            std::str::from_utf8(&delta_chunk).unwrap().contains("hi "),
+            "{path}: expected immediate live delta"
+        );
+
+        streams
+            .publish(
+                &outlet_id,
+                "alice-idle",
+                wake_gen,
+                "reply",
+                &json!({"generationId": wake_gen, "outcome": "delivered", "replyText": "woken"}),
+            )
+            .await
+            .unwrap();
+        let reply_chunk = body.next().await.unwrap().unwrap();
+        assert!(
+            std::str::from_utf8(&reply_chunk)
+                .unwrap()
+                .contains("\"replyText\":\"woken\""),
+            "{path}: expected immediate DurableWake reply delivery"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
+    let logger = install_read_counter();
+    let auth = test_auth();
+    let streams = Streams::memory();
+    let app = build_router(make_deps(
+        default_verifier(&auth),
+        Owners::memory(),
+        streams.clone(),
+        SilentInlet,
+        InferenceAdmission::default(),
+        None,
+    ));
+
+    // Mode 1: SSE waitForReply=true.
+    let sse_access = test_token("alice-sp-sse", "mcp-client", SCOPES);
+    let sse_id = test_id_token("alice-sp-sse", "mcp-client", Some("Alice"), None);
+    let sse_outlet = streams
+        .ensure_for_agent("alice-sp-sse", "alice-sp-sse", "mcp-client")
+        .await
+        .unwrap();
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {sse_access}"))
+                .header(header::ACCEPT, "text/event-stream")
+                .header("x-id-token", &sse_id)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_prompt",
+                            "arguments": {
+                                "prompt": "wait sse",
+                                "generationId": "gen-sp-sse",
+                                "waitForReply": true
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_body = sse_resp.into_body().into_data_stream();
+    let mut sse_next = std::pin::pin!(sse_body.next());
+    // Let the stream perform its initial read and park on sub.recv().
+    tokio::task::yield_now().await;
+    tokio::select! {
+        _ = &mut sse_next => panic!("send_prompt SSE emitted unexpectedly before publish"),
+        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+    }
+    let reads_before = outlet_read_count(logger, &sse_outlet);
+    tokio::select! {
+        _ = &mut sse_next => panic!("send_prompt SSE emitted unexpectedly while idle"),
+        _ = tokio::time::sleep(Duration::from_secs(6)) => {}
+    }
+    assert_eq!(
+        outlet_read_count(logger, &sse_outlet),
+        reads_before,
+        "send_prompt SSE must not execute periodic idle Streams::read polls while live"
+    );
+    streams
+        .publish(
+            &sse_outlet,
+            "alice-sp-sse",
+            "gen-sp-sse",
+            "reply",
+            &json!({"generationId": "gen-sp-sse", "outcome": "delivered", "replyText": "sse-ok"}),
+        )
+        .await
+        .unwrap();
+    let sse_chunk = sse_next.await.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&sse_chunk).unwrap().contains("sse-ok"),
+        "expected immediate SSE reply after DurableWake"
+    );
+
+    // Mode 2: synchronous JSON waitForReply=true.
+    let json_access = test_token("alice-sp-json", "mcp-client", SCOPES);
+    let json_id = test_id_token("alice-sp-json", "mcp-client", Some("Alice"), None);
+    let json_outlet = streams
+        .ensure_for_agent("alice-sp-json", "alice-sp-json", "mcp-client")
+        .await
+        .unwrap();
+    let json_app = app.clone();
+    let mut json_task = tokio::spawn(async move {
+        json_app
+            .oneshot(
+                Request::post("/mcp")
+                    .header(header::AUTHORIZATION, format!("Bearer {json_access}"))
+                    .header(header::ACCEPT, "application/json")
+                    .header("x-id-token", &json_id)
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 11,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "send_prompt",
+                                "arguments": {
+                                    "prompt": "wait json",
+                                    "generationId": "gen-sp-json",
+                                    "waitForReply": true
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::task::yield_now().await;
+    tokio::select! {
+        _ = &mut json_task => panic!("send_prompt JSON returned unexpectedly before publish"),
+        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+    }
+    let json_reads_before = outlet_read_count(logger, &json_outlet);
+    tokio::select! {
+        _ = &mut json_task => panic!("send_prompt JSON returned unexpectedly while idle"),
+        _ = tokio::time::sleep(Duration::from_secs(6)) => {}
+    }
+    assert_eq!(
+        outlet_read_count(logger, &json_outlet),
+        json_reads_before,
+        "send_prompt JSON must not execute periodic idle Streams::read polls while live"
+    );
+    streams
+        .publish(
+            &json_outlet,
+            "alice-sp-json",
+            "gen-sp-json",
+            "reply",
+            &json!({"generationId": "gen-sp-json", "outcome": "delivered", "replyText": "json-ok"}),
+        )
+        .await
+        .unwrap();
+    let json_resp = json_task.await.unwrap();
+    let json_val = body_json(json_resp).await;
+    assert_eq!(
+        json_val["result"]["structuredContent"]["replyText"],
+        "json-ok"
+    );
+}
