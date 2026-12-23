@@ -604,3 +604,11 @@ async fn subscribe_receives_live_deltas_and_durable_wakes() {
         }
     );
 }
+
+#[tokio::test]
+async fn none_subscription_is_not_live_and_returns_none() {
+    let mut sub = tessera_transport::LiveSubscription::none();
+    assert!(!sub.is_live());
+    assert_eq!(sub.recv().await, None);
+    assert!(!sub.is_live());
+}

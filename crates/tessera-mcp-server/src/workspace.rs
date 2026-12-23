@@ -1473,11 +1473,6 @@ async fn watch_generation_settlement<I: Inlet>(
             }
         }
 
-        let poll = if live_sub.is_live() {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(100)
-        };
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
@@ -1519,7 +1514,7 @@ async fn watch_generation_settlement<I: Inlet>(
                     tool_calls.push(summary);
                 }
             }
-            _ = tokio::time::sleep(poll) => {}
+            _ = tokio::time::sleep(Duration::from_millis(100)), if !live_sub.is_live() => {}
         }
     }
 }

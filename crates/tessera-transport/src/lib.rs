@@ -122,7 +122,8 @@ impl LiveSubscription {
         }
     }
 
-    pub(crate) fn none() -> Self {
+    /// Creates a non-live subscription for callers falling back to bounded polling.
+    pub fn none() -> Self {
         Self {
             inner: LiveSubscriptionInner::None,
         }
@@ -149,10 +150,18 @@ impl LiveSubscription {
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     log::trace!("live subscription closed");
+                    self.inner = LiveSubscriptionInner::None;
                     None
                 }
             },
-            LiveSubscriptionInner::Redis(stream) => stream.next().await,
+            LiveSubscriptionInner::Redis(stream) => {
+                let next = stream.next().await;
+                if next.is_none() {
+                    log::trace!("live subscription closed");
+                    self.inner = LiveSubscriptionInner::None;
+                }
+                next
+            }
             LiveSubscriptionInner::None => None,
         }
     }
@@ -1035,5 +1044,31 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn closed_memory_subscription_transitions_to_not_live() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<LiveSignal>(4);
+        let mut sub = LiveSubscription::memory(rx);
+        assert!(sub.is_live());
+        drop(tx);
+        assert_eq!(sub.recv().await, None);
+        assert!(
+            !sub.is_live(),
+            "closed memory subscription must transition to non-live"
+        );
+        assert_eq!(sub.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn closed_redis_subscription_transitions_to_not_live() {
+        let mut sub = LiveSubscription::redis(Box::pin(futures::stream::empty()));
+        assert!(sub.is_live());
+        assert_eq!(sub.recv().await, None);
+        assert!(
+            !sub.is_live(),
+            "closed redis subscription must transition to non-live"
+        );
+        assert_eq!(sub.recv().await, None);
     }
 }
