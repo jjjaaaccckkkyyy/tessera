@@ -17,6 +17,8 @@ Run every applicable gate before committing or opening a pull request. Never byp
 | SQS, S3, and DynamoDB tests | `cargo nextest run --workspace --profile ci --features tessera/it-sqs` | Real Redis plus LocalStack via `TEST_SQS_ENDPOINT_URL` and `TEST_DYNAMODB_ENDPOINT_URL` (matches CI) |
 | Local ephemeral runner | `cargo xtask test-it [cargo args...]` | Spawns isolated Redis (db `25`) and LocalStack (including `kms`) containers, runs `--features tessera/it-sqs`, and cleans up on exit |
 | Rig isolation | `cargo test -p tessera --test rig_isolation` | Verifies ADR-0003 (`rig` crates stay inside `crates/tessera-llm/src/`) |
+| Web | `npm --prefix web run typecheck && npm --prefix web test && npm --prefix web run build` | TypeScript check, Vitest unit/component tests, and Vite production build |
+| E2E | `npm --prefix web run test:e2e` | Full-stack Playwright run over Docker Redis/LocalStack, the 3 Rust binaries, and Vite preview (override paths via `CHROME_PATH` and `E2E_SCREENSHOT_DIR`) |
 
 `.github/workflows/ci.yml` runs all gates and all test tiers (`CI Gate`) with a JUnit and Markdown test report before merge to `main`.
 
@@ -57,7 +59,7 @@ Run every applicable gate before committing or opening a pull request. Never byp
 ## Testing standards
 
 - **Test observable behavior at the module interface.** Assert outcomes that callers can observe so tests catch contract regressions and survive internal refactors. Avoid mock echoes, brittle wiring assertions, and tautologies. Assert a positive baseline (`before >= 1`) before asserting zero delta (`after == before`) so counter tests cannot pass vacuously.
-- **Pair hermetic tables with tiered service suites.** Keep pure decision tables hermetic (inside `src/` modules when touching `rig` types so `crates/tessera/tests/rig_isolation.rs` passes). Use `--features it-redis` and `--features it-sqs` for Redis and LocalStack SQS/S3 integration proofs.
+- **Pair hermetic tables with tiered service suites.** Keep pure decision tables hermetic (inside `src/` modules when touching `rig` types so `crates/tessera/tests/rig_isolation.rs` passes). Group integration tests into category folders (`hermetic/`, `logging/`, `it_redis/`, `it_redis_logging/`, `it_sqs/`, and `integration/`) so binaries stay consolidated. Use `--features it-redis` and `--features it-sqs` for Redis and LocalStack SQS/S3/DynamoDB integration proofs.
 - **Isolate integration runs.** Never flush a shared Redis DB or purge a shared queue. Use unique per-run key prefixes (`tessera-test-<run>:`), dedicated queues and buckets cleaned in teardown, and Redis dbs `25..=31` only. Integration tests must pass under parallel `cargo nextest` without `--test-threads=1`; isolate server-global Redis introspection (`CLIENT LIST`, `INFO commandstats`) via per-harness scoping or `.config/nextest.toml` test groups. Fail loudly rather than skipping when a selected service tier lacks its environment configuration.
 - **Do not pin live-synced prompt prose.** Test prompt provenance, omission, and rendering invariants rather than exact substrings of Langfuse-synced bundled templates.
 - **Report verification gaps honestly.** State clearly in PR descriptions and verification reports any touched path that local checks did not exercise.

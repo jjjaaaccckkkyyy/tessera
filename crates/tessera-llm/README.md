@@ -14,4 +14,4 @@ This crate **runs the agent loop** and talks to OpenRouter and Isoquant. It is t
 - Change the step sequence in [the runner](./src/runner.rs). Change task admission, steering or compaction in [tessera-generation](../tessera-generation/README.md). The [worker responder](../tessera-worker/src/drain/responder/mod.rs) owns route fallback.
 - Change typed request preparation in [providers](./src/providers.rs), provider-specific behavior in [Isoquant](./src/isoquant.rs), and outgoing HTTP adaptations in [wire](./src/wire.rs). [Prompt caching](./src/prompt_cache.rs) and [idle detection](./src/watchdog.rs) have separate modules.
 
-Run `cargo test -p tessera --test generation_loop --test generation_isoquant --test rig_isolation`. The isolation test enforces [ADR-0003](../../docs/adr/0003-rig-generation-loop.md).
+Run `cargo test -p tessera --test hermetic generation_loop generation_isoquant` and `cargo test -p tessera --test rig_isolation`. The isolation test enforces [ADR-0003](../../docs/adr/0003-rig-generation-loop.md).

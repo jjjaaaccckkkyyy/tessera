@@ -1,13 +1,23 @@
 //! The shared Redis client: one auto-reconnecting multiplexed connection, and
 //! the boot-time server version floor.
 
-use redis::aio::ConnectionManager;
+use std::time::Duration;
+
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 
 /// Lua, `SET NX EX`, `PXAT`, and `MULTI` are all needed; 7.0 has every one.
 pub const REDIS_FLOOR: (u64, u64) = (7, 0);
 
+/// Default response timeout for the shared multiplexed connection. `redis-rs`
+/// defaults to 500 ms, which trips spurious timeouts under concurrent bursts
+/// (for example 80-way steering appends or crowded CI runners).
+pub const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub async fn connect(url: &str) -> redis::RedisResult<ConnectionManager> {
-    redis::Client::open(url)?.get_connection_manager().await
+    let config = ConnectionManagerConfig::new().set_response_timeout(Some(REDIS_RESPONSE_TIMEOUT));
+    redis::Client::open(url)?
+        .get_connection_manager_with_config(config)
+        .await
 }
 
 /// The `redis_version` field of an `INFO server` reply.

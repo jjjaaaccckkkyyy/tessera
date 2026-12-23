@@ -60,6 +60,8 @@ pub struct ClaimCheckPointer {
 pub struct ClaimCheckStore {
     client: aws_sdk_s3::Client,
     bucket: String,
+    put_timeout: Duration,
+    delete_timeout: Duration,
 }
 
 impl ClaimCheckStore {
@@ -68,6 +70,25 @@ impl ClaimCheckStore {
     /// sees the error — an unbounded SDK retry would wedge the intake door
     /// and the drain behind one slow bucket.
     pub fn new(sdk: &SdkConfig, bucket: &str, force_path_style: bool) -> Self {
+        Self::with_timeouts(
+            sdk,
+            bucket,
+            force_path_style,
+            CLAIM_CHECK_PUT_TIMEOUT,
+            CLAIM_CHECK_DELETE_TIMEOUT,
+        )
+    }
+
+    /// Construct a store with custom put and delete timeouts. Production
+    /// callers use [`Self::new`]; tests shorten the caps against a wedged
+    /// loopback server.
+    pub fn with_timeouts(
+        sdk: &SdkConfig,
+        bucket: &str,
+        force_path_style: bool,
+        put_timeout: Duration,
+        delete_timeout: Duration,
+    ) -> Self {
         let config = aws_sdk_s3::config::Builder::from(sdk)
             .force_path_style(force_path_style)
             .retry_config(RetryConfig::standard().with_max_attempts(3))
@@ -75,6 +96,8 @@ impl ClaimCheckStore {
         Self {
             client: aws_sdk_s3::Client::from_conf(config),
             bucket: bucket.to_owned(),
+            put_timeout,
+            delete_timeout,
         }
     }
 
@@ -106,6 +129,8 @@ impl ClaimCheckStore {
                 Self {
                     client: aws_sdk_s3::Client::from_conf(config),
                     bucket: bucket.to_owned(),
+                    put_timeout: CLAIM_CHECK_PUT_TIMEOUT,
+                    delete_timeout: CLAIM_CHECK_DELETE_TIMEOUT,
                 }
             }
             _ => {
@@ -173,7 +198,7 @@ impl ClaimCheckStore {
                 log::debug!(bucket:% = self.bucket, key, bytes, outcome = "cancelled"; "claim-check put");
                 anyhow::bail!("claim-check S3 upload cancelled");
             }
-            result = tokio::time::timeout(CLAIM_CHECK_PUT_TIMEOUT, send) => {
+            result = tokio::time::timeout(self.put_timeout, send) => {
                 result
                     .map_err(|_| anyhow::anyhow!("claim-check S3 upload timed out"))??;
                 log::debug!(bucket:% = self.bucket, key, bytes, outcome = "ok"; "claim-check put");
@@ -187,7 +212,7 @@ impl ClaimCheckStore {
     /// leaving the bucket lifecycle to reap the leftover.
     pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
         tokio::time::timeout(
-            CLAIM_CHECK_DELETE_TIMEOUT,
+            self.delete_timeout,
             self.client
                 .delete_object()
                 .bucket(&self.bucket)
