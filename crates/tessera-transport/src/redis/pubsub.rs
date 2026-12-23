@@ -146,6 +146,18 @@ impl MuxState {
         (entry_id, rx)
     }
 
+    async fn register_and_ack(
+        &mut self,
+        channel: String,
+        ack: oneshot::Sender<anyhow::Result<(u64, broadcast::Receiver<LiveSignal>)>>,
+    ) -> bool {
+        let (entry_id, rx) = self.register_entry(channel.clone());
+        if ack.send(Ok((entry_id, rx))).is_err() {
+            return self.handle_unsubscribe(&channel, entry_id).await;
+        }
+        false
+    }
+
     async fn handle_subscribe(
         &mut self,
         channel: String,
@@ -167,11 +179,7 @@ impl MuxState {
 
         // Track channels arriving during reconnect without blocking or opening a second connection.
         if self.conn.is_none() && self.reconnect_sleep.is_some() {
-            let (entry_id, rx) = self.register_entry(channel.clone());
-            if ack.send(Ok((entry_id, rx))).is_err() {
-                return self.handle_unsubscribe(&channel, entry_id).await;
-            }
-            return false;
+            return self.register_and_ack(channel, ack).await;
         }
 
         let active = match self.conn.as_mut() {
@@ -204,18 +212,11 @@ impl MuxState {
                 error:% = err;
                 "redis pubsub subscribe failed with active channels; scheduling reconnect"
             );
-            let (entry_id, rx) = self.register_entry(channel.clone());
-            if ack.send(Ok((entry_id, rx))).is_err() {
-                let _ = self.handle_unsubscribe(&channel, entry_id).await;
-            }
+            let _ = self.register_and_ack(channel, ack).await;
             return !self.entries.is_empty();
         }
 
-        let (entry_id, rx) = self.register_entry(channel.clone());
-        if ack.send(Ok((entry_id, rx))).is_err() {
-            return self.handle_unsubscribe(&channel, entry_id).await;
-        }
-        false
+        self.register_and_ack(channel, ack).await
     }
 
     async fn handle_unsubscribe(&mut self, channel: &str, entry_id: u64) -> bool {

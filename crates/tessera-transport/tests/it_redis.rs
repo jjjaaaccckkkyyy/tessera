@@ -132,26 +132,27 @@ impl Harness {
         self.pubsub_client_ids().await.len()
     }
 
-    async fn wait_for_numsub(&self, channel: &str, expected: i64, timeout: Duration) -> i64 {
+    async fn wait_until<T: PartialEq, F, Fut>(expected: T, timeout: Duration, mut poll: F) -> T
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let count = self.pubsub_numsub(channel).await;
-            if count == expected || tokio::time::Instant::now() >= deadline {
-                return count;
+            let value = poll().await;
+            if value == expected || tokio::time::Instant::now() >= deadline {
+                return value;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
+    async fn wait_for_numsub(&self, channel: &str, expected: i64, timeout: Duration) -> i64 {
+        Self::wait_until(expected, timeout, || self.pubsub_numsub(channel)).await
+    }
+
     async fn wait_for_pubsub_clients(&self, expected: usize, timeout: Duration) -> usize {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let count = self.pubsub_client_count().await;
-            if count == expected || tokio::time::Instant::now() >= deadline {
-                return count;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        Self::wait_until(expected, timeout, || self.pubsub_client_count()).await
     }
 
     fn reg_key(&self, id: &str) -> String {

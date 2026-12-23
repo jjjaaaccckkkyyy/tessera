@@ -82,32 +82,11 @@ impl OutletService for SseService {
                     reason: "outlet.target.outletId: sse target requires non-empty outletId".into(),
                 });
             };
-            let delta_pub = match self
+            let delta_pub = self
                 .streams
                 .open_delta_publisher(outlet_id, &open.agent_id)
                 .await
-            {
-                Ok(publisher) => publisher,
-                Err(err) => match err.downcast_ref::<TransportError>() {
-                    Some(TransportError::StreamNotFound) => {
-                        return Err(OutletError::Permanent {
-                            code: "stream_not_found",
-                            reason: format!(
-                                "outlet.target.outletId: stream {outlet_id:?} not found"
-                            ),
-                        });
-                    }
-                    Some(TransportError::AgentMismatch) => {
-                        return Err(OutletError::Permanent {
-                            code: "agent_mismatch",
-                            reason: format!(
-                                "outlet.target.outletId: stream {outlet_id:?} belongs to another agent"
-                            ),
-                        });
-                    }
-                    _ => return Err(classify_transport_error(err)),
-                },
-            };
+                .map_err(classify_transport_error)?;
             Ok(Box::new(SseSink {
                 streams: self.streams.clone(),
                 delta_pub,
