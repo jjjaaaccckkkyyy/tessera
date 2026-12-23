@@ -1,11 +1,19 @@
+use std::time::Duration;
+
 use serde_json::Value;
 use tessera_transport::{DeltaPublisher, Streams, TransportError};
+use tokio::time::Instant;
 
 use super::{
     BoxFuture, CallbackBody, DEFAULT_OUTLET_SERVICE, OutletError, OutletEvent, OutletService,
     OutletSink, OutletTarget, StreamOpen, TerminalReceipt,
 };
 use crate::envelope::OUTLET_ID_MAX;
+
+/// Default window for coalescing contiguous ephemeral `Delta` or `Reasoning` chunks.
+pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(40);
+/// Default payload cap triggering an immediate flush of coalesced ephemeral chunks.
+pub const DEFAULT_COALESCE_MAX_BYTES: usize = 4096;
 
 /// Shared SSE target shape check used by both `SseService` and `OutletCatalog`.
 pub(crate) fn validate_sse_target(target: &OutletTarget) -> Result<(), String> {
@@ -32,11 +40,24 @@ pub(crate) fn validate_sse_target(target: &OutletTarget) -> Result<(), String> {
 #[derive(Clone, Debug)]
 pub struct SseService {
     streams: Streams,
+    coalesce_window: Duration,
+    coalesce_max_bytes: usize,
 }
 
 impl SseService {
     pub fn new(streams: Streams) -> Self {
-        Self { streams }
+        Self {
+            streams,
+            coalesce_window: DEFAULT_COALESCE_WINDOW,
+            coalesce_max_bytes: DEFAULT_COALESCE_MAX_BYTES,
+        }
+    }
+
+    /// Overrides the coalescing window for contiguous `Delta`/`Reasoning` chunks.
+    /// Passing `Duration::ZERO` disables coalescing.
+    pub fn with_coalesce_window(mut self, window: Duration) -> Self {
+        self.coalesce_window = window;
+        self
     }
 }
 
@@ -95,9 +116,18 @@ impl OutletService for SseService {
                 outlet_id: outlet_id.to_owned(),
                 agent_id: open.agent_id.clone(),
                 attempt_id: open.attempt_id.clone(),
+                coalesce_window: self.coalesce_window,
+                coalesce_max_bytes: self.coalesce_max_bytes,
+                pending: None,
             }) as Box<dyn OutletSink>)
         })
     }
+}
+
+struct PendingDelta {
+    kind: &'static str,
+    text: String,
+    deadline: Instant,
 }
 
 struct SseSink {
@@ -106,6 +136,62 @@ struct SseSink {
     outlet_id: String,
     agent_id: String,
     attempt_id: String,
+    coalesce_window: Duration,
+    coalesce_max_bytes: usize,
+    pending: Option<PendingDelta>,
+}
+
+impl SseSink {
+    async fn flush_pending(&mut self) -> Result<(), OutletError> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(());
+        };
+        self.delta_pub
+            .publish_delta(&self.attempt_id, pending.kind, &pending.text)
+            .await
+            .map_err(classify_transport_error)
+    }
+
+    async fn flush_pending_before(&mut self, boundary: &'static str) {
+        if let Err(err) = self.flush_pending().await {
+            log::warn!(error:% = err, boundary; "outlet coalesced delta flush failed");
+        }
+    }
+
+    async fn send_ephemeral(
+        &mut self,
+        kind: &'static str,
+        text: String,
+    ) -> Result<(), OutletError> {
+        if self.coalesce_window.is_zero() {
+            return self
+                .delta_pub
+                .publish_delta(&self.attempt_id, kind, &text)
+                .await
+                .map_err(classify_transport_error);
+        }
+        if self.pending.as_ref().is_some_and(|p| p.kind != kind) {
+            self.flush_pending().await?;
+        }
+        match self.pending.as_mut() {
+            Some(pending) => pending.text.push_str(&text),
+            None => {
+                self.pending = Some(PendingDelta {
+                    kind,
+                    text,
+                    deadline: Instant::now() + self.coalesce_window,
+                });
+            }
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.text.len() >= self.coalesce_max_bytes)
+        {
+            self.flush_pending().await?;
+        }
+        Ok(())
+    }
 }
 
 impl OutletSink for SseSink {
@@ -113,18 +199,13 @@ impl OutletSink for SseSink {
         Box::pin(async move {
             match event {
                 OutletEvent::Delta(text) => {
-                    self.delta_pub
-                        .publish_delta(&self.attempt_id, "delta", &text)
-                        .await
-                        .map_err(classify_transport_error)?;
+                    self.send_ephemeral("delta", text).await?;
                 }
                 OutletEvent::Reasoning(text) => {
-                    self.delta_pub
-                        .publish_delta(&self.attempt_id, "reasoning", &text)
-                        .await
-                        .map_err(classify_transport_error)?;
+                    self.send_ephemeral("reasoning", text).await?;
                 }
                 OutletEvent::Tool(tool) => {
+                    self.flush_pending_before("tool").await;
                     let payload =
                         serde_json::to_string(&tool).map_err(|err| OutletError::Retryable {
                             reason: format!("tool event serialization failed: {err}"),
@@ -135,6 +216,7 @@ impl OutletSink for SseSink {
                         .map_err(classify_transport_error)?;
                 }
                 OutletEvent::Plan(plan) => {
+                    self.flush_pending_before("plan").await;
                     let payload: Value =
                         serde_json::to_value(&plan).expect("a plan event serializes");
                     self.streams
@@ -158,6 +240,7 @@ impl OutletSink for SseSink {
         body: &'a CallbackBody,
     ) -> BoxFuture<'a, Result<TerminalReceipt, OutletError>> {
         Box::pin(async move {
+            self.flush_pending_before("finish").await;
             let (canonical, event_id) =
                 sse_publish_and_readback(&self.streams, &self.outlet_id, body).await?;
             Ok(TerminalReceipt {
@@ -167,6 +250,19 @@ impl OutletSink for SseSink {
                 terminal_attempts: 1,
             })
         })
+    }
+
+    fn next_flush_deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|p| p.deadline)
+    }
+
+    fn flush<'a>(&'a mut self) -> BoxFuture<'a, Result<(), OutletError>> {
+        Box::pin(self.flush_pending())
+    }
+
+    fn abort(mut self: Box<Self>) -> BoxFuture<'static, ()> {
+        self.pending = None;
+        Box::pin(async {})
     }
 }
 

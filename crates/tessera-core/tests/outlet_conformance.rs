@@ -15,7 +15,7 @@ use tessera_core::digest_proof::{
 };
 use tessera_core::envelope::{OUTLET_ID_MAX, PlanEvent, PlanSource};
 use tessera_core::outlet::{
-    BoxFuture, CallbackBody, CallbackService, DEFAULT_OUTLET_SERVICE,
+    BoxFuture, CallbackBody, CallbackService, DEFAULT_COALESCE_MAX_BYTES, DEFAULT_OUTLET_SERVICE,
     OUTLET_ATTEMPT_TIMEOUT_MS_DEFAULT, OUTLET_ATTEMPTS_DEFAULT, OUTLET_BACKOFF_BASE_MS_DEFAULT,
     OUTLET_CHANNEL_CAPACITY_DEFAULT, OUTLET_FLUSH_TIMEOUT_MS_DEFAULT, Outcome, OutletCapabilities,
     OutletCatalog, OutletDescriptor, OutletError, OutletEvent, OutletRegistry, OutletService,
@@ -1563,4 +1563,296 @@ async fn conformance_13_sse_sink_uses_lean_delta_publisher_without_refreshing_tt
     assert_eq!(stored.len(), 2);
     assert_eq!(stored[0].kind, "plan");
     assert_eq!(stored[1].kind, "reply");
+}
+
+#[tokio::test]
+async fn conformance_14_sse_coalesces_delta_and_reasoning_with_strict_ordering() {
+    let streams = Streams::memory();
+    let oid = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let mut live = streams.subscribe(&oid).await.unwrap();
+    let mut knobs = fast_knobs();
+    knobs.channel_capacity = 64;
+    let reg = OutletRegistry::with_sse(knobs, streams.clone());
+
+    let stream = reg
+        .open_stream(
+            open_for(OutletTarget::sse(&oid), "att-14-order", None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let em = stream.emitter();
+
+    let delta_burst: Vec<String> = (0..10).map(|i| format!("d{i}-")).collect();
+    for chunk in &delta_burst {
+        em.emit(OutletEvent::Delta(chunk.clone()));
+    }
+    let reasoning_burst: Vec<String> = (0..10).map(|i| format!("r{i}-")).collect();
+    for chunk in &reasoning_burst {
+        em.emit(OutletEvent::Reasoning(chunk.clone()));
+    }
+    em.emit(OutletEvent::Delta("before-tool".into()));
+    em.emit(OutletEvent::Tool(ToolEvent {
+        name: "search".into(),
+        status: "ok".into(),
+        detail: None,
+    }));
+    em.emit(OutletEvent::Delta("before-plan".into()));
+    em.emit(OutletEvent::Plan(make_plan(
+        "agent-1",
+        "msg-14",
+        "att-14-order",
+        "Planning",
+    )));
+    em.emit(OutletEvent::Delta("before-finish".into()));
+
+    let receipt = stream
+        .finish(make_body("agent-1", "msg-14", "done"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.dropped_events, 0);
+
+    let mut segments: Vec<(String, String, usize)> = Vec::new();
+    while let Ok(Some(sig)) = tokio::time::timeout(Duration::from_millis(50), live.recv()).await {
+        let (kind, text) = match sig {
+            LiveSignal::Delta {
+                generation_id,
+                kind,
+                text,
+            } => {
+                assert_eq!(generation_id, "att-14-order");
+                (kind, text)
+            }
+            LiveSignal::DurableWake { kind, .. } => (kind, String::new()),
+        };
+        if let Some(last) = segments.last_mut()
+            && last.0 == kind
+        {
+            last.1.push_str(&text);
+            last.2 += 1;
+        } else {
+            segments.push((kind, text, 1));
+        }
+    }
+
+    let kinds: Vec<&str> = segments.iter().map(|(k, _, _)| k.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "delta",
+            "reasoning",
+            "delta",
+            "tool",
+            "delta",
+            "plan",
+            "delta",
+            "reply"
+        ]
+    );
+    assert_eq!(segments[0].1, delta_burst.concat());
+    assert!(
+        segments[0].2 < delta_burst.len(),
+        "expected delta burst to coalesce into fewer than {} frames, got {}",
+        delta_burst.len(),
+        segments[0].2
+    );
+    assert_eq!(segments[1].1, reasoning_burst.concat());
+    assert!(
+        segments[1].2 < reasoning_burst.len(),
+        "expected reasoning burst to coalesce into fewer than {} frames, got {}",
+        reasoning_burst.len(),
+        segments[1].2
+    );
+    assert_eq!(segments[2].1, "before-tool");
+    assert_eq!(segments[4].1, "before-plan");
+    assert_eq!(segments[6].1, "before-finish");
+}
+
+#[tokio::test]
+async fn conformance_15_sse_coalesce_timer_and_abort_drop() {
+    let streams = Streams::memory();
+    let oid = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let mut live = streams.subscribe(&oid).await.unwrap();
+    let reg = OutletRegistry::with_sse(fast_knobs(), streams.clone());
+
+    // Lone/trailing chunk is buffered briefly, then flushes once the coalescing window elapses.
+    let stream = reg
+        .open_stream(
+            open_for(OutletTarget::sse(&oid), "att-15-timer", None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let em = stream.emitter();
+    em.emit(OutletEvent::Delta("trailing-only".into()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(15), live.recv())
+            .await
+            .is_err(),
+        "lone chunk should wait for the coalescing window before publishing"
+    );
+    let sig = tokio::time::timeout(Duration::from_millis(500), live.recv())
+        .await
+        .expect("lone chunk must flush when the coalescing window elapses")
+        .expect("live channel stayed open");
+    assert!(matches!(
+        sig,
+        LiveSignal::Delta {
+            ref generation_id,
+            ref kind,
+            ref text,
+        } if generation_id == "att-15-timer" && kind == "delta" && text == "trailing-only"
+    ));
+
+    // Explicit abort drops buffered text without publishing or delaying shutdown.
+    em.emit(OutletEvent::Delta("dropped-on-abort".into()));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let abort_start = Instant::now();
+    stream.abort().await;
+    assert!(
+        abort_start.elapsed() < Duration::from_millis(50),
+        "abort should not block waiting for coalescing window"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), live.recv())
+            .await
+            .is_err(),
+        "aborted stream must drop buffered ephemeral text without publishing"
+    );
+
+    // Token cancellation drops buffered text without publishing or delaying shutdown.
+    let cancel = CancellationToken::new();
+    let stream2 = reg
+        .open_stream(
+            open_for(OutletTarget::sse(&oid), "att-15-cancel", None),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    stream2
+        .emitter()
+        .emit(OutletEvent::Delta("dropped-on-cancel".into()));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let cancel_start = Instant::now();
+    cancel.cancel();
+    let err = stream2
+        .finish(make_body("agent-1", "msg-15-cancel", "never"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, OutletError::Cancelled);
+    assert!(
+        cancel_start.elapsed() < Duration::from_millis(50),
+        "cancel should not block waiting for coalescing window"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), live.recv())
+            .await
+            .is_err(),
+        "cancelled stream must drop buffered ephemeral text without publishing"
+    );
+}
+
+#[tokio::test]
+async fn conformance_16_sse_coalesce_max_bytes_and_zero_window() {
+    // Part A: A chunk exceeding coalesce_max_bytes flushes immediately without waiting for the timer.
+    let streams = Streams::memory();
+    let oid = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let mut live = streams.subscribe(&oid).await.unwrap();
+    let mut reg_long = OutletRegistry::new(fast_knobs());
+    reg_long.register(Arc::new(
+        SseService::new(streams.clone()).with_coalesce_window(Duration::from_secs(5)),
+    ));
+
+    let stream = reg_long
+        .open_stream(
+            open_for(OutletTarget::sse(&oid), "att-16-cap", None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let big = "x".repeat(DEFAULT_COALESCE_MAX_BYTES + 1);
+    stream.emitter().emit(OutletEvent::Delta(big.clone()));
+
+    let sig = tokio::time::timeout(Duration::from_millis(250), live.recv())
+        .await
+        .expect("chunk exceeding coalesce_max_bytes must flush immediately")
+        .expect("live channel stayed open");
+    assert!(matches!(
+        sig,
+        LiveSignal::Delta {
+            ref generation_id,
+            ref kind,
+            ref text,
+        } if generation_id == "att-16-cap" && kind == "delta" && text == &big
+    ));
+    stream.abort().await;
+
+    // Part B: Duration::ZERO disables coalescing so each chunk publishes as its own frame.
+    let oid_zero = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let mut live_zero = streams.subscribe(&oid_zero).await.unwrap();
+    let mut reg_zero = OutletRegistry::new(fast_knobs());
+    reg_zero.register(Arc::new(
+        SseService::new(streams.clone()).with_coalesce_window(Duration::ZERO),
+    ));
+
+    let stream_zero = reg_zero
+        .open_stream(
+            open_for(OutletTarget::sse(&oid_zero), "att-16-zero", None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let em = stream_zero.emitter();
+    let expected: Vec<(&str, String)> = vec![
+        ("delta", "a".into()),
+        ("delta", "b".into()),
+        ("delta", "c".into()),
+        ("reasoning", "r1".into()),
+        ("reasoning", "r2".into()),
+        ("delta", "d".into()),
+    ];
+    for (kind, text) in &expected {
+        if *kind == "delta" {
+            em.emit(OutletEvent::Delta(text.clone()));
+        } else {
+            em.emit(OutletEvent::Reasoning(text.clone()));
+        }
+    }
+
+    let mut got = Vec::new();
+    for _ in 0..expected.len() {
+        let sig = tokio::time::timeout(Duration::from_millis(250), live_zero.recv())
+            .await
+            .expect("zero-window chunk must publish immediately")
+            .expect("live channel stayed open");
+        match sig {
+            LiveSignal::Delta {
+                generation_id,
+                kind,
+                text,
+            } => {
+                assert_eq!(generation_id, "att-16-zero");
+                got.push((kind, text));
+            }
+            LiveSignal::DurableWake { .. } => panic!("unexpected durable wake"),
+        }
+    }
+    let expected_owned: Vec<(String, String)> = expected
+        .into_iter()
+        .map(|(k, t)| (k.to_owned(), t))
+        .collect();
+    assert_eq!(got, expected_owned);
+    stream_zero.abort().await;
 }

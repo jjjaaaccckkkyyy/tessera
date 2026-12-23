@@ -19,7 +19,7 @@ use crate::envelope::{Envelope, PlanEvent};
 pub use callback::CallbackService;
 pub use catalog::{OutletCatalog, OutletCatalogEntry};
 pub use registry::{OutletEmitter, OutletRegistry, OutletStream};
-pub use sse::SseService;
+pub use sse::{DEFAULT_COALESCE_MAX_BYTES, DEFAULT_COALESCE_WINDOW, SseService};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -346,6 +346,12 @@ pub trait OutletSink: Send {
         &'a mut self,
         body: &'a CallbackBody,
     ) -> BoxFuture<'a, Result<TerminalReceipt, OutletError>>;
+    fn next_flush_deadline(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+    fn flush<'a>(&'a mut self) -> BoxFuture<'a, Result<(), OutletError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn abort(self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }

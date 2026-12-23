@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -134,6 +135,52 @@ async fn abort_with_ack(sink: Box<dyn OutletSink>, done: Option<oneshot::Sender<
     }
 }
 
+enum Step {
+    Done,
+    Finish,
+    Abort(Option<oneshot::Sender<()>>),
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_sink_step(
+    fut: impl Future<Output = Result<(), OutletError>>,
+    cancel: &CancellationToken,
+    control_rx: &mut oneshot::Receiver<ControlCmd>,
+    deferred_finish: &mut Option<(
+        CallbackBody,
+        oneshot::Sender<Result<TerminalReceipt, OutletError>>,
+    )>,
+    flush_deadline: &mut Option<tokio::time::Instant>,
+    knobs: &StreamKnobs,
+    op: &'static str,
+) -> Step {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Step::Cancelled,
+            cmd = &mut *control_rx, if deferred_finish.is_none() => {
+                match cmd {
+                    Ok(ControlCmd::Finish { body, reply }) => {
+                        // Let the active send or flush finish rather than dropping it mid-frame.
+                        *deferred_finish = Some((body, reply));
+                        *flush_deadline = Some(tokio::time::Instant::now() + knobs.flush_timeout);
+                    }
+                    Ok(ControlCmd::Abort { done }) => return Step::Abort(Some(done)),
+                    Err(_) => return Step::Abort(None),
+                }
+            }
+            res = &mut fut => {
+                if let Err(err) = res {
+                    log::warn!(error:% = err, op; "outlet intermediate frame send failed");
+                }
+                return if deferred_finish.is_some() { Step::Finish } else { Step::Done };
+            }
+        }
+    }
+}
+
 async fn pump_loop(
     mut sink: Box<dyn OutletSink>,
     mut event_rx: mpsc::Receiver<OutletEvent>,
@@ -149,6 +196,13 @@ async fn pump_loop(
     let mut flush_deadline: Option<tokio::time::Instant> = None;
 
     let finish_cmd = loop {
+        let next_flush = sink.next_flush_deadline();
+        let sleep_flush = async move {
+            match next_flush {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -168,42 +222,44 @@ async fn pump_loop(
                     }
                 }
             }
+            () = sleep_flush, if next_flush.is_some() => {
+                let step = drive_sink_step(
+                    sink.flush(),
+                    &cancel,
+                    &mut control_rx,
+                    &mut deferred_finish,
+                    &mut flush_deadline,
+                    &knobs,
+                    "flush",
+                )
+                .await;
+                match step {
+                    Step::Done => {}
+                    Step::Finish => break deferred_finish.take(),
+                    Step::Abort(done) => {
+                        abort_with_ack(sink, done).await;
+                        return;
+                    }
+                    Step::Cancelled => {
+                        let reply = deferred_finish.take().map(|(_, reply)| reply);
+                        cancel_stream(sink, reply).await;
+                        return;
+                    }
+                }
+            }
             maybe = event_rx.recv() => {
                 match maybe {
                     Some(ev) => {
-                        enum Step {
-                            Done,
-                            Finish,
-                            Abort(Option<oneshot::Sender<()>>),
-                            Cancelled,
-                        }
-                        let step = {
-                            let send_fut = sink.send(ev);
-                            tokio::pin!(send_fut);
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    () = cancel.cancelled() => break Step::Cancelled,
-                                    cmd = &mut control_rx, if deferred_finish.is_none() => {
-                                        match cmd {
-                                            Ok(ControlCmd::Finish { body, reply }) => {
-                                                // Let the active send finish rather than dropping it mid-frame.
-                                                deferred_finish = Some((body, reply));
-                                                flush_deadline = Some(tokio::time::Instant::now() + knobs.flush_timeout);
-                                            }
-                                            Ok(ControlCmd::Abort { done }) => break Step::Abort(Some(done)),
-                                            Err(_) => break Step::Abort(None),
-                                        }
-                                    }
-                                    res = &mut send_fut => {
-                                        if let Err(err) = res {
-                                            log::warn!(error:% = err; "outlet intermediate frame send failed");
-                                        }
-                                        break if deferred_finish.is_some() { Step::Finish } else { Step::Done };
-                                    }
-                                }
-                            }
-                        };
+                        let step = drive_sink_step(
+                            sink.send(ev),
+                            &cancel,
+                            &mut control_rx,
+                            &mut deferred_finish,
+                            &mut flush_deadline,
+                            &knobs,
+                            "send",
+                        )
+                        .await;
                         match step {
                             Step::Done => {}
                             Step::Finish => break deferred_finish.take(),
@@ -270,6 +326,24 @@ async fn pump_loop(
     }
     while event_rx.try_recv().is_ok() {
         dropped.fetch_add(1, Ordering::Relaxed);
+    }
+    if sink.next_flush_deadline().is_some() {
+        if tokio::time::Instant::now() >= flush_deadline {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    cancel_stream(sink, Some(reply)).await;
+                    return;
+                }
+                res = sink.flush() => {
+                    if let Err(err) = res {
+                        log::warn!(error:% = err; "outlet intermediate buffer flush failed");
+                    }
+                }
+            }
+        }
     }
 
     let attempts = knobs.attempts.max(1);
