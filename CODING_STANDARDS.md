@@ -1,6 +1,6 @@
 # Coding standards
 
-Project engineering standards for Tessera (`crates/tessera/`, Rust edition 2024, Rust 1.98). Domain terms follow [GLOSSARY.md](GLOSSARY.md). Recorded architectural decisions live in [docs/adr/](docs/adr/), and served operator settings live in [docs/configuration.md](docs/configuration.md).
+Project engineering standards for Tessera (`crates/tessera/`, Rust edition 2024, Rust 1.98). Domain terms follow [GLOSSARY.md](GLOSSARY.md). Recorded architectural decisions live in [docs/adr/](docs/adr/), served operator settings live in [docs/configuration.md](docs/configuration.md), and web UI design tokens live in [docs/design-tokens.md](docs/design-tokens.md).
 
 ## Verification gates
 
@@ -54,7 +54,7 @@ Run every applicable gate before committing or opening a pull request. Never byp
 - **Enforce every documented bound.** Every concurrency cap, byte ceiling, retry limit, delivery cap, and TTL documented in prose must be enforced in code and covered by a named test, including the lawful workload at the bound.
 - **Pin third-party contracts.** Verify upstream HTTP, queue, S3, Redis, and MCP wire shapes against real dependencies or wire-exact loopback servers before branching on response shapes.
 - **Delete dead code cleanly.** Remove obsolete shims, duplicate validators, and unused exports in the same change instead of leaving parallel paths.
-- **Update documentation in the same diff.** Update `GLOSSARY.md`, `README.md`, `docs/configuration.md`, or `CODING_STANDARDS.md` whenever behavior, flags, or architecture change. Keep accepted ADRs in `docs/adr/` immutable, and record changes via supersession rather than editing history.
+- **Update documentation in the same diff.** Update `GLOSSARY.md`, `README.md`, `docs/configuration.md`, `docs/design-tokens.md`, or `CODING_STANDARDS.md` whenever behavior, flags, design tokens, or architecture change. Keep accepted ADRs in `docs/adr/` immutable, and record changes via supersession rather than editing history.
 
 ## Testing standards
 

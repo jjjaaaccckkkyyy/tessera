@@ -8,7 +8,7 @@ import {
 import { ArrowUp, Compass, CornerDownLeft } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
 import type { BotRecord } from "../types/api";
-import { findActiveMention, shortId } from "../utils/format";
+import { findActiveMention } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
 
 interface ComposerProps {
@@ -69,12 +69,11 @@ export function Composer({
     }
   }, [hasRunning]);
 
-  // Auto-grow textarea between 24px and 240px.
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(240, Math.max(24, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(220, Math.max(26, el.scrollHeight))}px`;
   }, [value]);
 
   const activeMention = useMemo(() => findActiveMention(value, caret), [value, caret]);
@@ -99,8 +98,8 @@ export function Composer({
         id: "__everyone__",
         handle: "everyone",
         name: "Everyone",
-        role: `Ping all ${bots.length} bots`,
-        color: "#6366f1",
+        role: `Ping all ${bots.length} teammates`,
+        color: "#3C8CE7",
         isEveryone: true,
       });
     }
@@ -133,8 +132,6 @@ export function Composer({
     const trimmed = value.trim();
     if (!trimmed || submitting || disabled) return;
     setSubmitting(true);
-    // Clear immediately so typing into the steering composer while the send
-    // request is still in-flight is never wiped when the ack arrives.
     onChange("");
     setCaret(0);
     try {
@@ -179,16 +176,16 @@ export function Composer({
   };
 
   return (
-    <div className="relative mx-auto w-full max-w-3xl px-4 pb-3 pt-1">
-      {/* Mention Autocomplete Popover */}
+    <div className="relative mx-auto w-full max-w-2xl px-4 pt-2 pb-4 sm:px-6">
       {activeMention && mentionOptions.length > 0 && (
         <div
           role="listbox"
           aria-label="Mention a teammate"
-          className="absolute right-4 bottom-full left-4 z-30 mb-1.5 overflow-hidden rounded-lg border"
+          className="absolute right-4 bottom-full left-4 z-30 mb-2 overflow-hidden rounded-2xl border p-1.5 sm:right-6 sm:left-6"
           style={{
-            backgroundColor: "var(--bg-surface)",
-            borderColor: "var(--border-strong)",
+            backgroundColor: "var(--bg-elevated)",
+            borderColor: "var(--border-hairline)",
+            boxShadow: "var(--shadow-float)",
           }}
         >
           {mentionOptions.map((opt, idx) => (
@@ -201,76 +198,64 @@ export function Composer({
                 e.preventDefault();
                 applyMention(opt);
               }}
-              className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors"
+              className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors"
               style={{
-                backgroundColor: idx === selectedIndex ? "var(--bg-hover)" : "transparent",
+                backgroundColor: idx === selectedIndex ? "var(--bg-active)" : "transparent",
               }}
             >
               <BotAvatar name={opt.name} color={opt.color} size="sm" />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate text-[13px] font-medium" style={{ color: "var(--text-primary)" }}>
+                <div className="flex items-center gap-2">
+                  <span className="truncate text-[14px] font-bold" style={{ color: "var(--text-primary)" }}>
                     {opt.name}
                   </span>
-                  <span className="font-mono text-[11px]" style={{ color: "var(--accent-hover)" }}>
+                  <span className="text-[12px] font-bold" style={{ color: "var(--accent-text)" }}>
                     @{opt.handle}
                   </span>
                 </div>
-                <div className="truncate text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                <div className="truncate text-[12px]" style={{ color: "var(--text-muted)" }}>
                   {opt.role}
                 </div>
               </div>
               {idx === selectedIndex && (
-                <CornerDownLeft className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-muted)" }} />
+                <CornerDownLeft className="h-4 w-4 shrink-0" style={{ color: "var(--accent-text)" }} />
               )}
             </button>
           ))}
         </div>
       )}
 
-      {/* Mid-Turn Steering Mode Banner */}
       {hasRunning && (
         <div
-          className="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[12px]"
+          className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-[13px]"
           style={{
-            backgroundColor: effectiveSteering ? "var(--accent-soft)" : "var(--bg-surface)",
-            borderColor: effectiveSteering
-              ? "color-mix(in srgb, var(--accent) 40%, transparent)"
-              : "var(--border-hairline)",
+            backgroundColor: effectiveSteering ? "var(--pastel-butter)" : "var(--bg-surface)",
+            borderColor: effectiveSteering ? "var(--pastel-butter-border)" : "var(--border-hairline)",
+            color: effectiveSteering ? "var(--pastel-butter-ink)" : "var(--text-primary)",
           }}
         >
-          <div className="flex min-w-0 items-center gap-2">
-            <Compass
-              className="h-3.5 w-3.5 shrink-0"
-              style={{ color: effectiveSteering ? "var(--accent-hover)" : "var(--text-secondary)" }}
-            />
-            <span className="truncate" style={{ color: "var(--text-primary)" }}>
-              {effectiveSteering ? (
-                <>
-                  Steering active turn{" "}
-                  <span className="font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    @{activeSteerTarget?.botHandle || "bot"} · {shortId(activeSteerTarget?.generationId, 10)}
-                  </span>
-                </>
-              ) : (
-                "Turn running — sending will queue a new turn"
-              )}
+          <div className="flex min-w-0 items-center gap-2 font-bold">
+            <Compass className="h-4 w-4 shrink-0" />
+            <span className="truncate">
+              {effectiveSteering
+                ? `Guiding @${activeSteerTarget?.botHandle || "bot"}`
+                : "Reply in progress"}
             </span>
             {runningGenerations.length > 1 && effectiveSteering && (
               <select
                 aria-label="Select running generation to steer"
                 value={activeSteerTarget?.generationId ?? ""}
                 onChange={(e) => setSelectedSteerGenId(e.target.value)}
-                className="rounded border px-1.5 py-0.5 font-mono text-[11px]"
+                className="rounded-lg border px-2 py-0.5 text-[12px] font-bold"
                 style={{
                   backgroundColor: "var(--bg-elevated)",
-                  borderColor: "var(--border-hairline)",
+                  borderColor: "var(--pastel-butter-border)",
                   color: "var(--text-primary)",
                 }}
               >
                 {runningGenerations.map((g) => (
                   <option key={g.key} value={g.generationId ?? ""}>
-                    @{g.botHandle || "bot"} ({shortId(g.generationId, 8)})
+                    @{g.botHandle || "bot"}
                   </option>
                 ))}
               </select>
@@ -279,24 +264,24 @@ export function Composer({
           <button
             type="button"
             onClick={() => setSteerMode((v) => !v)}
-            className="shrink-0 rounded border px-2 py-0.5 text-[11.5px] font-medium transition-colors"
+            className="shrink-0 rounded-full border px-3.5 py-1.5 text-[12px] font-bold transition-colors sm:py-1"
             style={{
               backgroundColor: "var(--bg-elevated)",
-              borderColor: "var(--border-strong)",
+              borderColor: effectiveSteering ? "var(--pastel-butter-border)" : "var(--border-strong)",
               color: "var(--text-primary)",
             }}
           >
-            {effectiveSteering ? "New turn instead" : "Steer running"}
+            {effectiveSteering ? "New turn" : "Guide turn"}
           </button>
         </div>
       )}
 
-      {/* Composer Box */}
       <div
-        className="flex items-end gap-2 rounded-xl border px-3 py-2.5 transition-colors"
+        className="flex items-end gap-2.5 rounded-[26px] border py-2 pr-2 pl-4 transition-colors"
         style={{
           backgroundColor: "var(--bg-elevated)",
-          borderColor: effectiveSteering ? "var(--accent)" : "var(--border-hairline)",
+          borderColor: effectiveSteering ? "var(--pastel-butter-border)" : "var(--border-hairline)",
+          boxShadow: "var(--shadow-float)",
         }}
       >
         <textarea
@@ -314,10 +299,10 @@ export function Composer({
           onKeyDown={handleKeyDown}
           placeholder={
             effectiveSteering
-              ? "Steer the running turn… (Enter to inject guidance)"
-              : placeholder || (isGroup ? "Message the group… use @handle to route" : "Write a message…")
+              ? "Add a quick note to guide this reply…"
+              : placeholder || (isGroup ? "Message the group… use @ to mention" : "Write a message…")
           }
-          className="max-h-60 min-h-[24px] flex-1 resize-none border-0 bg-transparent p-0 text-[13.5px] leading-relaxed outline-none placeholder:opacity-70"
+          className="max-h-56 min-h-[26px] flex-1 resize-none border-0 bg-transparent py-1.5 text-[15px] leading-relaxed outline-none"
           style={{ color: "var(--text-primary)" }}
           aria-label={effectiveSteering ? "Steer running generation" : "Message composer"}
         />
@@ -326,23 +311,31 @@ export function Composer({
           onClick={() => void handleSubmit()}
           disabled={disabled || submitting || !value.trim()}
           aria-label={effectiveSteering ? "Send steering instruction" : "Send message"}
-          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-opacity disabled:opacity-35"
-          style={{
-            backgroundColor: "var(--accent)",
-            color: "var(--accent-ink)",
-          }}
+          className="pixar-btn inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full"
+          style={
+            disabled || submitting || !value.trim()
+              ? {
+                  backgroundColor: "var(--bg-hover)",
+                  color: "var(--text-secondary)",
+                  boxShadow: "none",
+                  cursor: "not-allowed",
+                }
+              : effectiveSteering
+                ? {
+                    backgroundColor: "var(--status-warn)",
+                    color: "var(--accent-ink)",
+                    boxShadow: "var(--shadow-card)",
+                  }
+                : {
+                    backgroundColor: "var(--accent)",
+                    backgroundImage: "var(--btn-primary-grad)",
+                    color: "var(--accent-ink)",
+                    boxShadow: "var(--shadow-btn-primary)",
+                  }
+          }
         >
-          {effectiveSteering ? <Compass className="h-4 w-4" /> : <ArrowUp className="h-4 w-4" />}
+          {effectiveSteering ? <Compass className="h-4.5 w-4.5" /> : <ArrowUp className="h-4.5 w-4.5" />}
         </button>
-      </div>
-      <div
-        className="mt-1.5 hidden items-center justify-between px-1 font-mono text-[10.5px] sm:flex"
-        style={{ color: "var(--text-muted)" }}
-      >
-        <span>
-          Enter to {effectiveSteering ? "steer" : "send"} · Shift+Enter newline · @ to mention
-        </span>
-        <span>⌘K palette · ? shortcuts</span>
       </div>
     </div>
   );
