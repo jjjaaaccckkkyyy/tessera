@@ -121,7 +121,6 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
         {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
       </button>
 
-      {/* Soft modeled ambient pebbles kept clear of corners and controls */}
       <svg
         aria-hidden="true"
         className="pointer-events-none fixed bottom-10 left-10 hidden h-44 w-44 sm:block"

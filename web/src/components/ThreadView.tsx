@@ -77,7 +77,6 @@ export function ThreadView({
       className="flex min-w-0 flex-1 flex-col"
       style={{ backgroundColor: "var(--bg-canvas)" }}
     >
-      {/* Clean top header */}
       <header
         className="flex h-16 shrink-0 items-center gap-3 border-b px-4 lg:px-6"
         style={{
@@ -195,7 +194,6 @@ export function ThreadView({
         </div>
       )}
 
-      {/* Timeline */}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {!thread ? (
           <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center px-6 text-center">
@@ -282,7 +280,6 @@ export function ThreadView({
               </>
             )}
 
-            {/* Multi-color pastel quick-launch skill cards */}
             {primaryBot && primaryBot.skills.length > 0 && (
               <div className="grid w-full max-w-lg grid-cols-1 gap-3 sm:grid-cols-2">
                 {primaryBot.skills.map((skill, idx) => {

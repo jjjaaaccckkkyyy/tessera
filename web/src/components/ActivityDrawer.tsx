@@ -86,7 +86,6 @@ export function ActivityDrawer({
       </div>
 
       <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
-        {/* Live tasks */}
         <section>
           <h3 className="m-0 mb-2.5 text-[13px] font-extrabold" style={{ color: "var(--text-secondary)" }}>
             Live tasks
@@ -152,7 +151,6 @@ export function ActivityDrawer({
           )}
         </section>
 
-        {/* Current reply progress */}
         <section>
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <h3
@@ -319,7 +317,6 @@ export function ActivityDrawer({
           )}
         </section>
 
-        {/* Collapsed by default connection inspector */}
         <section>
           <button
             type="button"

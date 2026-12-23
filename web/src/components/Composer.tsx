@@ -177,7 +177,6 @@ export function Composer({
 
   return (
     <div className="relative mx-auto w-full max-w-2xl px-4 pt-2 pb-4 sm:px-6">
-      {/* Mention picker */}
       {activeMention && mentionOptions.length > 0 && (
         <div
           role="listbox"
@@ -226,7 +225,6 @@ export function Composer({
         </div>
       )}
 
-      {/* Steering pill */}
       {hasRunning && (
         <div
           className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-[13px]"
@@ -278,7 +276,6 @@ export function Composer({
         </div>
       )}
 
-      {/* Floating composer capsule */}
       <div
         className="flex items-end gap-2.5 rounded-[26px] border py-2 pr-2 pl-4 transition-colors"
         style={{

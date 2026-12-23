@@ -116,7 +116,6 @@ export function Sidebar({
         color: "var(--text-primary)",
       }}
     >
-      {/* Brand header */}
       <div className="flex h-16 shrink-0 items-center justify-between px-4">
         <div className={`flex min-w-0 items-center gap-2.5 ${isCompact ? "w-full justify-center" : ""}`}>
           <BrandMark size="sm" />
@@ -151,7 +150,6 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Compact controls */}
       {isCompact && (
         <div className="flex flex-col items-center gap-2 pb-2">
           <button
@@ -177,7 +175,6 @@ export function Sidebar({
         </div>
       )}
 
-      {/* Search button */}
       {!isCompact && (
         <div className="shrink-0 px-3 pb-3">
           <button
@@ -206,7 +203,6 @@ export function Sidebar({
         </div>
       )}
 
-      {/* Scrollable nav */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-1">
         {loading && !isCompact ? (
           <SidebarSkeleton />
@@ -234,7 +230,6 @@ export function Sidebar({
           </div>
         ) : (
           <div className="space-y-6 py-1">
-            {/* Teammates */}
             <section aria-label="Teammates">
               <div className="mb-2 flex items-center justify-between px-2">
                 <span
@@ -544,7 +539,6 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Footer */}
       <div
         className="shrink-0 border-t px-3 py-3"
         style={{ borderColor: "var(--border-hairline)" }}

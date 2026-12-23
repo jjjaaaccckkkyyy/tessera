@@ -330,7 +330,6 @@ export function BotFormModal({
           />
         </div>
 
-        {/* Collapsible quick-launch skills */}
         <div className="space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-bold" style={{ color: "var(--text-secondary)" }}>
@@ -443,7 +442,6 @@ export function BotFormModal({
           })}
         </div>
 
-        {/* Collapsible Model & routing */}
         <div
           className="overflow-hidden rounded-2xl border"
           style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
