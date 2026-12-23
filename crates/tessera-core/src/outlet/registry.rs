@@ -636,8 +636,10 @@ mod tests {
         let (event_tx, event_rx) = mpsc::channel(4);
         let (control_tx, control_rx) = oneshot::channel();
         let dropped = Arc::new(AtomicU64::new(0));
-        let mut knobs = StreamKnobs::default();
-        knobs.flush_timeout = Duration::from_millis(15);
+        let knobs = StreamKnobs {
+            flush_timeout: Duration::from_millis(15),
+            ..Default::default()
+        };
         let task = tokio::spawn(pump_loop(
             sink,
             event_rx,

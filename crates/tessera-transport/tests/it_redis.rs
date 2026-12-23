@@ -17,6 +17,8 @@ use tessera_transport::{
 
 const TESSERA_DBS: std::ops::RangeInclusive<i64> = 25..=31;
 
+static PUBSUB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn redis_url() -> String {
     let url = std::env::var("TEST_REDIS_URL")
         .unwrap_or_else(|_| panic!("TEST_REDIS_URL is required for --features it-redis"));
@@ -712,6 +714,7 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
 async fn redis_open_delta_publisher_uses_plain_publish_and_preserves_direct_and_durable_apis() {
     use tessera_transport::LiveSignal;
 
+    let _pubsub_guard = PUBSUB_TEST_LOCK.lock().await;
     let h = Harness::new().await;
     let streams = h
         .streams_with_pubsub()
@@ -868,6 +871,7 @@ async fn redis_open_delta_publisher_uses_plain_publish_and_preserves_direct_and_
 
 #[tokio::test]
 async fn redis_pubsub_shares_single_connection_across_concurrent_subscriptions() {
+    let _pubsub_guard = PUBSUB_TEST_LOCK.lock().await;
     let h = Harness::new().await;
     let base_clients = h.pubsub_client_count().await;
     let streams = h.streams_with_pubsub();
@@ -962,6 +966,7 @@ async fn redis_pubsub_shares_single_connection_across_concurrent_subscriptions()
 
 #[tokio::test]
 async fn redis_pubsub_refcounts_local_fanout_and_unsubscribes_on_last_drop() {
+    let _pubsub_guard = PUBSUB_TEST_LOCK.lock().await;
     let h = Harness::new().await;
     let streams = h.streams_with_pubsub();
     let id = streams
@@ -1063,6 +1068,7 @@ async fn redis_pubsub_refcounts_local_fanout_and_unsubscribes_on_last_drop() {
 
 #[tokio::test]
 async fn redis_pubsub_isolates_slow_consumer_with_catchup_wake() {
+    let _pubsub_guard = PUBSUB_TEST_LOCK.lock().await;
     let h = Harness::new().await;
     let streams = h.streams_with_pubsub();
     let outlet_a = streams
@@ -1127,6 +1133,7 @@ async fn redis_pubsub_isolates_slow_consumer_with_catchup_wake() {
 
 #[tokio::test]
 async fn redis_pubsub_clean_shutdown_closes_connection_when_last_handle_drops() {
+    let _pubsub_guard = PUBSUB_TEST_LOCK.lock().await;
     let h = Harness::new().await;
     let base_clients = h.pubsub_client_count().await;
 
@@ -1182,6 +1189,7 @@ async fn recv_next_delta(
 #[tokio::test]
 async fn redis_pubsub_reconnects_after_client_kill_with_catchup_replay_and_tracks_concurrent_subscribe()
  {
+    let _pubsub_guard = PUBSUB_TEST_LOCK.lock().await;
     let h = Harness::new().await;
     let before_ids = h.pubsub_client_ids().await;
     let base_clients = before_ids.len();
@@ -1327,6 +1335,7 @@ async fn redis_pubsub_reconnects_after_client_kill_with_catchup_replay_and_track
 
 #[tokio::test]
 async fn redis_pubsub_drops_unsubscribed_channel_during_reconnect() {
+    let _pubsub_guard = PUBSUB_TEST_LOCK.lock().await;
     let h = Harness::new().await;
     let before_ids = h.pubsub_client_ids().await;
     let streams = h.streams_with_pubsub();
@@ -1381,6 +1390,7 @@ async fn redis_pubsub_drops_unsubscribed_channel_during_reconnect() {
 
 #[tokio::test]
 async fn redis_pubsub_unavailable_initial_subscribe_degrades_with_error() {
+    let _pubsub_guard = PUBSUB_TEST_LOCK.lock().await;
     let h = Harness::new().await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_port = listener.local_addr().unwrap().port();
