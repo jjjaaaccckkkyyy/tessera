@@ -14,8 +14,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(WEB_DIR, "..");
 const SCREENSHOT_DIR =
-  "/Users/jackyy/.gemini/antigravity-cli/brain/49e8f925-fb68-41d7-992f-bf9891227ed2/scratch/e2e-screenshots";
-const CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  process.env.E2E_SCREENSHOT_DIR ||
+  path.join(os.tmpdir(), "tessera-e2e-screenshots", `${Date.now().toString(36)}`);
+
+function resolveChromePath() {
+  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+  const candidates = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ];
+  return candidates.find((p) => fs.existsSync(p));
+}
+const CHROME_PATH = resolveChromePath();
 
 const LIVE_ISOQUANT = process.argv.includes("--live-isoquant");
 const RUN_ID = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
@@ -819,7 +831,7 @@ async function main() {
       "-p",
       `127.0.0.1:${lsPort}:4566`,
       "-e",
-      "SERVICES=sqs,s3,dynamodb",
+      "SERVICES=sqs,s3,dynamodb,kms",
       "-e",
       "AWS_DEFAULT_REGION=us-east-1",
       "localstack/localstack:4.14.0",
@@ -965,7 +977,7 @@ async function main() {
 
     // 4. Launch real headless Google Chrome
     browser = await chromium.launch({
-      executablePath: CHROME_PATH,
+      ...(CHROME_PATH ? { executablePath: CHROME_PATH } : {}),
       headless: true,
       args: ["--no-sandbox", "--disable-dev-shm-usage"],
     });

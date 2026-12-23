@@ -1,0 +1,128 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { ActivityDrawer } from "./ActivityDrawer";
+import { AuthScreen } from "./AuthScreen";
+import { BotAvatar } from "./BotAvatar";
+import { ErrorBanner } from "./ErrorBanner";
+import { MessageBubble } from "./MessageBubble";
+import { ShortcutsModal } from "./ShortcutsModal";
+
+describe("web UI components", () => {
+  it("ErrorBanner renders alert message with optional retry and dismiss controls", () => {
+    const html = renderToStaticMarkup(
+      <ErrorBanner
+        message="Stream disconnected"
+        onRetry={vi.fn()}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Stream disconnected");
+    expect(html).toContain("Retry");
+    expect(html).toContain('aria-label="Dismiss error"');
+
+    const minimal = renderToStaticMarkup(<ErrorBanner message="Read only error" />);
+    expect(minimal).toContain("Read only error");
+    expect(minimal).not.toContain("Retry");
+    expect(minimal).not.toContain("Dismiss error");
+  });
+
+  it("BotAvatar renders initials and optional running indicator", () => {
+    const idle = renderToStaticMarkup(<BotAvatar name="Chief of Staff" color="#123456" />);
+    expect(idle).toContain("CO");
+    expect(idle).not.toContain("var(--status-live)");
+
+    const running = renderToStaticMarkup(
+      <BotAvatar name="Researcher" color="#654321" running />,
+    );
+    expect(running).toContain("var(--status-live)");
+  });
+
+  it("MessageBubble escapes unsafe HTML while rendering markdown code and mentions", () => {
+    const html = renderToStaticMarkup(
+      <MessageBubble
+        bubble={{
+          key: "b-1",
+          role: "human",
+          generationId: "gen-1",
+          rootGenerationId: "gen-1",
+          parentGenerationId: null,
+          threadId: "t-1",
+          botId: null,
+          botHandle: null,
+          botName: null,
+          text: "Hi @chief, check `status` and <script>alert(1)</script>",
+          status: "delivered",
+          hop: 0,
+          planSteps: [],
+          reasoning: "",
+          tools: [],
+          toolReport: [],
+          error: null,
+          lastEventId: null,
+          createdAtMs: 1_700_000_000_000,
+          settledAtMs: 1_700_000_001_000,
+          source: "history",
+        }}
+      />,
+    );
+    expect(html).toContain("@chief");
+    expect(html).toContain("status");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+  });
+
+  it("ShortcutsModal renders nothing when closed and dialog rows when open", () => {
+    expect(renderToStaticMarkup(<ShortcutsModal open={false} onClose={vi.fn()} />)).toBe("");
+
+    const openHtml = renderToStaticMarkup(<ShortcutsModal open onClose={vi.fn()} />);
+    expect(openHtml).toContain('role="dialog"');
+    expect(openHtml).toContain("Open command palette");
+    expect(openHtml).toContain("Toggle Activity drawer");
+  });
+
+  it("AuthScreen renders initial error alert and email sign-in controls", () => {
+    const html = renderToStaticMarkup(
+      <AuthScreen initialError="Session expired" theme="dark" onToggleTheme={vi.fn()} />,
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Session expired");
+    expect(html).toContain("email");
+  });
+
+  it("ActivityDrawer shows empty task state when open and hides when closed", () => {
+    expect(
+      renderToStaticMarkup(
+        <ActivityDrawer
+          open={false}
+          onClose={vi.fn()}
+          tasks={[]}
+          focusedBubble={null}
+          sseState="live"
+          lastEventId="0-0"
+          reconnectCount={0}
+          effectiveExpSecs={null}
+          durableDuplicatesIgnored={0}
+          ephemeralAfterTerminalIgnored={0}
+        />,
+      ),
+    ).toBe("");
+
+    const openHtml = renderToStaticMarkup(
+      <ActivityDrawer
+        open
+        onClose={vi.fn()}
+        tasks={[]}
+        focusedBubble={null}
+        sseState="live"
+        lastEventId="1700000000000-0"
+        reconnectCount={1}
+        effectiveExpSecs={null}
+        durableDuplicatesIgnored={2}
+        ephemeralAfterTerminalIgnored={0}
+      />,
+    );
+    expect(openHtml).toContain("No background tasks running.");
+    expect(openHtml).toContain("Activity");
+  });
+});
