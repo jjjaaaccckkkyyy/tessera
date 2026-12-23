@@ -606,6 +606,14 @@ async fn subscribe_receives_live_deltas_and_durable_wakes() {
 }
 
 #[tokio::test]
+async fn none_subscription_is_not_live_and_returns_none() {
+    let mut sub = tessera_transport::LiveSubscription::none();
+    assert!(!sub.is_live());
+    assert_eq!(sub.recv().await, None);
+    assert!(!sub.is_live());
+}
+
+#[tokio::test]
 async fn open_delta_publisher_validates_owner_streams_deltas_without_durable_writes_and_preserves_direct_apis()
  {
     use tessera_transport::LiveSignal;
