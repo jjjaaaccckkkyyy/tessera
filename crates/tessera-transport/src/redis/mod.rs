@@ -1,10 +1,14 @@
-use std::sync::LazyLock;
+mod pubsub;
+
+use std::sync::{Arc, LazyLock};
 
 use anyhow::Context;
-use futures::StreamExt as _;
 use redis::Script;
 use redis::aio::ConnectionManager;
 use serde_json::Value;
+
+pub(crate) use pubsub::MuxGuard;
+use pubsub::PubSubMux;
 
 use crate::{
     Config, Event, EventKind, LiveSignal, LiveSubscription, StreamId, TransportError, new_outlet_id,
@@ -184,7 +188,7 @@ return redis.call('XRANGE', KEYS[1], start_bound, '+', 'COUNT', tonumber(ARGV[4]
 #[derive(Clone)]
 pub(crate) struct RedisBackend {
     redis: ConnectionManager,
-    client: Option<::redis::Client>,
+    pubsub: Option<Arc<PubSubMux>>,
     prefix: String,
 }
 
@@ -196,7 +200,7 @@ impl RedisBackend {
     ) -> Self {
         Self {
             redis,
-            client,
+            pubsub: client.map(|c| Arc::new(PubSubMux::new(c))),
             prefix: prefix.to_owned(),
         }
     }
@@ -401,22 +405,10 @@ impl RedisBackend {
     }
 
     pub(crate) async fn subscribe(&self, id: &str) -> anyhow::Result<LiveSubscription> {
-        let Some(client) = &self.client else {
+        let Some(pubsub) = &self.pubsub else {
             return Ok(LiveSubscription::none());
         };
-        let mut pubsub = client
-            .get_async_pubsub()
-            .await
-            .context("connect redis pubsub for outlet stream")?;
-        pubsub
-            .subscribe(self.live_channel(id))
-            .await
-            .context("subscribe to outlet live channel")?;
-        let stream = pubsub.into_on_message().filter_map(|msg| async move {
-            let payload: String = msg.get_payload().ok()?;
-            serde_json::from_str::<LiveSignal>(&payload).ok()
-        });
-        Ok(LiveSubscription::redis(Box::pin(stream)))
+        pubsub.subscribe(self.live_channel(id)).await
     }
 
     pub(crate) async fn publish(
