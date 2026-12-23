@@ -41,6 +41,7 @@ fn run_prefix() -> String {
 }
 
 struct Harness {
+    client: redis::Client,
     redis: ConnectionManager,
     prefix: String,
 }
@@ -53,6 +54,7 @@ impl Harness {
             .await
             .expect("connect to test redis");
         Self {
+            client,
             redis,
             prefix: run_prefix(),
         }
@@ -60,6 +62,26 @@ impl Harness {
 
     fn streams(&self) -> Streams {
         Streams::redis(self.redis.clone(), &self.prefix)
+    }
+
+    fn streams_with_pubsub(&self) -> Streams {
+        Streams::redis_with_pubsub(self.redis.clone(), self.client.clone(), &self.prefix)
+    }
+
+    async fn commandstat_calls(&self, cmd: &str) -> u64 {
+        let info: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(&mut self.redis.clone())
+            .await
+            .unwrap();
+        let prefix = format!("cmdstat_{cmd}:calls=");
+        info.lines()
+            .find_map(|line| {
+                line.strip_prefix(&prefix)
+                    .and_then(|rest| rest.split(',').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .unwrap_or(0)
     }
 
     fn reg_key(&self, id: &str) -> String {
@@ -614,6 +636,164 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
             .is_err()
     );
     assert!(streams.ensure_for_agent("agent-1", "", "").await.is_err());
+
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn redis_open_delta_publisher_uses_plain_publish_and_preserves_direct_and_durable_apis() {
+    use tessera_transport::LiveSignal;
+
+    let h = Harness::new().await;
+    let streams = h
+        .streams_with_pubsub()
+        .with_ttls(Duration::from_secs(2), Duration::from_secs(60))
+        .unwrap();
+
+    let id = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+
+    // Missing and cross-agent outlets fail closed at open time.
+    let err = streams
+        .open_delta_publisher("missing-outlet", "agent-1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::StreamNotFound)
+    );
+    let err = streams
+        .open_delta_publisher(&id, "agent-other")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::AgentMismatch)
+    );
+    let err = streams.open_delta_publisher(&id, "").await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+
+    let publisher = streams.open_delta_publisher(&id, "agent-1").await.unwrap();
+    let mut sub = streams.subscribe(&id).await.unwrap();
+    assert!(sub.is_live());
+
+    // Invalid delta arguments fail without publishing.
+    assert!(matches!(
+        publisher
+            .publish_delta("", "delta", "x")
+            .await
+            .unwrap_err()
+            .downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        publisher
+            .publish_delta("gen-1", "reply", "x")
+            .await
+            .unwrap_err()
+            .downcast_ref::<TransportError>(),
+        Some(TransportError::InvalidInput { .. })
+    ));
+
+    let publish_before = h.commandstat_calls("publish").await;
+
+    // Wait 1.2s before emitting through DeltaPublisher so an unintended EXPIRE
+    // would extend the 2s registration TTL past our follow-up check.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    for (kind, text) in [
+        ("delta", "hello "),
+        ("reasoning", "plan "),
+        ("tool", r#"{"name":"lookup"}"#),
+    ] {
+        publisher.publish_delta("gen-1", kind, text).await.unwrap();
+        let sig = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig,
+            LiveSignal::Delta {
+                generation_id: "gen-1".into(),
+                kind: kind.into(),
+                text: text.into(),
+            }
+        );
+    }
+
+    let publish_after = h.commandstat_calls("publish").await;
+    assert!(
+        publish_after >= publish_before + 3,
+        "expected plain PUBLISH calls >= 3 (before={publish_before}, after={publish_after})"
+    );
+
+    // Ephemeral deltas never append to the durable 24h Redis Stream.
+    assert_eq!(h.xlen(&h.stream_key(&id)).await, 0);
+
+    // Registration expires on schedule because DeltaPublisher does not execute EXPIRE.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(streams.registered_agent(&id).await.unwrap(), None);
+    let err = streams
+        .open_delta_publisher(&id, "agent-1")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::StreamNotFound)
+    );
+
+    // Direct Streams::publish_delta and durable Streams::publish retain ownership & durability.
+    let id2 = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let mut sub2 = streams.subscribe(&id2).await.unwrap();
+    let err = streams
+        .publish_delta(&id2, "agent-other", "gen-2", "delta", "blocked")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::AgentMismatch)
+    );
+    streams
+        .publish_delta(&id2, "agent-1", "gen-2", "delta", "direct")
+        .await
+        .unwrap();
+    let sig = tokio::time::timeout(Duration::from_secs(2), sub2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sig,
+        LiveSignal::Delta {
+            generation_id: "gen-2".into(),
+            kind: "delta".into(),
+            text: "direct".into(),
+        }
+    );
+    assert_eq!(h.xlen(&h.stream_key(&id2)).await, 0);
+
+    let reply_id = streams
+        .publish(&id2, "agent-1", "gen-2", "reply", &json!({"ok": true}))
+        .await
+        .unwrap();
+    assert_eq!(h.xlen(&h.stream_key(&id2)).await, 1);
+    let wake = tokio::time::timeout(Duration::from_secs(2), sub2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wake,
+        LiveSignal::DurableWake {
+            id: reply_id,
+            kind: "reply".into(),
+        }
+    );
 
     h.teardown().await;
 }

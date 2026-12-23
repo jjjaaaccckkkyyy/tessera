@@ -1419,3 +1419,148 @@ async fn conformance_12_outlet_catalog_and_descriptor_validation() {
     // 250ms flush + 3 * 5000ms + (1+2) * 200ms = 15850ms
     assert_eq!(def_knobs.worst_case(), Duration::from_millis(15_850));
 }
+
+#[tokio::test]
+async fn conformance_13_sse_sink_uses_lean_delta_publisher_without_refreshing_ttl() {
+    let streams = Streams::memory()
+        .with_ttls(Duration::from_millis(120), Duration::from_secs(60))
+        .unwrap();
+    let other_id = streams
+        .register("agent-other", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let oid = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let reg = OutletRegistry::with_sse(fast_knobs(), streams.clone());
+
+    // Open-time validation rejects unknown and cross-agent outlets permanently.
+    let err_missing = reg
+        .open_stream(
+            open_for(OutletTarget::sse("missing-outlet"), "att-13-404", None),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err_missing,
+        OutletError::Permanent {
+            code: "stream_not_found",
+            ..
+        }
+    ));
+    let err_mismatch = reg
+        .open_stream(
+            open_for(OutletTarget::sse(&other_id), "att-13-403", None),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err_mismatch,
+        OutletError::Permanent {
+            code: "agent_mismatch",
+            ..
+        }
+    ));
+
+    // Ephemeral chunks travel through the lean publisher without refreshing TTL.
+    let mut live = streams.subscribe(&oid).await.unwrap();
+    let stream = reg
+        .open_stream(
+            open_for(OutletTarget::sse(&oid), "att-13-lean", None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let em = stream.emitter();
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    em.emit(OutletEvent::Delta("chunk".into()));
+    em.emit(OutletEvent::Reasoning("thought".into()));
+    em.emit(OutletEvent::Tool(ToolEvent {
+        name: "lookup".into(),
+        status: "ok".into(),
+        detail: None,
+    }));
+
+    let mut kinds = Vec::new();
+    for _ in 0..3 {
+        let sig = tokio::time::timeout(Duration::from_secs(1), live.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match sig {
+            LiveSignal::Delta {
+                generation_id,
+                kind,
+                ..
+            } => {
+                assert_eq!(generation_id, "att-13-lean");
+                kinds.push(kind);
+            }
+            LiveSignal::DurableWake { .. } => panic!("ephemeral event emitted durable wake"),
+        }
+    }
+    assert_eq!(kinds, vec!["delta", "reasoning", "tool"]);
+
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    // Total elapsed >= 140ms > 120ms TTL: lean publisher did not refresh registration TTL.
+    assert_eq!(
+        streams.registered_agent(&oid).await.unwrap(),
+        None,
+        "SseSink ephemeral delta publishing must not refresh registration TTL"
+    );
+    stream.abort().await;
+
+    // Fresh outlet still delivers ephemeral deltas, durable Plan, and terminal reply.
+    let fresh = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let mut fresh_live = streams.subscribe(&fresh).await.unwrap();
+    let fresh_stream = reg
+        .open_stream(
+            open_for(OutletTarget::sse(&fresh), "att-13-full", None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let fresh_em = fresh_stream.emitter();
+    fresh_em.emit(OutletEvent::Delta("hi".into()));
+    fresh_em.emit(OutletEvent::Reasoning("think".into()));
+    fresh_em.emit(OutletEvent::Tool(ToolEvent {
+        name: "fetch".into(),
+        status: "ok".into(),
+        detail: None,
+    }));
+    fresh_em.emit(OutletEvent::Plan(make_plan(
+        "agent-1",
+        "msg-13",
+        "att-13-full",
+        "Working",
+    )));
+    let receipt = fresh_stream
+        .finish(make_body("agent-1", "msg-13", "done"))
+        .await
+        .unwrap();
+    assert!(receipt.external_id.is_some());
+
+    let mut seen = Vec::new();
+    while let Ok(Some(sig)) =
+        tokio::time::timeout(Duration::from_millis(50), fresh_live.recv()).await
+    {
+        match sig {
+            LiveSignal::Delta { kind, .. } | LiveSignal::DurableWake { kind, .. } => {
+                seen.push(kind)
+            }
+        }
+    }
+    assert_eq!(seen, vec!["delta", "reasoning", "tool", "plan", "reply"]);
+    let stored = streams.read(&fresh, "0-0").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].kind, "plan");
+    assert_eq!(stored[1].kind, "reply");
+}
