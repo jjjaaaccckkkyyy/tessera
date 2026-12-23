@@ -15,6 +15,7 @@ members = [
     "crates/tessera-worker",
     "crates/tessera-mcp-server",
     "crates/tessera",
+    "xtask",
 ]
 
 [workspace.package]

@@ -7,8 +7,7 @@ Run the full Tessera stack locally (Redis, LocalStack provisioned via OpenTofu, 
 - **Rust** `1.98+` (`rustup` toolchain)
 - **Docker** with Compose v2 (`docker compose`)
 - **Node.js** `24+` (builds `web/` and runs `scripts/ci-report/run.test.ts`)
-- **Python 3** and **`openssl`** (used by local setup scripts)
-- **OpenTofu** `1.9+` (optional; `scripts/local/setup-localstack.sh` falls back automatically to `ghcr.io/opentofu/opentofu:1.11` in Docker when `tofu` is not on `PATH`)
+- **OpenTofu** `1.9+` (optional; `cargo xtask setup-localstack` falls back automatically to `ghcr.io/opentofu/opentofu:1.11` in Docker when `tofu` is not on `PATH`)
 
 ## Quick start
 
@@ -45,13 +44,13 @@ Services bound to loopback only:
 ### 3. Bootstrap hooks and LocalStack resources
 
 ```sh
-./scripts/local/setup.sh
+cargo xtask setup
 ```
 
-This idempotent script does two things:
+This idempotent command does two things:
 
 1. Configures `core.hooksPath` to `.githooks`.
-2. Runs [`scripts/local/setup-localstack.sh`](../scripts/local/setup-localstack.sh) to apply [`infra/opentofu/`](../infra/opentofu/README.md) against LocalStack (`enable_kms_signing = true`). It creates the SQS envelope queue plus DLQ (`maxReceiveCount = 9`), the S3 claim-check bucket, the DynamoDB `tessera-auth` table (with `sub-pk-index` GSI and `expires_at` TTL), the DynamoDB `tessera-context` table (with `expires_at` TTL), the P-256 (`ECC_NIST_P256`) KMS signing key alias `alias/tessera-auth-signing`, and least-privilege IAM policies (`tessera-http`, `tessera-mcp`, `tessera-worker`). State and provider cache live under gitignored `.local/opentofu/`.
+2. Runs [`xtask/src/setup.rs`](../xtask/src/setup.rs) (`cargo xtask setup-localstack`) to apply [`infra/opentofu/`](../infra/opentofu/README.md) against LocalStack (`enable_kms_signing = true`). It creates the SQS envelope queue plus DLQ (`maxReceiveCount = 9`), the S3 claim-check bucket, the DynamoDB `tessera-auth` table (with `sub-pk-index` GSI and `expires_at` TTL), the DynamoDB `tessera-context` table (with `expires_at` TTL), the P-256 (`ECC_NIST_P256`) KMS signing key alias `alias/tessera-auth-signing`, and least-privilege IAM policies (`tessera-http`, `tessera-mcp`, `tessera-worker`). State and provider cache live under gitignored `.local/opentofu/`.
 
 OAuth client definitions live in the checked-in non-secret [`config/auth.json`](../config/auth.json) (registering `tessera-local-cli`, `tessera-mcp-client`, and the public PKCE `tessera-web` client). Scalar and secret settings (`PUBLIC_HTTP_ORIGIN`, `PUBLIC_RP_ID`, `OAUTH_ISSUER_URL`, `OAUTH_AUDIENCE`, `AUTH_TABLE_NAME`, `MAIL_URL`, `MAIL_TOKEN`, `COOKIE_SECRET`, `KMS_SIGNING_KEY_ID`, `KMS_SIGNING_KID`) live in `.env` or `tessera http` CLI flags (`flag > env > JSON > default`). See [`config/auth.example.json`](../config/auth.example.json) for all available JSON fields.
 
@@ -64,18 +63,18 @@ cd web && npm install && cd ..
 ### 5. Start the 3-service stack and web UI
 
 ```sh
-./scripts/local/dev-stack.sh
+cargo xtask dev
 ```
 
 To run only the three backend services without Vite:
 
 ```sh
-./scripts/local/dev-stack.sh --no-web
+cargo xtask dev --no-web
 # or
-DEV_SKIP_WEB=1 ./scripts/local/dev-stack.sh
+DEV_SKIP_WEB=1 cargo xtask dev
 ```
 
-`dev-stack.sh` builds `target/debug/tessera` if missing, exports local defaults for `config/auth.json` and the `tessera http` env overrides (including `KMS_ENDPOINT_URL`, `KMS_SIGNING_KEY_ID`, `MAIL_TOKEN`, and `COOKIE_SECRET`), verifies LocalStack and Redis are reachable, and starts:
+`cargo xtask dev` builds `target/debug/tessera` if missing, exports local defaults for `config/auth.json` and the `tessera http` env overrides (including `KMS_ENDPOINT_URL`, `KMS_SIGNING_KEY_ID`, `MAIL_TOKEN`, and `COOKIE_SECRET`), verifies LocalStack and Redis are reachable, and starts:
 
 | Process | Address | Role |
 | --- | --- | --- |
@@ -84,7 +83,7 @@ DEV_SKIP_WEB=1 ./scripts/local/dev-stack.sh
 | `tessera worker` | `http://127.0.0.1:18092` (health) | SQS Drain loop, LLM generation, tool execution, compaction |
 | `web/` (Vite) | `http://localhost:5173` | React workspace frontend |
 
-Press `Ctrl-C` to stop all child processes started by `dev-stack.sh`.
+Press `Ctrl-C` to stop all child processes started by `cargo xtask dev`.
 
 ### 6. Sign in locally
 
@@ -119,7 +118,7 @@ Run the applicable checks before committing or pushing:
 cargo test --workspace
 
 # Full integration suite with isolated ephemeral Redis (db 25) and LocalStack containers
-./scripts/local/test-it.sh
+cargo xtask test-it
 
 # Targeted tessera-auth tests (KMS mock, byte-identical parity, and live LocalStack DynamoDB)
 TEST_DYNAMODB_ENDPOINT_URL=http://127.0.0.1:14566 \
@@ -140,8 +139,8 @@ In AWS deployments, keep `enable_kms_signing = true` in OpenTofu and set `KMS_SI
 
 ## Stopping, resetting, and troubleshooting
 
-- **Stop app processes:** press `Ctrl-C` in the terminal running `dev-stack.sh`.
-- **Restart backing services:** because LocalStack runs with `PERSISTENCE: "0"`, queues, buckets, tables, and IAM policies reset whenever the container is recreated. After `docker compose down && docker compose up -d --wait`, re-run `./scripts/local/setup-localstack.sh` (or `./scripts/local/setup.sh`).
+- **Stop app processes:** press `Ctrl-C` in the terminal running `cargo xtask dev`.
+- **Restart backing services:** because LocalStack runs with `PERSISTENCE: "0"`, queues, buckets, tables, and IAM policies reset whenever the container is recreated. After `docker compose down && docker compose up -d --wait`, re-run `cargo xtask setup-localstack` (or `cargo xtask setup`).
 - **Full clean reset:** wipes Redis data and OpenTofu state:
 
   ```sh
@@ -150,5 +149,5 @@ In AWS deployments, keep `enable_kms_signing = true` in OpenTofu and set `KMS_SI
   ```
 
 - **Mail bridge token:** [`docker/mail_bridge.py`](../docker/mail_bridge.py) reads `MAIL_TOKEN` from its environment (configured via `docker-compose.yml` from `.env`). Restart `mail-bridge` (`docker compose up -d mail-bridge`) after changing `MAIL_TOKEN`.
-- **OpenTofu state drift against a wiped LocalStack:** if OpenTofu errors because LocalStack restarted with empty state, remove `.local/opentofu/localstack.tfstate` and re-run `./scripts/local/setup-localstack.sh`.
-- **Missing API key error in `dev-stack.sh`:** ensure `ISOQUANT_API_KEY` or `OPENROUTER_API_KEY` is set in `.env` (or exported in your shell).
+- **OpenTofu state drift against a wiped LocalStack:** if OpenTofu errors because LocalStack restarted with empty state, remove `.local/opentofu/localstack.tfstate` and re-run `cargo xtask setup-localstack`.
+- **Missing API key error in `cargo xtask dev`:** ensure `ISOQUANT_API_KEY` or `OPENROUTER_API_KEY` is set in `.env` (or exported in your shell).

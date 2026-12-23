@@ -8,14 +8,14 @@ Run every applicable gate before committing or opening a pull request. Never byp
 
 | Gate | Command | Scope |
 | --- | --- | --- |
-| CI parity | `scripts/local/ci-check.sh` | Runs `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets --features tessera/it-sqs -- -D warnings`, and ephemeral `scripts/local/test-it.sh` |
+| CI parity | `cargo xtask ci-check [cargo args...]` | Runs `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets --features tessera/it-sqs -- -D warnings`, and `cargo xtask test-it` |
 | Typecheck | `cargo check --workspace --all-targets` | All workspace crates, binaries, and integration targets (`rust-toolchain.toml` pins Rust `1.98.0` to match CI) |
 | Lint | `cargo clippy --workspace --all-targets --features tessera/it-sqs -- -D warnings` | Zero warnings allowed across all targets |
 | Formatting | `cargo fmt --check` | Standard rustfmt formatting across the tree |
 | Hermetic tests | `cargo test --workspace` | Pure tables, generation loop, intake, observability |
 | Redis tests | `cargo nextest run -p tessera-transport --features it-redis` | Real Redis via `TEST_REDIS_URL` (dbs `25..=31` only; dbs `0..=24` fail closed); `.config/nextest.toml` isolates Pub/Sub introspection tests |
 | SQS, S3, and DynamoDB tests | `cargo nextest run --workspace --profile ci --features tessera/it-sqs` | Real Redis plus LocalStack via `TEST_SQS_ENDPOINT_URL` and `TEST_DYNAMODB_ENDPOINT_URL` (matches CI) |
-| Local ephemeral runner | `scripts/local/test-it.sh [cargo args...]` | Spawns isolated Redis (db `25`) and LocalStack containers, runs `--features tessera/it-sqs`, and cleans up on exit |
+| Local ephemeral runner | `cargo xtask test-it [cargo args...]` | Spawns isolated Redis (db `25`) and LocalStack (including `kms`) containers, runs `--features tessera/it-sqs`, and cleans up on exit |
 | Rig isolation | `cargo test -p tessera --test rig_isolation` | Verifies ADR-0003 (`rig` crates stay inside `crates/tessera-llm/src/`) |
 
 `.github/workflows/ci.yml` runs all gates and all test tiers (`CI Gate`) with a JUnit and Markdown test report before merge to `main`.
