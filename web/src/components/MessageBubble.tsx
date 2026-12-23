@@ -42,7 +42,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-bold transition-colors"
+          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-bold transition-colors sm:min-h-[28px] sm:px-2.5 sm:py-0.5"
           style={{
             backgroundColor: copied ? "var(--pastel-mint)" : "var(--bg-elevated)",
             color: copied ? "var(--pastel-mint-ink)" : "var(--text-secondary)",
@@ -131,7 +131,13 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
   return out;
 }
 
-function SafeMarkdown({ text }: { text: string }) {
+function humanizeToolName(name: string): string {
+  const cleaned = name.replace(/[_-]+/g, " ").trim();
+  if (!cleaned) return "Tool";
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+function SafeMarkdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
   const blocks: ReactNode[] = [];
   const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
   let last = 0;
@@ -241,7 +247,18 @@ function SafeMarkdown({ text }: { text: string }) {
     pushProse(text.slice(last));
   }
 
-  return <div className="md-body">{blocks}</div>;
+  return (
+    <div className={`md-body${streaming ? " is-streaming" : ""}`}>
+      {blocks}
+      {streaming && (
+        <span className="streaming-dots" aria-label="Streaming">
+          <span />
+          <span />
+          <span />
+        </span>
+      )}
+    </div>
+  );
 }
 
 interface MessageBubbleProps {
@@ -252,7 +269,7 @@ interface MessageBubbleProps {
 }
 
 export function MessageBubble({ bubble, bot, selected = false, onSelect }: MessageBubbleProps) {
-  const [reasoningOpen, setReasoningOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
   if (bubble.role === "human") {
@@ -282,7 +299,6 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
   }
 
   const displayName = bot?.name || bubble.botName || (bubble.botHandle ? `@${bubble.botHandle}` : "Assistant");
-  const handle = bot?.handle || bubble.botHandle || "bot";
   const color = bot?.avatarColor || "#3C8CE7";
   const isRunning = bubble.status === "running" || bubble.status === "queued";
   const isFailed = bubble.status === "failed";
@@ -297,49 +313,66 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
     }
   };
 
+  const hasDetails =
+    Boolean(bubble.reasoning) || bubble.planSteps.length > 0 || bubble.tools.length > 0;
+  const summaryParts: string[] = [];
+  if (bubble.planSteps.length > 0) {
+    summaryParts.push(`${bubble.planSteps.length} ${bubble.planSteps.length === 1 ? "step" : "steps"}`);
+  }
+  if (bubble.tools.length > 0) {
+    summaryParts.push(`${bubble.tools.length} ${bubble.tools.length === 1 ? "tool" : "tools"}`);
+  }
+  if (bubble.reasoning && summaryParts.length === 0) {
+    summaryParts.push("Thinking");
+  }
+  const summaryLabel = summaryParts.join(" · ");
+
   return (
     <article
-      className="group flex items-start gap-3"
+      className="group flex flex-col gap-2 sm:flex-row sm:items-start sm:gap-3"
       onClick={onSelect}
     >
-      <BotAvatar name={displayName} color={color} size="md" running={isRunning} className="mt-1" />
-      <div className="min-w-0 flex-1 space-y-2">
-        <header className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      <BotAvatar
+        name={displayName}
+        color={color}
+        size="md"
+        running={isRunning}
+        className="mt-0.5 hidden sm:inline-flex"
+      />
+      <div className="min-w-0 flex-1 space-y-1.5">
+        <header className="flex items-center gap-2">
+          <BotAvatar
+            name={displayName}
+            color={color}
+            size="xs"
+            running={isRunning}
+            className="sm:hidden"
+          />
           <span className="font-display text-[15px] font-semibold" style={{ color: "var(--text-primary)" }}>
             {displayName}
           </span>
-          <span
-            className="rounded-full px-2 py-0.5 text-[12px] font-bold"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              color: "var(--text-secondary)",
-            }}
-          >
-            @{handle}
-          </span>
-          {bubble.hop > 0 && (
-            <span
-              className="rounded-full px-2 py-0.5 text-[12px] font-bold"
-              style={{
-                backgroundColor: "var(--pastel-coral)",
-                color: "var(--pastel-coral-ink)",
-              }}
-            >
-              handoff {bubble.hop}
-            </span>
-          )}
-          {isRunning && (
-            <span
-              className="rounded-full px-2 py-0.5 text-[12px] font-bold"
-              style={{ backgroundColor: "var(--pastel-mint)", color: "var(--pastel-mint-ink)" }}
-            >
-              {bubble.status === "queued" ? "queued" : "typing"}
-            </span>
-          )}
           {bubble.createdAtMs && (
             <span className="text-[12px] font-medium" style={{ color: "var(--text-muted)" }}>
               {formatTime(bubble.createdAtMs)}
             </span>
+          )}
+          {hasDetails && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setDetailsOpen((v) => !v);
+              }}
+              aria-expanded={detailsOpen}
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-semibold transition-colors hover:bg-[var(--pastel-mint)]"
+              style={{
+                backgroundColor: detailsOpen ? "var(--pastel-mint)" : "var(--bg-surface)",
+                color: detailsOpen ? "var(--pastel-mint-ink)" : "var(--text-secondary)",
+              }}
+            >
+              <span>{summaryLabel}</span>
+              {detailsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            </button>
           )}
           {bubble.text && (
             <button
@@ -348,7 +381,7 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
                 e.stopPropagation();
                 void handleCopyReply();
               }}
-              className="ml-auto inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[12px] font-bold opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+              className="ml-auto inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-bold opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
               style={{
                 backgroundColor: copied ? "var(--pastel-mint)" : "var(--bg-surface)",
                 color: copied ? "var(--pastel-mint-ink)" : "var(--text-secondary)",
@@ -361,76 +394,67 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
           )}
         </header>
 
-        {/* Reasoning toggle + Plan / Tool pastel pills */}
-        {(bubble.reasoning || bubble.planSteps.length > 0 || bubble.tools.length > 0) && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {bubble.reasoning && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setReasoningOpen((v) => !v);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[12px] font-bold transition-colors"
-                style={{
-                  borderColor: "var(--pastel-lavender-border)",
-                  backgroundColor: "var(--pastel-lavender)",
-                  color: "var(--pastel-lavender-ink)",
-                }}
-                aria-expanded={reasoningOpen}
-              >
-                <Brain className="h-3.5 w-3.5" />
-                <span>Thinking</span>
-                {reasoningOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-              </button>
-            )}
-            {bubble.planSteps.length > 0 && (
-              <span
-                className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[12px] font-bold"
-                style={{
-                  borderColor: "var(--pastel-butter-border)",
-                  backgroundColor: "var(--pastel-butter)",
-                  color: "var(--pastel-butter-ink)",
-                }}
-                title={bubble.planSteps.map((s) => `${s.iteration}. ${s.text}`).join("\n")}
-              >
-                <ListChecks className="h-3.5 w-3.5" />
-                {bubble.planSteps[bubble.planSteps.length - 1].text ||
-                  `${bubble.planSteps.length} step${bubble.planSteps.length === 1 ? "" : "s"}`}
-              </span>
-            )}
-            {bubble.tools.map((tool) => (
-              <span
-                key={`${bubble.key}-tool-${tool.seq}`}
-                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] font-bold"
-                style={{
-                  borderColor: "var(--pastel-mint-border)",
-                  backgroundColor: "var(--pastel-mint)",
-                  color: "var(--pastel-mint-ink)",
-                }}
-                title={tool.detail || tool.text}
-              >
-                <Wrench className="h-3 w-3" />
-                {tool.name}
-              </span>
-            ))}
-          </div>
-        )}
-
-        {bubble.reasoning && reasoningOpen && (
+        {hasDetails && detailsOpen && (
           <div
-            className="rounded-2xl border px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap"
+            className="space-y-2 rounded-2xl border px-3.5 py-3 text-[13px]"
             style={{
-              borderColor: "var(--pastel-lavender-border)",
-              backgroundColor: "var(--pastel-lavender)",
-              color: "var(--text-primary)",
+              borderColor: "var(--border-hairline)",
+              backgroundColor: "var(--bg-surface)",
+              color: "var(--text-secondary)",
             }}
           >
-            {bubble.reasoning}
+            {bubble.planSteps.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {bubble.planSteps.map((step) => (
+                  <span
+                    key={step.stepKey}
+                    className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[12px] font-semibold"
+                    style={{
+                      borderColor: "var(--pastel-butter-border)",
+                      backgroundColor: "var(--pastel-butter)",
+                      color: "var(--pastel-butter-ink)",
+                    }}
+                  >
+                    <ListChecks className="h-3 w-3" />
+                    {step.text}
+                  </span>
+                ))}
+              </div>
+            )}
+            {bubble.tools.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {bubble.tools.map((tool) => (
+                  <span
+                    key={`${bubble.key}-tool-${tool.seq}`}
+                    className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] font-semibold"
+                    style={{
+                      borderColor: "var(--pastel-mint-border)",
+                      backgroundColor: "var(--pastel-mint)",
+                      color: "var(--pastel-mint-ink)",
+                    }}
+                    title={tool.detail || tool.text}
+                  >
+                    <Wrench className="h-3 w-3" />
+                    {humanizeToolName(tool.name)}
+                  </span>
+                ))}
+              </div>
+            )}
+            {bubble.reasoning && (
+              <div
+                className="flex items-start gap-2 rounded-xl px-3 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap"
+                style={{
+                  backgroundColor: "var(--pastel-lavender)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <Brain className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: "var(--pastel-lavender-ink)" }} />
+                <span>{bubble.reasoning}</span>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Message card */}
         {!isFailed && (
           <div
             className="rounded-[22px] rounded-tl-[6px] border px-4.5 py-3.5 text-[15px] leading-relaxed transition-shadow"
@@ -442,16 +466,7 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
             }}
           >
             {bubble.text ? (
-              <>
-                <SafeMarkdown text={bubble.text} />
-                {isRunning && (
-                  <span className="streaming-dots" aria-label="Streaming">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
-                )}
-              </>
+              <SafeMarkdown text={bubble.text} streaming={isRunning} />
             ) : isRunning ? (
               <span className="inline-flex items-center text-[14px] font-semibold" style={{ color: "var(--text-secondary)" }}>
                 Thinking

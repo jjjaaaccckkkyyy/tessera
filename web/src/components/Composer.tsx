@@ -266,7 +266,7 @@ export function Composer({
           <button
             type="button"
             onClick={() => setSteerMode((v) => !v)}
-            className="shrink-0 rounded-full border px-3 py-0.5 text-[12px] font-bold transition-colors"
+            className="shrink-0 rounded-full border px-3.5 py-1.5 text-[12px] font-bold transition-colors sm:py-1"
             style={{
               backgroundColor: "var(--bg-elevated)",
               borderColor: effectiveSteering ? "var(--pastel-butter-border)" : "var(--border-strong)",
@@ -314,12 +314,28 @@ export function Composer({
           onClick={() => void handleSubmit()}
           disabled={disabled || submitting || !value.trim()}
           aria-label={effectiveSteering ? "Send steering instruction" : "Send message"}
-          className="pixar-btn inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full disabled:opacity-45"
-          style={{
-            backgroundColor: effectiveSteering ? "var(--status-warn)" : "var(--accent)",
-            color: "#FFFFFF",
-            boxShadow: effectiveSteering ? "var(--shadow-card)" : "var(--shadow-btn-primary)",
-          }}
+          className="pixar-btn inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full"
+          style={
+            disabled || submitting || !value.trim()
+              ? {
+                  backgroundColor: "var(--bg-hover)",
+                  color: "var(--text-secondary)",
+                  boxShadow: "none",
+                  cursor: "not-allowed",
+                }
+              : effectiveSteering
+                ? {
+                    backgroundColor: "var(--status-warn)",
+                    color: "#FFFFFF",
+                    boxShadow: "var(--shadow-card)",
+                  }
+                : {
+                    backgroundColor: "var(--accent)",
+                    backgroundImage: "var(--btn-primary-grad)",
+                    color: "#FFFFFF",
+                    boxShadow: "var(--shadow-btn-primary)",
+                  }
+          }
         >
           {effectiveSteering ? <Compass className="h-4.5 w-4.5" /> : <ArrowUp className="h-4.5 w-4.5" />}
         </button>

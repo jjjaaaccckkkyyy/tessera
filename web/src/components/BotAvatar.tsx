@@ -9,9 +9,9 @@ interface BotAvatarProps {
 }
 
 const SIZE_CLASSES: Record<NonNullable<BotAvatarProps["size"]>, string> = {
-  xs: "w-5 h-5 text-[10px] rounded-[7px]",
-  sm: "w-7 h-7 text-[12px] rounded-[10px]",
-  md: "w-9 h-9 text-[13px] rounded-[13px]",
+  xs: "w-6 h-6 text-[10.5px] rounded-[8px]",
+  sm: "w-7 h-7 text-[11.5px] rounded-[10px]",
+  md: "w-9 h-9 text-[13px] rounded-[12px]",
   lg: "w-14 h-14 text-[20px] rounded-[20px]",
 };
 
@@ -61,10 +61,10 @@ export function BotAvatar({
       {botInitials(name)}
       {running && (
         <span
-          className="absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2"
+          className="absolute -right-1 -bottom-1 h-2.5 w-2.5 rounded-full ring-2"
           style={{
             backgroundColor: "var(--status-live)",
-            borderColor: "var(--bg-elevated)",
+            ["--tw-ring-color" as string]: "var(--bg-surface)",
           }}
         />
       )}

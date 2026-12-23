@@ -186,39 +186,43 @@ export function ActivityDrawer({
           ) : (
             <div className="space-y-3">
               <div
-                className="rounded-2xl border p-3 text-[12.5px]"
+                className="rounded-2xl border px-3.5 py-2.5 text-[12.5px]"
                 style={{
                   borderColor: "var(--border-hairline)",
                   backgroundColor: "var(--bg-elevated)",
-                  boxShadow: "var(--shadow-card)",
                 }}
               >
-                <div className="flex justify-between gap-2 py-0.5">
-                  <span style={{ color: "var(--text-muted)" }}>generationId</span>
-                  <span className="truncate font-mono text-[12px]" title={focusedBubble.generationId ?? ""}>
-                    {shortId(focusedBubble.generationId, 16)}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    @{focusedBubble.botHandle || "bot"}
                   </span>
-                </div>
-                <div className="flex justify-between gap-2 py-0.5">
-                  <span style={{ color: "var(--text-muted)" }}>status</span>
                   <span
-                    className="font-bold"
+                    className="rounded-full px-2 py-0.5 text-[12px] font-bold"
                     style={{
+                      backgroundColor:
+                        focusedBubble.status === "failed"
+                          ? "var(--pastel-rose)"
+                          : focusedBubble.status === "delivered"
+                            ? "var(--pastel-mint)"
+                            : "var(--pastel-sky)",
                       color:
                         focusedBubble.status === "failed"
-                          ? "var(--status-error)"
+                          ? "var(--pastel-rose-ink)"
                           : focusedBubble.status === "delivered"
-                            ? "var(--status-live)"
-                            : "var(--accent-text)",
+                            ? "var(--pastel-mint-ink)"
+                            : "var(--pastel-sky-ink)",
                     }}
                   >
                     {focusedBubble.status}
                   </span>
                 </div>
-                <div className="flex justify-between gap-2 py-0.5">
-                  <span style={{ color: "var(--text-muted)" }}>teammate</span>
-                  <span className="font-semibold">
-                    @{focusedBubble.botHandle || "bot"} · hop {focusedBubble.hop}
+                <div
+                  className="mt-1.5 flex items-center justify-between gap-2 text-[12px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <span>generationId</span>
+                  <span className="truncate font-mono" title={focusedBubble.generationId ?? ""}>
+                    {shortId(focusedBubble.generationId, 14)}
                   </span>
                 </div>
               </div>
@@ -302,8 +306,8 @@ export function ActivityDrawer({
                             onClick={() => setExpandedTool(isOpen ? null : tool.seq)}
                             className="flex w-full items-center gap-2 px-3 py-2 text-left"
                           >
-                            <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium">
-                              {tool.name}
+                            <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">
+                              {tool.name.replace(/[_-]+/g, " ")}
                             </span>
                             <span
                               className="rounded-full px-2 py-0.5 text-[12px] font-bold"

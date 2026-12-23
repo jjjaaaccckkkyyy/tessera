@@ -121,25 +121,44 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
         {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
       </button>
 
-      {/* Soft geometric pastel accents */}
+      {/* Soft modeled ambient pebbles kept clear of corners and controls */}
       <svg
         aria-hidden="true"
-        className="pointer-events-none fixed -bottom-10 -left-10 h-56 w-56 opacity-65"
-        viewBox="0 0 220 220"
+        className="pointer-events-none fixed bottom-10 left-10 hidden h-44 w-44 sm:block"
+        viewBox="0 0 180 180"
         fill="none"
       >
-        <rect x="24" y="96" width="68" height="68" rx="22" fill="var(--pastel-coral-border)" />
-        <rect x="108" y="132" width="52" height="52" rx="18" fill="var(--pastel-butter-border)" />
-        <rect x="66" y="34" width="44" height="44" rx="15" fill="var(--pastel-lavender-border)" />
+        <defs>
+          <filter id="pebbleShadowL" x="-20%" y="-20%" width="140%" height="140%">
+            <feDropShadow dx="0" dy="8" stdDeviation="8" floodColor="#4A3422" floodOpacity="0.09" />
+          </filter>
+        </defs>
+        <g filter="url(#pebbleShadowL)">
+          <rect x="16" y="74" width="60" height="60" rx="20" fill="var(--pastel-coral-border)" />
+          <rect x="24" y="81" width="44" height="10" rx="5" fill="#FFFFFF" fillOpacity="0.45" />
+          <rect x="92" y="106" width="44" height="44" rx="15" fill="var(--pastel-butter-border)" />
+          <rect x="98" y="111" width="32" height="7" rx="3.5" fill="#FFFFFF" fillOpacity="0.45" />
+          <rect x="52" y="18" width="40" height="40" rx="14" fill="var(--pastel-lavender-border)" />
+          <rect x="58" y="23" width="28" height="7" rx="3.5" fill="#FFFFFF" fillOpacity="0.45" />
+        </g>
       </svg>
       <svg
         aria-hidden="true"
-        className="pointer-events-none fixed -top-8 -right-8 h-52 w-52 opacity-60"
-        viewBox="0 0 220 220"
+        className="pointer-events-none fixed right-16 bottom-12 hidden h-36 w-36 sm:block"
+        viewBox="0 0 150 150"
         fill="none"
       >
-        <rect x="116" y="38" width="68" height="68" rx="22" fill="var(--pastel-sky-border)" />
-        <rect x="52" y="24" width="48" height="48" rx="16" fill="var(--pastel-mint-border)" />
+        <defs>
+          <filter id="pebbleShadowR" x="-20%" y="-20%" width="140%" height="140%">
+            <feDropShadow dx="0" dy="8" stdDeviation="8" floodColor="#4A3422" floodOpacity="0.09" />
+          </filter>
+        </defs>
+        <g filter="url(#pebbleShadowR)">
+          <rect x="64" y="54" width="58" height="58" rx="19" fill="var(--pastel-sky-border)" />
+          <rect x="72" y="61" width="42" height="10" rx="5" fill="#FFFFFF" fillOpacity="0.48" />
+          <rect x="18" y="24" width="38" height="38" rx="13" fill="var(--pastel-mint-border)" />
+          <rect x="24" y="29" width="26" height="6" rx="3" fill="#FFFFFF" fillOpacity="0.48" />
+        </g>
       </svg>
 
       <div
@@ -181,10 +200,10 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
-                className="w-full rounded-2xl border px-4 py-3 text-[15px] transition-colors outline-none"
+                className="w-full rounded-2xl border px-4 py-3 text-[15px] transition-shadow outline-none"
                 style={{
                   backgroundColor: "var(--bg-canvas)",
-                  borderColor: "var(--border-strong)",
+                  borderColor: "var(--border-hairline)",
                   color: "var(--text-primary)",
                 }}
               />
@@ -193,12 +212,7 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
             <button
               type="submit"
               disabled={busy}
-              className="pixar-btn flex w-full items-center justify-center gap-2 rounded-full px-4 py-3 text-[15px] font-bold disabled:opacity-60"
-              style={{
-                backgroundColor: "var(--accent)",
-                color: "var(--accent-ink)",
-                boxShadow: "var(--shadow-btn-primary)",
-              }}
+              className="pixar-btn pixar-primary flex w-full items-center justify-center gap-2 rounded-full px-4 py-3 text-[15px] font-bold disabled:opacity-60"
             >
               <Mail className="h-4 w-4" />
               {busy ? "Sending code…" : "Continue with email"}
@@ -270,12 +284,7 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
             <button
               type="submit"
               disabled={busy}
-              className="pixar-btn flex w-full items-center justify-center gap-2 rounded-full px-4 py-3 text-[15px] font-bold disabled:opacity-60"
-              style={{
-                backgroundColor: "var(--accent)",
-                color: "var(--accent-ink)",
-                boxShadow: "var(--shadow-btn-primary)",
-              }}
+              className="pixar-btn pixar-primary flex w-full items-center justify-center gap-2 rounded-full px-4 py-3 text-[15px] font-bold disabled:opacity-60"
             >
               <KeyRound className="h-4 w-4" />
               {busy ? "Verifying…" : "Verify and continue"}
@@ -330,12 +339,7 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
               type="button"
               disabled={busy}
               onClick={() => void handleRegisterPasskey()}
-              className="pixar-btn flex w-full items-center justify-center gap-2 rounded-full px-4 py-3 text-[15px] font-bold disabled:opacity-60"
-              style={{
-                backgroundColor: "var(--accent)",
-                color: "var(--accent-ink)",
-                boxShadow: "var(--shadow-btn-primary)",
-              }}
+              className="pixar-btn pixar-primary flex w-full items-center justify-center gap-2 rounded-full px-4 py-3 text-[15px] font-bold disabled:opacity-60"
             >
               <Fingerprint className="h-4 w-4" />
               {busy ? "Registering…" : "Register passkey"}

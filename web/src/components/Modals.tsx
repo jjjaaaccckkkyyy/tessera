@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Plus, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, Trash2, X } from "lucide-react";
 import { listOAuthSessions, revokeOAuthSession } from "../auth/oauthFlow";
 import type {
   ActiveRefreshFamily,
@@ -20,11 +20,13 @@ function ModalShell({
   title,
   onClose,
   children,
+  footer,
   maxWidth = "max-w-lg",
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
+  footer?: ReactNode;
   maxWidth?: string;
 }) {
   return (
@@ -42,7 +44,7 @@ function ModalShell({
         style={{ backgroundColor: "var(--backdrop)" }}
       />
       <div
-        className={`relative z-10 flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-[28px] border ${maxWidth}`}
+        className={`relative z-10 flex max-h-[86dvh] w-full flex-col overflow-hidden rounded-[28px] border ${maxWidth}`}
         style={{
           backgroundColor: "var(--bg-elevated)",
           borderColor: "var(--border-hairline)",
@@ -50,21 +52,32 @@ function ModalShell({
         }}
       >
         <div
-          className="flex shrink-0 items-center justify-between border-b px-5 py-4"
+          className="flex shrink-0 items-center justify-between border-b px-6 py-4"
           style={{ borderColor: "var(--border-hairline)" }}
         >
-          <h2 className="font-display m-0 text-[18px] font-semibold">{title}</h2>
+          <h2 className="font-display m-0 text-[19px] font-semibold">{title}</h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)]"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)] sm:h-8 sm:w-8"
             style={{ color: "var(--text-secondary)" }}
           >
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-5">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
+        {footer && (
+          <div
+            className="shrink-0 border-t px-6 py-3.5"
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              borderColor: "var(--border-hairline)",
+            }}
+          >
+            {footer}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -100,19 +113,25 @@ export function BotFormModal({
   const [effort, setEffort] = useState(bot?.effort ?? "");
   const [avatarColor, setAvatarColor] = useState(bot?.avatarColor ?? BOT_COLOR_SWATCHES[0]);
   const [skills, setSkills] = useState<BotSkill[]>(bot?.skills ?? []);
+  const [expandedSkillIdx, setExpandedSkillIdx] = useState<number | null>(null);
+  const [routingOpen, setRoutingOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const addSkill = () => {
-    setSkills((prev) => [
-      ...prev,
-      {
-        id: `skill-${Date.now()}-${prev.length}`,
-        name: "",
-        description: "",
-        promptTemplate: "",
-      },
-    ]);
+    setSkills((prev) => {
+      const next = [
+        ...prev,
+        {
+          id: `skill-${Date.now()}-${prev.length}`,
+          name: "",
+          description: "",
+          promptTemplate: "",
+        },
+      ];
+      setExpandedSkillIdx(next.length - 1);
+      return next;
+    });
   };
 
   const updateSkill = (idx: number, patch: Partial<BotSkill>) => {
@@ -171,12 +190,61 @@ export function BotFormModal({
     }
   };
 
+  const formId = "bot-form-modal";
   return (
-    <ModalShell title={bot ? `Edit ${bot.name}` : "New Teammate"} onClose={onClose}>
-      <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
+    <ModalShell
+      title={bot ? `Edit ${bot.name}` : "New teammate"}
+      onClose={onClose}
+      maxWidth="max-w-xl"
+      footer={
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            {bot && onDelete && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleDelete()}
+                className="inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-[13px] font-bold transition-colors"
+                style={{
+                  borderColor: "var(--pastel-rose-border)",
+                  backgroundColor: "var(--pastel-rose)",
+                  color: "var(--pastel-rose-ink)",
+                }}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="pixar-btn rounded-full border px-4 py-2 text-[13px] font-bold"
+              style={{
+                borderColor: "var(--border-hairline)",
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form={formId}
+              disabled={busy || !name.trim() || !handle.trim()}
+              className="pixar-btn pixar-primary rounded-full px-5 py-2 text-[13px] font-bold disabled:opacity-45"
+            >
+              {busy ? "Saving…" : bot ? "Save changes" : "Create teammate"}
+            </button>
+          </div>
+        </div>
+      }
+    >
+      <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
         {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3.5">
           <BotAvatar name={name || handle || "B"} color={avatarColor} size="lg" />
           <div className="flex flex-wrap gap-2">
             {BOT_COLOR_SWATCHES.map((swatch) => {
@@ -190,9 +258,9 @@ export function BotFormModal({
                   className="pixar-btn h-8 w-8 rounded-full border-2"
                   style={{
                     backgroundColor: swatch,
-                    borderColor: isSelected ? "var(--text-primary)" : "#FFFFFF",
+                    borderColor: isSelected ? "var(--bg-elevated)" : "#FFFFFF",
                     boxShadow: isSelected
-                      ? "0 0 0 2px var(--bg-elevated), 0 0 0 4px var(--accent)"
+                      ? "0 0 0 2px var(--text-primary)"
                       : "var(--shadow-card)",
                   }}
                 />
@@ -201,7 +269,7 @@ export function BotFormModal({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <div>
             <label htmlFor="bot-name" className={labelClass} style={{ color: "var(--text-secondary)" }}>
               Name *
@@ -256,60 +324,15 @@ export function BotFormModal({
             value={instructions}
             onChange={(e) => setInstructions(e.target.value)}
             placeholder="Describe how this teammate thinks, responds, and delegates…"
-            className="w-full resize-y rounded-xl border px-3 py-2 text-[14px] outline-none"
+            className="w-full resize-none rounded-xl border px-3 py-2 text-[14px] outline-none"
             style={inputStyle}
           />
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div>
-            <label htmlFor="bot-service" className={labelClass} style={{ color: "var(--text-secondary)" }}>
-              Service
-            </label>
-            <select
-              id="bot-service"
-              value={service}
-              onChange={(e) => setService(e.target.value as "" | RouteService)}
-              className="w-full rounded-xl border px-2.5 py-2 text-[13px] outline-none"
-              style={inputStyle}
-            >
-              <option value="">default ({me?.defaultService || "auto"})</option>
-              <option value="isoquant">isoquant{me && !me.isoquantEnabled ? " (disabled)" : ""}</option>
-              <option value="openrouter">openrouter{me && !me.openrouterEnabled ? " (disabled)" : ""}</option>
-            </select>
-          </div>
-          <div>
-            <label htmlFor="bot-model" className={labelClass} style={{ color: "var(--text-secondary)" }}>
-              Model
-            </label>
-            <input
-              id="bot-model"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              placeholder={me?.defaultModel || "default model"}
-              className="w-full rounded-xl border px-3 py-2 text-[13px] outline-none"
-              style={inputStyle}
-            />
-          </div>
-          <div>
-            <label htmlFor="bot-effort" className={labelClass} style={{ color: "var(--text-secondary)" }}>
-              Effort
-            </label>
-            <input
-              id="bot-effort"
-              value={effort}
-              onChange={(e) => setEffort(e.target.value)}
-              placeholder="low / medium / high"
-              className="w-full rounded-xl border px-3 py-2 text-[13px] outline-none"
-              style={inputStyle}
-            />
-          </div>
-        </div>
-
-        {/* Skills editor */}
+        {/* Collapsible quick-launch skills */}
         <div className="space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-[12px] font-medium" style={{ color: "var(--text-secondary)" }}>
+            <span className="text-[13px] font-bold" style={{ color: "var(--text-secondary)" }}>
               Quick-launch skills ({skills.length})
             </span>
             <button
@@ -326,97 +349,175 @@ export function BotFormModal({
               Add skill
             </button>
           </div>
-          {skills.map((skill, idx) => (
-            <div
-              key={skill.id}
-              className="space-y-2 rounded-2xl border p-3"
-              style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
-            >
-              <div className="flex items-center gap-2">
-                <input
-                  value={skill.name}
-                  onChange={(e) => updateSkill(idx, { name: e.target.value })}
-                  placeholder="Skill name"
-                  className="flex-1 rounded border px-2 py-1 text-[12.5px] outline-none"
-                  style={inputStyle}
-                />
-                <button
-                  type="button"
-                  onClick={() => removeSkill(idx)}
-                  aria-label="Remove skill"
-                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+          {skills.map((skill, idx) => {
+            const isOpen = expandedSkillIdx === idx;
+            return (
+              <div
+                key={skill.id}
+                className="overflow-hidden rounded-2xl border"
+                style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
+              >
+                <div className="flex items-center gap-2 px-3.5 py-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedSkillIdx(isOpen ? null : idx)}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    aria-expanded={isOpen}
+                  >
+                    {isOpen ? (
+                      <ChevronDown className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
+                    ) : (
+                      <ChevronRight className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13.5px] font-bold" style={{ color: "var(--text-primary)" }}>
+                        {skill.name || "Untitled skill"}
+                      </div>
+                      {!isOpen && skill.description && (
+                        <div className="truncate text-[12px]" style={{ color: "var(--text-muted)" }}>
+                          {skill.description}
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      removeSkill(idx);
+                      if (expandedSkillIdx === idx) setExpandedSkillIdx(null);
+                    }}
+                    aria-label="Remove skill"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {isOpen && (
+                  <div
+                    className="space-y-2.5 border-t px-3.5 py-3"
+                    style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
+                  >
+                    <div>
+                      <label className="mb-1 block text-[12px] font-bold" style={{ color: "var(--text-secondary)" }}>
+                        Title
+                      </label>
+                      <input
+                        value={skill.name}
+                        onChange={(e) => updateSkill(idx, { name: e.target.value })}
+                        placeholder="Skill name"
+                        className="w-full rounded-xl border px-3 py-2 text-[13px] outline-none"
+                        style={inputStyle}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[12px] font-bold" style={{ color: "var(--text-secondary)" }}>
+                        Summary
+                      </label>
+                      <input
+                        value={skill.description}
+                        onChange={(e) => updateSkill(idx, { description: e.target.value })}
+                        placeholder="Short description"
+                        className="w-full rounded-xl border px-3 py-2 text-[13px] outline-none"
+                        style={inputStyle}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[12px] font-bold" style={{ color: "var(--text-secondary)" }}>
+                        Prompt
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={skill.promptTemplate}
+                        onChange={(e) => updateSkill(idx, { promptTemplate: e.target.value })}
+                        placeholder="Prompt template…"
+                        className="w-full resize-none rounded-xl border px-3 py-2 font-mono text-[12.5px] outline-none"
+                        style={inputStyle}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
-              <input
-                value={skill.description}
-                onChange={(e) => updateSkill(idx, { description: e.target.value })}
-                placeholder="Short description"
-                className="w-full rounded border px-2 py-1 text-[12px] outline-none"
-                style={inputStyle}
-              />
-              <textarea
-                rows={2}
-                value={skill.promptTemplate}
-                onChange={(e) => updateSkill(idx, { promptTemplate: e.target.value })}
-                placeholder="Prompt template…"
-                className="w-full rounded-xl border px-2.5 py-2 font-mono text-[12px] outline-none"
-                style={inputStyle}
-              />
-            </div>
-          ))}
+            );
+          })}
         </div>
 
+        {/* Collapsible Model & routing */}
         <div
-          className="flex items-center justify-between gap-2 border-t pt-3"
-          style={{ borderColor: "var(--border-hairline)" }}
+          className="overflow-hidden rounded-2xl border"
+          style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
         >
-          <div>
-            {bot && onDelete && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleDelete()}
-                className="inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-[13px] font-bold transition-colors"
-                style={{
-                  borderColor: "var(--pastel-rose-border)",
-                  backgroundColor: "var(--pastel-rose)",
-                  color: "var(--pastel-rose-ink)",
-                }}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Delete
-              </button>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="pixar-btn rounded-full border px-4 py-2 text-[13px] font-bold"
-              style={{
-                borderColor: "var(--border-hairline)",
-                backgroundColor: "var(--bg-surface)",
-                color: "var(--text-secondary)",
-              }}
+          <button
+            type="button"
+            onClick={() => setRoutingOpen((v) => !v)}
+            className="flex w-full items-center justify-between px-3.5 py-2.5 text-left"
+            aria-expanded={routingOpen}
+          >
+            <span className="text-[13px] font-bold" style={{ color: "var(--text-secondary)" }}>
+              Model &amp; routing
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold" style={{ color: "var(--text-muted)" }}>
+              {model || service || "default"}
+              {routingOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+            </span>
+          </button>
+          {routingOpen && (
+            <div
+              className="space-y-3 border-t px-3.5 py-3"
+              style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
             >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={busy || !name.trim() || !handle.trim()}
-              className="pixar-btn rounded-full px-5 py-2 text-[13px] font-bold disabled:opacity-45"
-              style={{
-                backgroundColor: "var(--accent)",
-                color: "var(--accent-ink)",
-                boxShadow: "var(--shadow-btn-primary)",
-              }}
-            >
-              {busy ? "Saving…" : bot ? "Save changes" : "Create bot"}
-            </button>
-          </div>
+              <div>
+                <label htmlFor="bot-model" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+                  Model
+                </label>
+                <input
+                  id="bot-model"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder={me?.defaultModel || "default model"}
+                  className="w-full rounded-xl border px-3 py-2 font-mono text-[13px] outline-none"
+                  style={inputStyle}
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="bot-service" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+                    Service
+                  </label>
+                  <div className="relative">
+                    <select
+                      id="bot-service"
+                      value={service}
+                      onChange={(e) => setService(e.target.value as "" | RouteService)}
+                      className="w-full appearance-none rounded-xl border py-2 pr-9 pl-3 text-[13.5px] outline-none"
+                      style={inputStyle}
+                    >
+                      <option value="">default ({me?.defaultService || "auto"})</option>
+                      <option value="isoquant">isoquant{me && !me.isoquantEnabled ? " (disabled)" : ""}</option>
+                      <option value="openrouter">openrouter{me && !me.openrouterEnabled ? " (disabled)" : ""}</option>
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2"
+                      style={{ color: "var(--text-muted)" }}
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="bot-effort" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+                    Effort
+                  </label>
+                  <input
+                    id="bot-effort"
+                    value={effort}
+                    onChange={(e) => setEffort(e.target.value)}
+                    placeholder="low / medium / high"
+                    className="w-full rounded-xl border px-3 py-2 text-[13.5px] outline-none"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </form>
     </ModalShell>
@@ -556,7 +657,7 @@ export function GroupFormModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border px-3 py-1.5 text-[13px] font-bold"
+            className="pixar-btn rounded-full border px-4 py-2 text-[13px] font-bold"
             style={{
               borderColor: "var(--border-hairline)",
               backgroundColor: "var(--bg-surface)",
@@ -737,7 +838,7 @@ export function RoutineFormModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border px-3 py-1.5 text-[13px] font-bold"
+            className="pixar-btn rounded-full border px-4 py-2 text-[13px] font-bold"
             style={{
               borderColor: "var(--border-hairline)",
               backgroundColor: "var(--bg-surface)",

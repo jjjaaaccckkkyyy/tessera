@@ -89,7 +89,7 @@ export function ThreadView({
           type="button"
           onClick={onOpenMobileSidebar}
           aria-label="Open navigation"
-          className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)] lg:hidden"
+          className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)] lg:hidden"
           style={{ color: "var(--text-secondary)" }}
         >
           <Menu className="h-5 w-5" />
@@ -104,6 +104,18 @@ export function ThreadView({
                 size="sm"
                 running={runningGenerations.length > 0}
               />
+            ) : participants.length > 0 ? (
+              <div className="flex shrink-0 -space-x-2">
+                {participants.slice(0, 3).map((p) => (
+                  <span
+                    key={p.botId}
+                    className="rounded-[9px] ring-2"
+                    style={{ ["--tw-ring-color" as string]: "var(--bg-canvas)" }}
+                  >
+                    <BotAvatar name={p.name} color={p.avatarColor} size="xs" />
+                  </span>
+                ))}
+              </div>
             ) : (
               <span
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[11px]"
@@ -116,17 +128,14 @@ export function ThreadView({
               </span>
             )}
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
+              <div className="flex items-baseline gap-2">
                 <h1 className="font-display m-0 truncate text-[18px] leading-tight font-semibold">
                   {thread.title}
                 </h1>
                 {primaryBot && (
                   <span
-                    className="hidden shrink-0 rounded-full px-2.5 py-0.5 text-[12px] font-bold sm:inline"
-                    style={{
-                      backgroundColor: "var(--pastel-sky)",
-                      color: "var(--pastel-sky-ink)",
-                    }}
+                    className="hidden shrink-0 text-[12.5px] font-semibold sm:inline"
+                    style={{ color: "var(--text-muted)" }}
                   >
                     @{primaryBot.handle}
                   </span>
@@ -160,7 +169,7 @@ export function ThreadView({
           onClick={onToggleActivity}
           aria-label="Toggle activity drawer"
           aria-pressed={activityOpen}
-          className="pixar-btn inline-flex h-9 shrink-0 items-center gap-2 rounded-full border px-3.5 text-[13px] font-bold"
+          className="pixar-btn inline-flex h-10 shrink-0 items-center gap-2 rounded-full border px-3.5 text-[13px] font-bold sm:h-9"
           style={{
             borderColor: activityOpen ? "var(--pastel-lavender-border)" : "var(--border-hairline)",
             backgroundColor: activityOpen ? "var(--pastel-lavender)" : "var(--bg-elevated)",
@@ -203,12 +212,7 @@ export function ThreadView({
               <button
                 type="button"
                 onClick={onNewBot}
-                className="pixar-btn inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-[14px] font-bold"
-                style={{
-                  backgroundColor: "var(--accent)",
-                  color: "var(--accent-ink)",
-                  boxShadow: "var(--shadow-btn-primary)",
-                }}
+                className="pixar-btn pixar-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-[14px] font-bold"
               >
                 <Plus className="h-4 w-4" />
                 New teammate
@@ -218,12 +222,7 @@ export function ThreadView({
                 <button
                   type="button"
                   onClick={onSeedBots}
-                  className="pixar-btn inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-[14px] font-bold"
-                  style={{
-                    backgroundColor: "var(--accent)",
-                    color: "var(--accent-ink)",
-                    boxShadow: "var(--shadow-btn-primary)",
-                  }}
+                  className="pixar-btn pixar-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-[14px] font-bold"
                 >
                   <Sparkles className="h-4 w-4" />
                   Add starter teammates
@@ -255,31 +254,11 @@ export function ThreadView({
                   size="lg"
                   className="mb-4"
                 />
-                <h2 className="font-display m-0 text-[24px] font-semibold">{primaryBot.name}</h2>
-                <div className="mt-1.5 flex items-center gap-2">
-                  <span
-                    className="rounded-full px-2.5 py-0.5 text-[12px] font-bold"
-                    style={{
-                      backgroundColor: "var(--pastel-sky)",
-                      color: "var(--pastel-sky-ink)",
-                    }}
-                  >
-                    @{primaryBot.handle}
-                  </span>
-                  {primaryBot.role && (
-                    <span
-                      className="rounded-full px-2.5 py-0.5 text-[12px] font-bold"
-                      style={{
-                        backgroundColor: "var(--pastel-butter)",
-                        color: "var(--pastel-butter-ink)",
-                      }}
-                    >
-                      {primaryBot.role}
-                    </span>
-                  )}
-                </div>
+                <h2 className="font-display m-0 text-[26px] font-semibold">
+                  Hi, I&apos;m {primaryBot.name}
+                </h2>
                 {primaryBot.instructions && (
-                  <p className="mt-4 mb-6 max-w-md text-[15px]" style={{ color: "var(--text-secondary)" }}>
+                  <p className="mt-2.5 mb-7 max-w-md text-[15px]" style={{ color: "var(--text-secondary)" }}>
                     {primaryBot.instructions}
                   </p>
                 )}

@@ -379,8 +379,10 @@ export function Sidebar({
                               participants.map((p) => (
                                 <span
                                   key={p.botId}
-                                  className="rounded-[8px] border-2"
-                                  style={{ borderColor: isActive ? "var(--pastel-coral)" : "var(--bg-surface)" }}
+                                  className="rounded-[9px] ring-2"
+                                  style={{
+                                    ["--tw-ring-color" as string]: isActive ? "var(--pastel-coral)" : "var(--bg-surface)",
+                                  }}
                                 >
                                   <BotAvatar name={p.name} color={p.avatarColor} size="xs" />
                                 </span>
@@ -463,7 +465,7 @@ export function Sidebar({
                         key={routine.routineId}
                         className="group rounded-2xl px-2.5 py-2 transition-colors hover:bg-[var(--bg-hover)]"
                       >
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2.5">
                           <span
                             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg"
                             style={{
@@ -496,7 +498,7 @@ export function Sidebar({
                             aria-checked={routine.enabled}
                             aria-label={`${routine.enabled ? "Disable" : "Enable"} ${routine.name}`}
                             onClick={() => onToggleRoutine(routine)}
-                            className="relative h-5 w-9 shrink-0 rounded-full transition-colors"
+                            className="relative h-5 w-9 shrink-0 rounded-full opacity-0 transition-all group-hover:opacity-100 focus:opacity-100"
                             style={{
                               backgroundColor: routine.enabled ? "var(--status-live)" : "var(--border-strong)",
                             }}
@@ -565,39 +567,36 @@ export function Sidebar({
             </button>
           </div>
         ) : (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2 px-1">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2 px-1.5">
               <button
                 type="button"
                 onClick={onEditProfile}
-                className="min-w-0 flex-1 truncate text-left text-[14px] font-bold hover:underline"
+                className="flex min-w-0 flex-1 items-center gap-2 truncate text-left text-[14px] font-bold hover:underline"
                 style={{ color: "var(--text-primary)" }}
-                title="Edit profile"
-              >
-                {userLabel}
-              </button>
-              <span
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-bold"
-                style={{ backgroundColor: statusInfo.bg, color: statusInfo.ink }}
-                title={`Connection: ${statusInfo.label}`}
+                title={`Profile · ${statusInfo.label}`}
               >
                 <span
-                  className="h-2 w-2 rounded-full"
+                  className="h-2.5 w-2.5 shrink-0 rounded-full"
                   style={{ backgroundColor: statusInfo.color }}
+                  aria-label={`Stream ${statusInfo.label}`}
                 />
+                <span className="truncate">{userLabel}</span>
+              </button>
+              <span
+                className="shrink-0 text-[12px] font-semibold"
+                style={{ color: statusInfo.ink }}
+                title={`Connection: ${statusInfo.label}`}
+              >
                 {statusInfo.label}
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={onToggleTheme}
-                className="pixar-btn inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12.5px] font-bold"
-                style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  borderColor: "var(--border-hairline)",
-                  color: "var(--text-secondary)",
-                }}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12.5px] font-semibold transition-colors hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--text-secondary)" }}
               >
                 {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
                 {theme === "dark" ? "Light" : "Dark"}
@@ -605,12 +604,8 @@ export function Sidebar({
               <button
                 type="button"
                 onClick={onLogout}
-                className="pixar-btn inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[12.5px] font-bold"
-                style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  borderColor: "var(--border-hairline)",
-                  color: "var(--text-secondary)",
-                }}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12.5px] font-semibold transition-colors hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--text-secondary)" }}
               >
                 <LogOut className="h-3.5 w-3.5" />
                 Sign out
