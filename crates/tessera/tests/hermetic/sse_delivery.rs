@@ -37,7 +37,6 @@ fn sse_wire(outlet_id: Option<&str>) -> Value {
         "outlet": outlet,
         "prompt": "hello",
         "generationId": "m-sse-1",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z"
     })
 }
@@ -494,7 +493,6 @@ async fn callback_outlet_continues_working_for_callback_paths() {
         "outlet": {"service": "callback"},
         "prompt": "hello",
         "generationId": "m-cb-1",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z"
     });
     let env = validate(&wire).unwrap();

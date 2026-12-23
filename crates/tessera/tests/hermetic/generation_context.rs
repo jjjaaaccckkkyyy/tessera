@@ -55,7 +55,6 @@ fn base(generation_id: &str) -> Value {
     json!({
         "v": 1, "agentId": "agent-t6", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "and then?", "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
     })
 }

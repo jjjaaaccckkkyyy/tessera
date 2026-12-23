@@ -97,10 +97,6 @@ pub fn prepare_envelope(
     map.insert("interfaceId".into(), Value::String(interface_id));
     map.insert("prompt".into(), Value::String(input.prompt));
     map.insert("generationId".into(), Value::String(generation_id));
-    map.insert(
-        "triage".into(),
-        json!({ "confidence": 1, "gate": 0.5, "questions": [] }),
-    );
     map.insert("queuedAt".into(), Value::String(queued_at_str));
     map.insert(
         "outlet".into(),

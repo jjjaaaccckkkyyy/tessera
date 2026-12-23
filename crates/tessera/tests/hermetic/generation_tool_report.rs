@@ -41,7 +41,6 @@ fn base(generation_id: &str, model: &str) -> Value {
     json!({
         "v": 1, "agentId": "agent-u2", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "triage everything", "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": model}],
     })

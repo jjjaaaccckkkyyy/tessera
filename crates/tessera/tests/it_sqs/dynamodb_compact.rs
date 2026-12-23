@@ -140,7 +140,6 @@ impl Harness {
             "interfaceId": self.interface,
             "prompt": text,
             "generationId": generation_id,
-            "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-18T10:00:00.000Z",
             "inference": [{"service": "openrouter", "model": model}],
         });

@@ -32,7 +32,7 @@ The process rewriting stored Agent context into a fresh summary. It trims messag
 _Avoid_: Summarizer, memory consolidation
 
 **Envelope**:
-The internal-only v1 SQS payload built by `prepare_envelope` from a verified **Agent** identity (`AgentIdentity`) and minimal caller/internal input (`PrepareEnvelopeInput`). It carries `generationId`, string `prompt`, optional `systemPromptTemplate`, `sessionId`, `interfaceId`, an **Outlet** descriptor, triage and retry metadata, and optional selections. It is never submitted directly over HTTP and never carries context; tessera hydrates that from its store.
+The internal-only v1 SQS payload built by `prepare_envelope` from a verified **Agent** identity (`AgentIdentity`) and minimal caller/internal input (`PrepareEnvelopeInput`). It carries `generationId`, string `prompt`, optional `systemPromptTemplate`, `sessionId`, `interfaceId`, an **Outlet** descriptor, retry metadata, and optional selections. It is never submitted directly over HTTP and never carries context; tessera hydrates that from its store.
 _Avoid_: Message, job, task
 
 **Generation id**:

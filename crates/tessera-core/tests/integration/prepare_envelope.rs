@@ -78,10 +78,7 @@ fn prepare_envelope_stamps_identity_and_defaults_strictly() {
         ts.to_rfc3339_opts(SecondsFormat::Millis, true)
     );
     assert_eq!(env.retries(), 0);
-    assert_eq!(
-        env.json()["triage"],
-        json!({ "confidence": 1, "gate": 0.5, "questions": [] })
-    );
+    assert!(env.json().get("triage").is_none());
     assert_eq!(env.outlet_service(), "sse");
     assert_eq!(
         env.json()["inference"],
@@ -269,7 +266,6 @@ fn validate_envelope_accepts_canonical_shape_and_rejects_legacy_wire_keys() {
         "generationId": "gen-1",
         "prompt": "hello world",
         "systemPromptTemplate": { "name": "core-v2", "label": "staging" },
-        "triage": { "confidence": 1, "gate": 0.5, "questions": [] },
         "queuedAt": "2026-12-21T03:45:12.000Z"
     });
     let new_env = validate_envelope(&new_wire, &route).unwrap();
@@ -291,7 +287,6 @@ fn validate_envelope_accepts_canonical_shape_and_rejects_legacy_wire_keys() {
         "messageId": "msg-1",
         "messageText": "legacy hello",
         "prompt": { "name": "core-v1", "label": "production" },
-        "triage": { "confidence": 1, "gate": 0.5, "questions": [] },
         "queuedAt": "2026-12-21T03:45:12.000Z"
     });
     let err = validate_envelope(&legacy_wire, &route).unwrap_err();
@@ -311,6 +306,11 @@ fn validate_envelope_accepts_canonical_shape_and_rejects_legacy_wire_keys() {
     legacy_msg_text["messageText"] = json!("legacy hello");
     let err = validate_envelope(&legacy_msg_text, &route).unwrap_err();
     assert_eq!(err, "messageText: was removed; use prompt");
+
+    let mut legacy_triage = new_wire.clone();
+    legacy_triage["triage"] = json!({ "confidence": 1, "gate": 0.5, "questions": [] });
+    let err = validate_envelope(&legacy_triage, &route).unwrap_err();
+    assert_eq!(err, "triage: was removed");
 
     let mut object_prompt = new_wire.clone();
     object_prompt["prompt"] = json!({ "name": "core-v1", "label": "production" });

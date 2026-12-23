@@ -83,7 +83,6 @@ fn base_wire(attachments: Value) -> Value {
         "interfaceId": "web",
         "prompt": "please inspect these",
         "generationId": "m-att-1",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-12-15T10:00:00.000Z",
         "attachments": attachments,
     })

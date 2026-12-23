@@ -64,7 +64,6 @@ impl Harness {
             "interfaceId": "web",
             "prompt": "hi",
             "generationId": generation_id,
-            "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-18T10:00:00.000Z"
         });
         if let Some(name) = agent_name {

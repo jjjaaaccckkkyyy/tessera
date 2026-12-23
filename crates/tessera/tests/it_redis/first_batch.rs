@@ -92,7 +92,6 @@ fn envelope(generation_id: &str, model: &str) -> tessera::envelope::Envelope {
         "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "triage everything, then report back",
         "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": model}],
     });
@@ -103,7 +102,6 @@ fn task_envelope(generation_id: &str) -> tessera::envelope::Envelope {
         "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "triage everything, then report back",
         "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
     });
     validate_envelope(&wire, &inference().default_route).expect("the fixture is valid")
@@ -310,7 +308,6 @@ async fn one_agents_list_never_joins_anothers_entries() {
         let wire = serde_json::json!({
             "v": 1, "agentId": agent, "interfaceId": "web",
             "prompt": "hi", "generationId": generation_id,
-            "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-20T00:00:00.000Z",
         });
         validate_envelope(&wire, &inference().default_route).expect("valid")
@@ -364,7 +361,6 @@ fn search_envelope(generation_id: &str, model: &str) -> tessera::envelope::Envel
         "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "search before registering",
         "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "search": {"provider": ["brave"]},
         "inference": [{"service": "openrouter", "model": model}],

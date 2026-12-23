@@ -147,7 +147,6 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
                 "interfaceId": "web",
                 "prompt": "hi",
                 "generationId": "m-cache-1",
-                "triage": {"confidence": 1, "gate": 0.5, "questions": []},
                 "queuedAt": "2026-12-16T10:00:00.000Z"
             }),
             &[route],

@@ -1,4 +1,4 @@
-//! The v1 Envelope: ids only (agent, interface, generation) plus triage, retry
+//! The v1 Envelope: ids only (agent, interface, generation) plus retry
 //! metadata, and optional selections. Validation mirrors the source daemon's
 //! `EnvelopeV1` field for field, with Tessera's identity changes (ADR-0001,
 //! 0002, 0006, 0007): `agentId` / `agentName?` / `interfaceId` replace the mind
@@ -47,7 +47,7 @@ pub const MCP_PROTOCOL_VERSIONS: &[&str] = &[
     "2024-11-05",
 ];
 
-const REMOVED_ROOT_KEYS: [(&str, &str); 11] = [
+const REMOVED_ROOT_KEYS: [(&str, &str); 12] = [
     ("messageId", "was removed; use generationId"),
     ("messageText", "was removed; use prompt"),
     ("bundle", "was removed; use fetch.off to opt out of fetch"),
@@ -77,6 +77,7 @@ const REMOVED_ROOT_KEYS: [(&str, &str); 11] = [
         "replyTo",
         "was removed; use an operator-registered outlet service via outlet: { service, target? }",
     ),
+    ("triage", "was removed"),
 ];
 
 /// Which service a route sends to. OpenRouter routes may carry a `:nitro`
@@ -1578,15 +1579,6 @@ fn ambient() -> Schema {
 }
 
 fn envelope_schema() -> Schema {
-    let triage = Schema::Object(
-        vec![
-            req("confidence", n(vec![])),
-            req("gate", n(vec![])),
-            req("questions", array(Schema::Unknown, vec![])),
-        ],
-        Keys::Strip,
-        None,
-    );
     let outlet = strict(vec![
         req(
             "service",
@@ -1644,7 +1636,6 @@ fn envelope_schema() -> Schema {
         req("interfaceId", non_empty()),
         req("prompt", s(vec![])),
         req("generationId", non_empty()),
-        req("triage", triage),
         ("retries", Presence::Default(json!(0)), int_min(0.0)),
         req(
             "queuedAt",

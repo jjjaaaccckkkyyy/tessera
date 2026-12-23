@@ -1013,7 +1013,6 @@ fn envelope_wire(generation_id: &str) -> Value {
         "interfaceId": "web",
         "prompt": "hello there",
         "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "retries": 0,
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         "inference": [{"service": "openrouter", "model": "mock/model"}],

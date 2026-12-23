@@ -190,7 +190,6 @@ async fn missing_isoquant_config_falls_back_to_the_openrouter_route() {
     let wire = json!({
         "v": 1, "agentId": "agent-i2", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "hello", "generationId": "m-iq-no-config",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [
             {"service": "isoquant", "model": "glm-5.3-flash"},
@@ -376,7 +375,6 @@ fn resolve_orders_routes_across_services() {
     let wire = json!({
         "v": 1, "agentId": "agent-i2", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "hello", "generationId": "m-iq-order",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [
             {"service": "isoquant", "model": "glm-5.3-flash"},
@@ -414,7 +412,6 @@ async fn a_failed_openrouter_leg_falls_back_to_the_isoquant_route() {
     let wire = json!({
         "v": 1, "agentId": "agent-i2", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "hello", "generationId": "m-iq-fallback",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [
             {"service": "openrouter", "model": "mock/http-500"},

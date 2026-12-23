@@ -35,7 +35,6 @@ fn envelope_with_session(generation_id: &str, text: &str, session_id: Option<&st
         "outlet": {"service": "callback"},
         "prompt": text,
         "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "retries": 0,
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
     });
