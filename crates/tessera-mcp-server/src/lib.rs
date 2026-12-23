@@ -1,4 +1,4 @@
-//! OAuth/OIDC-protected inbound MCP Streamable HTTP server (`POST`/`GET`/`DELETE /mcp`)
+//! OAuth/OIDC-protected stateless inbound MCP Streamable HTTP server (`POST /mcp`)
 //! and canonical per-agent SSE gateway (`GET /v1/events`, `GET /v1/outlets/{outlet_id}/events`).
 //!
 //! Verifies Bearer access tokens and `X-Id-Token` OIDC identity tokens statelessly via
@@ -9,7 +9,6 @@ pub mod config;
 pub mod intake;
 mod run;
 pub mod server;
-pub mod session;
 pub mod workspace;
 
 pub use run::run;
