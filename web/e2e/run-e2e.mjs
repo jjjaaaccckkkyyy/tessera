@@ -1512,7 +1512,9 @@ async function main() {
     await page.keyboard.press("Escape");
     await palette.waitFor({ state: "hidden", timeout: 5_000 });
 
-    // Switch to Light mode
+    // Light mode is default; toggle Dark and back to Light to verify switching.
+    await page.getByRole("button", { name: /^Dark$/i }).click();
+    await sleep(250);
     await page.getByRole("button", { name: /^Light$/i }).click();
     await sleep(300);
     await page.screenshot({

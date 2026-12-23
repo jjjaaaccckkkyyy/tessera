@@ -16,6 +16,7 @@ import {
 import { getTokens, subscribeTokens } from "./auth/tokenStore";
 import { ActivityDrawer } from "./components/ActivityDrawer";
 import { AuthScreen } from "./components/AuthScreen";
+import { BrandMark } from "./components/BrandMark";
 import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
 import {
   BotFormModal,
@@ -84,9 +85,7 @@ export function App() {
   // Layout / drawers / modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [activityOpen, setActivityOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
-  );
+  const [activityOpen, setActivityOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [botModal, setBotModal] = useState<{ open: boolean; bot: BotRecord | null }>({
@@ -805,10 +804,11 @@ export function App() {
   if (authPhase === "booting") {
     return (
       <div
-        className="flex min-h-[100dvh] items-center justify-center font-mono text-[12.5px]"
-        style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-muted)" }}
+        className="auth-backdrop flex min-h-[100dvh] flex-col items-center justify-center gap-3 text-[14px] font-bold"
+        style={{ color: "var(--text-secondary)" }}
       >
-        Loading workspace…
+        <BrandMark size="lg" />
+        <span>Loading Tessera…</span>
       </div>
     );
   }
@@ -946,13 +946,18 @@ export function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed right-4 bottom-4 z-50 rounded-lg border px-3 py-2 text-[12.5px] font-medium"
+          className="fixed top-20 right-4 z-50 flex items-center gap-2 rounded-full border px-4 py-2 text-[13px] font-bold"
           style={{
             backgroundColor: "var(--bg-elevated)",
-            borderColor: "var(--border-strong)",
+            borderColor: "var(--pastel-mint-border)",
             color: "var(--text-primary)",
+            boxShadow: "var(--shadow-float)",
           }}
         >
+          <span
+            className="h-2.5 w-2.5 rounded-full"
+            style={{ backgroundColor: "var(--status-live)" }}
+          />
           {toast}
         </div>
       )}

@@ -16,6 +16,13 @@ interface CommandPaletteProps {
   onClose: () => void;
 }
 
+const GROUP_TONES: Record<PaletteItem["group"], { bg: string; ink: string }> = {
+  Actions: { bg: "var(--pastel-lavender)", ink: "var(--pastel-lavender-ink)" },
+  Teammates: { bg: "var(--pastel-sky)", ink: "var(--pastel-sky-ink)" },
+  "Group Chats": { bg: "var(--pastel-coral)", ink: "var(--pastel-coral-ink)" },
+  Routines: { bg: "var(--pastel-butter)", ink: "var(--pastel-butter-ink)" },
+};
+
 export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -88,56 +95,62 @@ export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
         type="button"
         aria-label="Close command palette"
         onClick={onClose}
-        className="absolute inset-0 bg-black/60"
+        className="absolute inset-0"
+        style={{ backgroundColor: "var(--backdrop)" }}
       />
       <div
-        className="relative z-10 w-full max-w-lg overflow-hidden rounded-xl border"
+        className="relative z-10 w-full max-w-lg overflow-hidden rounded-[28px] border"
         style={{
-          backgroundColor: "var(--bg-surface)",
-          borderColor: "var(--border-strong)",
+          backgroundColor: "var(--bg-elevated)",
+          borderColor: "var(--border-hairline)",
+          boxShadow: "var(--shadow-float)",
         }}
       >
         <div
-          className="flex items-center gap-2.5 border-b px-3.5 py-2.5"
+          className="flex items-center gap-3 border-b px-4 py-3.5"
           style={{ borderColor: "var(--border-hairline)" }}
         >
-          <Search className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
+          <Search className="h-4.5 w-4.5 shrink-0" style={{ color: "var(--text-muted)" }} />
           <input
             ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Type a command or search…"
-            className="w-full border-0 bg-transparent text-[13.5px] outline-none"
+            placeholder="Jump to a teammate, group, or action…"
+            className="w-full border-0 bg-transparent text-[15px] outline-none"
             style={{ color: "var(--text-primary)" }}
           />
           <kbd
-            className="rounded border px-1.5 py-0.5 font-mono text-[10px]"
+            className="rounded-lg border px-2 py-0.5 text-[12px] font-bold"
             style={{
-              borderColor: "var(--border-hairline)",
-              color: "var(--text-muted)",
+              backgroundColor: "var(--bg-surface)",
+              borderColor: "var(--border-strong)",
+              color: "var(--text-secondary)",
             }}
           >
             esc
           </kbd>
         </div>
 
-        <div ref={listRef} className="max-h-80 overflow-y-auto py-1.5" role="listbox">
+        <div ref={listRef} className="max-h-80 overflow-y-auto p-2" role="listbox">
           {filtered.length === 0 ? (
-            <div className="px-4 py-8 text-center text-[12.5px]" style={{ color: "var(--text-muted)" }}>
-              No commands match &ldquo;{query}&rdquo;
+            <div className="px-4 py-8 text-center text-[14px]" style={{ color: "var(--text-muted)" }}>
+              Nothing matches &ldquo;{query}&rdquo;
             </div>
           ) : (
             groups.map((group) => {
               const groupItems = filtered.filter((item) => item.group === group);
               if (groupItems.length === 0) return null;
+              const tone = GROUP_TONES[group];
               return (
-                <div key={group} className="mb-1">
-                  <div
-                    className="px-3.5 py-1 text-[10.5px] font-medium tracking-wider uppercase"
-                    style={{ color: "var(--text-muted)" }}
-                  >
-                    {group}
+                <div key={group} className="mb-2">
+                  <div className="px-2.5 py-1">
+                    <span
+                      className="inline-block rounded-full px-2.5 py-0.5 text-[12px] font-bold"
+                      style={{ backgroundColor: tone.bg, color: tone.ink }}
+                    >
+                      {group}
+                    </span>
                   </div>
                   {groupItems.map((item) => {
                     const flatIdx = filtered.indexOf(item);
@@ -153,34 +166,32 @@ export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
                           item.onSelect();
                           onClose();
                         }}
-                        className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-[13px] transition-colors"
+                        className="flex w-full items-center gap-2.5 rounded-2xl px-3 py-2 text-left text-[14px] font-semibold transition-colors"
                         style={{
-                          backgroundColor: selected ? "var(--bg-hover)" : "transparent",
+                          backgroundColor: selected ? "var(--bg-active)" : "transparent",
                           color: "var(--text-primary)",
                         }}
                       >
                         <span className="min-w-0 flex-1 truncate">{item.label}</span>
                         {item.hint && (
-                          <span
-                            className="truncate font-mono text-[11px]"
-                            style={{ color: "var(--text-muted)" }}
-                          >
+                          <span className="truncate text-[12px] font-medium" style={{ color: "var(--text-muted)" }}>
                             {item.hint}
                           </span>
                         )}
                         {item.shortcut && (
                           <kbd
-                            className="rounded border px-1.5 py-0 font-mono text-[10px]"
+                            className="rounded-lg border px-1.5 py-0.5 text-[12px] font-bold"
                             style={{
-                              borderColor: "var(--border-hairline)",
-                              color: "var(--text-muted)",
+                              backgroundColor: "var(--bg-surface)",
+                              borderColor: "var(--border-strong)",
+                              color: "var(--text-secondary)",
                             }}
                           >
                             {item.shortcut}
                           </kbd>
                         )}
                         {selected && (
-                          <CornerDownLeft className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--text-muted)" }} />
+                          <CornerDownLeft className="h-4 w-4 shrink-0" style={{ color: "var(--accent-text)" }} />
                         )}
                       </button>
                     );
@@ -189,17 +200,6 @@ export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
               );
             })
           )}
-        </div>
-
-        <div
-          className="flex items-center justify-between border-t px-3.5 py-2 font-mono text-[10.5px]"
-          style={{
-            borderColor: "var(--border-hairline)",
-            color: "var(--text-muted)",
-          }}
-        >
-          <span>↑↓ navigate · ⏎ select · esc close</span>
-          <span>{filtered.length} results</span>
         </div>
       </div>
     </div>

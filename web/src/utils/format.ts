@@ -43,7 +43,6 @@ export interface ActiveMention {
   query: string;
 }
 
-/** Detect an active `@query` mention token directly before the textarea caret. */
 export function findActiveMention(text: string, caret: number): ActiveMention | null {
   const before = text.slice(0, caret);
   const match = /(^|[\s([{"'])@([a-zA-Z0-9_-]*)$/.exec(before);
@@ -56,9 +55,9 @@ export function findActiveMention(text: string, caret: number): ActiveMention | 
 export function safeThemeGet(): "dark" | "light" {
   try {
     const val = window.localStorage.getItem("tessera_theme");
-    return val === "light" ? "light" : "dark";
+    return val === "dark" ? "dark" : "light";
   } catch {
-    return "dark";
+    return "light";
   }
 }
 
@@ -71,12 +70,20 @@ export function safeThemeSet(theme: "dark" | "light"): void {
 }
 
 export const BOT_COLOR_SWATCHES = [
-  "#6366f1",
-  "#10b981",
-  "#f59e0b",
-  "#ec4899",
-  "#0ea5e9",
-  "#8b5cf6",
-  "#f97316",
-  "#14b8a6",
+  "#F06E5B",
+  "#3C8CE7",
+  "#2FB085",
+  "#E39E25",
+  "#8B6CE8",
+  "#E05D8C",
+  "#2FA4B8",
+  "#E8823A",
 ];
+
+export const PASTEL_TONES = [
+  { bg: "var(--pastel-sky)", border: "var(--pastel-sky-border)", ink: "var(--pastel-sky-ink)" },
+  { bg: "var(--pastel-coral)", border: "var(--pastel-coral-border)", ink: "var(--pastel-coral-ink)" },
+  { bg: "var(--pastel-mint)", border: "var(--pastel-mint-border)", ink: "var(--pastel-mint-ink)" },
+  { bg: "var(--pastel-butter)", border: "var(--pastel-butter-border)", ink: "var(--pastel-butter-ink)" },
+  { bg: "var(--pastel-lavender)", border: "var(--pastel-lavender-border)", ink: "var(--pastel-lavender-ink)" },
+] as const;
