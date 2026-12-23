@@ -204,8 +204,19 @@ select:focus-visible {
   box-shadow: var(--shadow-btn-primary);
 }
 
-.pixar-pebble {
-  box-shadow: var(--shadow-pebble);
+.touch-reveal {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+.group:hover .touch-reveal,
+.group:focus-within .touch-reveal,
+.touch-reveal:focus {
+  opacity: 1;
+}
+@media (hover: none) {
+  .touch-reveal {
+    opacity: 0.85;
+  }
 }
 
 ::-webkit-scrollbar {
@@ -260,8 +271,14 @@ select:focus-visible {
   margin-left: 6px;
   transform: translateY(-1px);
 }
-.md-body.is-streaming > p:last-child {
+.md-body.is-streaming > p:last-of-type {
   display: inline;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
 }
 .streaming-dots > span {
   width: 5px;

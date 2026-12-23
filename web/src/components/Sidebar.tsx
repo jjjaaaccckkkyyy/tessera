@@ -314,7 +314,7 @@ export function Sidebar({
                           onClick={() => onEditBot(bot)}
                           aria-label={`Edit ${bot.name}`}
                           title="Edit teammate"
-                          className="absolute top-1/2 right-2 -translate-y-1/2 rounded-lg p-1.5 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-[var(--bg-elevated)]"
+                          className="touch-reveal absolute top-1/2 right-2 -translate-y-1/2 rounded-lg p-1.5 hover:bg-[var(--bg-elevated)]"
                           style={{ color: "var(--text-secondary)" }}
                         >
                           <Pencil className="h-3.5 w-3.5" />
@@ -374,14 +374,14 @@ export function Sidebar({
                             boxShadow: isActive ? "var(--shadow-card)" : "none",
                           }}
                         >
-                          <div className="flex shrink-0 -space-x-2">
+                          <div className="flex shrink-0 -space-x-1.5">
                             {participants.length > 0 ? (
                               participants.map((p) => (
                                 <span
                                   key={p.botId}
-                                  className="rounded-[9px] ring-2"
+                                  className="inline-flex rounded-[10px] border-2"
                                   style={{
-                                    ["--tw-ring-color" as string]: isActive ? "var(--pastel-coral)" : "var(--bg-surface)",
+                                    borderColor: isActive ? "var(--pastel-coral)" : "var(--bg-surface)",
                                   }}
                                 >
                                   <BotAvatar name={p.name} color={p.avatarColor} size="xs" />
@@ -419,7 +419,7 @@ export function Sidebar({
                           onClick={() => onDeleteThread(thread)}
                           aria-label={`Delete ${thread.title}`}
                           title="Delete group"
-                          className="absolute top-1/2 right-2 -translate-y-1/2 rounded-lg p-1.5 opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100 hover:bg-[var(--bg-elevated)]"
+                          className="touch-reveal absolute top-1/2 right-2 -translate-y-1/2 rounded-lg p-1.5 hover:bg-[var(--bg-elevated)]"
                           style={{ color: "var(--text-secondary)" }}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -498,7 +498,7 @@ export function Sidebar({
                             aria-checked={routine.enabled}
                             aria-label={`${routine.enabled ? "Disable" : "Enable"} ${routine.name}`}
                             onClick={() => onToggleRoutine(routine)}
-                            className="relative h-5 w-9 shrink-0 rounded-full opacity-0 transition-all group-hover:opacity-100 focus:opacity-100"
+                            className="touch-reveal relative h-5 w-9 shrink-0 rounded-full"
                             style={{
                               backgroundColor: routine.enabled ? "var(--status-live)" : "var(--border-strong)",
                             }}

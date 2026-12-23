@@ -105,12 +105,12 @@ export function ThreadView({
                 running={runningGenerations.length > 0}
               />
             ) : participants.length > 0 ? (
-              <div className="flex shrink-0 -space-x-2">
+              <div className="flex shrink-0 -space-x-1.5">
                 {participants.slice(0, 3).map((p) => (
                   <span
                     key={p.botId}
-                    className="rounded-[9px] ring-2"
-                    style={{ ["--tw-ring-color" as string]: "var(--bg-canvas)" }}
+                    className="inline-flex rounded-[10px] border-2"
+                    style={{ borderColor: "var(--bg-canvas)" }}
                   >
                     <BotAvatar name={p.name} color={p.avatarColor} size="xs" />
                   </span>

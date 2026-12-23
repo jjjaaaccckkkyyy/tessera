@@ -44,7 +44,7 @@ function ModalShell({
         style={{ backgroundColor: "var(--backdrop)" }}
       />
       <div
-        className={`relative z-10 flex max-h-[86dvh] w-full flex-col overflow-hidden rounded-[28px] border ${maxWidth}`}
+        className={`relative z-10 flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-[28px] border ${maxWidth}`}
         style={{
           backgroundColor: "var(--bg-elevated)",
           borderColor: "var(--border-hairline)",
@@ -66,7 +66,7 @@ function ModalShell({
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">{children}</div>
         {footer && (
           <div
             className="shrink-0 border-t px-6 py-3.5"
@@ -241,7 +241,7 @@ export function BotFormModal({
         </div>
       }
     >
-      <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+      <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
         {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
 
         <div className="flex items-center gap-3.5">
@@ -258,10 +258,11 @@ export function BotFormModal({
                   className="pixar-btn h-8 w-8 rounded-full border-2"
                   style={{
                     backgroundColor: swatch,
+                    backgroundImage: `linear-gradient(155deg, rgba(255,255,255,0.34) 0%, ${swatch} 55%, rgba(0,0,0,0.12) 100%)`,
                     borderColor: isSelected ? "var(--bg-elevated)" : "#FFFFFF",
                     boxShadow: isSelected
-                      ? "0 0 0 2px var(--text-primary)"
-                      : "var(--shadow-card)",
+                      ? "0 0 0 2px var(--text-primary), inset 0 1.5px 2px rgba(255,255,255,0.5)"
+                      : "var(--shadow-card), inset 0 1.5px 2px rgba(255,255,255,0.45)",
                   }}
                 />
               );
@@ -320,7 +321,7 @@ export function BotFormModal({
           </label>
           <textarea
             id="bot-instructions"
-            rows={3}
+            rows={2}
             value={instructions}
             onChange={(e) => setInstructions(e.target.value)}
             placeholder="Describe how this teammate thinks, responds, and delegates…"
@@ -357,7 +358,7 @@ export function BotFormModal({
                 className="overflow-hidden rounded-2xl border"
                 style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
               >
-                <div className="flex items-center gap-2 px-3.5 py-2.5">
+                <div className="flex items-center gap-2 px-3.5 py-2">
                   <button
                     type="button"
                     onClick={() => setExpandedSkillIdx(isOpen ? null : idx)}

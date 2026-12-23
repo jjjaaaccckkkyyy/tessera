@@ -329,25 +329,17 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
 
   return (
     <article
-      className="group flex flex-col gap-2 sm:flex-row sm:items-start sm:gap-3"
+      className="group flex flex-col gap-1.5 sm:flex-row sm:items-start sm:gap-3"
       onClick={onSelect}
     >
-      <BotAvatar
-        name={displayName}
-        color={color}
-        size="md"
-        running={isRunning}
-        className="mt-0.5 hidden sm:inline-flex"
-      />
+      <div className="mt-0.5 hidden shrink-0 sm:block">
+        <BotAvatar name={displayName} color={color} size="md" running={isRunning} />
+      </div>
       <div className="min-w-0 flex-1 space-y-1.5">
         <header className="flex items-center gap-2">
-          <BotAvatar
-            name={displayName}
-            color={color}
-            size="xs"
-            running={isRunning}
-            className="sm:hidden"
-          />
+          <span className="shrink-0 sm:hidden">
+            <BotAvatar name={displayName} color={color} size="xs" running={isRunning} />
+          </span>
           <span className="font-display text-[15px] font-semibold" style={{ color: "var(--text-primary)" }}>
             {displayName}
           </span>
@@ -381,7 +373,7 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
                 e.stopPropagation();
                 void handleCopyReply();
               }}
-              className="ml-auto inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-bold opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+              className="touch-reveal ml-auto inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-bold"
               style={{
                 backgroundColor: copied ? "var(--pastel-mint)" : "var(--bg-surface)",
                 color: copied ? "var(--pastel-mint-ink)" : "var(--text-secondary)",
