@@ -14,7 +14,7 @@ Run every applicable gate before committing or opening a pull request. Never byp
 | Hermetic tests | `cargo test --workspace` | Pure tables, generation loop, intake, observability |
 | Redis tests | `cargo test -p tessera --features it-redis` | Real Redis via `TEST_REDIS_URL` (dbs `25..=31` only; dbs `0..=24` fail closed) |
 | SQS, S3, and DynamoDB tests | `cargo test -p tessera --features it-sqs` | Real Redis plus LocalStack via `TEST_SQS_ENDPOINT_URL` and `TEST_DYNAMODB_ENDPOINT_URL` |
-| Local ephemeral runner | `scripts/local/test-it.sh [cargo args...]` | Spawns isolated Redis (db `25`) and LocalStack containers, runs `--features tessera/it-sqs`, and cleans up on exit |
+| Local ephemeral runner | `cargo xtask test-it [cargo args...]` | Spawns isolated Redis (db `25`) and LocalStack (including `kms`) containers, runs `--features tessera/it-sqs`, and cleans up on exit |
 | Rig isolation | `cargo test -p tessera --test rig_isolation` | Verifies ADR-0003 (`rig` crates stay inside `crates/tessera-llm/src/`) |
 
 `.github/workflows/ci.yml` runs all gates and all test tiers (`CI Gate`) with a JUnit and Markdown test report before merge to `main`.

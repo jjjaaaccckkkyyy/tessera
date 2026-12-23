@@ -6,3 +6,6 @@
 TEST_REDIS_URL = { value = "redis://:password@localhost:6382/25", force = false }
 TEST_SQS_ENDPOINT_URL = { value = "http://localhost:4566", force = false }
 TEST_DYNAMODB_ENDPOINT_URL = { value = "http://localhost:4566", force = false }
+
+[alias]
+xtask = "run --package xtask --"
