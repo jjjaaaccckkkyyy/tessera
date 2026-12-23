@@ -99,7 +99,7 @@ impl Harness {
         redis::from_redis_value(reply.swap_remove(1)).unwrap()
     }
 
-    async fn pubsub_client_count(&self) -> usize {
+    async fn pubsub_client_ids(&self) -> HashSet<String> {
         let raw: String = redis::cmd("CLIENT")
             .arg("LIST")
             .arg("TYPE")
@@ -107,7 +107,27 @@ impl Harness {
             .query_async(&mut self.redis.clone())
             .await
             .unwrap();
-        raw.lines().filter(|l| !l.trim().is_empty()).count()
+        raw.lines()
+            .filter_map(|line| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix("id=").map(str::to_owned))
+            })
+            .collect()
+    }
+
+    async fn kill_client(&self, id: &str) {
+        let killed: i64 = redis::cmd("CLIENT")
+            .arg("KILL")
+            .arg("ID")
+            .arg(id)
+            .query_async(&mut self.redis.clone())
+            .await
+            .unwrap();
+        assert_eq!(killed, 1, "expected CLIENT KILL ID {id} to kill 1 client");
+    }
+
+    async fn pubsub_client_count(&self) -> usize {
+        self.pubsub_client_ids().await.len()
     }
 
     async fn wait_for_numsub(&self, channel: &str, expected: i64, timeout: Duration) -> i64 {
@@ -1137,6 +1157,244 @@ async fn redis_pubsub_clean_shutdown_closes_connection_when_last_handle_drops() 
             .await,
         base_clients
     );
+
+    h.teardown().await;
+}
+
+async fn recv_next_delta(
+    sub: &mut tessera_transport::LiveSubscription,
+    timeout: Duration,
+) -> LiveSignal {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for live delta");
+        let sig = tokio::time::timeout(remaining, sub.recv())
+            .await
+            .expect("timed out waiting for live delta")
+            .expect("subscription closed unexpectedly while waiting for delta");
+        if matches!(sig, LiveSignal::Delta { .. }) {
+            return sig;
+        }
+    }
+}
+
+#[tokio::test]
+async fn redis_pubsub_reconnects_after_client_kill_with_catchup_replay_and_tracks_concurrent_subscribe()
+ {
+    let h = Harness::new().await;
+    let before_ids = h.pubsub_client_ids().await;
+    let base_clients = before_ids.len();
+    let streams = h.streams_with_pubsub();
+
+    let outlet_a = streams
+        .register("agent-a", "sub-a", "client-web")
+        .await
+        .unwrap();
+    let outlet_b = streams
+        .register("agent-b", "sub-b", "client-web")
+        .await
+        .unwrap();
+    let channel_a = h.live_channel(&outlet_a);
+    let channel_b = h.live_channel(&outlet_b);
+
+    let mut sub_a = streams.subscribe(&outlet_a).await.unwrap();
+    assert!(sub_a.is_live());
+    assert_eq!(h.pubsub_numsub(&channel_a).await, 1);
+
+    let after_ids = h.pubsub_client_ids().await;
+    let new_ids: Vec<_> = after_ids.difference(&before_ids).collect();
+    assert_eq!(
+        new_ids.len(),
+        1,
+        "expected exactly 1 new pubsub client, got {new_ids:?}"
+    );
+    let mux_id = new_ids[0].clone();
+
+    // Kill the multiplexer's shared Pub/Sub connection from Redis.
+    h.kill_client(&mux_id).await;
+
+    // While disconnected, publish durable plan + reply to outlet_a and open a new subscription on outlet_b.
+    let plan_id = streams
+        .publish(&outlet_a, "agent-a", "gen-a", "plan", &json!({"step": 1}))
+        .await
+        .unwrap();
+    let reply_id = streams
+        .publish(
+            &outlet_a,
+            "agent-a",
+            "gen-a",
+            "reply",
+            &json!({"done": true}),
+        )
+        .await
+        .unwrap();
+    let mut sub_b = streams
+        .subscribe(&outlet_b)
+        .await
+        .expect("subscribe during/after CLIENT KILL must not fail");
+    assert!(sub_b.is_live());
+
+    // Existing subscription must receive a synthetic catch-up DurableWake upon reconnect.
+    let wake = tokio::time::timeout(Duration::from_secs(5), sub_a.recv())
+        .await
+        .expect("sub_a timed out waiting for catch-up wake after reconnect")
+        .expect("sub_a closed unexpectedly after CLIENT KILL");
+    assert_eq!(
+        wake,
+        LiveSignal::DurableWake {
+            id: String::new(),
+            kind: "catchup".to_owned(),
+        }
+    );
+
+    // Draining Streams::read recovers both durable events written during the outage.
+    let replayed = streams.read(&outlet_a, "0-0").await.unwrap();
+    let replayed_ids: Vec<&str> = replayed.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(replayed_ids, vec![plan_id.as_str(), reply_id.as_str()]);
+
+    // Both channels must be subscribed on a single shared Pub/Sub connection.
+    assert_eq!(
+        h.wait_for_numsub(&channel_a, 1, Duration::from_secs(5))
+            .await,
+        1
+    );
+    assert_eq!(
+        h.wait_for_numsub(&channel_b, 1, Duration::from_secs(5))
+            .await,
+        1
+    );
+    assert_eq!(
+        h.wait_for_pubsub_clients(base_clients + 1, Duration::from_secs(2))
+            .await,
+        base_clients + 1
+    );
+
+    // Ephemeral live deltas resume arriving on both the existing and newly tracked subscriptions.
+    streams
+        .publish_delta(&outlet_a, "agent-a", "gen-a2", "delta", "after-reconnect-a")
+        .await
+        .unwrap();
+    streams
+        .publish_delta(&outlet_b, "agent-b", "gen-b", "delta", "after-reconnect-b")
+        .await
+        .unwrap();
+
+    let delta_a = tokio::time::timeout(Duration::from_secs(2), sub_a.recv())
+        .await
+        .expect("sub_a timed out waiting for resumed delta")
+        .expect("sub_a closed before resumed delta");
+    assert_eq!(
+        delta_a,
+        LiveSignal::Delta {
+            generation_id: "gen-a2".to_owned(),
+            kind: "delta".to_owned(),
+            text: "after-reconnect-a".to_owned(),
+        }
+    );
+
+    let delta_b = recv_next_delta(&mut sub_b, Duration::from_secs(2)).await;
+    assert_eq!(
+        delta_b,
+        LiveSignal::Delta {
+            generation_id: "gen-b".to_owned(),
+            kind: "delta".to_owned(),
+            text: "after-reconnect-b".to_owned(),
+        }
+    );
+
+    drop(sub_a);
+    drop(sub_b);
+    assert_eq!(
+        h.wait_for_numsub(&channel_a, 0, Duration::from_secs(2))
+            .await,
+        0
+    );
+    assert_eq!(
+        h.wait_for_numsub(&channel_b, 0, Duration::from_secs(2))
+            .await,
+        0
+    );
+    drop(streams);
+    assert_eq!(
+        h.wait_for_pubsub_clients(base_clients, Duration::from_secs(2))
+            .await,
+        base_clients
+    );
+
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn redis_pubsub_drops_unsubscribed_channel_during_reconnect() {
+    let h = Harness::new().await;
+    let before_ids = h.pubsub_client_ids().await;
+    let streams = h.streams_with_pubsub();
+
+    let outlet_a = streams
+        .register("agent-a", "sub-a", "client-web")
+        .await
+        .unwrap();
+    let outlet_b = streams
+        .register("agent-b", "sub-b", "client-web")
+        .await
+        .unwrap();
+    let channel_a = h.live_channel(&outlet_a);
+    let channel_b = h.live_channel(&outlet_b);
+
+    let mut sub_a = streams.subscribe(&outlet_a).await.unwrap();
+    let sub_b = streams.subscribe(&outlet_b).await.unwrap();
+    assert_eq!(h.pubsub_numsub(&channel_a).await, 1);
+    assert_eq!(h.pubsub_numsub(&channel_b).await, 1);
+
+    let after_ids = h.pubsub_client_ids().await;
+    let mux_id = after_ids
+        .difference(&before_ids)
+        .next()
+        .expect("expected new pubsub client")
+        .clone();
+
+    h.kill_client(&mux_id).await;
+    drop(sub_b);
+
+    let wake = tokio::time::timeout(Duration::from_secs(5), sub_a.recv())
+        .await
+        .expect("sub_a timed out waiting for catch-up wake")
+        .expect("sub_a closed unexpectedly");
+    assert_eq!(
+        wake,
+        LiveSignal::DurableWake {
+            id: String::new(),
+            kind: "catchup".to_owned(),
+        }
+    );
+
+    assert_eq!(h.pubsub_numsub(&channel_a).await, 1);
+    assert_eq!(
+        h.wait_for_numsub(&channel_b, 0, Duration::from_secs(2))
+            .await,
+        0
+    );
+
+    h.teardown().await;
+}
+
+#[tokio::test]
+async fn redis_pubsub_unavailable_initial_subscribe_degrades_with_error() {
+    let h = Harness::new().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let dead_client =
+        redis::Client::open(format!("redis://127.0.0.1:{dead_port}/27")).expect("open dead client");
+    let streams = Streams::redis_with_pubsub(h.redis.clone(), dead_client, &h.prefix);
+
+    let _err = tokio::time::timeout(Duration::from_secs(2), streams.subscribe("outlet-unavail"))
+        .await
+        .expect("initial subscribe against unreachable redis timed out")
+        .err()
+        .expect("expected error when pubsub is initially unavailable");
 
     h.teardown().await;
 }
