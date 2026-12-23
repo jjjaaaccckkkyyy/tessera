@@ -52,23 +52,6 @@ export function findActiveMention(text: string, caret: number): ActiveMention | 
   return { start, end: caret, query: query.toLowerCase() };
 }
 
-export function safeThemeGet(): "dark" | "light" {
-  try {
-    const val = window.localStorage.getItem("tessera_theme");
-    return val === "dark" ? "dark" : "light";
-  } catch {
-    return "light";
-  }
-}
-
-export function safeThemeSet(theme: "dark" | "light"): void {
-  try {
-    window.localStorage.setItem("tessera_theme", theme);
-  } catch {
-    // ignore storage errors
-  }
-}
-
 export const BOT_COLOR_SWATCHES = [
   "#F06E5B",
   "#3C8CE7",

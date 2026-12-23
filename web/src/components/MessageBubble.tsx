@@ -42,7 +42,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-bold transition-colors sm:min-h-[28px] sm:px-2.5 sm:py-0.5"
+          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full px-3.5 py-2 text-[12px] font-bold transition-colors sm:min-h-[28px] sm:px-2.5 sm:py-0.5"
           style={{
             backgroundColor: copied ? "var(--pastel-mint)" : "var(--bg-elevated)",
             color: copied ? "var(--pastel-mint-ink)" : "var(--text-secondary)",

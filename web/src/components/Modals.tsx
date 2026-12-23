@@ -387,7 +387,7 @@ export function BotFormModal({
                       if (expandedSkillIdx === idx) setExpandedSkillIdx(null);
                     }}
                     aria-label="Remove skill"
-                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)]"
+                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-[var(--pastel-rose)] hover:text-[var(--pastel-rose-ink)]"
                     style={{ color: "var(--text-secondary)" }}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -443,13 +443,13 @@ export function BotFormModal({
         </div>
 
         <div
-          className="overflow-hidden rounded-2xl border"
-          style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
+          className="mt-1 border-t pt-3"
+          style={{ borderColor: "var(--border-hairline)" }}
         >
           <button
             type="button"
             onClick={() => setRoutingOpen((v) => !v)}
-            className="flex w-full items-center justify-between px-3.5 py-2.5 text-left"
+            className="flex w-full items-center justify-between rounded-xl bg-transparent px-2 py-2 text-left transition-colors hover:bg-[var(--bg-surface)]"
             aria-expanded={routingOpen}
           >
             <span className="text-[13px] font-bold" style={{ color: "var(--text-secondary)" }}>
@@ -462,8 +462,8 @@ export function BotFormModal({
           </button>
           {routingOpen && (
             <div
-              className="space-y-3 border-t px-3.5 py-3"
-              style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
+              className="mt-2 space-y-3 rounded-2xl border px-3.5 py-3"
+              style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
             >
               <div>
                 <label htmlFor="bot-model" className={labelClass} style={{ color: "var(--text-secondary)" }}>

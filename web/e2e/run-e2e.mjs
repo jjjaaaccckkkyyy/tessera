@@ -1309,6 +1309,11 @@ async function main() {
     // Click on the AI bubble to focus it in Activity drawer if needed
     await page.locator("main").getByText(finalReplyMarker).click();
     await sleep(300);
+    await page
+      .locator('aside[aria-label="Activity panel"]')
+      .getByRole("button", { name: "Connection details" })
+      .click();
+    await sleep(150);
     const activityText = await page.locator('aside[aria-label="Activity panel"]').innerText();
     assert.ok(activityText.includes("generationId"), "Activity drawer missing generationId provenance");
     assert.ok(activityText.includes("delivered"), "Activity drawer missing delivered status");
@@ -1512,9 +1517,6 @@ async function main() {
     await page.keyboard.press("Escape");
     await palette.waitFor({ state: "hidden", timeout: 5_000 });
 
-    await page.getByRole("button", { name: /^Dark$/i }).click();
-    await sleep(250);
-    await page.getByRole("button", { name: /^Light$/i }).click();
     await sleep(300);
     await page.screenshot({
       path: path.join(SCREENSHOT_DIR, "04-light-desktop.png"),

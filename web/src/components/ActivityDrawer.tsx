@@ -167,15 +167,11 @@ export function ActivityDrawer({
                   backgroundColor:
                     focusedBubble.status === "failed"
                       ? "var(--pastel-rose)"
-                      : focusedBubble.status === "delivered"
-                        ? "var(--pastel-mint)"
-                        : "var(--pastel-sky)",
+                      : "var(--pastel-mint)",
                   color:
                     focusedBubble.status === "failed"
                       ? "var(--pastel-rose-ink)"
-                      : focusedBubble.status === "delivered"
-                        ? "var(--pastel-mint-ink)"
-                        : "var(--pastel-sky-ink)",
+                      : "var(--pastel-mint-ink)",
                 }}
               >
                 {focusedBubble.status}
@@ -256,14 +252,16 @@ export function ActivityDrawer({
                               {tool.name.replace(/[_-]+/g, " ")}
                             </span>
                             <span
-                              className="rounded-full px-2 py-0.5 text-[12px] font-bold"
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              title={tool.status}
+                              aria-label={tool.status}
                               style={{
-                                backgroundColor: "var(--pastel-mint)",
-                                color: "var(--pastel-mint-ink)",
+                                backgroundColor:
+                                  tool.status === "failed"
+                                    ? "var(--status-error)"
+                                    : "var(--status-live)",
                               }}
-                            >
-                              {tool.status}
-                            </span>
+                            />
                             {isOpen ? (
                               <ChevronDown className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
                             ) : (
@@ -306,13 +304,6 @@ export function ActivityDrawer({
                   </div>
                 </div>
               )}
-              <div
-                className="truncate pt-1 text-[12px]"
-                style={{ color: "var(--text-muted)" }}
-                title={focusedBubble.generationId ?? ""}
-              >
-                generationId: {shortId(focusedBubble.generationId, 16)}
-              </div>
             </div>
           )}
         </section>
@@ -367,6 +358,14 @@ export function ActivityDrawer({
                 <span style={{ color: "var(--text-muted)" }}>dups suppressed</span>
                 <span>{durableDuplicatesIgnored + ephemeralAfterTerminalIgnored}</span>
               </div>
+              {focusedBubble?.generationId && (
+                <div className="flex justify-between gap-2">
+                  <span style={{ color: "var(--text-muted)" }}>generationId</span>
+                  <span className="truncate" title={focusedBubble.generationId}>
+                    {shortId(focusedBubble.generationId, 16)}
+                  </span>
+                </div>
+              )}
             </div>
           )}
         </section>

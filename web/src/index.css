@@ -25,8 +25,7 @@
   --color-status-error: var(--status-error);
 }
 
-:root,
-[data-theme="light"] {
+:root {
   color-scheme: light;
   --bg-canvas: #FFFDF9;
   --bg-surface: #FAF3EB;
@@ -87,69 +86,6 @@
   --shadow-avatar: 0 3px 8px rgba(45, 36, 56, 0.14), inset 0 2px 3px rgba(255, 255, 255, 0.4), inset 0 -2px 4px rgba(32, 18, 48, 0.18);
   --btn-primary-grad: linear-gradient(180deg, #3B7AE8 0%, #2460CE 100%);
   --shadow-pebble: inset 0 2px 3px rgba(255, 255, 255, 0.72), 0 8px 20px rgba(74, 52, 34, 0.08);
-}
-
-[data-theme="dark"] {
-  color-scheme: dark;
-  --bg-canvas: #1D1827;
-  --bg-surface: #251F31;
-  --bg-elevated: #2F283E;
-  --bg-hover: #39314B;
-  --bg-active: #273857;
-  --bg-code: #231D2E;
-  --border-hairline: #3C3350;
-  --border-strong: #504569;
-
-  --text-primary: #F7F2FA;
-  --text-secondary: #D0C5DC;
-  --text-muted: #B0A3C2;
-
-  --accent: #6DA3FF;
-  --accent-hover: #88B4FF;
-  --accent-soft: #263552;
-  --accent-border: #3E598C;
-  --accent-ink: #141A29;
-  --accent-text: #A6C8FF;
-
-  --pastel-coral: #3F2A2B;
-  --pastel-coral-border: #6E423E;
-  --pastel-coral-ink: #FFC4B5;
-  --pastel-coral-vivid: #F48371;
-
-  --pastel-mint: #1F3833;
-  --pastel-mint-border: #346458;
-  --pastel-mint-ink: #A3ECD0;
-
-  --pastel-butter: #3C321E;
-  --pastel-butter-border: #6D5828;
-  --pastel-butter-ink: #FFE09A;
-
-  --pastel-lavender: #312648;
-  --pastel-lavender-border: #55427E;
-  --pastel-lavender-ink: #DECFFF;
-
-  --pastel-rose: #3E2433;
-  --pastel-rose-border: #6E3A55;
-  --pastel-rose-ink: #FFB8D0;
-
-  --pastel-sky: #24344F;
-  --pastel-sky-border: #3C5682;
-  --pastel-sky-ink: #B3D1FF;
-
-  --status-live: #5DD8A8;
-  --status-live-soft: #1F3833;
-  --status-warn: #F7C768;
-  --status-warn-soft: #3C321E;
-  --status-error: #FF87A6;
-  --status-error-soft: #3E2433;
-
-  --backdrop: rgba(14, 10, 22, 0.58);
-  --shadow-card: 0 2px 10px rgba(10, 6, 18, 0.28);
-  --shadow-float: 0 12px 32px rgba(8, 5, 16, 0.42);
-  --shadow-btn-primary: 0 4px 12px rgba(109, 163, 255, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.35);
-  --shadow-avatar: 0 3px 8px rgba(8, 5, 16, 0.36), inset 0 2px 3px rgba(255, 255, 255, 0.28), inset 0 -2px 4px rgba(12, 8, 22, 0.24);
-  --btn-primary-grad: linear-gradient(180deg, #7BADFF 0%, #5B94F5 100%);
-  --shadow-pebble: inset 0 2px 3px rgba(255, 255, 255, 0.22), 0 8px 20px rgba(8, 5, 16, 0.3);
 }
 
 *,
@@ -247,6 +183,10 @@ select:focus-visible {
 .pixar-card:hover {
   transform: translateY(-2px);
   box-shadow: var(--shadow-float);
+}
+
+.pixar-pastel-card {
+  box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.78), 0 8px 18px -8px rgba(74, 52, 34, 0.14);
 }
 
 @keyframes dot-bounce {

@@ -3,12 +3,13 @@ import { botInitials } from "../utils/format";
 interface BotAvatarProps {
   name: string;
   color?: string;
-  size?: "xs" | "sm" | "md" | "lg";
+  size?: "2xs" | "xs" | "sm" | "md" | "lg";
   running?: boolean;
   className?: string;
 }
 
 const SIZE_CLASSES: Record<NonNullable<BotAvatarProps["size"]>, string> = {
+  "2xs": "w-6 h-6 text-[10px] rounded-[30%]",
   xs: "w-7 h-7 text-[11px] rounded-[30%]",
   sm: "w-8 h-8 text-[12px] rounded-[30%]",
   md: "w-9 h-9 text-[13px] rounded-[30%]",

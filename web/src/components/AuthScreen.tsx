@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Fingerprint, KeyRound, Mail, Moon, Sun } from "lucide-react";
+import { Fingerprint, KeyRound, Mail } from "lucide-react";
 import {
   beginAuthorizeRedirect,
   isWebAuthnAvailable,
@@ -13,13 +13,11 @@ import { ErrorBanner } from "./ErrorBanner";
 
 interface AuthScreenProps {
   initialError?: string | null;
-  theme: "dark" | "light";
-  onToggleTheme: () => void;
 }
 
 type Step = "email" | "otp" | "enroll-passkey";
 
-export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthScreenProps) {
+export function AuthScreen({ initialError = null }: AuthScreenProps) {
   const [step, setStep] = useState<Step>("email");
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
@@ -106,24 +104,9 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
       className="auth-backdrop relative flex min-h-[100dvh] flex-col items-center justify-center overflow-hidden px-4 py-12"
       style={{ color: "var(--text-primary)" }}
     >
-      <button
-        type="button"
-        onClick={onToggleTheme}
-        aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-        className="pixar-btn absolute top-5 right-5 z-10 inline-flex h-10 w-10 items-center justify-center rounded-full border"
-        style={{
-          backgroundColor: "var(--bg-elevated)",
-          borderColor: "var(--border-hairline)",
-          color: "var(--text-secondary)",
-          boxShadow: "var(--shadow-card)",
-        }}
-      >
-        {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-      </button>
-
       <svg
         aria-hidden="true"
-        className="pointer-events-none fixed bottom-10 left-10 hidden h-44 w-44 sm:block"
+        className="pointer-events-none fixed bottom-16 left-20 hidden h-44 w-44 sm:block"
         viewBox="0 0 180 180"
         fill="none"
       >
@@ -143,7 +126,7 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
       </svg>
       <svg
         aria-hidden="true"
-        className="pointer-events-none fixed right-16 bottom-12 hidden h-36 w-36 sm:block"
+        className="pointer-events-none fixed right-24 bottom-20 hidden h-36 w-36 sm:block"
         viewBox="0 0 150 150"
         fill="none"
       >

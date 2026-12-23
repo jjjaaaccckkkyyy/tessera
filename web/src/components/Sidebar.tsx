@@ -1,7 +1,6 @@
 import {
   Clock,
   LogOut,
-  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -9,7 +8,6 @@ import {
   Plus,
   Search,
   Sparkles,
-  Sun,
   Trash2,
   Users,
   X,
@@ -38,7 +36,6 @@ interface SidebarProps {
   loading: boolean;
   collapsed: boolean;
   mobileOpen: boolean;
-  theme: "dark" | "light";
   onToggleCollapse: () => void;
   onCloseMobile: () => void;
   onOpenPalette: () => void;
@@ -54,7 +51,6 @@ interface SidebarProps {
   onRunRoutine: (routine: RoutineRecord) => void;
   onDeleteRoutine: (routine: RoutineRecord) => void;
   onEditProfile: () => void;
-  onToggleTheme: () => void;
   onLogout: () => void;
 }
 
@@ -79,7 +75,6 @@ export function Sidebar({
   loading,
   collapsed,
   mobileOpen,
-  theme,
   onToggleCollapse,
   onCloseMobile,
   onOpenPalette,
@@ -95,7 +90,6 @@ export function Sidebar({
   onRunRoutine,
   onDeleteRoutine,
   onEditProfile,
-  onToggleTheme,
   onLogout,
 }: SidebarProps) {
   const botMap = new Map(bots.map((b) => [b.botId, b]));
@@ -289,7 +283,7 @@ export function Sidebar({
                             size="sm"
                             running={isRunning}
                           />
-                          <div className="min-w-0 flex-1 pr-7">
+                          <div className="min-w-0 flex-1 group-hover:pr-7 group-focus-within:pr-7">
                             <div
                               className="truncate text-[14px] leading-tight font-bold"
                               style={{ color: "var(--text-primary)" }}
@@ -369,22 +363,22 @@ export function Sidebar({
                             boxShadow: isActive ? "var(--shadow-card)" : "none",
                           }}
                         >
-                          <div className="flex shrink-0 -space-x-1.5">
+                          <div className="flex shrink-0 -space-x-2">
                             {participants.length > 0 ? (
                               participants.map((p) => (
                                 <span
                                   key={p.botId}
-                                  className="inline-flex rounded-[10px] border-2"
+                                  className="inline-flex rounded-[9px] border-2"
                                   style={{
                                     borderColor: isActive ? "var(--pastel-coral)" : "var(--bg-surface)",
                                   }}
                                 >
-                                  <BotAvatar name={p.name} color={p.avatarColor} size="xs" />
+                                  <BotAvatar name={p.name} color={p.avatarColor} size="2xs" />
                                 </span>
                               ))
                             ) : (
                               <span
-                                className="flex h-7 w-7 items-center justify-center rounded-[10px]"
+                                className="flex h-6 w-6 items-center justify-center rounded-[9px]"
                                 style={{
                                   backgroundColor: "var(--pastel-coral)",
                                   color: "var(--pastel-coral-ink)",
@@ -394,7 +388,7 @@ export function Sidebar({
                               </span>
                             )}
                           </div>
-                          <div className="min-w-0 flex-1 pr-7">
+                          <div className="min-w-0 flex-1 group-hover:pr-7 group-focus-within:pr-7">
                             <div
                               className="truncate text-[14px] leading-tight font-bold"
                               style={{ color: isActive ? "var(--pastel-coral-ink)" : "var(--text-primary)" }}
@@ -552,59 +546,40 @@ export function Sidebar({
             />
             <button
               type="button"
-              onClick={onToggleTheme}
-              aria-label={theme === "dark" ? "Light" : "Dark"}
+              onClick={onLogout}
+              aria-label="Sign out"
+              title="Sign out"
               className="inline-flex h-8 w-8 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)]"
               style={{ color: "var(--text-secondary)" }}
             >
-              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              <LogOut className="h-4 w-4" />
             </button>
           </div>
         ) : (
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2 px-1.5">
-              <button
-                type="button"
-                onClick={onEditProfile}
-                className="flex min-w-0 flex-1 items-center gap-2 truncate text-left text-[14px] font-bold hover:underline"
-                style={{ color: "var(--text-primary)" }}
-                title={`Profile · ${statusInfo.label}`}
-              >
-                <span
-                  className="h-2.5 w-2.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: statusInfo.color }}
-                  aria-label={`Stream ${statusInfo.label}`}
-                />
-                <span className="truncate">{userLabel}</span>
-              </button>
+          <div className="flex items-center justify-between gap-2 px-1">
+            <button
+              type="button"
+              onClick={onEditProfile}
+              className="flex min-w-0 flex-1 items-center gap-2 truncate text-left text-[14px] font-bold hover:underline"
+              style={{ color: "var(--text-primary)" }}
+              title={`Profile · ${statusInfo.label}`}
+            >
               <span
-                className="shrink-0 text-[12px] font-semibold"
-                style={{ color: statusInfo.ink }}
-                title={`Connection: ${statusInfo.label}`}
-              >
-                {statusInfo.label}
-              </span>
-            </div>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12.5px] font-semibold transition-colors hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-                {theme === "dark" ? "Light" : "Dark"}
-              </button>
-              <button
-                type="button"
-                onClick={onLogout}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12.5px] font-semibold transition-colors hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                Sign out
-              </button>
-            </div>
+                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: statusInfo.color }}
+                aria-label={`Stream ${statusInfo.label}`}
+              />
+              <span className="truncate">{userLabel}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onLogout}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl px-2 py-1.5 text-[12.5px] font-semibold transition-colors hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sign out
+            </button>
           </div>
         )}
       </div>

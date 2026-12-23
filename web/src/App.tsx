@@ -46,12 +46,10 @@ import type {
   ThreadRecord,
   WorkspaceMe,
 } from "./types/api";
-import { safeThemeGet, safeThemeSet } from "./utils/format";
 
 type AuthPhase = "booting" | "signed-out" | "signed-in";
 
 export function App() {
-  const [theme, setTheme] = useState<"dark" | "light">(() => safeThemeGet());
   const [authPhase, setAuthPhase] = useState<AuthPhase>("booting");
   const [authError, setAuthError] = useState<string | null>(null);
   const [effectiveExpSecs, setEffectiveExpSecs] = useState<number | null>(null);
@@ -106,16 +104,6 @@ export function App() {
     setToast(message);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), 2600);
-  }, []);
-
-  // Theme application
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    safeThemeSet(theme);
-  }, [theme]);
-
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   }, []);
 
   // Track in-memory token expiry for the inspector
@@ -748,12 +736,6 @@ export function App() {
         onSelect: () => setActivityOpen((v) => !v),
       },
       {
-        id: "act-theme",
-        group: "Actions",
-        label: `Switch to ${theme === "dark" ? "light" : "dark"} mode`,
-        onSelect: toggleTheme,
-      },
-      {
         id: "act-shortcuts",
         group: "Actions",
         label: "Keyboard shortcuts",
@@ -796,9 +778,7 @@ export function App() {
     handleRunRoutine,
     handleSelectBot,
     routines,
-    theme,
     threads,
-    toggleTheme,
   ]);
 
   if (authPhase === "booting") {
@@ -814,7 +794,7 @@ export function App() {
   }
 
   if (authPhase === "signed-out") {
-    return <AuthScreen initialError={authError} theme={theme} onToggleTheme={toggleTheme} />;
+    return <AuthScreen initialError={authError} />;
   }
 
   return (
@@ -831,7 +811,6 @@ export function App() {
         loading={workspaceLoading}
         collapsed={sidebarCollapsed}
         mobileOpen={mobileSidebarOpen}
-        theme={theme}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         onCloseMobile={() => setMobileSidebarOpen(false)}
         onOpenPalette={() => setPaletteOpen(true)}
@@ -847,7 +826,6 @@ export function App() {
         onRunRoutine={(routine) => void handleRunRoutine(routine)}
         onDeleteRoutine={(routine) => void handleDeleteRoutine(routine)}
         onEditProfile={() => setProfileModalOpen(true)}
-        onToggleTheme={toggleTheme}
         onLogout={() => void handleLogout()}
       />
 

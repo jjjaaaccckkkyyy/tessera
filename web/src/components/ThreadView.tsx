@@ -88,7 +88,7 @@ export function ThreadView({
           type="button"
           onClick={onOpenMobileSidebar}
           aria-label="Open navigation"
-          className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)] lg:hidden"
+          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)] lg:hidden"
           style={{ color: "var(--text-secondary)" }}
         >
           <Menu className="h-5 w-5" />
@@ -168,7 +168,7 @@ export function ThreadView({
           onClick={onToggleActivity}
           aria-label="Toggle activity drawer"
           aria-pressed={activityOpen}
-          className="pixar-btn inline-flex h-10 shrink-0 items-center gap-2 rounded-full border px-3.5 text-[13px] font-bold sm:h-9"
+          className="pixar-btn inline-flex h-11 w-11 shrink-0 items-center justify-center gap-2 rounded-full border text-[13px] font-bold sm:h-9 sm:w-auto sm:px-3.5"
           style={{
             borderColor: activityOpen ? "var(--pastel-lavender-border)" : "var(--border-hairline)",
             backgroundColor: activityOpen ? "var(--pastel-lavender)" : "var(--bg-elevated)",
@@ -289,7 +289,7 @@ export function ThreadView({
                       key={skill.id}
                       type="button"
                       onClick={() => onDraftChange(skill.promptTemplate)}
-                      className="pixar-card rounded-3xl border p-4 text-left"
+                      className="pixar-card pixar-pastel-card rounded-3xl border p-4 text-left"
                       style={{
                         backgroundColor: tone.bg,
                         borderColor: tone.border,
