@@ -1,4 +1,4 @@
-//! Inbound MCP Streamable HTTP (`POST`/`GET`/`DELETE /mcp`) + canonical per-agent SSE routes.
+//! Stateless inbound MCP Streamable HTTP (`POST /mcp`) + canonical per-agent SSE routes.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -31,14 +31,14 @@ use tessera_store::task::TaskLister;
 use tessera_transport::{LiveSignal, Streams};
 use tokio_util::sync::CancellationToken;
 
-use crate::session::{McpSession, SessionRegistry};
 use crate::workspace::{WorkspaceDeps, spawn_routine_scheduler, workspace_routes};
 
 pub const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
-const CORS_ALLOW_HEADERS: &str = "authorization, x-id-token, content-type, last-event-id, mcp-session-id, mcp-protocol-version, x-request-id";
-const CORS_EXPOSE_HEADERS: &str = "x-outlet-id, mcp-session-id";
+const CORS_ALLOW_HEADERS: &str =
+    "authorization, x-id-token, content-type, last-event-id, mcp-protocol-version, x-request-id";
+const CORS_EXPOSE_HEADERS: &str = "x-outlet-id";
 
 pub struct McpServerDeps<I> {
     pub public_url: String,
@@ -58,7 +58,6 @@ pub struct McpServerDeps<I> {
 pub(crate) struct AppState<I> {
     pub(crate) deps: McpServerDeps<I>,
     pub(crate) workspace: Option<WorkspaceDeps>,
-    sessions: SessionRegistry,
 }
 
 #[derive(Deserialize)]
@@ -113,18 +112,12 @@ fn build_router_inner<I: Inlet>(
     let state = Arc::new(AppState {
         deps,
         workspace: workspace.clone(),
-        sessions: SessionRegistry::default(),
     });
     if start_scheduler && let Some(ws) = workspace {
         spawn_routine_scheduler(Arc::clone(&state), ws, shutdown);
     }
     let router = Router::new()
-        .route(
-            "/mcp",
-            post(mcp_post::<I>)
-                .get(mcp_get::<I>)
-                .delete(mcp_delete::<I>),
-        )
+        .route("/mcp", post(mcp_post::<I>))
         .route("/v1/events", get(canonical_events::<I>))
         .route("/v1/outlets/{outlet_id}/events", get(outlet_events::<I>));
     let router = if state.workspace.is_some() {
@@ -363,14 +356,6 @@ fn accepts_sse(headers: &HeaderMap) -> bool {
         })
 }
 
-fn parse_last_event_seq(headers: &HeaderMap) -> u64 {
-    headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
-}
-
 fn parse_stream_cursor(headers: &HeaderMap) -> Result<String, Box<Response>> {
     let mut ids = headers.get_all("last-event-id").iter();
     let Some(raw) = ids.next() else {
@@ -460,11 +445,6 @@ async fn mcp_post<I: Inlet>(
             .and_then(Value::as_str)
             .and_then(|v| SUPPORTED_MCP_VERSIONS.iter().copied().find(|s| *s == v))
             .unwrap_or(negotiated_header_version);
-        let session = state.sessions.create(
-            &identity.principal.sub,
-            &identity.principal.client_id,
-            asked,
-        );
         let id = req.id.unwrap_or(Value::Null);
         let body = rpc_result(
             id,
@@ -472,7 +452,7 @@ async fn mcp_post<I: Inlet>(
                 "protocolVersion": asked,
                 "capabilities": {
                     "tools": { "listChanged": false },
-                    "resources": { "subscribe": true, "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false },
                     "logging": {}
                 },
                 "serverInfo": {
@@ -482,38 +462,12 @@ async fn mcp_post<I: Inlet>(
             }),
         );
         let mut resp = (StatusCode::OK, Json(body)).into_response();
-        if let Ok(hv) = HeaderValue::from_str(&session.id) {
-            resp.headers_mut()
-                .insert(HeaderName::from_static("mcp-session-id"), hv);
-        }
         resp.headers_mut().insert(
             HeaderName::from_static("mcp-protocol-version"),
             HeaderValue::from_static(asked),
         );
         return resp;
     }
-
-    // Optional session binding: if `Mcp-Session-Id` is sent, enforce strict owner binding.
-    let session = if let Some(raw_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok())
-    {
-        match state.sessions.get_owned(
-            raw_sid,
-            &identity.principal.sub,
-            &identity.principal.client_id,
-        ) {
-            Ok(Some(s)) => Some(s),
-            Ok(None) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({"error": "unknown session"})),
-                )
-                    .into_response();
-            }
-            Err(_) => return forbidden_json("session belongs to another principal"),
-        }
-    } else {
-        None
-    };
 
     if req.method == "notifications/initialized" || req.id.is_none() {
         return StatusCode::ACCEPTED.into_response();
@@ -525,155 +479,17 @@ async fn mcp_post<I: Inlet>(
         "tools/list" => {
             (StatusCode::OK, Json(rpc_result(id, tools_list_payload()))).into_response()
         }
-        "resources/list" => {
-            let resources: Vec<Value> = session
-                .as_ref()
-                .map(|s| {
-                    s.list_outlets()
-                        .into_iter()
-                        .map(|(agent_id, outlet_id)| {
-                            json!({
-                                "uri": format!("tessera://outlets/{outlet_id}"),
-                                "name": format!("Agent {agent_id} SSE stream"),
-                                "mimeType": "application/json",
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            (
-                StatusCode::OK,
-                Json(rpc_result(id, json!({ "resources": resources }))),
-            )
-                .into_response()
-        }
+        "resources/list" => handle_resource_list(&state, &identity, id).await,
         "resources/read" => handle_resource_read(&state, &identity, id, &req.params).await,
         "tools/call" => {
             let wants_sse = accepts_sse(&headers);
-            handle_tool_call(&state, &identity, session, id, &req.params, wants_sse).await
+            handle_tool_call(&state, &identity, id, &req.params, wants_sse).await
         }
         _ => (
             StatusCode::OK,
             Json(rpc_error(id, -32601, "Method not found")),
         )
             .into_response(),
-    }
-}
-
-async fn mcp_get<I: Inlet>(State(state): State<Arc<AppState<I>>>, headers: HeaderMap) -> Response {
-    let identity = match authenticate(&state, &headers).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
-    let Some(raw_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) else {
-        return bad_request_json("Mcp-Session-Id header is required for GET /mcp");
-    };
-    let session = match state.sessions.get_owned(
-        raw_sid,
-        &identity.principal.sub,
-        &identity.principal.client_id,
-    ) {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "unknown session"})),
-            )
-                .into_response();
-        }
-        Err(_) => return forbidden_json("session belongs to another principal"),
-    };
-
-    let after_seq = parse_last_event_seq(&headers);
-    let mut rx = session.subscribe();
-    let replay = session.replay_after(after_seq);
-    let shutdown = state.deps.shutdown.clone();
-    let expires = identity.effective_exp();
-    let expiry_deadline = tokio::time::Instant::now().checked_add(remaining_until_expiry(expires));
-
-    let stream = async_stream::stream! {
-        let mut last_seq = after_seq;
-        for frame in replay {
-            if shutdown.is_cancelled() || is_expired(expires) {
-                return;
-            }
-            last_seq = frame.seq;
-            yield Ok::<_, Infallible>(
-                Event::default()
-                    .id(frame.seq.to_string())
-                    .event("message")
-                    .data(frame.payload.to_string()),
-            );
-        }
-        loop {
-            if shutdown.is_cancelled() || is_expired(expires) {
-                break;
-            }
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                () = wait_for_expiry(expiry_deadline) => break,
-                res = rx.recv() => match res {
-                    Ok(frame) if frame.seq > last_seq => {
-                        last_seq = frame.seq;
-                        yield Ok::<_, Infallible>(
-                            Event::default()
-                                .id(frame.seq.to_string())
-                                .event("message")
-                                .data(frame.payload.to_string()),
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        for frame in session.replay_after(last_seq) {
-                            last_seq = frame.seq;
-                            yield Ok::<_, Infallible>(
-                                Event::default()
-                                    .id(frame.seq.to_string())
-                                    .event("message")
-                                    .data(frame.payload.to_string()),
-                            );
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        }
-    };
-
-    (
-        [
-            ("x-accel-buffering", "no"),
-            ("cache-control", "private, no-store"),
-        ],
-        Sse::new(stream).keep_alive(KeepAlive::default()),
-    )
-        .into_response()
-}
-
-async fn mcp_delete<I: Inlet>(
-    State(state): State<Arc<AppState<I>>>,
-    headers: HeaderMap,
-) -> Response {
-    let identity = match authenticate(&state, &headers).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
-    let Some(raw_sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) else {
-        return bad_request_json("Mcp-Session-Id header is required");
-    };
-    match state.sessions.remove_owned(
-        raw_sid,
-        &identity.principal.sub,
-        &identity.principal.client_id,
-    ) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "unknown session"})),
-        )
-            .into_response(),
-        Err(_) => forbidden_json("session belongs to another principal"),
     }
 }
 
@@ -878,6 +694,47 @@ async fn stream_outlet_sse(
         .into_response()
 }
 
+async fn handle_resource_list<I: Inlet>(
+    state: &AppState<I>,
+    identity: &VerifiedIdentity,
+    id: Value,
+) -> Response {
+    if !identity.principal.has_scope("outlets:read") {
+        return forbidden_json("missing scope outlets:read");
+    }
+    match state
+        .deps
+        .streams
+        .ensure_for_agent(
+            &identity.agent_id,
+            &identity.principal.sub,
+            &identity.principal.client_id,
+        )
+        .await
+    {
+        Ok(outlet_id) => {
+            let resources = vec![json!({
+                "uri": format!("tessera://outlets/{outlet_id}"),
+                "name": format!("Agent {} SSE stream", identity.agent_id),
+                "mimeType": "application/json",
+            })];
+            (
+                StatusCode::OK,
+                Json(rpc_result(id, json!({ "resources": resources }))),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            log::warn!(
+                error:%,
+                agent_id:% = identity.agent_id;
+                "failed to ensure canonical outlet stream for resource list"
+            );
+            service_unavailable()
+        }
+    }
+}
+
 async fn handle_resource_read<I: Inlet>(
     state: &AppState<I>,
     identity: &VerifiedIdentity,
@@ -944,7 +801,6 @@ async fn handle_resource_read<I: Inlet>(
 async fn handle_tool_call<I: Inlet>(
     state: &Arc<AppState<I>>,
     identity: &VerifiedIdentity,
-    session: Option<Arc<McpSession>>,
     id: Value,
     params: &Value,
     wants_sse: bool,
@@ -1088,7 +944,7 @@ async fn handle_tool_call<I: Inlet>(
                 }
             }
         }
-        "send_prompt" => handle_send_prompt(state, identity, session, id, &args, wants_sse).await,
+        "send_prompt" => handle_send_prompt(state, identity, id, &args, wants_sse).await,
         _ => (
             StatusCode::OK,
             Json(rpc_error(id, -32602, &format!("unknown tool: {name}"))),
@@ -1116,7 +972,6 @@ fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
 async fn handle_send_prompt<I: Inlet>(
     state: &Arc<AppState<I>>,
     identity: &VerifiedIdentity,
-    session: Option<Arc<McpSession>>,
     id: Value,
     args: &Value,
     wants_sse: bool,
@@ -1332,9 +1187,6 @@ async fn handle_send_prompt<I: Inlet>(
     }
 
     envelope.set_sse_outlet_id(outlet_id.clone());
-    if let Some(sess) = &session {
-        sess.record_outlet(agent_id.clone(), outlet_id.clone());
-    }
 
     tessera_core::log_context::with_fields(
         [
@@ -1373,15 +1225,6 @@ async fn handle_send_prompt<I: Inlet>(
             };
 
             if !wait_for_reply {
-                if let Some(sess) = session {
-                    let streams = state.deps.streams.clone();
-                    let oid = outlet_id.clone();
-                    let gid = generation_id.clone();
-                    let shutdown = state.deps.shutdown.clone();
-                    tessera_core::log_context::spawn_with_context(async move {
-                        forward_outlet_to_session(streams, sub, oid, gid, sess, shutdown).await;
-                    });
-                }
                 return tool_json_ok(
                     id,
                     json!({
@@ -1424,9 +1267,6 @@ async fn handle_send_prompt<I: Inlet>(
                                             "kind": "plan"
                                         }
                                     });
-                                    if let Some(sess) = &session {
-                                        sess.emit(notif.clone());
-                                    }
                                     yield Ok::<_, Infallible>(Event::default().id(&after).event("message").data(notif.to_string()));
                                 } else if event.kind == "reply" && matches_gen {
                                     let final_body = json!({
@@ -1447,13 +1287,6 @@ async fn handle_send_prompt<I: Inlet>(
                                             "isError": false
                                         }),
                                     );
-                                    if let Some(sess) = &session {
-                                        sess.emit(json!({
-                                            "jsonrpc": "2.0",
-                                            "method": "notifications/message",
-                                            "params": { "level": "info", "data": final_body }
-                                        }));
-                                    }
                                     yield Ok::<_, Infallible>(Event::default().id(&after).event("message").data(result_rpc.to_string()));
                                     break 'outer;
                                 }
@@ -1477,9 +1310,6 @@ async fn handle_send_prompt<I: Inlet>(
                                             "kind": kind
                                         }
                                     });
-                                    if let Some(sess) = &session {
-                                        sess.emit(notif.clone());
-                                    }
                                     yield Ok::<_, Infallible>(Event::default().event("message").data(notif.to_string()));
                                 }
                                 Some(LiveSignal::DurableWake { .. }) | None => {}
@@ -1539,107 +1369,13 @@ async fn handle_send_prompt<I: Inlet>(
                     biased;
                     () = state.deps.shutdown.cancelled() => continue,
                     _ = tokio::time::sleep_until(deadline) => continue,
-                    sig = sub.recv(), if sub.is_live() => {
-                        if let Some(LiveSignal::Delta { generation_id: gid, kind, text }) = sig
-                            && gid == generation_id
-                            && let Some(sess) = &session
-                        {
-                            sess.emit(json!({
-                                "jsonrpc": "2.0",
-                                "method": "notifications/progress",
-                                "params": {
-                                    "progressToken": generation_id,
-                                    "message": text,
-                                    "kind": kind
-                                }
-                            }));
-                        }
-                    }
+                    _sig = sub.recv(), if sub.is_live() => {}
                     _ = tokio::time::sleep(poll) => {}
                 }
             }
         },
     )
     .await
-}
-
-async fn forward_outlet_to_session(
-    streams: Streams,
-    mut sub: tessera_transport::LiveSubscription,
-    outlet_id: String,
-    generation_id: String,
-    session: Arc<McpSession>,
-    shutdown: CancellationToken,
-) {
-    let deadline = tokio::time::Instant::now() + DEFAULT_WAIT_TIMEOUT;
-    let mut after = "0-0".to_owned();
-    let mut progress: u64 = 0;
-    loop {
-        if shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        if let Ok(batch) = streams.read(&outlet_id, &after).await {
-            for event in batch {
-                after = event.id;
-                let matches = event_generation_id(&event.payload) == Some(generation_id.as_str());
-                if event.kind == "plan" && matches {
-                    progress += 1;
-                    session.emit(json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {
-                            "progressToken": generation_id,
-                            "progress": progress,
-                            "message": event.payload.get("text").and_then(Value::as_str).unwrap_or(""),
-                            "kind": "plan"
-                        }
-                    }));
-                } else if event.kind == "reply" && matches {
-                    session.emit(json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/message",
-                        "params": {
-                            "level": "info",
-                            "data": {
-                                "outletId": outlet_id,
-                                "generationId": generation_id,
-                                "reply": event.payload
-                            }
-                        }
-                    }));
-                    return;
-                }
-            }
-        }
-        let poll = if sub.is_live() {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(150)
-        };
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => break,
-            _ = tokio::time::sleep_until(deadline) => break,
-            sig = sub.recv(), if sub.is_live() => {
-                if let Some(LiveSignal::Delta { generation_id: gid, kind, text }) = sig
-                    && gid == generation_id
-                {
-                    progress += 1;
-                    session.emit(json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {
-                            "progressToken": generation_id,
-                            "progress": progress,
-                            "message": text,
-                            "kind": kind
-                        }
-                    }));
-                }
-            }
-            _ = tokio::time::sleep(poll) => {}
-        }
-    }
 }
 
 fn tools_list_payload() -> Value {

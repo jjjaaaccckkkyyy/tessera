@@ -544,11 +544,12 @@ async fn create_agent_and_agent_events_route_are_removed() {
 
 #[tokio::test]
 async fn mcp_oauth_discovery_origin_guard_bola_and_send_prompt_streaming() {
-    let (app, _streams, _owners, captured, _auth) = setup();
+    let (app, streams, _owners, captured, auth) = setup();
     let access_a = test_token("alice", "mcp-client", SCOPES);
     let id_a = test_id_token("alice", "mcp-client", Some("Alice"), None);
     let access_b = test_token("bob", "mcp-client", SCOPES);
     let id_b = test_id_token("bob", "mcp-client", Some("Bob"), None);
+    let no_outlets_scope = test_token("alice", "mcp-client", "openid prompts:write");
 
     // RFC 9728 Protected Resource Metadata.
     let prm = app
@@ -582,7 +583,7 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_send_prompt_streaming() {
         .unwrap();
     assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
 
-    // Initialize session as Alice.
+    // Stateless initialize: negotiates protocol version, disables subscribe, emits no session id.
     let init = app
         .clone()
         .oneshot(
@@ -603,34 +604,52 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_send_prompt_streaming() {
         .await
         .unwrap();
     assert_eq!(init.status(), StatusCode::OK);
-    let session_id = init.headers()["mcp-session-id"]
-        .to_str()
-        .unwrap()
-        .to_owned();
+    assert!(init.headers().get("mcp-session-id").is_none());
+    assert_eq!(
+        init.headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2025-11-25")
+    );
+    let init_json = body_json(init).await;
+    assert_eq!(
+        init_json["result"]["capabilities"]["resources"]["subscribe"],
+        false
+    );
 
-    // Bob cannot hijack Alice's MCP session.
-    let hijack = app
-        .clone()
-        .oneshot(
-            Request::get("/mcp")
-                .header(header::AUTHORIZATION, format!("Bearer {access_b}"))
-                .header("x-id-token", &id_b)
-                .header("mcp-session-id", &session_id)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(hijack.status(), StatusCode::FORBIDDEN);
+    // GET /mcp and DELETE /mcp return 405 Method Not Allowed with Allow: POST.
+    for req in [
+        Request::get("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+            .header("x-id-token", &id_a)
+            .body(Body::empty())
+            .unwrap(),
+        Request::delete("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+            .header("x-id-token", &id_a)
+            .body(Body::empty())
+            .unwrap(),
+    ] {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let allow = resp
+            .headers()
+            .get(header::ALLOW)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            allow.split(',').any(|m| m.trim() == "POST"),
+            "expected Allow header containing POST, got: {allow:?}"
+        );
+    }
 
-    // Stream send_prompt with Accept: text/event-stream and optional knobs.
+    // Stream send_prompt with Accept: text/event-stream and optional knobs (no session header).
     let streamed = app
         .clone()
         .oneshot(
             Request::post("/mcp")
                 .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
                 .header("x-id-token", &id_a)
-                .header("mcp-session-id", &session_id)
                 .header("accept", "text/event-stream")
                 .body(Body::from(
                     json!({
@@ -698,46 +717,191 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_send_prompt_streaming() {
         assert_eq!(env["outlet"]["service"], "sse");
     }
 
-    // GET /mcp with Last-Event-ID replays session notifications cleanly.
-    let get_sse = app
+    // Stateless resources/list resolves Alice's canonical outlet from shared Streams.
+    let list_resp = app
         .clone()
         .oneshot(
-            Request::get("/mcp")
+            Request::post("/mcp")
                 .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
                 .header("x-id-token", &id_a)
-                .header("mcp-session-id", &session_id)
-                .header("last-event-id", "1")
-                .body(Body::empty())
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":3,"method":"resources/list"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(get_sse.status(), StatusCode::OK);
-    let mut get_stream = get_sse.into_body().into_data_stream();
-    let replayed = tokio::time::timeout(Duration::from_secs(1), get_stream.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let replayed_text = std::str::from_utf8(&replayed).unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json = body_json(list_resp).await;
+    let uri = list_json["result"]["resources"][0]["uri"]
+        .as_str()
+        .expect("expected canonical outlet resource URI")
+        .to_owned();
     assert!(
-        replayed_text.contains("id: 2"),
-        "expected replay from seq 2, got: {replayed_text}"
+        uri.starts_with("tessera://outlets/"),
+        "unexpected resource URI: {uri}"
     );
 
-    // DELETE /mcp terminates session.
-    let del = app
+    // Stateless resources/read returns recorded events for Alice's outlet.
+    let read_resp = app
+        .clone()
         .oneshot(
-            Request::delete("/mcp")
+            Request::post("/mcp")
                 .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
                 .header("x-id-token", &id_a)
-                .header("mcp-session-id", &session_id)
-                .body(Body::empty())
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "resources/read",
+                        "params": { "uri": uri }
+                    })
+                    .to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(del.status(), StatusCode::NO_CONTENT);
+    assert_eq!(read_resp.status(), StatusCode::OK);
+    let read_json = body_json(read_resp).await;
+    let events_text = read_json["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("expected resources/read JSON text");
+    assert!(
+        events_text.contains("gen-stream-1") && events_text.contains("chunk-1 chunk-2"),
+        "expected recorded reply in resources/read, got: {events_text}"
+    );
+
+    // resources/list without outlets:read scope returns 403.
+    let list_forbidden = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {no_outlets_scope}"))
+                .header("x-id-token", &id_a)
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":5,"method":"resources/list"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_forbidden.status(), StatusCode::FORBIDDEN);
+
+    // Bob cannot read Alice's outlet resource.
+    let read_forbidden = app
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access_b}"))
+                .header("x-id-token", &id_b)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "resources/read",
+                        "params": { "uri": uri }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_forbidden.status(), StatusCode::FORBIDDEN);
+
+    // Second independent replica over shared Streams serves Alice without initialize,
+    // even when a stale Mcp-Session-Id header is sent.
+    let replica_inlet = WorkerSimInlet::new(streams.clone());
+    let replica_captured = Arc::clone(&replica_inlet.captured);
+    let replica_b = build_router(make_deps(
+        default_verifier(&auth),
+        Owners::memory(),
+        streams,
+        replica_inlet,
+        InferenceAdmission::default(),
+        None,
+    ));
+
+    let r_call = replica_b
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
+                .header("mcp-session-id", "stale-session-from-replica-a")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_prompt",
+                            "arguments": {
+                                "prompt": "Hello replica B!",
+                                "generationId": "gen-replica-b"
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_call.status(), StatusCode::OK);
+    let r_call_json = body_json(r_call).await;
+    assert_eq!(
+        r_call_json["result"]["structuredContent"]["generationId"],
+        "gen-replica-b"
+    );
+    assert_eq!(replica_captured.lock().unwrap().len(), 1);
+
+    let r_list = replica_b
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
+                .header("mcp-session-id", "stale-session-from-replica-a")
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":8,"method":"resources/list"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_list.status(), StatusCode::OK);
+    let r_list_json = body_json(r_list).await;
+    assert_eq!(r_list_json["result"]["resources"][0]["uri"], uri);
+
+    let r_read = replica_b
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access_a}"))
+                .header("x-id-token", &id_a)
+                .header("mcp-session-id", "stale-session-from-replica-a")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "resources/read",
+                        "params": { "uri": uri }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_read.status(), StatusCode::OK);
+    let r_read_json = body_json(r_read).await;
+    let r_events = r_read_json["result"]["contents"][0]["text"]
+        .as_str()
+        .expect("expected replica B resources/read JSON text");
+    assert!(
+        r_events.contains("gen-stream-1") && r_events.contains("gen-replica-b"),
+        "expected both generations in replica B resources/read, got: {r_events}"
+    );
 }
 
 #[tokio::test]
