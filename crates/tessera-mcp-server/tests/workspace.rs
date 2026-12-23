@@ -181,7 +181,7 @@ async fn cors_preflight_allows_configured_and_loopback_and_rejects_unknown() {
             resp.headers()
                 .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
                 .and_then(|v| v.to_str().ok()),
-            Some("x-outlet-id, mcp-session-id")
+            Some("x-outlet-id")
         );
         assert_eq!(
             resp.headers()

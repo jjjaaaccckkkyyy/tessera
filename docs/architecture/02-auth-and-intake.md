@@ -45,7 +45,7 @@ Important enforcement invariants verified in source and tests include the follow
 
 ## MCP caller gateway and internal `prepare_envelope` flow
 
-`tessera-http` (and `tessera http`) serves strictly OAuth 2.1 / OIDC routes, `/healthz`, and `/readyz` via `tessera_http::run`. `tessera-mcp-server` (and `tessera mcp`) is the sole external caller gateway, exposing `POST /mcp`, `GET /mcp`, `DELETE /mcp` (`send_prompt`, `steer_generation`, `list_tasks`), canonical `GET /v1/events`, and `GET /v1/outlets/{outlet_id}/events` via `tessera_mcp_server::run` using the shared `Owners`, `Streams`, `Inlet`, and `prepare_envelope` primitives. Per [ADR-0013](../adr/0013-separate-cli-subcommands-http-mcp-worker.md), there is no combined daemon router.
+`tessera-http` (and `tessera http`) serves strictly OAuth 2.1 / OIDC routes, `/healthz`, and `/readyz` via `tessera_http::run`. `tessera-mcp-server` (and `tessera mcp`) is the sole external caller gateway, exposing stateless `POST /mcp` (`send_prompt`, `steer_generation`, `list_tasks`, `resources/list`, `resources/read`; `GET` and `DELETE /mcp` return `405 Method Not Allowed`), canonical `GET /v1/events`, and `GET /v1/outlets/{outlet_id}/events` via `tessera_mcp_server::run` using the shared `Owners`, `Streams`, `Inlet`, and `prepare_envelope` primitives. Per [ADR-0013](../adr/0013-separate-cli-subcommands-http-mcp-worker.md), there is no combined daemon router.
 
 ```mermaid
 sequenceDiagram
@@ -153,8 +153,7 @@ Status codes below are verified directly from handler code and contract tests. I
 | MCP | `/healthz` | `GET` | `200` | Liveness probe without auth (standalone `tessera-mcp-server`). |
 | MCP | `/readyz` | `GET` | `200`, `503` | Pings Redis when configured (standalone `tessera-mcp-server`). |
 | MCP | `/mcp` | `POST` | `200`, `202`, `400`, `401`, `403`, `404`, `503` | `send_prompt` (`prompts:write`), `steer_generation` (`steering:write`), `list_tasks` (`tasks:read`). |
-| MCP | `/mcp` | `GET` | `200`, `400`, `401`, `403`, `404` | Requires `Mcp-Session-Id`; streams session SSE. |
-| MCP | `/mcp` | `DELETE` | `204`, `400`, `401`, `403`, `404` | Removes owner-bound session. |
+| MCP | `/mcp` | `GET`, `DELETE` | `405` | Stateless Streamable HTTP; returns `Allow: POST`. |
 | MCP | `/v1/events` | `GET` | `200`, `401`, `403`, `503` | Scope `outlets:read` + dual-token; canonical per-agent SSE replay closing at `min(access_token.exp, id_token.exp)`. |
 | MCP | `/v1/outlets/{outlet_id}/events` | `GET` | `200`, `400`, `401`, `403`, `503` | Scope `outlets:read` + dual-token; SSE replay via `Last-Event-ID`. |
 
@@ -175,7 +174,7 @@ Status codes below are verified directly from handler code and contract tests. I
 | Passwordless identity | `crates/tessera-auth/src/identity.rs`, `crates/tessera-auth/src/identity/otp.rs`, `crates/tessera-auth/src/identity/passkey.rs`, `crates/tessera-auth/src/identity/routes.rs`, `crates/tessera-auth/src/identity/store.rs` | `Identity`, `IdentityError`, `start_otp`, `verify_otp`, `OTP_EMAIL_MAX_REQUESTS`, `OTP_MAX_ATTEMPTS`, `build_webauthn`, `start_register`, `finish_register`, `start_login`, `finish_login`, `build_router`, `IdentityStore`, `SaveCredentialOutcome` |
 | HTTP OAuth/OIDC server and config | `crates/tessera-http/src/config.rs`, `crates/tessera-http/src/server.rs` | `HttpArgs`, `HttpConfig`, `build_router`, `REQUEST_TIMEOUT`, `SHUTDOWN_TIMEOUT`, `serve` |
 | Shared ownership and inlet | `crates/tessera-mcp-server/src/config.rs`, `crates/tessera-mcp-server/src/intake/mod.rs`, `crates/tessera-mcp-server/src/intake/ownership.rs`, `crates/tessera-mcp-server/src/intake/inlet.rs` | `IntakeConfig`, `InferenceAdmission`, `Owners`, `Inlet`, `InletKnobs`, `InletOutcome`, `Push`, `SqsInlet`, `CLAIM_LEASE_SECONDS`, `release_claim` |
-| Inbound MCP server | `crates/tessera-mcp-server/src/server.rs`, `crates/tessera-mcp-server/src/session.rs`, `crates/tessera-mcp-server/src/run.rs` | `McpServerDeps`, `SUPPORTED_MCP_VERSIONS`, `build_router`, `canonical_events`, `McpSession`, `SessionRegistry`, `SessionFrame`, `SessionForbidden`, `run` |
+| Inbound MCP server | `crates/tessera-mcp-server/src/server.rs`, `crates/tessera-mcp-server/src/run.rs` | `McpServerDeps`, `SUPPORTED_MCP_VERSIONS`, `build_router`, `canonical_events`, `run` |
 | Envelope preparation and schema | `crates/tessera-core/src/envelope/mod.rs`, `crates/tessera-core/src/envelope/prepare.rs`, `crates/tessera-core/src/envelope/schema.rs`, `crates/tessera-core/src/envelope/attachments.rs` | `Envelope`, `AgentIdentity`, `PrepareEnvelopeInput`, `prepare_envelope`, `validate_envelope`, `DEFAULT_SESSION_ID`, `AGENT_ID_MAX`, `SESSION_ID_MAX`, `Schema`, `Keys`, `Issue`, `canonical_numbers`, `EnvelopeAttachment`, `ATTACHMENT_MAX_COUNT`, `ATTACHMENT_TEXT_MAX_RAW_BYTES`, `ATTACHMENT_MAX_RAW_BYTES`, `ATTACHMENT_MAX_TOTAL_RAW_BYTES`, `is_canonical_base64`, `sniff_magic_mime`, `decode_utf8_attachment` |
 | Outlet catalog and SSE validation | `crates/tessera-core/src/outlet/catalog.rs`, `crates/tessera-core/src/outlet/sse.rs` | `OutletCatalog`, `OutletCatalogEntry`, `SseService`, `validate_sse_target` |
 | Claim-check bounds | `crates/tessera-queue/src/claim_check.rs` | `SQS_INLINE_BYTES`, `CLAIM_CHECK_MAX_BODY_BYTES`, `ClaimCheckPointer`, `ClaimCheckStore`, `claim_check_key` |
