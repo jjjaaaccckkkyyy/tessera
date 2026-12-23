@@ -38,10 +38,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use std::pin::Pin;
-
 use ::redis::aio::ConnectionManager;
-use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -105,7 +102,10 @@ pub struct LiveSubscription {
 
 enum LiveSubscriptionInner {
     Memory(tokio::sync::broadcast::Receiver<LiveSignal>),
-    Redis(Pin<Box<dyn Stream<Item = LiveSignal> + Send>>),
+    Mux {
+        rx: tokio::sync::broadcast::Receiver<LiveSignal>,
+        _guard: redis::MuxGuard,
+    },
     None,
 }
 
@@ -116,9 +116,12 @@ impl LiveSubscription {
         }
     }
 
-    pub(crate) fn redis(stream: Pin<Box<dyn Stream<Item = LiveSignal> + Send>>) -> Self {
+    pub(crate) fn mux(
+        rx: tokio::sync::broadcast::Receiver<LiveSignal>,
+        guard: redis::MuxGuard,
+    ) -> Self {
         Self {
-            inner: LiveSubscriptionInner::Redis(stream),
+            inner: LiveSubscriptionInner::Mux { rx, _guard: guard },
         }
     }
 
@@ -136,24 +139,26 @@ impl LiveSubscription {
     /// Awaits the next live signal, or returns `None` when no live channel is active
     /// or the underlying channel closed.
     pub async fn recv(&mut self) -> Option<LiveSignal> {
-        use futures::StreamExt as _;
-        match &mut self.inner {
-            LiveSubscriptionInner::Memory(rx) => match rx.recv().await {
-                Ok(sig) => Some(sig),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    log::trace!(skipped; "live subscription lagged; emitting catchup wake");
-                    Some(LiveSignal::DurableWake {
-                        id: String::new(),
-                        kind: "catchup".to_owned(),
-                    })
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    log::trace!("live subscription closed");
-                    None
-                }
-            },
-            LiveSubscriptionInner::Redis(stream) => stream.next().await,
-            LiveSubscriptionInner::None => None,
+        let result = match &mut self.inner {
+            LiveSubscriptionInner::Memory(rx) | LiveSubscriptionInner::Mux { rx, .. } => {
+                rx.recv().await
+            }
+            LiveSubscriptionInner::None => return None,
+        };
+        match result {
+            Ok(sig) => Some(sig),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                log::trace!(skipped; "live subscription lagged; emitting catchup wake");
+                Some(LiveSignal::DurableWake {
+                    id: String::new(),
+                    kind: "catchup".to_owned(),
+                })
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                log::trace!("live subscription closed");
+                self.inner = LiveSubscriptionInner::None;
+                None
+            }
         }
     }
 }
