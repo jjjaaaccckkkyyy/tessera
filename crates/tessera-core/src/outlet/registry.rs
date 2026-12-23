@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -142,40 +141,55 @@ enum Step {
     Cancelled,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn drive_sink_step(
-    fut: impl Future<Output = Result<(), OutletError>>,
-    cancel: &CancellationToken,
-    control_rx: &mut oneshot::Receiver<ControlCmd>,
-    deferred_finish: &mut Option<(
+enum SinkOp {
+    Send(OutletEvent),
+    Flush,
+}
+
+struct PumpState {
+    control_rx: oneshot::Receiver<ControlCmd>,
+    knobs: StreamKnobs,
+    cancel: CancellationToken,
+    deferred_finish: Option<(
         CallbackBody,
         oneshot::Sender<Result<TerminalReceipt, OutletError>>,
     )>,
-    flush_deadline: &mut Option<tokio::time::Instant>,
-    knobs: &StreamKnobs,
-    op: &'static str,
-) -> Step {
-    tokio::pin!(fut);
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Step::Cancelled,
-            cmd = &mut *control_rx, if deferred_finish.is_none() => {
-                match cmd {
-                    Ok(ControlCmd::Finish { body, reply }) => {
-                        // Let the active send or flush finish rather than dropping it mid-frame.
-                        *deferred_finish = Some((body, reply));
-                        *flush_deadline = Some(tokio::time::Instant::now() + knobs.flush_timeout);
+    flush_deadline: Option<tokio::time::Instant>,
+}
+
+impl PumpState {
+    async fn drive_sink_op(&mut self, sink: &mut dyn OutletSink, op: SinkOp) -> Step {
+        let (op_name, fut) = match op {
+            SinkOp::Send(ev) => ("send", sink.send(ev)),
+            SinkOp::Flush => ("flush", sink.flush()),
+        };
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Step::Cancelled,
+                cmd = &mut self.control_rx, if self.deferred_finish.is_none() => {
+                    match cmd {
+                        Ok(ControlCmd::Finish { body, reply }) => {
+                            // Let the active send or flush finish rather than dropping it mid-frame.
+                            self.deferred_finish = Some((body, reply));
+                            self.flush_deadline =
+                                Some(tokio::time::Instant::now() + self.knobs.flush_timeout);
+                        }
+                        Ok(ControlCmd::Abort { done }) => return Step::Abort(Some(done)),
+                        Err(_) => return Step::Abort(None),
                     }
-                    Ok(ControlCmd::Abort { done }) => return Step::Abort(Some(done)),
-                    Err(_) => return Step::Abort(None),
                 }
-            }
-            res = &mut fut => {
-                if let Err(err) = res {
-                    log::warn!(error:% = err, op; "outlet intermediate frame send failed");
+                res = &mut fut => {
+                    if let Err(err) = res {
+                        log::warn!(error:% = err, op = op_name; "outlet intermediate frame send failed");
+                    }
+                    return if self.deferred_finish.is_some() {
+                        Step::Finish
+                    } else {
+                        Step::Done
+                    };
                 }
-                return if deferred_finish.is_some() { Step::Finish } else { Step::Done };
             }
         }
     }
@@ -184,16 +198,19 @@ async fn drive_sink_step(
 async fn pump_loop(
     mut sink: Box<dyn OutletSink>,
     mut event_rx: mpsc::Receiver<OutletEvent>,
-    mut control_rx: oneshot::Receiver<ControlCmd>,
+    control_rx: oneshot::Receiver<ControlCmd>,
     knobs: StreamKnobs,
     cancel: CancellationToken,
     dropped: Arc<AtomicU64>,
 ) {
-    let mut deferred_finish: Option<(
-        CallbackBody,
-        oneshot::Sender<Result<TerminalReceipt, OutletError>>,
-    )> = None;
-    let mut flush_deadline: Option<tokio::time::Instant> = None;
+    let mut state = PumpState {
+        control_rx,
+        knobs,
+        cancel,
+        deferred_finish: None,
+        flush_deadline: None,
+    };
+    let mut event_rx_closed = false;
 
     let finish_cmd = loop {
         let next_flush = sink.next_flush_deadline();
@@ -203,13 +220,13 @@ async fn pump_loop(
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
+        let op = tokio::select! {
             biased;
-            () = cancel.cancelled() => {
+            () = state.cancel.cancelled() => {
                 cancel_stream(sink, None).await;
                 return;
             }
-            cmd = &mut control_rx => {
+            cmd = &mut state.control_rx => {
                 match cmd {
                     Ok(ControlCmd::Finish { body, reply }) => break Some((body, reply)),
                     Ok(ControlCmd::Abort { done }) => {
@@ -222,82 +239,37 @@ async fn pump_loop(
                     }
                 }
             }
-            () = sleep_flush, if next_flush.is_some() => {
-                let step = drive_sink_step(
-                    sink.flush(),
-                    &cancel,
-                    &mut control_rx,
-                    &mut deferred_finish,
-                    &mut flush_deadline,
-                    &knobs,
-                    "flush",
-                )
-                .await;
-                match step {
-                    Step::Done => {}
-                    Step::Finish => break deferred_finish.take(),
-                    Step::Abort(done) => {
-                        abort_with_ack(sink, done).await;
-                        return;
-                    }
-                    Step::Cancelled => {
-                        let reply = deferred_finish.take().map(|(_, reply)| reply);
-                        cancel_stream(sink, reply).await;
-                        return;
-                    }
+            () = sleep_flush, if next_flush.is_some() => SinkOp::Flush,
+            maybe = event_rx.recv(), if !event_rx_closed => match maybe {
+                Some(ev) => SinkOp::Send(ev),
+                None => {
+                    // Keep looping so any armed coalescing deadline still flushes.
+                    event_rx_closed = true;
+                    continue;
                 }
+            },
+        };
+        match state.drive_sink_op(&mut *sink, op).await {
+            Step::Done => {}
+            Step::Finish => break state.deferred_finish.take(),
+            Step::Abort(done) => {
+                abort_with_ack(sink, done).await;
+                return;
             }
-            maybe = event_rx.recv() => {
-                match maybe {
-                    Some(ev) => {
-                        let step = drive_sink_step(
-                            sink.send(ev),
-                            &cancel,
-                            &mut control_rx,
-                            &mut deferred_finish,
-                            &mut flush_deadline,
-                            &knobs,
-                            "send",
-                        )
-                        .await;
-                        match step {
-                            Step::Done => {}
-                            Step::Finish => break deferred_finish.take(),
-                            Step::Abort(done) => {
-                                abort_with_ack(sink, done).await;
-                                return;
-                            }
-                            Step::Cancelled => {
-                                let reply = deferred_finish.take().map(|(_, reply)| reply);
-                                cancel_stream(sink, reply).await;
-                                return;
-                            }
-                        }
-                    }
-                    None => {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => {
-                                cancel_stream(sink, None).await;
-                                return;
-                            }
-                            cmd = &mut control_rx => match cmd {
-                                Ok(ControlCmd::Finish { body, reply }) => break Some((body, reply)),
-                                Ok(ControlCmd::Abort { done }) => {
-                                    abort_with_ack(sink, Some(done)).await;
-                                    return;
-                                }
-                                Err(_) => {
-                                    abort_with_ack(sink, None).await;
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
+            Step::Cancelled => {
+                let reply = state.deferred_finish.take().map(|(_, reply)| reply);
+                cancel_stream(sink, reply).await;
+                return;
             }
         }
     };
+
+    let PumpState {
+        knobs,
+        cancel,
+        flush_deadline,
+        ..
+    } = state;
 
     let Some((body, reply)) = finish_cmd else {
         return;
@@ -329,6 +301,7 @@ async fn pump_loop(
     }
     if sink.next_flush_deadline().is_some() {
         if tokio::time::Instant::now() >= flush_deadline {
+            sink.discard_pending();
             dropped.fetch_add(1, Ordering::Relaxed);
         } else {
             tokio::select! {
@@ -509,5 +482,194 @@ impl OutletRegistry {
             control_tx: Some(control_tx),
             dropped,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::outlet::{BoxFuture, Outcome};
+
+    #[derive(Clone, Default)]
+    struct PendingProbeState {
+        pending: bool,
+        flushes: usize,
+        discards: usize,
+        saw_pending_in_finish: bool,
+        send_delay: Duration,
+        pending_window: Duration,
+    }
+
+    struct PendingProbeSink {
+        state: Arc<Mutex<PendingProbeState>>,
+        deadline: Option<Instant>,
+    }
+
+    impl OutletSink for PendingProbeSink {
+        fn send<'a>(&'a mut self, _event: OutletEvent) -> BoxFuture<'a, Result<(), OutletError>> {
+            Box::pin(async move {
+                let (send_delay, pending_window) = {
+                    let s = self.state.lock().unwrap();
+                    (s.send_delay, s.pending_window)
+                };
+                if !send_delay.is_zero() {
+                    tokio::time::sleep(send_delay).await;
+                }
+                self.state.lock().unwrap().pending = true;
+                self.deadline = Some(Instant::now() + pending_window);
+                Ok(())
+            })
+        }
+
+        fn next_flush_deadline(&self) -> Option<Instant> {
+            self.deadline
+        }
+
+        fn flush<'a>(&'a mut self) -> BoxFuture<'a, Result<(), OutletError>> {
+            Box::pin(async move {
+                let mut s = self.state.lock().unwrap();
+                s.pending = false;
+                s.flushes += 1;
+                self.deadline = None;
+                Ok(())
+            })
+        }
+
+        fn discard_pending(&mut self) {
+            let mut s = self.state.lock().unwrap();
+            s.pending = false;
+            s.discards += 1;
+            self.deadline = None;
+        }
+
+        fn finish<'a>(
+            &'a mut self,
+            _body: &'a CallbackBody,
+        ) -> BoxFuture<'a, Result<TerminalReceipt, OutletError>> {
+            Box::pin(async move {
+                let mut s = self.state.lock().unwrap();
+                if s.pending {
+                    s.saw_pending_in_finish = true;
+                    s.pending = false;
+                    self.deadline = None;
+                }
+                Ok(TerminalReceipt {
+                    canonical: None,
+                    external_id: None,
+                    dropped_events: 0,
+                    terminal_attempts: 1,
+                })
+            })
+        }
+    }
+
+    fn test_body() -> CallbackBody {
+        CallbackBody {
+            v: 1,
+            agent_id: "a".into(),
+            interface_id: "i".into(),
+            generation_id: "g".into(),
+            outcome: Outcome::Delivered,
+            reply_text: Some("ok".into()),
+            error: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pump_loop_flushes_pending_deadline_after_event_rx_closes() {
+        let state = Arc::new(Mutex::new(PendingProbeState {
+            pending_window: Duration::from_millis(25),
+            ..Default::default()
+        }));
+        let sink = Box::new(PendingProbeSink {
+            state: Arc::clone(&state),
+            deadline: None,
+        });
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let (control_tx, control_rx) = oneshot::channel();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let task = tokio::spawn(pump_loop(
+            sink,
+            event_rx,
+            control_rx,
+            StreamKnobs::default(),
+            CancellationToken::new(),
+            Arc::clone(&dropped),
+        ));
+
+        event_tx
+            .send(OutletEvent::Delta("tail".into()))
+            .await
+            .unwrap();
+        // Close event_rx before finish() while the coalescing deadline is still armed.
+        drop(event_tx);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let flushes = state.lock().unwrap().flushes;
+        let _ = control_tx.send(ControlCmd::Abort {
+            done: oneshot::channel().0,
+        });
+        let _ = task.await;
+        assert_eq!(
+            flushes, 1,
+            "pending deadline must flush even after event_rx closes"
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_loop_discards_pending_when_flush_timeout_expires() {
+        let state = Arc::new(Mutex::new(PendingProbeState {
+            send_delay: Duration::from_millis(60),
+            pending_window: Duration::from_secs(5),
+            ..Default::default()
+        }));
+        let sink = Box::new(PendingProbeSink {
+            state: Arc::clone(&state),
+            deadline: None,
+        });
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let (control_tx, control_rx) = oneshot::channel();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let mut knobs = StreamKnobs::default();
+        knobs.flush_timeout = Duration::from_millis(15);
+        let task = tokio::spawn(pump_loop(
+            sink,
+            event_rx,
+            control_rx,
+            knobs,
+            CancellationToken::new(),
+            Arc::clone(&dropped),
+        ));
+
+        event_tx
+            .send(OutletEvent::Delta("slow".into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        control_tx
+            .send(ControlCmd::Finish {
+                body: test_body(),
+                reply: reply_tx,
+            })
+            .ok()
+            .expect("pump loop alive");
+        let _ = reply_rx.await.unwrap().unwrap();
+        task.await.unwrap();
+        drop(event_tx);
+
+        let s = state.lock().unwrap();
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(s.discards, 1);
+        assert!(
+            !s.saw_pending_in_finish,
+            "expired flush_timeout must discard pending before calling finish()"
+        );
     }
 }

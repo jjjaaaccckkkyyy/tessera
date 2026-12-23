@@ -1569,6 +1569,10 @@ async fn live_sse_endpoints_replay_history_skip_idle_polls_and_wake_on_publish()
             _ = tokio::time::sleep(Duration::from_millis(1)) => {}
         }
         let reads_before_idle = outlet_read_count(logger, &outlet_id);
+        assert!(
+            reads_before_idle >= 1,
+            "{path}: expected at least one initial Streams::read before idle (log format guard)"
+        );
         for _ in 0..3 {
             tokio::select! {
                 _ = &mut next_fut => panic!("{path}: unexpected SSE item while idle"),
@@ -1670,6 +1674,10 @@ async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
         _ = tokio::time::sleep(Duration::from_millis(1)) => {}
     }
     let reads_before = outlet_read_count(logger, &sse_outlet);
+    assert!(
+        reads_before >= 1,
+        "send_prompt SSE: expected at least one initial Streams::read before idle (log format guard)"
+    );
     tokio::select! {
         _ = &mut sse_next => panic!("send_prompt SSE emitted unexpectedly while idle"),
         _ = tokio::time::sleep(Duration::from_secs(6)) => {}
@@ -1737,6 +1745,10 @@ async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
         _ = tokio::time::sleep(Duration::from_millis(1)) => {}
     }
     let json_reads_before = outlet_read_count(logger, &json_outlet);
+    assert!(
+        json_reads_before >= 1,
+        "send_prompt JSON: expected at least one initial Streams::read before idle (log format guard)"
+    );
     tokio::select! {
         _ = &mut json_task => panic!("send_prompt JSON returned unexpectedly while idle"),
         _ = tokio::time::sleep(Duration::from_secs(6)) => {}

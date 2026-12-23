@@ -86,6 +86,13 @@ pub enum LiveSignal {
 }
 
 impl LiveSignal {
+    pub(crate) fn catchup() -> Self {
+        Self::DurableWake {
+            id: String::new(),
+            kind: "catchup".to_owned(),
+        }
+    }
+
     /// Returns the generation identifier on a [`LiveSignal::Delta`].
     pub fn generation_id(&self) -> Option<&str> {
         match self {
@@ -150,10 +157,7 @@ impl LiveSubscription {
             Ok(sig) => Some(sig),
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                 log::trace!(skipped; "live subscription lagged; emitting catchup wake");
-                Some(LiveSignal::DurableWake {
-                    id: String::new(),
-                    kind: "catchup".to_owned(),
-                })
+                Some(LiveSignal::catchup())
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                 log::trace!("live subscription closed");

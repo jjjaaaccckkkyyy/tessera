@@ -352,6 +352,8 @@ pub trait OutletSink: Send {
     fn flush<'a>(&'a mut self) -> BoxFuture<'a, Result<(), OutletError>> {
         Box::pin(async { Ok(()) })
     }
+    /// Drops any locally buffered, unflushed intermediate frames without publishing them.
+    fn discard_pending(&mut self) {}
     fn abort(self: Box<Self>) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }

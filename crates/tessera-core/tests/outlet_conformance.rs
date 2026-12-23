@@ -1796,6 +1796,33 @@ async fn conformance_16_sse_coalesce_max_bytes_and_zero_window() {
     ));
     stream.abort().await;
 
+    // Exact-boundary DEFAULT_COALESCE_MAX_BYTES also flushes immediately without waiting for the timer.
+    let stream_exact = reg_long
+        .open_stream(
+            open_for(OutletTarget::sse(&oid), "att-16-exact", None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let exact = "y".repeat(DEFAULT_COALESCE_MAX_BYTES);
+    stream_exact
+        .emitter()
+        .emit(OutletEvent::Delta(exact.clone()));
+
+    let sig_exact = tokio::time::timeout(Duration::from_millis(250), live.recv())
+        .await
+        .expect("chunk at exact DEFAULT_COALESCE_MAX_BYTES must flush immediately")
+        .expect("live channel stayed open");
+    assert!(matches!(
+        sig_exact,
+        LiveSignal::Delta {
+            ref generation_id,
+            ref kind,
+            ref text,
+        } if generation_id == "att-16-exact" && kind == "delta" && text == &exact
+    ));
+    stream_exact.abort().await;
+
     // Part B: Duration::ZERO disables coalescing so each chunk publishes as its own frame.
     let oid_zero = streams
         .register("agent-1", "sub-1", "client-1")
@@ -1855,4 +1882,94 @@ async fn conformance_16_sse_coalesce_max_bytes_and_zero_window() {
         .collect();
     assert_eq!(got, expected_owned);
     stream_zero.abort().await;
+}
+
+#[tokio::test]
+async fn conformance_17_sse_emitter_drop_flushes_trailing_delta_and_ignores_empty_chunks() {
+    let streams = Streams::memory();
+
+    // Part A: Dropping OutletEmitter while a trailing delta is buffered still flushes it
+    // once the coalescing window elapses.
+    let oid_drop = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let mut live_drop = streams.subscribe(&oid_drop).await.unwrap();
+    let reg = OutletRegistry::with_sse(fast_knobs(), streams.clone());
+
+    let stream = reg
+        .open_stream(
+            open_for(OutletTarget::sse(&oid_drop), "att-17-drop", None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    {
+        let em = stream.emitter();
+        em.emit(OutletEvent::Delta("buffered-before-drop".into()));
+    }
+    let sig = tokio::time::timeout(Duration::from_millis(500), live_drop.recv())
+        .await
+        .expect("trailing delta must flush after emitter drop when coalesce window elapses")
+        .expect("live channel stayed open");
+    assert!(matches!(
+        sig,
+        LiveSignal::Delta {
+            ref generation_id,
+            ref kind,
+            ref text,
+        } if generation_id == "att-17-drop" && kind == "delta" && text == "buffered-before-drop"
+    ));
+    stream.abort().await;
+
+    // Part B: Empty Delta("") / Reasoning("") while another kind is buffered must neither
+    // flush the pending chunk early nor arm a timer / emit an extra empty frame.
+    let oid_empty = streams
+        .register("agent-1", "sub-1", "client-1")
+        .await
+        .unwrap();
+    let mut live_empty = streams.subscribe(&oid_empty).await.unwrap();
+    let mut reg_long = OutletRegistry::new(fast_knobs());
+    reg_long.register(Arc::new(
+        SseService::new(streams.clone()).with_coalesce_window(Duration::from_secs(5)),
+    ));
+
+    let stream_empty = reg_long
+        .open_stream(
+            open_for(OutletTarget::sse(&oid_empty), "att-17-empty", None),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let em = stream_empty.emitter();
+    em.emit(OutletEvent::Delta("keep-buffered".into()));
+    em.emit(OutletEvent::Reasoning(String::new()));
+    em.emit(OutletEvent::Delta(String::new()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), live_empty.recv())
+            .await
+            .is_err(),
+        "empty chunk of another kind must not flush buffered delta early"
+    );
+    stream_empty
+        .finish(make_body("agent-1", "msg-17-empty", "done"))
+        .await
+        .unwrap();
+
+    let mut seen = Vec::new();
+    while let Ok(Some(sig)) =
+        tokio::time::timeout(Duration::from_millis(50), live_empty.recv()).await
+    {
+        match sig {
+            LiveSignal::Delta { kind, text, .. } => seen.push((kind, text)),
+            LiveSignal::DurableWake { kind, .. } => seen.push((kind, String::new())),
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("delta".to_owned(), "keep-buffered".to_owned()),
+            ("reply".to_owned(), String::new()),
+        ]
+    );
 }

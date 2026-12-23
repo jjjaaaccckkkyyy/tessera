@@ -41,7 +41,6 @@ pub(crate) fn validate_sse_target(target: &OutletTarget) -> Result<(), String> {
 pub struct SseService {
     streams: Streams,
     coalesce_window: Duration,
-    coalesce_max_bytes: usize,
 }
 
 impl SseService {
@@ -49,7 +48,6 @@ impl SseService {
         Self {
             streams,
             coalesce_window: DEFAULT_COALESCE_WINDOW,
-            coalesce_max_bytes: DEFAULT_COALESCE_MAX_BYTES,
         }
     }
 
@@ -117,7 +115,6 @@ impl OutletService for SseService {
                 agent_id: open.agent_id.clone(),
                 attempt_id: open.attempt_id.clone(),
                 coalesce_window: self.coalesce_window,
-                coalesce_max_bytes: self.coalesce_max_bytes,
                 pending: None,
             }) as Box<dyn OutletSink>)
         })
@@ -137,7 +134,6 @@ struct SseSink {
     agent_id: String,
     attempt_id: String,
     coalesce_window: Duration,
-    coalesce_max_bytes: usize,
     pending: Option<PendingDelta>,
 }
 
@@ -170,6 +166,9 @@ impl SseSink {
                 .await
                 .map_err(classify_transport_error);
         }
+        if text.is_empty() {
+            return Ok(());
+        }
         if self.pending.as_ref().is_some_and(|p| p.kind != kind) {
             self.flush_pending().await?;
         }
@@ -186,7 +185,7 @@ impl SseSink {
         if self
             .pending
             .as_ref()
-            .is_some_and(|p| p.text.len() >= self.coalesce_max_bytes)
+            .is_some_and(|p| p.text.len() >= DEFAULT_COALESCE_MAX_BYTES)
         {
             self.flush_pending().await?;
         }
@@ -258,6 +257,10 @@ impl OutletSink for SseSink {
 
     fn flush<'a>(&'a mut self) -> BoxFuture<'a, Result<(), OutletError>> {
         Box::pin(self.flush_pending())
+    }
+
+    fn discard_pending(&mut self) {
+        self.pending = None;
     }
 
     fn abort(mut self: Box<Self>) -> BoxFuture<'static, ()> {

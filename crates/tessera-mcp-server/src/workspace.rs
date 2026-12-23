@@ -35,8 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::intake::{Inlet, InletOutcome, Push};
 use crate::server::{
-    AppState, authenticate, bad_request_json, event_generation_id, forbidden_json,
-    service_unavailable, subscribe_or_fallback,
+    AppState, authenticate, bad_request_json, event_generation_id, fallback_poll_delay,
+    forbidden_json, service_unavailable, subscribe_or_fallback,
 };
 
 const DEFAULT_SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1514,7 +1514,7 @@ async fn watch_generation_settlement<I: Inlet>(
                     tool_calls.push(summary);
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(100)), if !live_sub.is_live() => {}
+            _ = tokio::time::sleep(fallback_poll_delay(100, 25)), if !live_sub.is_live() => {}
         }
     }
 }

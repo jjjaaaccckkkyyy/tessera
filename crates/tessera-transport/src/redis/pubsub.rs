@@ -12,6 +12,7 @@ use crate::{LiveSignal, LiveSubscription};
 const BROADCAST_CAPACITY: usize = 256;
 const RECONNECT_BASE_DELAY: Duration = Duration::from_millis(50);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(2);
+const PUBSUB_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct PubSubMux {
     client: redis::Client,
@@ -97,15 +98,157 @@ struct PubSubConn {
     stream: PubSubStream,
 }
 
+struct MuxState {
+    client: redis::Client,
+    conn: Option<PubSubConn>,
+    entries: HashMap<String, ChannelEntry>,
+    next_entry_id: u64,
+    reconnect_attempt: u32,
+    reconnect_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl MuxState {
+    fn new(client: redis::Client) -> Self {
+        Self {
+            client,
+            conn: None,
+            entries: HashMap::new(),
+            next_entry_id: 1,
+            reconnect_attempt: 0,
+            reconnect_sleep: None,
+        }
+    }
+
+    fn reset_reconnect(&mut self) {
+        self.reconnect_sleep = None;
+        self.reconnect_attempt = 0;
+    }
+
+    fn schedule_reconnect(&mut self) -> Duration {
+        let delay = reconnect_backoff(self.reconnect_attempt);
+        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+        self.reconnect_sleep = Some(Box::pin(tokio::time::sleep(delay)));
+        delay
+    }
+
+    fn register_entry(&mut self, channel: String) -> (u64, broadcast::Receiver<LiveSignal>) {
+        let entry_id = self.next_entry_id;
+        self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
+        let (tx, rx) = broadcast::channel(BROADCAST_CAPACITY);
+        self.entries.insert(
+            channel,
+            ChannelEntry {
+                id: entry_id,
+                tx,
+                refs: 1,
+            },
+        );
+        (entry_id, rx)
+    }
+
+    async fn handle_subscribe(
+        &mut self,
+        channel: String,
+        ack: oneshot::Sender<anyhow::Result<(u64, broadcast::Receiver<LiveSignal>)>>,
+    ) -> bool {
+        if ack.is_closed() {
+            return false;
+        }
+
+        if let Some(entry) = self.entries.get_mut(&channel) {
+            let rx = entry.tx.subscribe();
+            let entry_id = entry.id;
+            entry.refs += 1;
+            if ack.send(Ok((entry_id, rx))).is_err() {
+                return self.handle_unsubscribe(&channel, entry_id).await;
+            }
+            return false;
+        }
+
+        // Track channels arriving during reconnect without blocking or opening a second connection.
+        if self.conn.is_none() && self.reconnect_sleep.is_some() {
+            let (entry_id, rx) = self.register_entry(channel.clone());
+            if ack.send(Ok((entry_id, rx))).is_err() {
+                return self.handle_unsubscribe(&channel, entry_id).await;
+            }
+            return false;
+        }
+
+        let active = match self.conn.as_mut() {
+            Some(active) => active,
+            None => {
+                match connect_pubsub(&self.client, "connect redis pubsub for outlet stream").await {
+                    Ok(new_conn) => self.conn.insert(new_conn),
+                    Err(err) => {
+                        let _ = ack.send(Err(err));
+                        return false;
+                    }
+                }
+            }
+        };
+
+        if let Err(err) = subscribe_with_timeout(
+            &mut active.sink,
+            &channel,
+            "subscribe to outlet live channel",
+        )
+        .await
+        {
+            self.conn = None;
+            if self.entries.is_empty() {
+                let _ = ack.send(Err(err));
+                return false;
+            }
+            log::warn!(
+                active_channels = self.entries.len(),
+                error:% = err;
+                "redis pubsub subscribe failed with active channels; scheduling reconnect"
+            );
+            let (entry_id, rx) = self.register_entry(channel.clone());
+            if ack.send(Ok((entry_id, rx))).is_err() {
+                let _ = self.handle_unsubscribe(&channel, entry_id).await;
+            }
+            return !self.entries.is_empty();
+        }
+
+        let (entry_id, rx) = self.register_entry(channel.clone());
+        if ack.send(Ok((entry_id, rx))).is_err() {
+            return self.handle_unsubscribe(&channel, entry_id).await;
+        }
+        false
+    }
+
+    async fn handle_unsubscribe(&mut self, channel: &str, entry_id: u64) -> bool {
+        let Some(entry) = self.entries.get_mut(channel) else {
+            return false;
+        };
+        if entry.id != entry_id {
+            return false;
+        }
+        entry.refs -= 1;
+        if entry.refs > 0 {
+            return false;
+        }
+        self.entries.remove(channel);
+        if let Some(active) = self.conn.as_mut()
+            && let Err(err) = active.sink.unsubscribe(channel).await
+        {
+            log::warn!(
+                active_channels = self.entries.len(),
+                error:% = err;
+                "redis pubsub unsubscribe failed; resetting connection"
+            );
+            self.conn = None;
+            return !self.entries.is_empty();
+        }
+        false
+    }
+}
+
 async fn run_mux(client: redis::Client, mut cmd_rx: mpsc::UnboundedReceiver<MuxCommand>) {
-    let mut conn: Option<PubSubConn> = None;
-    let mut entries: HashMap<String, ChannelEntry> = HashMap::new();
-    let mut next_entry_id: u64 = 1;
-    let mut reconnect_attempt: u32 = 0;
-    let mut reconnect_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut state = MuxState::new(client);
 
     loop {
-        let reconnecting = reconnect_sleep.is_some();
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else {
@@ -113,74 +256,62 @@ async fn run_mux(client: redis::Client, mut cmd_rx: mpsc::UnboundedReceiver<MuxC
                 };
                 match cmd {
                     MuxCommand::Subscribe { channel, ack } => {
-                        let start_reconnect = handle_subscribe(
-                            &client,
-                            &mut conn,
-                            &mut entries,
-                            &mut next_entry_id,
-                            reconnecting,
-                            channel,
-                            ack,
-                        )
-                        .await;
-                        if start_reconnect && reconnect_sleep.is_none() {
-                            schedule_reconnect(&mut reconnect_sleep, &mut reconnect_attempt);
+                        let start_reconnect = state.handle_subscribe(channel, ack).await;
+                        if start_reconnect && state.reconnect_sleep.is_none() {
+                            state.schedule_reconnect();
                         }
                     }
                     MuxCommand::Unsubscribe { channel, entry_id } => {
-                        let start_reconnect =
-                            handle_unsubscribe(&mut conn, &mut entries, &channel, entry_id).await;
-                        if entries.is_empty() {
-                            reconnect_sleep = None;
-                            reconnect_attempt = 0;
-                        } else if start_reconnect && reconnect_sleep.is_none() {
-                            schedule_reconnect(&mut reconnect_sleep, &mut reconnect_attempt);
+                        let start_reconnect = state.handle_unsubscribe(&channel, entry_id).await;
+                        if state.entries.is_empty() {
+                            state.reset_reconnect();
+                        } else if start_reconnect && state.reconnect_sleep.is_none() {
+                            state.schedule_reconnect();
                         }
                     }
                 }
             }
-            msg = next_message(&mut conn), if conn.is_some() => {
+            msg = next_message(&mut state.conn), if state.conn.is_some() => {
                 match msg {
-                    Some(msg) => dispatch_message(&entries, msg),
+                    Some(msg) => dispatch_message(&state.entries, msg),
                     None => {
-                        conn = None;
-                        if entries.is_empty() {
-                            reconnect_sleep = None;
-                            reconnect_attempt = 0;
+                        state.conn = None;
+                        if state.entries.is_empty() {
+                            state.reset_reconnect();
                         } else {
-                            let delay = schedule_reconnect(&mut reconnect_sleep, &mut reconnect_attempt);
+                            let delay = state.schedule_reconnect();
                             log::warn!(
                                 delay_ms = delay.as_millis() as u64,
-                                active_channels = entries.len();
+                                active_channels = state.entries.len();
                                 "redis pubsub stream ended; scheduling reconnect"
                             );
                         }
                     }
                 }
             }
-            () = wait_reconnect(&mut reconnect_sleep), if reconnect_sleep.is_some() => {
-                reconnect_sleep = None;
-                if entries.is_empty() {
-                    reconnect_attempt = 0;
+            () = wait_reconnect(&mut state.reconnect_sleep), if state.reconnect_sleep.is_some() => {
+                state.reconnect_sleep = None;
+                if state.entries.is_empty() {
+                    state.reconnect_attempt = 0;
                     continue;
                 }
-                match reconnect_and_resubscribe(&client, &entries).await {
+                match reconnect_and_resubscribe(&state.client, &state.entries).await {
                     Ok(new_conn) => {
-                        conn = Some(new_conn);
-                        reconnect_attempt = 0;
-                        broadcast_catchup(&entries);
+                        state.conn = Some(new_conn);
+                        state.reconnect_attempt = 0;
+                        broadcast_catchup(&state.entries);
                         log::info!(
-                            active_channels = entries.len();
+                            active_channels = state.entries.len();
                             "redis pubsub reconnected; resubscribed active channels"
                         );
                     }
                     Err(err) => {
-                        let attempt = reconnect_attempt;
-                        let delay = schedule_reconnect(&mut reconnect_sleep, &mut reconnect_attempt);
+                        let attempt = state.reconnect_attempt;
+                        let delay = state.schedule_reconnect();
                         log::warn!(
                             attempt,
                             delay_ms = delay.as_millis() as u64,
-                            active_channels = entries.len(),
+                            active_channels = state.entries.len(),
                             error:% = err;
                             "redis pubsub reconnect failed; retrying"
                         );
@@ -201,14 +332,37 @@ async fn wait_reconnect(sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
     }
 }
 
-fn schedule_reconnect(
-    sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>,
-    attempt: &mut u32,
-) -> Duration {
-    let delay = reconnect_backoff(*attempt);
-    *attempt = attempt.saturating_add(1);
-    *sleep = Some(Box::pin(tokio::time::sleep(delay)));
-    delay
+async fn connect_pubsub(
+    client: &redis::Client,
+    context: &'static str,
+) -> anyhow::Result<PubSubConn> {
+    let pubsub = tokio::time::timeout(PUBSUB_IO_TIMEOUT, client.get_async_pubsub())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{context}: timed out after {}s",
+                PUBSUB_IO_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|err| anyhow::Error::from(err).context(context))?;
+    let (sink, stream) = pubsub.split();
+    Ok(PubSubConn { sink, stream })
+}
+
+async fn subscribe_with_timeout<T: redis::ToRedisArgs>(
+    sink: &mut PubSubSink,
+    channels: T,
+    context: &'static str,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(PUBSUB_IO_TIMEOUT, sink.subscribe(channels))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{context}: timed out after {}s",
+                PUBSUB_IO_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|err| anyhow::Error::from(err).context(context))
 }
 
 fn reconnect_backoff(attempt: u32) -> Duration {
@@ -231,24 +385,21 @@ async fn reconnect_and_resubscribe(
     client: &redis::Client,
     entries: &HashMap<String, ChannelEntry>,
 ) -> anyhow::Result<PubSubConn> {
-    let pubsub = client
-        .get_async_pubsub()
-        .await
-        .map_err(|err| anyhow::Error::from(err).context("reconnect redis pubsub"))?;
-    let (mut sink, stream) = pubsub.split();
-    for channel in entries.keys() {
-        sink.subscribe(channel).await.map_err(|err| {
-            anyhow::Error::from(err).context("resubscribe to outlet live channel")
-        })?;
+    let mut conn = connect_pubsub(client, "reconnect redis pubsub").await?;
+    let channels: Vec<&str> = entries.keys().map(String::as_str).collect();
+    if !channels.is_empty() {
+        subscribe_with_timeout(
+            &mut conn.sink,
+            &channels,
+            "resubscribe to outlet live channel",
+        )
+        .await?;
     }
-    Ok(PubSubConn { sink, stream })
+    Ok(conn)
 }
 
 fn broadcast_catchup(entries: &HashMap<String, ChannelEntry>) {
-    let catchup = LiveSignal::DurableWake {
-        id: String::new(),
-        kind: "catchup".to_owned(),
-    };
+    let catchup = LiveSignal::catchup();
     for entry in entries.values() {
         let _ = entry.tx.send(catchup.clone());
     }
@@ -265,137 +416,6 @@ fn dispatch_message(entries: &HashMap<String, ChannelEntry>, msg: redis::Msg) {
         return;
     };
     let _ = entry.tx.send(signal);
-}
-
-fn register_entry(
-    entries: &mut HashMap<String, ChannelEntry>,
-    next_entry_id: &mut u64,
-    channel: String,
-) -> (u64, broadcast::Receiver<LiveSignal>) {
-    let entry_id = *next_entry_id;
-    *next_entry_id = next_entry_id.wrapping_add(1).max(1);
-    let (tx, rx) = broadcast::channel(BROADCAST_CAPACITY);
-    entries.insert(
-        channel,
-        ChannelEntry {
-            id: entry_id,
-            tx,
-            refs: 1,
-        },
-    );
-    (entry_id, rx)
-}
-
-async fn handle_subscribe(
-    client: &redis::Client,
-    conn: &mut Option<PubSubConn>,
-    entries: &mut HashMap<String, ChannelEntry>,
-    next_entry_id: &mut u64,
-    reconnecting: bool,
-    channel: String,
-    ack: oneshot::Sender<anyhow::Result<(u64, broadcast::Receiver<LiveSignal>)>>,
-) -> bool {
-    if ack.is_closed() {
-        return false;
-    }
-
-    if let Some(entry) = entries.get_mut(&channel) {
-        let rx = entry.tx.subscribe();
-        let entry_id = entry.id;
-        entry.refs += 1;
-        if ack.send(Ok((entry_id, rx))).is_err() {
-            return handle_unsubscribe(conn, entries, &channel, entry_id).await;
-        }
-        return false;
-    }
-
-    // Track channels arriving during reconnect without blocking or opening a second connection.
-    if conn.is_none() && reconnecting {
-        let (entry_id, rx) = register_entry(entries, next_entry_id, channel.clone());
-        if ack.send(Ok((entry_id, rx))).is_err() {
-            return handle_unsubscribe(conn, entries, &channel, entry_id).await;
-        }
-        return false;
-    }
-
-    if conn.is_none() {
-        match client.get_async_pubsub().await {
-            Ok(pubsub) => {
-                let (sink, stream) = pubsub.split();
-                *conn = Some(PubSubConn { sink, stream });
-            }
-            Err(err) => {
-                let _ = ack.send(Err(
-                    anyhow::Error::from(err).context("connect redis pubsub for outlet stream")
-                ));
-                return false;
-            }
-        }
-    }
-
-    if let Err(err) = conn
-        .as_mut()
-        .expect("pubsub connection initialized")
-        .sink
-        .subscribe(&channel)
-        .await
-    {
-        *conn = None;
-        if entries.is_empty() {
-            let _ = ack.send(Err(
-                anyhow::Error::from(err).context("subscribe to outlet live channel")
-            ));
-            return false;
-        }
-        log::warn!(
-            active_channels = entries.len(),
-            error:% = err;
-            "redis pubsub subscribe failed with active channels; scheduling reconnect"
-        );
-        let (entry_id, rx) = register_entry(entries, next_entry_id, channel.clone());
-        if ack.send(Ok((entry_id, rx))).is_err() {
-            let _ = handle_unsubscribe(conn, entries, &channel, entry_id).await;
-        }
-        return !entries.is_empty();
-    }
-
-    let (entry_id, rx) = register_entry(entries, next_entry_id, channel.clone());
-    if ack.send(Ok((entry_id, rx))).is_err() {
-        return handle_unsubscribe(conn, entries, &channel, entry_id).await;
-    }
-    false
-}
-
-async fn handle_unsubscribe(
-    conn: &mut Option<PubSubConn>,
-    entries: &mut HashMap<String, ChannelEntry>,
-    channel: &str,
-    entry_id: u64,
-) -> bool {
-    let Some(entry) = entries.get_mut(channel) else {
-        return false;
-    };
-    if entry.id != entry_id {
-        return false;
-    }
-    entry.refs -= 1;
-    if entry.refs > 0 {
-        return false;
-    }
-    entries.remove(channel);
-    if let Some(active) = conn.as_mut()
-        && let Err(err) = active.sink.unsubscribe(channel).await
-    {
-        log::warn!(
-            channel,
-            active_channels = entries.len(),
-            error:% = err;
-            "redis pubsub unsubscribe failed; resetting connection"
-        );
-        *conn = None;
-        return !entries.is_empty();
-    }
-    false
 }
 
 #[cfg(test)]

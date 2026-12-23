@@ -795,8 +795,13 @@ pub(crate) async fn subscribe_or_fallback(
     }
 }
 
-fn fallback_poll_delay() -> Duration {
-    Duration::from_millis(250 + u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 50))
+pub(crate) fn fallback_poll_delay(base_ms: u64, jitter_ms: u64) -> Duration {
+    let jitter = if jitter_ms == 0 {
+        0
+    } else {
+        (uuid::Uuid::new_v4().as_u128() as u64) % jitter_ms
+    };
+    Duration::from_millis(base_ms + jitter)
 }
 
 async fn stream_outlet_sse(
@@ -857,7 +862,7 @@ async fn stream_outlet_sse(
                         biased;
                         () = shutdown.cancelled() => break 'outer,
                         () = wait_for_expiry(expiry_deadline) => break 'outer,
-                        _ = tokio::time::sleep(fallback_poll_delay()) => break,
+                        _ = tokio::time::sleep(fallback_poll_delay(250, 50)) => break,
                     }
                 }
             }
@@ -1479,7 +1484,7 @@ async fn handle_send_prompt<I: Inlet>(
                                 Some(LiveSignal::DurableWake { .. }) | None => {}
                                 _ => {}
                             },
-                            _ = tokio::time::sleep(Duration::from_millis(150)), if !sub.is_live() => {}
+                            _ = tokio::time::sleep(fallback_poll_delay(150, 30)), if !sub.is_live() => {}
                         }
                     }
                 };
@@ -1544,7 +1549,7 @@ async fn handle_send_prompt<I: Inlet>(
                             }));
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(150)), if !sub.is_live() => {}
+                    _ = tokio::time::sleep(fallback_poll_delay(150, 30)), if !sub.is_live() => {}
                 }
             }
         },
@@ -1621,7 +1626,7 @@ async fn forward_outlet_to_session(
                     }));
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(150)), if !sub.is_live() => {}
+            _ = tokio::time::sleep(fallback_poll_delay(150, 30)), if !sub.is_live() => {}
         }
     }
 }
