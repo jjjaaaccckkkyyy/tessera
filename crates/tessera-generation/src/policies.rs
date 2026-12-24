@@ -23,8 +23,8 @@ use futures::future::join_all;
 use serde_json::Value;
 use tessera_core::tools::{
     REGISTER_TASK_TOOL_NAME, SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR,
-    SET_AGENT_PROMPT_TOOL_NAME, TaskGate, ToolCall, ToolExecutor, ToolOutcome, ToolSpec,
-    parse_register_task_arguments,
+    SET_AGENT_PROMPT_SUPERSEDED_ERROR, SET_AGENT_PROMPT_TOOL_NAME, TaskGate, ToolCall,
+    ToolExecutor, ToolOutcome, ToolSpec, parse_register_task_arguments,
 };
 use tessera_llm::{
     BeforeModelCtx, BeforeModelDecision, GenSpec, InferenceTurnReport, LlmClient, PendingCall,
@@ -43,7 +43,10 @@ fn is_bookkeeping_tool(name: &str) -> bool {
 
 fn is_set_agent_prompt_terminal(outcome: &ToolOutcome) -> bool {
     !outcome.is_error
-        || outcome.error.as_deref() == Some(SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR)
+        || matches!(
+            outcome.error.as_deref(),
+            Some(SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR | SET_AGENT_PROMPT_SUPERSEDED_ERROR)
+        )
 }
 
 struct TaskGatePolicy<'a> {
@@ -1134,6 +1137,39 @@ mod tests {
         assert!(
             next_transient.contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()),
             "transient error must not hide set_agent_prompt"
+        );
+
+        let superseded = StubExecutor {
+            gate: None,
+            setup_outcome: ToolOutcome::error(SET_AGENT_PROMPT_SUPERSEDED_ERROR),
+            setup_calls: AtomicUsize::new(0),
+            search_calls: AtomicUsize::new(0),
+        };
+        let mut policy_superseded: TesseraTurnPolicy<'_, _, NoBoundary> = TesseraTurnPolicy::new(
+            &tools,
+            &superseded,
+            None,
+            &hook,
+            None,
+            LoopLimits::default(),
+        );
+        let (offered, _) = offered_names(&mut policy_superseded, &spec, 0);
+        let _ = policy_superseded
+            .execute_tools(
+                &calls,
+                &mut ToolBatchCtx {
+                    steps: 0,
+                    tool_turns: 0,
+                    model_text: "",
+                    offered_names: &offered,
+                    tool_budget_used: &mut budget,
+                },
+            )
+            .await;
+        let (next_superseded, _) = offered_names(&mut policy_superseded, &spec, 0);
+        assert!(
+            !next_superseded.contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()),
+            "GenerationSuperseded must hide set_agent_prompt for remaining rounds"
         );
     }
 }

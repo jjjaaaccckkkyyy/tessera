@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::envelope::{Envelope, InferenceRoute, PromptSelection, validate_envelope};
 use crate::outlet::OutletDescriptor;
+use crate::types::SystemTask;
 
 /// Default `interfaceId` stamped when an internal caller omits one.
 pub const DEFAULT_MCP_INTERFACE_ID: &str = "mcp";
@@ -39,6 +40,7 @@ pub struct PrepareEnvelopeInput {
     pub temperature: Option<f64>,
     pub bot_id: Option<String>,
     pub allow_agent_prompt_setup: Option<bool>,
+    pub system_task: Option<SystemTask>,
     pub system_message: Option<String>,
     pub generation: Option<Value>,
     pub openrouter_provider: Option<Value>,
@@ -135,6 +137,9 @@ pub fn prepare_envelope(
     }
     if let Some(v) = input.allow_agent_prompt_setup {
         map.insert("allowAgentPromptSetup".into(), Value::Bool(v));
+    }
+    if let Some(task) = input.system_task {
+        map.insert("systemTask".into(), Value::String(task.as_str().to_owned()));
     }
     if let Some(v) = input.system_message {
         map.insert("systemMessage".into(), Value::String(v));

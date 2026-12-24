@@ -10,6 +10,7 @@ import type {
   AgentPromptResponse,
   BotInput,
   BotRecord,
+  GenerateBotPromptResponse,
   RoutineInput,
   RoutineRecord,
   RunRoutineResponse,
@@ -36,11 +37,19 @@ export class ApiError extends Error {
 
 export class AgentPromptConflictError extends ApiError {
   readonly current: AgentPromptResponse;
+  readonly code?: string;
 
-  constructor(status: number, message: string, current: AgentPromptResponse, data?: unknown) {
+  constructor(
+    status: number,
+    message: string,
+    current: AgentPromptResponse,
+    data?: unknown,
+    code?: string,
+  ) {
     super(status, message, data);
     this.name = "AgentPromptConflictError";
     this.current = current;
+    this.code = code;
   }
 }
 
@@ -137,6 +146,7 @@ async function apiFetch<T>(
         parsed.message,
         parsed.data.current,
         parsed.data,
+        parsed.data.code,
       );
     }
     throw new ApiError(resp.status, parsed.message, parsed.data);
@@ -212,6 +222,19 @@ export const workspaceApi = {
       {
         method: "POST",
         body: JSON.stringify(input),
+      },
+    );
+  },
+
+  generateBotPrompt(
+    botId: string,
+    body: { expectedRevision: number; guidance?: string },
+  ): Promise<GenerateBotPromptResponse> {
+    return apiFetch<GenerateBotPromptResponse>(
+      `/v1/workspace/bots/${encodeURIComponent(botId)}/prompt/generate`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
       },
     );
   },

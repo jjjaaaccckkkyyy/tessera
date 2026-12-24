@@ -31,6 +31,58 @@ pub const DEFAULT_LANGFUSE_BASE_URL: &str = "https://cloud.langfuse.com";
 /// Maximum UTF-8 byte length for a per-Bot Agent prompt body (16 KiB).
 pub const AGENT_PROMPT_MAX_BYTES: usize = 16 * 1024;
 
+/// Maximum UTF-8 byte length for optional user steering guidance on prompt generation (4 KiB).
+pub const PROMPT_GUIDANCE_MAX_BYTES: usize = 4 * 1024;
+
+/// How long an active background prompt generation may run before another request can take it over.
+pub const PROMPT_GENERATION_STALE_MS: u64 = 5 * 60 * 1000;
+
+/// Reserved `interfaceId` for internal background system tasks.
+pub const SYSTEM_INTERFACE_ID: &str = "system";
+
+/// Deterministic session identifier for background Bot prompt generation runs.
+pub fn prompt_generation_session_id(bot_id: &str) -> String {
+    format!("sys:prompt-gen:{bot_id}")
+}
+
+/// Active background prompt-generation claim persisted on an Agent prompt record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptGenerationState {
+    pub generation_id: String,
+    pub started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+}
+
+impl PromptGenerationState {
+    pub fn is_stale(&self, now_ms: u64, stale_after_ms: u64) -> bool {
+        now_ms.saturating_sub(self.started_at_ms) >= stale_after_ms
+    }
+}
+
+/// Internal system task carried on a v1 Envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemTask {
+    GenerateAgentPrompt,
+}
+
+impl SystemTask {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::GenerateAgentPrompt => "generate_agent_prompt",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "generate_agent_prompt" => Some(Self::GenerateAgentPrompt),
+            _ => None,
+        }
+    }
+}
+
 /// Lifecycle state of a durable per-Bot Agent prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -462,5 +514,45 @@ mod tests {
         assert_eq!(prov.sha256.len(), 16);
         assert_eq!(prov.sha256, expected);
         assert_eq!(prov.sha256, prov.sha256.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn prompt_generation_state_is_stale_at_and_after_threshold() {
+        let state = PromptGenerationState {
+            generation_id: "gen-1".into(),
+            started_at_ms: 1_000,
+            guidance: Some("keep it brief".into()),
+        };
+        assert!(!state.is_stale(1_000, 500));
+        assert!(!state.is_stale(1_499, 500));
+        assert!(state.is_stale(1_500, 500));
+        assert!(state.is_stale(2_000, 500));
+        assert!(!state.is_stale(500, 500));
+    }
+
+    #[test]
+    fn system_task_round_trips_snake_case_and_session_id_is_deterministic() {
+        assert_eq!(
+            SystemTask::GenerateAgentPrompt.as_str(),
+            "generate_agent_prompt"
+        );
+        assert_eq!(
+            SystemTask::parse("generate_agent_prompt"),
+            Some(SystemTask::GenerateAgentPrompt)
+        );
+        assert_eq!(SystemTask::parse("generateAgentPrompt"), None);
+        assert_eq!(SystemTask::parse("unknown"), None);
+        assert_eq!(
+            serde_json::to_string(&SystemTask::GenerateAgentPrompt).unwrap(),
+            "\"generate_agent_prompt\""
+        );
+        assert_eq!(
+            serde_json::from_str::<SystemTask>("\"generate_agent_prompt\"").unwrap(),
+            SystemTask::GenerateAgentPrompt
+        );
+        assert_eq!(
+            prompt_generation_session_id("bot-42"),
+            "sys:prompt-gen:bot-42"
+        );
     }
 }

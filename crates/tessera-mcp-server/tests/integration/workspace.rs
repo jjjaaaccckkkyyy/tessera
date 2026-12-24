@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,11 +34,16 @@ const WEB_ORIGIN: &str = "https://app.tessera.test";
 struct RecordingInlet {
     seen: Arc<Mutex<HashSet<String>>>,
     envelopes: Arc<Mutex<Vec<Value>>>,
+    reject: Arc<AtomicBool>,
 }
 
 impl RecordingInlet {
     fn captured(&self) -> Vec<Value> {
         self.envelopes.lock().unwrap().clone()
+    }
+
+    fn set_reject(&self, reject: bool) {
+        self.reject.store(reject, Ordering::SeqCst);
     }
 }
 
@@ -47,6 +53,11 @@ impl Inlet for RecordingInlet {
     }
 
     async fn push(&self, push: Push) -> InletOutcome {
+        if self.reject.load(Ordering::SeqCst) {
+            return InletOutcome::Unreachable {
+                rollback_failed_key: None,
+            };
+        }
         let inserted = self.seen.lock().unwrap().insert(push.generation_id.clone());
         if !inserted {
             return InletOutcome::Duplicate;
@@ -1312,4 +1323,279 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     assert_eq!(after_del.status, AgentPromptStatus::Uninitialized);
     assert_eq!(after_del.revision, 0);
     assert_eq!(after_del.updated_at_ms, 0);
+}
+
+#[tokio::test]
+async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
+    use tessera_core::types::{PROMPT_GUIDANCE_MAX_BYTES, prompt_generation_session_id};
+
+    let h = setup(60, false);
+
+    let created = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/bots",
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({
+            "handle": "planner",
+            "name": "Planner Bot",
+            "role": "Execution planner",
+            "skills": [{
+                "id": "sk-1",
+                "name": "Roadmaps",
+                "description": "Breaks initiatives into milestones",
+                "promptTemplate": "Outline milestones."
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let bot_id = body_json(created).await["bot"]["botId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Create a direct thread for the bot so we can assert zero ThreadMessageMeta rows are created.
+    let thr_resp = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/threads",
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"kind": "direct", "participantBotIds": [bot_id]})),
+    )
+    .await;
+    assert_eq!(thr_resp.status(), StatusCode::CREATED);
+    let thread_id = body_json(thr_resp).await["thread"]["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let generate_uri = format!("/v1/workspace/bots/{bot_id}/prompt/generate");
+    let prompt_uri = format!("/v1/workspace/bots/{bot_id}/prompt");
+
+    // Scope & cross-user guards
+    let denied = send_authed(
+        &h.app,
+        "POST",
+        &generate_uri,
+        "agent-pg",
+        "tasks:read",
+        Some(json!({"expectedRevision": 0})),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let missing_owner = send_authed(
+        &h.app,
+        "POST",
+        &generate_uri,
+        "agent-other",
+        ALL_SCOPES,
+        Some(json!({"expectedRevision": 0})),
+    )
+    .await;
+    assert_eq!(missing_owner.status(), StatusCode::NOT_FOUND);
+
+    // Guidance over PROMPT_GUIDANCE_MAX_BYTES UTF-8 bytes -> 400
+    let too_long_guidance = "x".repeat(PROMPT_GUIDANCE_MAX_BYTES + 1);
+    let bad_guidance = send_authed(
+        &h.app,
+        "POST",
+        &generate_uri,
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"expectedRevision": 0, "guidance": too_long_guidance})),
+    )
+    .await;
+    assert_eq!(bad_guidance.status(), StatusCode::BAD_REQUEST);
+
+    // 1) Generate from uninitialized prompt without guidance (whitespace-only normalized to None).
+    let gen1 = send_authed(
+        &h.app,
+        "POST",
+        &generate_uri,
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"expectedRevision": 0, "guidance": "   "})),
+    )
+    .await;
+    assert_eq!(gen1.status(), StatusCode::ACCEPTED);
+    let gen1_json = body_json(gen1).await;
+    let gen1_id = gen1_json["generationId"].as_str().unwrap().to_owned();
+    assert!(gen1_id.starts_with("pgen-"));
+    assert_eq!(gen1_json["duplicate"], false);
+    assert!(gen1_json["outletId"].is_string());
+    assert_eq!(
+        gen1_json["prompt"]["pendingGeneration"]["generationId"],
+        gen1_id
+    );
+    assert!(gen1_json["prompt"]["pendingGeneration"]["guidance"].is_null());
+
+    // Verify envelope fields for gen1.
+    let captured = h.inlet.captured();
+    assert_eq!(captured.len(), 1);
+    let env1 = &captured[0];
+    assert_eq!(env1["interfaceId"], "system");
+    assert_eq!(env1["sessionId"], prompt_generation_session_id(&bot_id));
+    assert_eq!(env1["systemTask"], "generate_agent_prompt");
+    assert_eq!(env1["botId"], bot_id);
+    assert_eq!(env1["reportPlan"], false);
+    assert_eq!(env1["search"], json!({ "provider": [] }));
+    assert_eq!(env1["fetch"], json!({ "off": true }));
+    assert_ne!(env1.get("allowAgentPromptSetup"), Some(&json!(true)));
+    let sys_msg = env1["systemMessage"].as_str().unwrap();
+    assert!(sys_msg.contains("Planner Bot"));
+    assert!(sys_msg.contains("@planner"));
+    assert!(sys_msg.contains("Execution planner"));
+    assert!(sys_msg.contains("Roadmaps"));
+    assert!(sys_msg.contains("Breaks initiatives into milestones"));
+    let prompt1 = env1["prompt"].as_str().unwrap();
+    assert!(!prompt1.contains("<current_prompt>"));
+    assert!(!prompt1.contains("<user_steering>"));
+    assert!(prompt1.contains("set_agent_prompt"));
+
+    // Zero ThreadMessageMeta rows created by background prompt generation.
+    assert!(
+        h.workspace
+            .list_message_meta("agent-pg", &thread_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2) Duplicate concurrent generate -> 409 generation_in_progress.
+    let dup = send_authed(
+        &h.app,
+        "POST",
+        &generate_uri,
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"expectedRevision": 0})),
+    )
+    .await;
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+    let dup_json = body_json(dup).await;
+    assert_eq!(dup_json["code"], "generation_in_progress");
+    assert_eq!(
+        dup_json["current"]["pendingGeneration"]["generationId"],
+        gen1_id
+    );
+
+    // 3) Revision conflict -> 409 revision_conflict.
+    let rev_conflict = send_authed(
+        &h.app,
+        "POST",
+        &generate_uri,
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"expectedRevision": 99})),
+    )
+    .await;
+    assert_eq!(rev_conflict.status(), StatusCode::CONFLICT);
+    let rev_conflict_json = body_json(rev_conflict).await;
+    assert_eq!(rev_conflict_json["code"], "revision_conflict");
+    assert_eq!(rev_conflict_json["current"]["revision"], 0);
+
+    // 4) Mid-flight steering ownership: owner is authorized (hits 503 only because steering Redis
+    // is unconfigured in this hermetic test), another principal gets 403.
+    let steer_other = send_authed(
+        &h.app,
+        "POST",
+        &format!("/v1/workspace/generations/{gen1_id}/steer"),
+        "agent-other",
+        ALL_SCOPES,
+        Some(json!({"text": "hijack"})),
+    )
+    .await;
+    assert_eq!(steer_other.status(), StatusCode::FORBIDDEN);
+    let steer_owner = send_authed(
+        &h.app,
+        "POST",
+        &format!("/v1/workspace/generations/{gen1_id}/steer"),
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"text": "be extra concise"})),
+    )
+    .await;
+    assert_eq!(steer_owner.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 5) Save a current prompt via PUT (clears pendingGeneration, bumps revision to 1).
+    let put_resp = send_authed(
+        &h.app,
+        "PUT",
+        &prompt_uri,
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"body": "Existing durable persona.", "expectedRevision": 0})),
+    )
+    .await;
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    // 6) Generate with existing prompt + guidance -> includes <current_prompt> & <user_steering>.
+    let gen2 = send_authed(
+        &h.app,
+        "POST",
+        &generate_uri,
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"expectedRevision": 1, "guidance": "  Favor terse bullet lists.  "})),
+    )
+    .await;
+    assert_eq!(gen2.status(), StatusCode::ACCEPTED);
+    let gen2_json = body_json(gen2).await;
+    assert_eq!(
+        gen2_json["prompt"]["pendingGeneration"]["guidance"],
+        "Favor terse bullet lists."
+    );
+    let captured = h.inlet.captured();
+    assert_eq!(captured.len(), 2);
+    let prompt2 = captured[1]["prompt"].as_str().unwrap();
+    assert!(prompt2.contains("<current_prompt>\nExisting durable persona.\n</current_prompt>"));
+    assert!(prompt2.contains("<user_steering>\nFavor terse bullet lists.\n</user_steering>"));
+
+    // Reset prompt so revision moves to 2 and pendingGeneration clears.
+    let reset = send_authed(
+        &h.app,
+        "POST",
+        &format!("/v1/workspace/bots/{bot_id}/prompt/reset"),
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"expectedRevision": 1})),
+    )
+    .await;
+    assert_eq!(reset.status(), StatusCode::OK);
+
+    // 7) Inlet rejection rolls back pendingGeneration, records lastGenerationError, returns 503.
+    h.inlet.set_reject(true);
+    let rejected = send_authed(
+        &h.app,
+        "POST",
+        &generate_uri,
+        "agent-pg",
+        ALL_SCOPES,
+        Some(json!({"expectedRevision": 2, "guidance": "try again"})),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let after_fail = h.agent_prompts.get("agent-pg", &bot_id).await.unwrap();
+    assert!(after_fail.pending_generation.is_none());
+    assert!(after_fail.last_generation_error.is_some());
+    assert_eq!(after_fail.revision, 2);
+
+    let get_after_fail =
+        body_json(send_authed(&h.app, "GET", &prompt_uri, "agent-pg", "tasks:read", None).await)
+            .await;
+    assert!(get_after_fail.get("pendingGeneration").is_none());
+    assert!(get_after_fail["lastGenerationError"].is_string());
+
+    // Confirm zero ThreadMessageMeta rows throughout.
+    assert!(
+        h.workspace
+            .list_message_meta("agent-pg", &thread_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

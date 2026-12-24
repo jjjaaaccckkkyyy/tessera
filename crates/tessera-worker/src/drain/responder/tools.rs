@@ -159,12 +159,22 @@ pub(super) struct CombinedExecutor {
     pub(super) mcp: Option<crate::generation::mcp::McpExecutor>,
 }
 
-/// One-shot `set_agent_prompt` executor scoped to `(owner_id, bot_id)`.
+#[derive(Clone)]
+pub(super) enum AgentPromptToolMode {
+    FirstChatSetup,
+    BackgroundGeneration {
+        generation_id: String,
+        saved_revision: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+    },
+}
+
+/// `set_agent_prompt` executor scoped to `(owner_id, bot_id)`.
 #[derive(Clone)]
 pub(super) struct AgentPromptToolExecutor {
     pub(super) store: crate::agent_prompt::AgentPromptStore,
     pub(super) owner_id: String,
     pub(super) bot_id: String,
+    pub(super) mode: AgentPromptToolMode,
 }
 
 #[derive(serde::Serialize)]
@@ -181,55 +191,130 @@ impl crate::generation::ToolExecutor for AgentPromptToolExecutor {
             Err(message) => return crate::generation::ToolOutcome::error(message),
         };
         let now_ms = tessera_core::types::now_epoch_ms();
-        match self
-            .store
-            .set_by_agent(&self.owner_id, &self.bot_id, &prompt, now_ms)
-            .await
-        {
-            Ok(record) => {
-                let text = serde_json::to_string(&SetAgentPromptSaved {
-                    status: "saved",
-                    revision: record.revision,
-                    note: tessera_core::tools::SET_AGENT_PROMPT_SAVED_NOTE,
-                })
-                .expect("SetAgentPromptSaved serialization cannot fail");
-                crate::generation::ToolOutcome::ok(text)
+        match &self.mode {
+            AgentPromptToolMode::FirstChatSetup => {
+                match self
+                    .store
+                    .set_by_agent(&self.owner_id, &self.bot_id, &prompt, now_ms)
+                    .await
+                {
+                    Ok(record) => {
+                        let text = serde_json::to_string(&SetAgentPromptSaved {
+                            status: "saved",
+                            revision: record.revision,
+                            note: tessera_core::tools::SET_AGENT_PROMPT_SAVED_NOTE,
+                        })
+                        .expect("SetAgentPromptSaved serialization cannot fail");
+                        crate::generation::ToolOutcome::ok(text)
+                    }
+                    Err(
+                        crate::agent_prompt::AgentPromptStoreError::BlankBody
+                        | crate::agent_prompt::AgentPromptStoreError::TooLarge(_)
+                        | crate::agent_prompt::AgentPromptStoreError::GuidanceTooLarge(_),
+                    ) => crate::generation::ToolOutcome::error(
+                        tessera_core::tools::SET_AGENT_PROMPT_VALIDATION_ERROR,
+                    ),
+                    Err(
+                        crate::agent_prompt::AgentPromptStoreError::AlreadyInitialized
+                        | crate::agent_prompt::AgentPromptStoreError::GenerationInProgress(_),
+                    ) => crate::generation::ToolOutcome::error(
+                        tessera_core::tools::SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR,
+                    ),
+                    Err(crate::agent_prompt::AgentPromptStoreError::GenerationSuperseded) => {
+                        crate::generation::ToolOutcome::error(
+                            tessera_core::tools::SET_AGENT_PROMPT_SUPERSEDED_ERROR,
+                        )
+                    }
+                    Err(crate::agent_prompt::AgentPromptStoreError::Conflict(err)) => {
+                        log::warn!(
+                            revision = err.revision,
+                            owner_id = self.owner_id,
+                            bot_id = self.bot_id;
+                            "unexpected conflict saving agent prompt"
+                        );
+                        crate::generation::ToolOutcome::error(
+                            tessera_core::tools::SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR,
+                        )
+                    }
+                    Err(
+                        crate::agent_prompt::AgentPromptStoreError::Unavailable(err)
+                        | crate::agent_prompt::AgentPromptStoreError::Invalid(err),
+                    ) => {
+                        log::warn!(
+                            error:% = err,
+                            owner_id = self.owner_id,
+                            bot_id = self.bot_id;
+                            "transient store error saving agent prompt; failing soft"
+                        );
+                        crate::generation::ToolOutcome::error(
+                            tessera_core::tools::SET_AGENT_PROMPT_UNAVAILABLE_ERROR,
+                        )
+                    }
+                }
             }
-            Err(
-                crate::agent_prompt::AgentPromptStoreError::BlankBody
-                | crate::agent_prompt::AgentPromptStoreError::TooLarge(_),
-            ) => crate::generation::ToolOutcome::error(
-                tessera_core::tools::SET_AGENT_PROMPT_VALIDATION_ERROR,
-            ),
-            Err(crate::agent_prompt::AgentPromptStoreError::AlreadyInitialized) => {
-                crate::generation::ToolOutcome::error(
-                    tessera_core::tools::SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR,
-                )
-            }
-            Err(crate::agent_prompt::AgentPromptStoreError::Conflict(err)) => {
-                log::warn!(
-                    revision = err.revision,
-                    owner_id = self.owner_id,
-                    bot_id = self.bot_id;
-                    "unexpected conflict saving agent prompt"
-                );
-                crate::generation::ToolOutcome::error(
-                    tessera_core::tools::SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR,
-                )
-            }
-            Err(
-                crate::agent_prompt::AgentPromptStoreError::Unavailable(err)
-                | crate::agent_prompt::AgentPromptStoreError::Invalid(err),
-            ) => {
-                log::warn!(
-                    error:% = err,
-                    owner_id = self.owner_id,
-                    bot_id = self.bot_id;
-                    "transient store error saving agent prompt; failing soft"
-                );
-                crate::generation::ToolOutcome::error(
-                    tessera_core::tools::SET_AGENT_PROMPT_UNAVAILABLE_ERROR,
-                )
+            AgentPromptToolMode::BackgroundGeneration {
+                generation_id,
+                saved_revision,
+            } => {
+                match self
+                    .store
+                    .commit_generated(&self.owner_id, &self.bot_id, generation_id, &prompt, now_ms)
+                    .await
+                {
+                    Ok(record) => {
+                        *saved_revision.lock().expect("saved_revision lock") =
+                            Some(record.revision);
+                        let text = serde_json::to_string(&SetAgentPromptSaved {
+                            status: "saved",
+                            revision: record.revision,
+                            note: tessera_core::tools::SET_AGENT_PROMPT_SAVED_NOTE,
+                        })
+                        .expect("SetAgentPromptSaved serialization cannot fail");
+                        crate::generation::ToolOutcome::ok(text)
+                    }
+                    Err(crate::agent_prompt::AgentPromptStoreError::GenerationSuperseded) => {
+                        crate::generation::ToolOutcome::error(
+                            tessera_core::tools::SET_AGENT_PROMPT_SUPERSEDED_ERROR,
+                        )
+                    }
+                    Err(
+                        crate::agent_prompt::AgentPromptStoreError::BlankBody
+                        | crate::agent_prompt::AgentPromptStoreError::TooLarge(_)
+                        | crate::agent_prompt::AgentPromptStoreError::GuidanceTooLarge(_),
+                    ) => crate::generation::ToolOutcome::error(
+                        tessera_core::tools::SET_AGENT_PROMPT_VALIDATION_ERROR,
+                    ),
+                    Err(
+                        crate::agent_prompt::AgentPromptStoreError::Unavailable(err)
+                        | crate::agent_prompt::AgentPromptStoreError::Invalid(err),
+                    ) => {
+                        log::warn!(
+                            error:% = err,
+                            owner_id = self.owner_id,
+                            bot_id = self.bot_id,
+                            generation_id;
+                            "transient store error committing generated agent prompt"
+                        );
+                        crate::generation::ToolOutcome::error(
+                            tessera_core::tools::SET_AGENT_PROMPT_UNAVAILABLE_ERROR,
+                        )
+                    }
+                    Err(
+                        crate::agent_prompt::AgentPromptStoreError::Conflict(_)
+                        | crate::agent_prompt::AgentPromptStoreError::AlreadyInitialized
+                        | crate::agent_prompt::AgentPromptStoreError::GenerationInProgress(_),
+                    ) => {
+                        log::warn!(
+                            owner_id = self.owner_id,
+                            bot_id = self.bot_id,
+                            generation_id;
+                            "unexpected state error committing generated agent prompt"
+                        );
+                        crate::generation::ToolOutcome::error(
+                            tessera_core::tools::SET_AGENT_PROMPT_SUPERSEDED_ERROR,
+                        )
+                    }
+                }
             }
         }
     }

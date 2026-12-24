@@ -99,11 +99,14 @@ export function App() {
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [routineModalOpen, setRoutineModalOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [promptRefreshByBot, setPromptRefreshByBot] = useState<Record<string, number>>({});
   const [toast, setToast] = useState<string | null>(null);
 
   const lastCursorRef = useRef<string>("0-0");
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
+  const botsRef = useRef<BotRecord[]>(bots);
+  botsRef.current = bots;
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showToast = useCallback((message: string) => {
@@ -270,14 +273,44 @@ export function App() {
       let frameGenId: string | undefined;
       let frameThreadId: string | undefined;
 
-      // Update global running bot indicator dots from frame payloads
+      // Update global running bot indicator dots from frame payloads, and
+      // intercept background system-session frames before thread routing.
       try {
         const parsed = JSON.parse(frame.data) as {
           generationId?: string;
           threadId?: string;
+          interfaceId?: string;
+          systemTask?: string;
           botId?: string;
           outcome?: string;
+          error?: string | null;
+          superseded?: boolean;
         };
+        if (
+          parsed.interfaceId === "system" ||
+          parsed.systemTask === "generate_agent_prompt"
+        ) {
+          if (frame.id && /^\d+-\d+$/.test(frame.id)) {
+            lastCursorRef.current = frame.id;
+          }
+          if (frame.event === "reply" && parsed.botId) {
+            const botId = parsed.botId;
+            setPromptRefreshByBot((prev) => ({
+              ...prev,
+              [botId]: (prev[botId] ?? 0) + 1,
+            }));
+            if (parsed.superseded !== true) {
+              const botName =
+                botsRef.current.find((b) => b.botId === botId)?.name ?? "teammate";
+              showToast(
+                parsed.outcome === "delivered"
+                  ? `Updated ${botName}'s prompt`
+                  : `Couldn't update ${botName}'s prompt`,
+              );
+            }
+          }
+          return;
+        }
         frameGenId = parsed.generationId;
         frameThreadId = parsed.threadId;
         if (parsed.botId) {
@@ -376,7 +409,7 @@ export function App() {
       }
       client.stop();
     };
-  }, [authPhase, loadThreadMessages]);
+  }, [authPhase, loadThreadMessages, showToast]);
 
   const activeThread = useMemo(
     () => threads.find((t) => t.threadId === activeThreadId) ?? null,
@@ -920,6 +953,9 @@ export function App() {
           initialTab={botModal.initialTab}
           initialPromptDraft={botModal.initialPromptDraft}
           initialPromptError={botModal.initialPromptError}
+          promptRefreshToken={
+            botModal.bot ? (promptRefreshByBot[botModal.bot.botId] ?? 0) : 0
+          }
           onSave={handleSaveBot}
           onDelete={botModal.bot ? handleDeleteBot : undefined}
           onClose={() => setBotModal({ open: false, bot: null })}

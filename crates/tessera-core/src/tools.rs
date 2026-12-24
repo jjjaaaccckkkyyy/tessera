@@ -281,6 +281,8 @@ pub const SET_AGENT_PROMPT_VALIDATION_ERROR: &str =
     "prompt must be non-empty and at most 16384 UTF-8 bytes (~3000 tokens)";
 pub const SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR: &str =
     "agent prompt is already set; do not call set_agent_prompt again";
+pub const SET_AGENT_PROMPT_SUPERSEDED_ERROR: &str =
+    "agent prompt generation was superseded by a newer update; do not call set_agent_prompt again";
 pub const SET_AGENT_PROMPT_UNAVAILABLE_ERROR: &str =
     "temporary store error saving agent prompt; answer the user normally";
 pub const SET_AGENT_PROMPT_SAVED_NOTE: &str =

@@ -349,13 +349,15 @@ pub(super) async fn resume_post_finish_settle<R: Responder>(
         parent,
     } = ctx;
     let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
-    if let Err(error) =
-        crate::context::append_settled_pair(&shared.context, &key, envelope, &body).await
-    {
-        log::error!(error:%; "context append failed — message left for redelivery");
-        return;
+    if !envelope.is_system_task() {
+        if let Err(error) =
+            crate::context::append_settled_pair(&shared.context, &key, envelope, &body).await
+        {
+            log::error!(error:%; "context append failed — message left for redelivery");
+            return;
+        }
+        log::debug!(stage = "context_appended"; "settle stage completed");
     }
-    log::debug!(stage = "context_appended"; "settle stage completed");
     let verdict = TaskDoneVerdict::of(&body);
     let marks = settle_marks(
         &shared.keys,
@@ -442,7 +444,9 @@ pub(super) async fn resume_post_finish_settle<R: Responder>(
             );
         }
     }
-    if let Some(compactor) = &shared.compactor {
+    if !envelope.is_system_task()
+        && let Some(compactor) = &shared.compactor
+    {
         match compactor.compact_settled(envelope, &body, parent).await {
             Ok(crate::compaction::Compacted::Compacted { kept }) => {
                 log::info!(kept; "compacted Agent context after settle");

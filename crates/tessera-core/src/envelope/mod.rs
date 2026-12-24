@@ -15,6 +15,7 @@ use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState}
 use serde_json::{Map, Value, json};
 
 use crate::outlet::{DEFAULT_OUTLET_SERVICE, OutletDescriptor, is_valid_service_slug};
+use crate::types::{SYSTEM_INTERFACE_ID, SystemTask};
 use schema::{
     Issue, Keys, NumCheck, Presence, Schema, Seg, SizeCheck, StrCheck, canonical_numbers,
 };
@@ -704,6 +705,19 @@ impl Envelope {
             .unwrap_or(true)
     }
 
+    /// Optional internal system task selector (`systemTask`).
+    pub fn system_task(&self) -> Option<SystemTask> {
+        self.json
+            .get("systemTask")
+            .and_then(Value::as_str)
+            .and_then(SystemTask::parse)
+    }
+
+    /// Whether this envelope carries an internal system task.
+    pub fn is_system_task(&self) -> bool {
+        self.system_task().is_some()
+    }
+
     /// Caller-authored inline system message, served verbatim after the
     /// per-Bot Agent prompt and before summary.
     pub fn system_message(&self) -> Option<&str> {
@@ -882,6 +896,38 @@ pub fn validate_envelope(
     let Value::Object(mut map) = parsed.value else {
         unreachable!("the envelope schema yields an object")
     };
+    if let Some(task) = map
+        .get("systemTask")
+        .and_then(Value::as_str)
+        .and_then(SystemTask::parse)
+    {
+        match task {
+            SystemTask::GenerateAgentPrompt => {
+                if map.get("interfaceId").and_then(Value::as_str) != Some(SYSTEM_INTERFACE_ID) {
+                    return Err(format!(
+                        "interfaceId: must be \"{SYSTEM_INTERFACE_ID}\" when systemTask is \"{}\"",
+                        task.as_str()
+                    ));
+                }
+                let has_bot_id = map
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .is_some_and(not_blank);
+                if !has_bot_id {
+                    return Err(format!(
+                        "botId: is required when systemTask is \"{}\"",
+                        task.as_str()
+                    ));
+                }
+                if map.get("allowAgentPromptSetup").and_then(Value::as_bool) == Some(true) {
+                    return Err(format!(
+                        "allowAgentPromptSetup: cannot be true when systemTask is \"{}\"",
+                        task.as_str()
+                    ));
+                }
+            }
+        }
+    }
     let model = map.shift_remove("model");
     if !map.contains_key("inference") {
         let policy = match model {
@@ -1558,6 +1604,7 @@ fn envelope_schema() -> Schema {
         opt("systemPromptTemplate", prompt_template()),
         opt("botId", bot_id),
         opt("allowAgentPromptSetup", Schema::Bool),
+        opt("systemTask", Schema::Enum(&["generate_agent_prompt"])),
         opt(
             "systemMessage",
             s(vec![StrCheck::Custom(
@@ -1620,3 +1667,95 @@ fn envelope_schema() -> Schema {
 
 static ENVELOPE: LazyLock<Schema> = LazyLock::new(envelope_schema);
 static INFERENCE: LazyLock<Schema> = LazyLock::new(inference_policy);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_route() -> Vec<InferenceRoute> {
+        vec![InferenceRoute::openrouter("operator/default")]
+    }
+
+    fn base_envelope() -> Value {
+        json!({
+            "v": 1,
+            "agentId": "agent-1",
+            "interfaceId": "system",
+            "prompt": "regenerate prompt",
+            "generationId": "gen-1",
+            "queuedAt": "2026-12-24T12:00:00.000Z",
+            "botId": "bot-1",
+            "systemTask": "generate_agent_prompt",
+        })
+    }
+
+    #[test]
+    fn system_task_envelope_accepts_valid_shape_and_false_setup_flag() {
+        let env = validate_envelope(&base_envelope(), &default_route()).unwrap();
+        assert_eq!(env.system_task(), Some(SystemTask::GenerateAgentPrompt));
+        assert!(env.is_system_task());
+
+        let mut with_false = base_envelope();
+        with_false["allowAgentPromptSetup"] = json!(false);
+        let env = validate_envelope(&with_false, &default_route()).unwrap();
+        assert_eq!(env.system_task(), Some(SystemTask::GenerateAgentPrompt));
+        assert!(!env.allow_agent_prompt_setup());
+
+        let mut normal = base_envelope();
+        normal.as_object_mut().unwrap().remove("systemTask");
+        normal["interfaceId"] = json!("chat");
+        let env = validate_envelope(&normal, &default_route()).unwrap();
+        assert_eq!(env.system_task(), None);
+        assert!(!env.is_system_task());
+        assert!(env.allow_agent_prompt_setup());
+    }
+
+    #[test]
+    fn system_task_envelope_enforces_boundary_invariants() {
+        let mut wrong_iface = base_envelope();
+        wrong_iface["interfaceId"] = json!("mcp");
+        let err = validate_envelope(&wrong_iface, &default_route()).unwrap_err();
+        assert!(err.starts_with("interfaceId:"), "unexpected error: {err}");
+
+        let mut missing_bot = base_envelope();
+        missing_bot.as_object_mut().unwrap().remove("botId");
+        let err = validate_envelope(&missing_bot, &default_route()).unwrap_err();
+        assert!(err.starts_with("botId:"), "unexpected error: {err}");
+
+        let mut setup_true = base_envelope();
+        setup_true["allowAgentPromptSetup"] = json!(true);
+        let err = validate_envelope(&setup_true, &default_route()).unwrap_err();
+        assert!(
+            err.starts_with("allowAgentPromptSetup:"),
+            "unexpected error: {err}"
+        );
+
+        let mut unknown_task = base_envelope();
+        unknown_task["systemTask"] = json!("other_task");
+        assert!(validate_envelope(&unknown_task, &default_route()).is_err());
+    }
+
+    #[test]
+    fn prepare_envelope_serializes_system_task() {
+        let env = prepare_envelope(
+            &AgentIdentity {
+                agent_id: "agent-1".into(),
+                agent_name: None,
+            },
+            PrepareEnvelopeInput {
+                prompt: "regenerate".into(),
+                interface_id: Some(SYSTEM_INTERFACE_ID.into()),
+                bot_id: Some("bot-1".into()),
+                allow_agent_prompt_setup: Some(false),
+                system_task: Some(SystemTask::GenerateAgentPrompt),
+                ..Default::default()
+            },
+            &default_route(),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(env.json()["systemTask"], json!("generate_agent_prompt"));
+        assert_eq!(env.system_task(), Some(SystemTask::GenerateAgentPrompt));
+        assert!(env.is_system_task());
+    }
+}
