@@ -7,13 +7,16 @@ use anyhow::{Context, bail};
 use aws_sdk_dynamodb::Client as DynamoClient;
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::delete_item::DeleteItemError;
-use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, CreateGlobalSecondaryIndexAction,
     GlobalSecondaryIndex, GlobalSecondaryIndexUpdate, IndexStatus, KeySchemaElement, KeyType,
     Projection, ProjectionType, ReturnValue, ScalarAttributeType, TimeToLiveSpecification,
 };
 use sha2::{Digest, Sha256};
+
+use crate::ddb::{
+    attr_bool, attr_s, attr_u64, is_update_conditional_failed as is_conditional_check_failed,
+};
 
 /// Global secondary index mapping `(sub: S, pk: S)` for per-user listing and revocation.
 pub const AUTH_SUB_GSI_NAME: &str = "sub-pk-index";
@@ -221,28 +224,18 @@ fn session_pk(hash: &str) -> String {
     format!("session#{hash}")
 }
 
-fn attr_s<'a>(item: &'a HashMap<String, AttributeValue>, key: &str) -> Option<&'a str> {
-    item.get(key)
-        .and_then(|v| v.as_s().ok())
-        .map(String::as_str)
+fn req_s(item: &HashMap<String, AttributeValue>, key: &str) -> anyhow::Result<String> {
+    attr_s(item, key)
+        .with_context(|| format!("missing {key}"))
+        .map(str::to_owned)
 }
 
-fn attr_u64(item: &HashMap<String, AttributeValue>, key: &str) -> Option<u64> {
-    item.get(key)
-        .and_then(|v| v.as_n().ok())
-        .and_then(|s| s.parse::<u64>().ok())
+fn req_u64(item: &HashMap<String, AttributeValue>, key: &str) -> anyhow::Result<u64> {
+    attr_u64(item, key).with_context(|| format!("missing {key}"))
 }
 
-fn attr_bool(item: &HashMap<String, AttributeValue>, key: &str) -> Option<bool> {
-    item.get(key).and_then(|v| v.as_bool().ok().copied())
-}
-
-fn is_conditional_check_failed(err: &SdkError<UpdateItemError>) -> bool {
-    matches!(
-        err,
-        SdkError::ServiceError(service_err)
-            if matches!(service_err.err(), UpdateItemError::ConditionalCheckFailedException(_))
-    )
+fn req_bool(item: &HashMap<String, AttributeValue>, key: &str) -> anyhow::Result<bool> {
+    attr_bool(item, key).with_context(|| format!("missing {key}"))
 }
 
 fn is_delete_conditional_check_failed(err: &SdkError<DeleteItemError>) -> bool {
@@ -1579,23 +1572,15 @@ fn narrow_refresh_scopes(granted: &[String], requested: Option<&str>) -> Option<
 
 fn parse_auth_code_item(item: &HashMap<String, AttributeValue>) -> anyhow::Result<AuthCodeRecord> {
     Ok(AuthCodeRecord {
-        client_id: attr_s(item, "client_id")
-            .context("missing client_id")?
-            .to_owned(),
-        redirect_uri: attr_s(item, "redirect_uri")
-            .context("missing redirect_uri")?
-            .to_owned(),
-        code_challenge: attr_s(item, "code_challenge")
-            .context("missing code_challenge")?
-            .to_owned(),
-        sub: attr_s(item, "sub").context("missing sub")?.to_owned(),
+        client_id: req_s(item, "client_id")?,
+        redirect_uri: req_s(item, "redirect_uri")?,
+        code_challenge: req_s(item, "code_challenge")?,
+        sub: req_s(item, "sub")?,
         scopes: parse_scopes_field(attr_s(item, "scopes").unwrap_or("")),
         nonce: attr_s(item, "nonce").map(str::to_owned),
-        family_id: attr_s(item, "family_id")
-            .context("missing family_id")?
-            .to_owned(),
-        used: attr_bool(item, "used").context("missing used")?,
-        expires_at: attr_u64(item, "expires_at").context("missing expires_at")?,
+        family_id: req_s(item, "family_id")?,
+        used: req_bool(item, "used")?,
+        expires_at: req_u64(item, "expires_at")?,
     })
 }
 
@@ -1605,18 +1590,14 @@ fn parse_device_code_item(
     let status_str = attr_s(item, "status").context("missing status")?;
     let status = DeviceStatus::from_str(status_str).context("invalid device status")?;
     Ok(DeviceCodeRecord {
-        client_id: attr_s(item, "client_id")
-            .context("missing client_id")?
-            .to_owned(),
-        user_code_norm: attr_s(item, "user_code_norm")
-            .context("missing user_code_norm")?
-            .to_owned(),
+        client_id: req_s(item, "client_id")?,
+        user_code_norm: req_s(item, "user_code_norm")?,
         scopes: parse_scopes_field(attr_s(item, "scopes").unwrap_or("")),
         status,
         sub: attr_s(item, "sub").map(str::to_owned),
-        interval: attr_u64(item, "interval").context("missing interval")?,
+        interval: req_u64(item, "interval")?,
         last_polled_at: attr_u64(item, "last_polled_at"),
-        expires_at: attr_u64(item, "expires_at").context("missing expires_at")?,
+        expires_at: req_u64(item, "expires_at")?,
     })
 }
 
@@ -1624,11 +1605,9 @@ fn parse_refresh_lookup(
     item: &HashMap<String, AttributeValue>,
 ) -> anyhow::Result<RefreshTokenLookup> {
     Ok(RefreshTokenLookup {
-        family_id: attr_s(item, "family_id")
-            .context("missing family_id")?
-            .to_owned(),
-        generation: attr_u64(item, "generation").context("missing generation")?,
-        expires_at: attr_u64(item, "expires_at").context("missing expires_at")?,
+        family_id: req_s(item, "family_id")?,
+        generation: req_u64(item, "generation")?,
+        expires_at: req_u64(item, "expires_at")?,
     })
 }
 
@@ -1636,31 +1615,23 @@ fn parse_refresh_family(
     item: &HashMap<String, AttributeValue>,
 ) -> anyhow::Result<RefreshFamilyRecord> {
     Ok(RefreshFamilyRecord {
-        family_id: attr_s(item, "family_id")
-            .context("missing family_id")?
-            .to_owned(),
-        sub: attr_s(item, "sub").context("missing sub")?.to_owned(),
-        client_id: attr_s(item, "client_id")
-            .context("missing client_id")?
-            .to_owned(),
+        family_id: req_s(item, "family_id")?,
+        sub: req_s(item, "sub")?,
+        client_id: req_s(item, "client_id")?,
         scopes: parse_scopes_field(attr_s(item, "scopes").unwrap_or("")),
-        active_token_hash: attr_s(item, "active_token_hash")
-            .context("missing active_token_hash")?
-            .to_owned(),
-        generation: attr_u64(item, "generation").context("missing generation")?,
+        active_token_hash: req_s(item, "active_token_hash")?,
+        generation: req_u64(item, "generation")?,
         created_at: attr_u64(item, "created_at").unwrap_or(0),
-        revoked: attr_bool(item, "revoked").context("missing revoked")?,
-        expires_at: attr_u64(item, "expires_at").context("missing expires_at")?,
+        revoked: req_bool(item, "revoked")?,
+        expires_at: req_u64(item, "expires_at")?,
     })
 }
 
 fn parse_session_item(item: &HashMap<String, AttributeValue>) -> anyhow::Result<SessionRecord> {
     Ok(SessionRecord {
-        sub: attr_s(item, "sub").context("missing sub")?.to_owned(),
-        csrf_hash: attr_s(item, "csrf_hash")
-            .context("missing csrf_hash")?
-            .to_owned(),
-        created_at: attr_u64(item, "created_at").context("missing created_at")?,
-        expires_at: attr_u64(item, "expires_at").context("missing expires_at")?,
+        sub: req_s(item, "sub")?,
+        csrf_hash: req_s(item, "csrf_hash")?,
+        created_at: req_u64(item, "created_at")?,
+        expires_at: req_u64(item, "expires_at")?,
     })
 }

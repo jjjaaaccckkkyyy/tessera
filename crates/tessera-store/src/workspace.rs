@@ -32,6 +32,8 @@ use tessera_core::workspace::{
     starter_bots,
 };
 
+use crate::ddb::attr_s;
+
 const MAX_CAS_ATTEMPTS: usize = 12;
 const BATCH_DELETE_CHUNK: usize = 25;
 
@@ -926,12 +928,6 @@ fn encode_json<T: Serialize>(value: &T) -> Result<String, WorkspaceStoreError> {
 
 fn decode_json<T: DeserializeOwned>(raw: &str) -> Result<T, WorkspaceStoreError> {
     serde_json::from_str(raw).map_err(|e| WorkspaceStoreError::Invalid(e.to_string()))
-}
-
-fn attr_s<'a>(item: &'a HashMap<String, AttributeValue>, key: &str) -> Option<&'a str> {
-    item.get(key)
-        .and_then(|v| v.as_s().ok())
-        .map(String::as_str)
 }
 
 async fn get_raw_payload(

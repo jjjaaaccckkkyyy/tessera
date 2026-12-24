@@ -33,6 +33,8 @@ use aws_sdk_dynamodb::types::{
     Put, ReturnValue, ScalarAttributeType, TimeToLiveSpecification, TransactWriteItem, Update,
     WriteRequest,
 };
+
+use crate::ddb::attr_s;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
@@ -258,12 +260,6 @@ fn parse_msg_key(sk: &str) -> Option<(u64, u64, usize)> {
         return None;
     }
     Some((epoch, seq, chunk_idx))
-}
-
-fn attr_s<'a>(item: &'a HashMap<String, AttributeValue>, key: &str) -> Option<&'a str> {
-    item.get(key)
-        .and_then(|v| v.as_s().ok())
-        .map(String::as_str)
 }
 
 fn attr_u64(item: &HashMap<String, AttributeValue>, key: &str) -> Option<u64> {
@@ -986,24 +982,27 @@ async fn append_dynamo(
         let new_item_ttl = item_ttl_for(now, idle_ttl_seconds);
 
         let raw_meta = get_meta_raw(client, table_name, pk).await?;
+        let fresh_meta_put = |epoch: u64, revision: u64| {
+            Put::builder()
+                .table_name(table_name)
+                .item("pk", AttributeValue::S(pk.to_owned()))
+                .item("sk", AttributeValue::S(META_SK.to_owned()))
+                .item("summary", AttributeValue::S(String::new()))
+                .item("epoch", AttributeValue::N(epoch.to_string()))
+                .item("revision", AttributeValue::N(revision.to_string()))
+                .item("head_seq", AttributeValue::N("0".into()))
+                .item("tail_seq", AttributeValue::N("2".into()))
+                .item("expires_at", AttributeValue::N(new_ttl.to_string()))
+                .item(
+                    "min_item_ttl_at",
+                    AttributeValue::N(new_item_ttl.to_string()),
+                )
+        };
         let (meta_tx, epoch, seq_h, seq_a, live_count, cleanup_old_epoch) = match raw_meta {
             None => {
                 let epoch = fresh_unique_u64();
                 let revision = fresh_unique_u64();
-                let put = Put::builder()
-                    .table_name(table_name)
-                    .item("pk", AttributeValue::S(pk.to_owned()))
-                    .item("sk", AttributeValue::S(META_SK.to_owned()))
-                    .item("summary", AttributeValue::S(String::new()))
-                    .item("epoch", AttributeValue::N(epoch.to_string()))
-                    .item("revision", AttributeValue::N(revision.to_string()))
-                    .item("head_seq", AttributeValue::N("0".into()))
-                    .item("tail_seq", AttributeValue::N("2".into()))
-                    .item("expires_at", AttributeValue::N(new_ttl.to_string()))
-                    .item(
-                        "min_item_ttl_at",
-                        AttributeValue::N(new_item_ttl.to_string()),
-                    )
+                let put = fresh_meta_put(epoch, revision)
                     .condition_expression("attribute_not_exists(pk)")
                     .build()
                     .map_err(|e| ContextError::Unavailable(e.to_string()))?;
@@ -1021,20 +1020,7 @@ async fn append_dynamo(
                     // Self-heal a malformed META row left by external writes or partial legacy data.
                     let epoch = fresh_unique_u64();
                     let revision = fresh_unique_u64();
-                    let put = Put::builder()
-                        .table_name(table_name)
-                        .item("pk", AttributeValue::S(pk.to_owned()))
-                        .item("sk", AttributeValue::S(META_SK.to_owned()))
-                        .item("summary", AttributeValue::S(String::new()))
-                        .item("epoch", AttributeValue::N(epoch.to_string()))
-                        .item("revision", AttributeValue::N(revision.to_string()))
-                        .item("head_seq", AttributeValue::N("0".into()))
-                        .item("tail_seq", AttributeValue::N("2".into()))
-                        .item("expires_at", AttributeValue::N(new_ttl.to_string()))
-                        .item(
-                            "min_item_ttl_at",
-                            AttributeValue::N(new_item_ttl.to_string()),
-                        )
+                    let put = fresh_meta_put(epoch, revision)
                         .condition_expression(
                             "attribute_not_exists(epoch) OR attribute_not_exists(revision) OR attribute_not_exists(head_seq) OR attribute_not_exists(tail_seq) OR attribute_not_exists(expires_at) OR NOT attribute_type(expires_at, :n_type) OR NOT attribute_type(epoch, :n_type) OR NOT attribute_type(revision, :n_type) OR NOT attribute_type(head_seq, :n_type) OR NOT attribute_type(tail_seq, :n_type)",
                         )

@@ -6,12 +6,13 @@ use aws_sdk_dynamodb::Client as DynamoClient;
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::put_item::PutItemError;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
-use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::{
     AttributeValue, KeysAndAttributes, Put, ReturnValue, TransactWriteItem, Update,
 };
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
+
+use crate::ddb::{attr_bool, attr_s, attr_u64, is_update_conditional_failed};
 
 pub(crate) const IDENTITY_PK_PREFIX: &str = "identity#";
 
@@ -1165,22 +1166,6 @@ impl IdentityStore {
     }
 }
 
-fn attr_s<'a>(item: &'a HashMap<String, AttributeValue>, key: &str) -> Option<&'a str> {
-    item.get(key)
-        .and_then(|v| v.as_s().ok())
-        .map(String::as_str)
-}
-
-fn attr_u64(item: &HashMap<String, AttributeValue>, key: &str) -> Option<u64> {
-    item.get(key)
-        .and_then(|v| v.as_n().ok())
-        .and_then(|n| n.parse::<u64>().ok())
-}
-
-fn attr_bool(item: &HashMap<String, AttributeValue>, key: &str) -> Option<bool> {
-    item.get(key).and_then(|v| v.as_bool().ok()).copied()
-}
-
 fn parse_user_item(item: &HashMap<String, AttributeValue>) -> anyhow::Result<UserRecord> {
     let sub = attr_s(item, "sub")
         .context("user item missing sub")?
@@ -1230,14 +1215,6 @@ fn parse_credential_item(
         created_at: attr_u64(item, "createdAt").unwrap_or(0),
         last_used_at: attr_u64(item, "lastUsedAt"),
     })
-}
-
-fn is_update_conditional_failed(err: &SdkError<UpdateItemError>) -> bool {
-    matches!(
-        err,
-        SdkError::ServiceError(service_err)
-            if matches!(service_err.err(), UpdateItemError::ConditionalCheckFailedException(_))
-    )
 }
 
 fn is_put_conditional_failed(err: &SdkError<PutItemError>) -> bool {
