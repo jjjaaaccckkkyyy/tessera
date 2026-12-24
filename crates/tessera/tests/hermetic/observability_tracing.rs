@@ -127,8 +127,11 @@ fn one_trace_per_attempt_with_user_identity_and_settlement_metadata() {
     let attempt = tracer.begin_attempt(&start("agent-1"));
     attempt.mark_model_start();
     attempt.mark_first_chunk();
-    let generation =
-        attempt.start_generation("operator/default", r#"[{"role":"user","content":"hello"}]"#);
+    let generation = attempt.start_generation(
+        "operator/default",
+        r#"[{"role":"user","content":"hello"}]"#,
+        &[],
+    );
     generation.finish_success(
         "hello",
         Some(3),
@@ -426,7 +429,7 @@ fn a_priced_leg_reports_cost_details_and_served_attribution() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
     let attempt = tracer.begin_attempt(&start("agent-5"));
-    let generation = attempt.start_generation("glm-5.3-flash", "[]");
+    let generation = attempt.start_generation("glm-5.3-flash", "[]", &[]);
     let details = CostDetails {
         total: Some(0.00000399),
         input: Some(0.00000294),
@@ -492,7 +495,7 @@ fn without_the_key_pair_there_is_no_tracer_and_no_spans() {
     let attempt = tracer.begin_attempt(&start("agent-4"));
     attempt.mark_model_start();
     attempt.mark_first_chunk();
-    let generation = attempt.start_generation("operator/default", "[]");
+    let generation = attempt.start_generation("operator/default", "[]", &[]);
     generation.finish_success(
         "untraced",
         None,
@@ -1110,4 +1113,138 @@ async fn production_tracer_exports_otlp_batches_over_http_inside_tokio() {
         captured[0].1
     );
     assert!(captured[0].2 > 0, "expected non-empty OTLP protobuf body");
+}
+
+#[test]
+fn masking_processor_masks_ambient_inside_wrapped_messages_without_touching_tools() {
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let attempt = tracer.begin_attempt(&start("agent-mask-tools"));
+    let tool = tessera::generation::ToolSpec {
+        name: "web_search".into(),
+        description: "Search the web (timezone: Europe/Paris should stay literal)".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": { "query": { "type": "string" } },
+            "required": ["query"],
+        }),
+    };
+    let raw_messages = json!([
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "<system-reminder type=\"ambient\">Current time (UTC): 2026-12-24T15:29Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR).</system-reminder>"
+                },
+                { "type": "text", "text": "find news" }
+            ]
+        }
+    ])
+    .to_string();
+    let generation = attempt.start_generation(
+        "operator/default",
+        &raw_messages,
+        std::slice::from_ref(&tool),
+    );
+    generation.finish_success("ok", Some(10), Some(5), GenerationAttribution::default());
+    attempt.settle(delivered("ok"));
+    tracer.flush();
+
+    let spans = exporter.roots(tessera::observability::INFERENCE_SPAN_NAME);
+    assert_eq!(spans.len(), 1);
+    let Attr::String(input_str) = attr(&spans[0], "langfuse.observation.input").unwrap() else {
+        panic!("input is string");
+    };
+    let input_json: Value = serde_json::from_str(input_str.as_str()).unwrap();
+    let ambient_text = input_json["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        ambient_text,
+        "> Current time (UTC): 2026-12-24T15:29Z. The human is in [masked] (timezone: [masked]; locale: [masked]).\n\n"
+    );
+    let user_text = input_json["messages"][0]["content"][1]["text"]
+        .as_str()
+        .unwrap();
+    let joined = format!("{ambient_text}{user_text}");
+    assert!(
+        joined.ends_with("\n\nfind news"),
+        "joining all-text parts with empty string must keep paragraph break: {joined:?}"
+    );
+    assert!(
+        !ambient_text.contains("<system-reminder"),
+        "ambient XML tags must be formatted as blockquote: {ambient_text}"
+    );
+    assert_eq!(
+        input_json["tools"][0]["function"]["description"],
+        json!(tool.description),
+        "tools description must remain untouched"
+    );
+    let Attr::String(defs_str) = attr(&spans[0], "gen_ai.tool.definitions").unwrap() else {
+        panic!("gen_ai.tool.definitions is string");
+    };
+    let defs_json: Value = serde_json::from_str(defs_str.as_str()).unwrap();
+    assert_eq!(defs_json[0]["name"], json!("web_search"));
+    assert_eq!(defs_json[0]["description"], json!(tool.description));
+}
+
+#[test]
+fn masking_processor_quotes_ambient_even_when_mask_off_without_touching_hints_or_tools() {
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), false, None);
+    let attempt = tracer.begin_attempt(&start("agent-quote-off"));
+    let tool = tessera::generation::ToolSpec {
+        name: "web_search".into(),
+        description: "Keep <system-reminder type=\"ambient\">literal</system-reminder>".into(),
+        parameters: json!({"type": "object"}),
+    };
+    let hint =
+        "<system-reminder type=\"runtime-turn-hint\">Completed tool turns: 1.</system-reminder>";
+    let raw_messages = json!([
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "<system-reminder type=\"ambient\">Current time (UTC): 2026-12-24T15:29Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR).</system-reminder>"
+                },
+                { "type": "text", "text": hint }
+            ]
+        }
+    ])
+    .to_string();
+    let generation = attempt.start_generation(
+        "operator/default",
+        &raw_messages,
+        std::slice::from_ref(&tool),
+    );
+    generation.finish_success("ok", Some(10), Some(5), GenerationAttribution::default());
+    attempt.settle(delivered("ok"));
+    tracer.flush();
+
+    let spans = exporter.roots(tessera::observability::INFERENCE_SPAN_NAME);
+    assert_eq!(spans.len(), 1);
+    let Attr::String(input_str) = attr(&spans[0], "langfuse.observation.input").unwrap() else {
+        panic!("input is string");
+    };
+    let input_json: Value = serde_json::from_str(input_str.as_str()).unwrap();
+    let ambient_text = input_json["messages"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        ambient_text,
+        "> Current time (UTC): 2026-12-24T15:29Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR).\n\n"
+    );
+    assert!(!ambient_text.contains("<system-reminder"));
+    assert_eq!(
+        input_json["messages"][0]["content"][1]["text"],
+        json!(hint),
+        "runtime-turn-hint must remain untouched"
+    );
+    assert_eq!(
+        input_json["tools"][0]["function"]["description"],
+        json!(tool.description),
+        "tools description must remain untouched"
+    );
 }

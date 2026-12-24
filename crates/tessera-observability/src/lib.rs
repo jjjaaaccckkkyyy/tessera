@@ -18,8 +18,9 @@ pub use logging::{
     init_test_logging, validate_rust_log,
 };
 pub use mask::{
-    mask_ambient_block_text, mask_attribute_value, redact_data_url_attribute,
-    redact_data_url_string, redact_json_data_urls,
+    mask_ambient_block_text, mask_attribute_value, quote_ambient_attribute,
+    quote_ambient_block_text, redact_data_url_attribute, redact_data_url_string,
+    redact_json_data_urls,
 };
 pub use tessera_core::log_context;
 pub use tracing::{

@@ -511,6 +511,15 @@ pub struct ContextStore {
     idle_ttl_seconds: u64,
 }
 
+fn sanitize_loaded_context(mut loaded: LoadedContext) -> LoadedContext {
+    loaded.context.summary =
+        tessera_core::ambient::strip_ephemeral_reminders(&loaded.context.summary);
+    for message in &mut loaded.context.messages {
+        message.text = tessera_core::ambient::strip_ephemeral_reminders(&message.text);
+    }
+    loaded
+}
+
 impl ContextStore {
     /// Production DynamoDB-backed context store.
     pub fn dynamodb(
@@ -578,7 +587,7 @@ impl ContextStore {
                     .range((part.head_seq.saturating_add(1))..)
                     .map(|(_, msg)| msg.clone())
                     .collect();
-                Ok(LoadedContext {
+                Ok(sanitize_loaded_context(LoadedContext {
                     key: key.clone(),
                     context: AgentContext {
                         summary: part.summary.clone(),
@@ -587,10 +596,12 @@ impl ContextStore {
                     },
                     epoch: Some(part.epoch),
                     loaded_at_ms: crate::record::now_ms(),
-                })
+                }))
             }
             ContextBackend::Dynamo { client, table_name } => {
-                load_dynamo(client, table_name, key, &pk).await
+                load_dynamo(client, table_name, key, &pk)
+                    .await
+                    .map(sanitize_loaded_context)
             }
         }
     }
@@ -604,7 +615,9 @@ impl ContextStore {
         human: &str,
         ai: &str,
     ) -> Result<u64, ContextError> {
-        validate_pair_bounds(human, ai)?;
+        let human = tessera_core::ambient::strip_ephemeral_reminders(human);
+        let ai = tessera_core::ambient::strip_ephemeral_reminders(ai);
+        validate_pair_bounds(&human, &ai)?;
         let pk = self.key_for(key);
 
         match &self.backend {
@@ -653,7 +666,7 @@ impl ContextStore {
                 Ok(part.tail_seq.saturating_sub(part.head_seq))
             }
             ContextBackend::Dynamo { client, table_name } => {
-                append_dynamo(client, table_name, &pk, self.idle_ttl_seconds, human, ai).await
+                append_dynamo(client, table_name, &pk, self.idle_ttl_seconds, &human, &ai).await
             }
         }
     }
@@ -1892,5 +1905,42 @@ mod tests {
                 .len(),
             4
         );
+    }
+
+    #[tokio::test]
+    async fn append_and_load_strip_ephemeral_ambient_and_turn_hint_reminders() {
+        let store = ContextStore::memory(Keys::with_prefix("t:"), CONTEXT_IDLE_TTL_SECONDS);
+        let key = ContextKey::new("agent-1", "sess-strip");
+        let ambient = tessera_core::ambient::wrap_ambient_block(
+            "Current time (UTC): 2026-12-24T15:29Z. The human is in Paris.",
+        );
+        let hint = format!(
+            "{}Completed tool turns: 1. Suggested total: 6.{}",
+            tessera_core::ambient::RUNTIME_TURN_HINT_OPEN_TAG,
+            tessera_core::ambient::AMBIENT_CLOSE_TAG
+        );
+        store
+            .append_delivered(
+                &key,
+                &format!("{ambient}\nfind news"),
+                &format!("Here you go\n{hint}"),
+            )
+            .await
+            .unwrap();
+        let loaded = store.load(&key).await.unwrap();
+        assert_eq!(loaded.context.messages[0].text, "find news");
+        assert_eq!(loaded.context.messages[1].text, "Here you go");
+
+        // Legacy rows already containing ambient text are sanitized on load.
+        let pk = store.key_for(&key);
+        if let ContextBackend::Memory { partitions } = &store.backend {
+            let mut guard = partitions.lock().unwrap();
+            let part = guard.get_mut(&pk).unwrap();
+            part.summary = format!("{ambient}\nold summary");
+            part.messages.get_mut(&1).unwrap().text = format!("{ambient}\nlegacy user");
+        }
+        let reloaded = store.load(&key).await.unwrap();
+        assert_eq!(reloaded.context.summary, "old summary");
+        assert_eq!(reloaded.context.messages[0].text, "legacy user");
     }
 }

@@ -422,6 +422,7 @@ pub struct InferenceTurnReport {
     pub input_json: Option<String>,
     pub reasoning: String,
     pub output_text: String,
+    pub available_tools: Vec<crate::tools::ToolSpec>,
     pub tool_calls: Vec<String>,
     pub tool_call_details: Vec<TurnToolCall>,
 }

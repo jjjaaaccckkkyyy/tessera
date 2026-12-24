@@ -149,7 +149,10 @@ pub fn compaction_messages(
     let mut outcome_object = Map::new();
     outcome_object.insert("outcome".into(), Value::String(outcome.into()));
     if let Some(reply_text) = body.reply_text.as_deref() {
-        outcome_object.insert("replyText".into(), Value::String(reply_text.to_owned()));
+        outcome_object.insert(
+            "replyText".into(),
+            Value::String(tessera_core::ambient::strip_ephemeral_reminders(reply_text)),
+        );
     }
     if let Some(error) = body.error.as_deref() {
         outcome_object.insert("error".into(), Value::String(error.to_owned()));
@@ -158,7 +161,12 @@ pub fn compaction_messages(
     if let Some(agent_name) = envelope.agent_name() {
         user.insert("agentName".into(), Value::String(agent_name.to_owned()));
     }
-    user.insert("summary".into(), Value::String(context.summary.clone()));
+    user.insert(
+        "summary".into(),
+        Value::String(tessera_core::ambient::strip_ephemeral_reminders(
+            &context.summary,
+        )),
+    );
     user.insert(
         "exchanges".into(),
         Value::Array(
@@ -171,7 +179,12 @@ pub fn compaction_messages(
                             "role".to_owned(),
                             Value::String(message.role.as_str().to_owned()),
                         ),
-                        ("text".to_owned(), Value::String(message.text.clone())),
+                        (
+                            "text".to_owned(),
+                            Value::String(tessera_core::ambient::strip_ephemeral_reminders(
+                                &message.text,
+                            )),
+                        ),
                     ]))
                 })
                 .collect(),
@@ -179,7 +192,9 @@ pub fn compaction_messages(
     );
     user.insert(
         "message".into(),
-        Value::String(envelope.prompt().to_owned()),
+        Value::String(tessera_core::ambient::strip_ephemeral_reminders(
+            envelope.prompt(),
+        )),
     );
     user.insert("outcome".into(), Value::Object(outcome_object));
     vec![
@@ -689,4 +704,50 @@ pub async fn compact_loaded(
         service,
         model,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{ContextMessage, ContextRole};
+    use crate::envelope::validate_envelope;
+
+    #[test]
+    fn compaction_messages_strip_ephemeral_reminders_from_all_fields() {
+        let ambient =
+            tessera_core::ambient::wrap_ambient_block("Current time (UTC): 2026-12-24T15:29Z.");
+        let hint = format!(
+            "{}Completed tool turns: 1.{}",
+            tessera_core::ambient::RUNTIME_TURN_HINT_OPEN_TAG,
+            tessera_core::ambient::AMBIENT_CLOSE_TAG
+        );
+        let envelope = validate_envelope(
+            &serde_json::json!({
+                "v": 1,
+                "agentId": "agent-1",
+                "interfaceId": "web",
+                "prompt": format!("{ambient}\nhello"),
+                "generationId": "m-1",
+                "queuedAt": "2026-12-24T15:29:00.000Z",
+            }),
+            &[],
+        )
+        .unwrap();
+        let context = AgentContext {
+            summary: format!("{ambient}\nprior summary"),
+            messages: vec![ContextMessage {
+                role: ContextRole::Human,
+                text: format!("{hint}\nprev user"),
+            }],
+            revision: 1,
+        };
+        let body =
+            CallbackBody::delivered(&envelope, format!("reply\n{hint}"), serde_json::Map::new());
+        let turns = compaction_messages(&envelope, &context, &body, BUNDLED_COMPACTION_TEMPLATE);
+        let payload: Value = serde_json::from_str(&turns[1].text).unwrap();
+        assert_eq!(payload["summary"], "prior summary");
+        assert_eq!(payload["exchanges"][0]["text"], "prev user");
+        assert_eq!(payload["message"], "hello");
+        assert_eq!(payload["outcome"]["replyText"], "reply");
+    }
 }

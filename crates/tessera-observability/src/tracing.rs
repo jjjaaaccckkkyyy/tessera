@@ -8,7 +8,7 @@
 //! never fail a reply: the batch processor owns the only export path, and
 //! [`Tracer::flush`] swallows its result.
 
-use super::mask::{mask_attribute_value, redact_data_url_attribute};
+use super::mask::{mask_attribute_value, quote_ambient_attribute, redact_data_url_attribute};
 
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -53,6 +53,7 @@ const GEN_AI_TOOL_NAME: &str = "gen_ai.tool.name";
 const GEN_AI_TOOL_CALL_ID: &str = "gen_ai.tool.call.id";
 const GEN_AI_TOOL_ARGUMENTS: &str = "gen_ai.tool.call.arguments";
 const GEN_AI_TOOL_RESULT: &str = "gen_ai.tool.call.result";
+const GEN_AI_TOOL_DEFINITIONS: &str = "gen_ai.tool.definitions";
 const OBSERVATION_TYPE: &str = "langfuse.observation.type";
 const LEVEL: &str = "langfuse.observation.level";
 const STATUS_MESSAGE: &str = "langfuse.observation.status_message";
@@ -263,6 +264,23 @@ impl<P: SpanProcessor> SpanProcessor for MaskingProcessor<P> {
                 {
                     kv.value = masked;
                 }
+            }
+        }
+        // Format ambient blocks as Markdown blockquotes after masking so the
+        // masking anchors remain intact while Langfuse receives readable quotes.
+        for kv in span.attributes.iter_mut() {
+            if matches!(
+                kv.key.as_str(),
+                INPUT
+                    | OUTPUT
+                    | "langfuse.trace.input"
+                    | "langfuse.trace.output"
+                    | GEN_AI_INPUT_MESSAGES
+                    | GEN_AI_OUTPUT_MESSAGES
+                    | GEN_AI_SYSTEM_INSTRUCTIONS
+            ) && let Some(quoted) = quote_ambient_attribute(&kv.value)
+            {
+                kv.value = quoted;
             }
         }
         self.inner.on_end(span);
@@ -792,6 +810,61 @@ pub struct Attempt {
     inner: Option<AttemptInner>,
 }
 
+fn format_inference_input(
+    messages_json: &str,
+    available_tools: &[tessera_core::tools::ToolSpec],
+) -> String {
+    if available_tools.is_empty() {
+        return messages_json.to_owned();
+    }
+    let Ok(Value::Array(messages)) = serde_json::from_str::<Value>(messages_json) else {
+        return messages_json.to_owned();
+    };
+    let tools: Vec<Value> = available_tools
+        .iter()
+        .map(tessera_core::tools::tool_spec_openai_json)
+        .collect();
+    serde_json::json!({
+        "messages": messages,
+        "tools": tools,
+    })
+    .to_string()
+}
+
+fn available_tool_attributes(available_tools: &[tessera_core::tools::ToolSpec]) -> Vec<KeyValue> {
+    let names: Vec<Value> = available_tools
+        .iter()
+        .map(|tool| Value::String(tool.name.clone()))
+        .collect();
+    let mut attrs = vec![
+        json_attr(
+            "langfuse.observation.metadata.availableTools",
+            &Value::Array(names),
+        ),
+        json_attr(
+            "langfuse.observation.metadata.toolCount",
+            &Value::from(available_tools.len()),
+        ),
+    ];
+    if !available_tools.is_empty() {
+        let otel_defs: Vec<Value> = available_tools
+            .iter()
+            .map(tessera_core::tools::tool_spec_otel_json)
+            .collect();
+        attrs.push(KeyValue::new(
+            GEN_AI_TOOL_DEFINITIONS,
+            Value::Array(otel_defs).to_string(),
+        ));
+        if let Some((_, bytes)) = tessera_core::tools::tool_definitions_size(available_tools) {
+            attrs.push(json_attr(
+                "langfuse.observation.metadata.toolDefinitionBytes",
+                &Value::from(bytes),
+            ));
+        }
+    }
+    attrs
+}
+
 impl Attempt {
     /// The model invocation started: first-chunk latency measures from the
     /// first leg's invocation, excluding prompt setup.
@@ -820,9 +893,15 @@ impl Attempt {
     }
 
     /// Open one inference leg's child span carrying the assembled messages
-    /// the model actually saw. A disabled tracer returns a no-op.
-    pub fn start_generation(&self, model: &str, input_json: &str) -> GenerationSpan {
-        self.start_generation_at(model, input_json, SystemTime::now())
+    /// and available tools the model actually saw. A disabled tracer returns
+    /// a no-op.
+    pub fn start_generation(
+        &self,
+        model: &str,
+        input_json: &str,
+        available_tools: &[tessera_core::tools::ToolSpec],
+    ) -> GenerationSpan {
+        self.start_generation_at(model, input_json, available_tools, SystemTime::now())
     }
 
     /// Open one inference leg's child span with an explicit wall-clock start time.
@@ -830,23 +909,26 @@ impl Attempt {
         &self,
         model: &str,
         input_json: &str,
+        available_tools: &[tessera_core::tools::ToolSpec],
         started_at: SystemTime,
     ) -> GenerationSpan {
         let Some(inner) = &self.inner else {
             return GenerationSpan { span: None };
         };
+        let mut attrs = vec![
+            KeyValue::new("session.id", inner.session.clone()),
+            KeyValue::new("user.id", self.user_id()),
+            KeyValue::new(OBSERVATION_TYPE, "generation"),
+            KeyValue::new(MODEL_NAME, model.to_owned()),
+            KeyValue::new(INPUT, format_inference_input(input_json, available_tools)),
+        ];
+        attrs.extend(available_tool_attributes(available_tools));
         let builder = inner
             .tracer
             .tracer
             .span_builder(INFERENCE_SPAN_NAME)
             .with_start_time(started_at)
-            .with_attributes(vec![
-                KeyValue::new("session.id", inner.session.clone()),
-                KeyValue::new("user.id", self.user_id()),
-                KeyValue::new(OBSERVATION_TYPE, "generation"),
-                KeyValue::new(MODEL_NAME, model.to_owned()),
-                KeyValue::new(INPUT, input_json.to_owned()),
-            ]);
+            .with_attributes(attrs);
         let span = inner
             .tracer
             .tracer
@@ -908,8 +990,12 @@ impl Attempt {
             KeyValue::new(MODEL_NAME, turn.requested_model.clone()),
         ];
         if let Some(input) = input_json.or(turn.input_json.as_deref()) {
-            attrs.push(KeyValue::new(INPUT, input.to_owned()));
+            attrs.push(KeyValue::new(
+                INPUT,
+                format_inference_input(input, &turn.available_tools),
+            ));
         }
+        attrs.extend(available_tool_attributes(&turn.available_tools));
         if let Some(output) = output_attr {
             attrs.push(KeyValue::new(OUTPUT, output));
         }

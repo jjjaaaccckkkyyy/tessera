@@ -930,6 +930,19 @@ impl Responder for GenerationResponder {
         let (tool_count, tool_definition_bytes) = crate::generation::tool_definitions_size(&tools)
             .map(|(count, bytes)| (Some(count), Some(bytes)))
             .unwrap_or((None, None));
+        let initial_accepted = task
+            .as_ref()
+            .is_some_and(crate::generation::TaskGate::task_accepted);
+        let hidden_initial_tool = if initial_accepted {
+            crate::task::REGISTER_TASK_TOOL_NAME
+        } else {
+            crate::generation::plan::REPORT_PLAN_TOOL_NAME
+        };
+        let initial_offered_tools: Vec<crate::generation::ToolSpec> = tools
+            .iter()
+            .filter(|tool| tool.name != hidden_initial_tool)
+            .cloned()
+            .collect();
         for route in &resolved.routes {
             attempt.mark_model_start();
             let leg_start = std::time::Instant::now();
@@ -1057,7 +1070,12 @@ impl Responder for GenerationResponder {
                 Err(_) => {
                     let message = "generation total deadline exceeded";
                     attempt
-                        .start_generation_at(&route.model, &stack_json, leg_started_at)
+                        .start_generation_at(
+                            &route.model,
+                            &stack_json,
+                            &initial_offered_tools,
+                            leg_started_at,
+                        )
                         .finish_failure(message);
                     if !carried_tool_calls.is_empty() {
                         record_tool_calls(&attempt, &carried_tool_calls);
@@ -1153,7 +1171,12 @@ impl Responder for GenerationResponder {
                         let _ = clear_bg_failure(store, envelope, bot_id, &message).await;
                     }
                     attempt
-                        .start_generation_at(&route.model, &stack_json, leg_started_at)
+                        .start_generation_at(
+                            &route.model,
+                            &stack_json,
+                            &initial_offered_tools,
+                            leg_started_at,
+                        )
                         .finish_failure(&message);
                     if !carried_tool_calls.is_empty() {
                         record_tool_calls(&attempt, &carried_tool_calls);
@@ -1230,6 +1253,7 @@ impl Responder for GenerationResponder {
                                             .start_generation_at(
                                                 &route.model,
                                                 &stack_json,
+                                                &initial_offered_tools,
                                                 leg_started_at,
                                             )
                                             .finish_failure(message);
@@ -1283,7 +1307,12 @@ impl Responder for GenerationResponder {
                             }
                         } else {
                             attempt
-                                .start_generation_at(&route.model, &stack_json, leg_started_at)
+                                .start_generation_at(
+                                    &route.model,
+                                    &stack_json,
+                                    &initial_offered_tools,
+                                    leg_started_at,
+                                )
                                 .finish_failure(message);
                         }
                         legs.push(InferenceLeg {
@@ -1334,7 +1363,7 @@ impl Responder for GenerationResponder {
                         }
                     } else {
                         attempt
-                            .start_generation(&route.model, &stack_json)
+                            .start_generation(&route.model, &stack_json, &initial_offered_tools)
                             .finish_success(
                                 &reply_text,
                                 leg_usage.input_tokens,
