@@ -12,7 +12,6 @@ export interface BotRecord {
   handle: string;
   name: string;
   role: string;
-  instructions: string;
   service: RouteService | null;
   model: string | null;
   effort: string | null;
@@ -203,10 +202,9 @@ export interface TokenResponse {
 }
 
 export interface BotInput {
-  handle: string;
+  handle?: string;
   name: string;
   role?: string;
-  instructions?: string;
   service?: RouteService | null;
   model?: string | null;
   effort?: string | null;

@@ -12,7 +12,7 @@ import type {
   ThreadRecord,
   WorkspaceMe,
 } from "../types/api";
-import { BOT_COLOR_SWATCHES } from "../utils/format";
+import { BOT_COLOR_SWATCHES, deriveBotHandle } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
 import { ErrorBanner } from "./ErrorBanner";
 
@@ -93,12 +93,14 @@ const labelClass = "mb-1.5 block text-[13px] font-bold";
 
 export function BotFormModal({
   bot,
+  existingBots = [],
   me,
   onSave,
   onDelete,
   onClose,
 }: {
   bot: BotRecord | null;
+  existingBots?: BotRecord[];
   me: WorkspaceMe | null;
   onSave: (input: BotInput, botId?: string) => Promise<void>;
   onDelete?: (botId: string) => Promise<void>;
@@ -107,7 +109,6 @@ export function BotFormModal({
   const [handle, setHandle] = useState(bot?.handle ?? "");
   const [name, setName] = useState(bot?.name ?? "");
   const [role, setRole] = useState(bot?.role ?? "");
-  const [instructions, setInstructions] = useState(bot?.instructions ?? "");
   const [service, setService] = useState<"" | RouteService>(bot?.service ?? "");
   const [model, setModel] = useState(bot?.model ?? "");
   const [effort, setEffort] = useState(bot?.effort ?? "");
@@ -142,32 +143,36 @@ export function BotFormModal({
     setSkills((prev) => prev.filter((_, i) => i !== idx));
   };
 
+  const derivedHandle = bot
+    ? bot.handle
+    : deriveBotHandle(
+        name,
+        existingBots.map((b) => b.handle),
+      );
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setBusy(true);
     try {
-      await onSave(
-        {
-          handle: handle.trim().replace(/^@/, ""),
-          name: name.trim(),
-          role: role.trim(),
-          instructions: instructions.trim(),
-          service: service === "" ? null : service,
-          model: model.trim() || null,
-          effort: effort.trim() || null,
-          avatarColor,
-          skills: skills
-            .filter((s) => s.name.trim() && s.promptTemplate.trim())
-            .map((s) => ({
-              ...s,
-              name: s.name.trim(),
-              description: s.description.trim(),
-              promptTemplate: s.promptTemplate.trim(),
-            })),
-        },
-        bot?.botId,
-      );
+      const payload: BotInput = {
+        ...(bot ? { handle: handle.trim().replace(/^@/, "") } : {}),
+        name: name.trim(),
+        role: role.trim(),
+        service: service === "" ? null : service,
+        model: model.trim() || null,
+        effort: effort.trim() || null,
+        avatarColor,
+        skills: skills
+          .filter((s) => s.name.trim() && s.promptTemplate.trim())
+          .map((s) => ({
+            ...s,
+            name: s.name.trim(),
+            description: s.description.trim(),
+            promptTemplate: s.promptTemplate.trim(),
+          })),
+      };
+      await onSave(payload, bot?.botId);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save bot.");
@@ -232,7 +237,7 @@ export function BotFormModal({
             <button
               type="submit"
               form={formId}
-              disabled={busy || !name.trim() || !handle.trim()}
+              disabled={busy || !name.trim() || (bot ? !handle.trim() : false)}
               className="pixar-btn pixar-primary rounded-full px-5 py-2 text-[13px] font-bold disabled:opacity-45"
             >
               {busy ? "Saving…" : bot ? "Save changes" : "Create teammate"}
@@ -285,20 +290,39 @@ export function BotFormModal({
               style={inputStyle}
             />
           </div>
-          <div>
-            <label htmlFor="bot-handle" className={labelClass} style={{ color: "var(--text-secondary)" }}>
-              Handle *
-            </label>
-            <input
-              id="bot-handle"
-              required
-              value={handle}
-              onChange={(e) => setHandle(e.target.value)}
-              placeholder="builder"
-              className="w-full rounded-xl border px-3 py-2 font-mono text-[13.5px] outline-none"
-              style={inputStyle}
-            />
-          </div>
+          {bot ? (
+            <div>
+              <label htmlFor="bot-handle" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+                Handle *
+              </label>
+              <input
+                id="bot-handle"
+                required
+                value={handle}
+                onChange={(e) => setHandle(e.target.value)}
+                placeholder="builder"
+                className="w-full rounded-xl border px-3 py-2 font-mono text-[13.5px] outline-none"
+                style={inputStyle}
+              />
+            </div>
+          ) : (
+            <div>
+              <span className={labelClass} style={{ color: "var(--text-secondary)" }}>
+                Handle
+              </span>
+              <div
+                data-testid="derived-handle-preview"
+                className="flex min-h-[38px] items-center rounded-xl border px-3 py-2 font-mono text-[13px]"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-hairline)",
+                  color: name.trim() ? "var(--accent-text)" : "var(--text-muted)",
+                }}
+              >
+                {name.trim() ? `@${derivedHandle}` : "Auto-derived from name"}
+              </div>
+            </div>
+          )}
         </div>
 
         <div>
@@ -311,21 +335,6 @@ export function BotFormModal({
             onChange={(e) => setRole(e.target.value)}
             placeholder="Code & Architecture"
             className="w-full rounded-xl border px-3 py-2 text-[14px] outline-none"
-            style={inputStyle}
-          />
-        </div>
-
-        <div>
-          <label htmlFor="bot-instructions" className={labelClass} style={{ color: "var(--text-secondary)" }}>
-            Instructions
-          </label>
-          <textarea
-            id="bot-instructions"
-            rows={2}
-            value={instructions}
-            onChange={(e) => setInstructions(e.target.value)}
-            placeholder="Describe how this teammate thinks, responds, and delegates…"
-            className="w-full resize-none rounded-xl border px-3 py-2 text-[14px] outline-none"
             style={inputStyle}
           />
         </div>
