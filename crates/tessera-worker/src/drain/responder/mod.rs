@@ -175,6 +175,7 @@ pub struct GenerationResponder {
     search: Option<SearchState>,
     fetch: Option<FetchState>,
     usage: Option<crate::usage::UsageLedger>,
+    durable_usage: Option<crate::usage::DurableUsageStore>,
     report_plan_enabled: bool,
 }
 
@@ -221,6 +222,7 @@ impl GenerationResponder {
             search: None,
             fetch: None,
             usage: None,
+            durable_usage: None,
             report_plan_enabled: false,
         }
     }
@@ -289,6 +291,14 @@ impl GenerationResponder {
     /// settled outcome carries no `usage`.
     pub fn with_usage(mut self, usage: crate::usage::UsageLedger) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    /// Persists full durable generation usage records directly on delivery,
+    /// preserving `service`, `model`, `reasoning_tokens`, `cost_details`, and
+    /// fallback legs even when the Redis ledger is tainted.
+    pub fn with_durable_usage(mut self, store: crate::usage::DurableUsageStore) -> Self {
+        self.durable_usage = Some(store);
         self
     }
 
@@ -700,6 +710,7 @@ impl Responder for GenerationResponder {
 
         let deadline = std::time::Instant::now() + resolved.total;
         let mut legs: Vec<InferenceLeg> = Vec::new();
+        let mut attempt_usage_steps: Vec<crate::generation::Usage> = Vec::new();
         let mut last_error: Option<AttemptError> = None;
         // Executed tool history rides across fallback legs: a retryable
         // failure carries its answered rounds, and the next route resumes
@@ -740,8 +751,12 @@ impl Responder for GenerationResponder {
         for route in &resolved.routes {
             attempt.mark_model_start();
             let leg_start = std::time::Instant::now();
+            let leg_started_at = std::time::SystemTime::now();
             let mut leg_first_chunk: Option<std::time::Instant> = None;
-            let generation_span = attempt.start_generation(&route.model, &stack_json);
+            let carried_tool_calls = resume
+                .as_ref()
+                .map(|r| r.tool_calls().to_vec())
+                .unwrap_or_default();
             let spec = crate::generation::GenSpec {
                 service: route.service,
                 model: route.model.clone(),
@@ -855,7 +870,12 @@ impl Responder for GenerationResponder {
             match outcome {
                 Err(_) => {
                     let message = "generation total deadline exceeded";
-                    generation_span.finish_failure(message);
+                    attempt
+                        .start_generation_at(&route.model, &stack_json, leg_started_at)
+                        .finish_failure(message);
+                    if !carried_tool_calls.is_empty() {
+                        record_tool_calls(&attempt, &carried_tool_calls);
+                    }
                     legs.push(InferenceLeg {
                         requested_service: route.service.as_str().into(),
                         requested_model: route.model.clone(),
@@ -871,6 +891,9 @@ impl Responder for GenerationResponder {
                         ttft_ms: leg_ttft_ms,
                         input_tokens: None,
                         output_tokens: None,
+                        cached_input_tokens: None,
+                        reasoning_tokens: None,
+                        cost_usd: None,
                         tool_count,
                         tool_definition_bytes,
                     });
@@ -896,6 +919,11 @@ impl Responder for GenerationResponder {
                         // turns, like the source per-step ledger.
                         let steps = carried.take_usage_steps();
                         self.record_steps(envelope.generation_id(), &steps).await;
+                        attempt_usage_steps.extend(steps);
+                        for turn in carried.take_inference_turns() {
+                            let input_json = (turn.turn_index == 0).then_some(stack_json.as_str());
+                            attempt.record_inference_turn(&turn, input_json);
+                        }
                     }
                     log::debug!(
                         narrative = "inference-leg",
@@ -923,6 +951,9 @@ impl Responder for GenerationResponder {
                         ttft_ms: leg_ttft_ms,
                         input_tokens: None,
                         output_tokens: None,
+                        cached_input_tokens: None,
+                        reasoning_tokens: None,
+                        cost_usd: None,
                         tool_count,
                         tool_definition_bytes,
                     });
@@ -932,7 +963,12 @@ impl Responder for GenerationResponder {
                 Ok(Err(error)) => {
                     let mapped = map_generation_error(*error);
                     let message = mapped.to_string();
-                    generation_span.finish_failure(&message);
+                    attempt
+                        .start_generation_at(&route.model, &stack_json, leg_started_at)
+                        .finish_failure(&message);
+                    if !carried_tool_calls.is_empty() {
+                        record_tool_calls(&attempt, &carried_tool_calls);
+                    }
                     legs.push(InferenceLeg {
                         requested_service: route.service.as_str().into(),
                         requested_model: route.model.clone(),
@@ -948,6 +984,9 @@ impl Responder for GenerationResponder {
                         ttft_ms: leg_ttft_ms,
                         input_tokens: None,
                         output_tokens: None,
+                        cached_input_tokens: None,
+                        reasoning_tokens: None,
+                        cost_usd: None,
                         tool_count,
                         tool_definition_bytes,
                     });
@@ -965,10 +1004,25 @@ impl Responder for GenerationResponder {
                     return Err(mapped);
                 }
                 Ok(Ok(generated)) => {
+                    let leg_usage = if generated.usage_steps.is_empty() {
+                        generated.usage.clone()
+                    } else {
+                        crate::generation::Usage::sum_steps(&generated.usage_steps)
+                    };
                     let reply_text = generated.text.trim().to_owned();
                     if reply_text.is_empty() {
                         let message = "generation response has no usable replyText";
-                        generation_span.finish_failure(message);
+                        if !generated.inference_turns.is_empty() {
+                            for turn in &generated.inference_turns {
+                                let input_json =
+                                    (turn.turn_index == 0).then_some(stack_json.as_str());
+                                attempt.record_inference_turn(turn, input_json);
+                            }
+                        } else {
+                            attempt
+                                .start_generation_at(&route.model, &stack_json, leg_started_at)
+                                .finish_failure(message);
+                        }
                         legs.push(InferenceLeg {
                             requested_service: route.service.as_str().into(),
                             requested_model: route.model.clone(),
@@ -978,12 +1032,15 @@ impl Responder for GenerationResponder {
                             request_id: generated.request_id.clone(),
                             provider_generation_id: generated.generation_id.clone(),
                             fallback_reason: last_error_message(&last_error),
-                            cost_estimated: generated.usage.cost_estimated,
+                            cost_estimated: leg_usage.cost_estimated,
                             outcome: LegOutcome::FailedDeterministic,
                             reason: Some(message.into()),
                             ttft_ms: leg_ttft_ms,
-                            input_tokens: generated.usage.input_tokens,
-                            output_tokens: generated.usage.output_tokens,
+                            input_tokens: leg_usage.input_tokens,
+                            output_tokens: leg_usage.output_tokens,
+                            cached_input_tokens: leg_usage.cached_input_tokens,
+                            reasoning_tokens: leg_usage.reasoning_tokens,
+                            cost_usd: leg_usage.cost_usd,
                             tool_count,
                             tool_definition_bytes,
                         });
@@ -1007,18 +1064,30 @@ impl Responder for GenerationResponder {
                         return Err(AttemptError::permanent(message)
                             .with_span_context(attempt.span_context()));
                     }
-                    generation_span.finish_success(
-                        &reply_text,
-                        generated.usage.input_tokens,
-                        generated.usage.output_tokens,
-                        crate::observability::GenerationAttribution {
-                            served_model: generated.served_model.as_deref(),
-                            served_provider: generated.upstream_provider.as_deref(),
-                            request_id: generated.request_id.as_deref(),
-                            router_metadata: generated.usage.router_metadata.as_ref(),
-                            cost_details: generated.usage.cost_details.as_ref(),
-                        },
-                    );
+                    if !generated.inference_turns.is_empty() {
+                        for turn in &generated.inference_turns {
+                            let input_json = (turn.turn_index == 0).then_some(stack_json.as_str());
+                            attempt.record_inference_turn(turn, input_json);
+                        }
+                    } else {
+                        attempt
+                            .start_generation(&route.model, &stack_json)
+                            .finish_success(
+                                &reply_text,
+                                leg_usage.input_tokens,
+                                leg_usage.output_tokens,
+                                crate::observability::GenerationAttribution {
+                                    served_model: generated.served_model.as_deref(),
+                                    served_provider: generated.upstream_provider.as_deref(),
+                                    request_id: generated.request_id.as_deref(),
+                                    router_metadata: leg_usage.router_metadata.as_ref(),
+                                    cost_details: leg_usage.cost_details.as_ref(),
+                                    cached_input_tokens: leg_usage.cached_input_tokens,
+                                    reasoning_tokens: leg_usage.reasoning_tokens,
+                                    cost_estimated: leg_usage.cost_estimated,
+                                },
+                            );
+                    }
                     let served_provider = generated.upstream_provider.clone();
                     legs.push(InferenceLeg {
                         requested_service: route.service.as_str().into(),
@@ -1029,12 +1098,15 @@ impl Responder for GenerationResponder {
                         request_id: generated.request_id.clone(),
                         provider_generation_id: generated.generation_id.clone(),
                         fallback_reason: last_error_message(&last_error),
-                        cost_estimated: generated.usage.cost_estimated,
+                        cost_estimated: leg_usage.cost_estimated,
                         outcome: LegOutcome::Completed,
                         reason: None,
                         ttft_ms: leg_ttft_ms,
-                        input_tokens: generated.usage.input_tokens,
-                        output_tokens: generated.usage.output_tokens,
+                        input_tokens: leg_usage.input_tokens,
+                        output_tokens: leg_usage.output_tokens,
+                        cached_input_tokens: leg_usage.cached_input_tokens,
+                        reasoning_tokens: leg_usage.reasoning_tokens,
+                        cost_usd: leg_usage.cost_usd,
                         tool_count,
                         tool_definition_bytes,
                     });
@@ -1053,6 +1125,50 @@ impl Responder for GenerationResponder {
                     );
                     self.record_steps(envelope.generation_id(), &generated.usage_steps)
                         .await;
+                    if generated.usage_steps.is_empty() {
+                        attempt_usage_steps.push(generated.usage.clone());
+                    } else {
+                        attempt_usage_steps.extend(generated.usage_steps.iter().cloned());
+                    }
+                    let attempt_usage = crate::generation::Usage::sum_steps(&attempt_usage_steps);
+                    if let Some(durable) = &self.durable_usage {
+                        let input_tokens = attempt_usage.input_tokens.unwrap_or(0);
+                        let output_tokens = attempt_usage.output_tokens.unwrap_or(0);
+                        let cost_usd = attempt_usage
+                            .cost_usd
+                            .filter(|c| c.is_finite() && *c >= 0.0);
+                        let record = tessera_core::types::UsageRecord {
+                            agent_id: envelope.agent_id().to_owned(),
+                            session_id: envelope.session_id().to_owned(),
+                            generation_id: envelope.generation_id().to_owned(),
+                            kind: tessera_core::types::UsageRecordKind::Generation,
+                            service: Some(route.service.as_str().to_owned()),
+                            model: Some(
+                                generated
+                                    .served_model
+                                    .clone()
+                                    .unwrap_or_else(|| route.model.clone()),
+                            ),
+                            input_tokens,
+                            output_tokens,
+                            total_tokens: input_tokens.saturating_add(output_tokens),
+                            cached_input_tokens: attempt_usage.cached_input_tokens.unwrap_or(0),
+                            reasoning_tokens: attempt_usage.reasoning_tokens.unwrap_or(0),
+                            cost_nano_usd: crate::usage::cost_usd_to_nano_usd(cost_usd),
+                            cost_usd,
+                            cost_estimated: attempt_usage.cost_estimated,
+                            cost_details: attempt_usage.cost_details.clone(),
+                            steps: attempt_usage_steps.len().max(1) as u64,
+                            recorded_at_ms: crate::record::now_ms(),
+                        };
+                        if let Err(error) = durable.put(&record).await {
+                            log::warn!(
+                                error:%,
+                                generation_id = envelope.generation_id();
+                                "durable generation usage write failed"
+                            );
+                        }
+                    }
                     let extra = build_delivered_extra(
                         envelope,
                         &served,
@@ -1064,7 +1180,7 @@ impl Responder for GenerationResponder {
                     attempt.set_steering_applied(session.applied().to_vec(), 0);
                     attempt.set_terminal_outcome(
                         generated.generation_id.clone(),
-                        generated.usage.cost_usd,
+                        attempt_usage.cost_usd,
                     );
                     attempt.settle(provenance.delivered(&bounds_json, legs, &reply_text));
                     log::debug!(

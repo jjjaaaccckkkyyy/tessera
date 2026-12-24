@@ -18,12 +18,14 @@ use std::time::Duration;
 use serde_json::{Value, json};
 pub use tessera_core::effort::{Effort, ParseEffortError};
 pub use tessera_core::envelope::{ProviderRouting, RouteService};
-pub use tessera_core::types::{CostDetails, ToolCallReport, Usage};
+pub use tessera_core::types::{
+    CostDetails, InferenceTurnReport, ToolCallReport, TurnToolCall, Usage,
+};
 
 pub use isoquant::{
     DEFAULT_ISOQUANT_BASE_URL, Isoquant, IsoquantConfig, IsoquantModelPricing, IsoquantPricing,
     PROVIDER_NAME as ISOQUANT_PROVIDER_NAME, default_isoquant_pricing, estimate_cost,
-    estimate_cost_details,
+    estimate_cost_details, parse_models_pricing,
 };
 pub use prompt_cache::{
     PromptCacheAnchors, apply_prompt_cache_breakpoints, supports_explicit_cache_control,
@@ -152,6 +154,8 @@ pub struct GenOutcome {
     pub usage: Usage,
     /// Every model step's usage in turn order, terminal turn last.
     pub usage_steps: Vec<Usage>,
+    /// Per-turn timing, routing, and usage records in turn order.
+    pub inference_turns: Vec<InferenceTurnReport>,
     /// The upstream provider OpenRouter routed to, when it reports one.
     pub upstream_provider: Option<String>,
     /// How many substantive tool turns the loop ran.
@@ -181,6 +185,12 @@ pub struct LoopResume {
     /// Billed model steps so far: recorded when the leg fails retryably so
     /// the next leg bills only its own turns.
     pub usage_steps: Vec<Usage>,
+    /// Per-turn timing, routing, and usage records before a resumable failure.
+    pub inference_turns: Vec<InferenceTurnReport>,
+    /// Next monotonic turn index to assign across resumed fallback legs.
+    pub next_turn_index: u64,
+    /// Transcript length recorded at the start of the previous model turn.
+    pub prev_transcript_len: usize,
 }
 
 impl LoopResume {
@@ -200,6 +210,11 @@ impl LoopResume {
     /// next fallback leg bills only its own turns.
     pub fn take_usage_steps(&mut self) -> Vec<Usage> {
         std::mem::take(&mut self.usage_steps)
+    }
+
+    /// Drain per-turn inference reports recorded before a resumable failure.
+    pub fn take_inference_turns(&mut self) -> Vec<InferenceTurnReport> {
+        std::mem::take(&mut self.inference_turns)
     }
 }
 

@@ -22,6 +22,7 @@ use rig_core::message::{CallId, ToolCall as RigToolCall, ToolName};
 use rig_core::tool::{ToolOutput, ToolResult as RigToolResult};
 use serde_json::{Map, Value, json};
 use tessera_core::tools::ToolSpec;
+use tessera_core::types::{InferenceTurnReport, TurnToolCall, now_epoch_ms};
 
 /// Rig-free view of one pending tool call emitted by the model.
 #[derive(Clone, Debug)]
@@ -94,6 +95,8 @@ pub trait TurnPolicy: Send {
         &'a mut self,
         session: &'a mut RunSession,
         usage_steps: &'a mut Vec<Usage>,
+        inference_turns: &'a mut Vec<InferenceTurnReport>,
+        next_turn_index: &'a mut u64,
         spec: &'a GenSpec,
         client: &'a LlmClient,
     ) -> impl Future<Output = ()> + Send + 'a;
@@ -112,6 +115,9 @@ struct LoopState {
     tool_budget_used: u64,
     steps: u64,
     usage_steps: Vec<Usage>,
+    inference_turns: Vec<InferenceTurnReport>,
+    next_turn_index: u64,
+    prev_transcript_len: usize,
 }
 
 impl LoopState {
@@ -121,6 +127,9 @@ impl LoopState {
             Some(snapshot) => RunSession::from_snapshot(snapshot),
             None => RunSession::new(spec, &[]),
         };
+        let next_turn_index = resumed
+            .next_turn_index
+            .max(u64::try_from(resumed.inference_turns.len()).unwrap_or(u64::MAX));
         Self {
             session,
             reasoning_all: resumed.reasoning,
@@ -129,6 +138,9 @@ impl LoopState {
             tool_budget_used: resumed.tool_budget_used,
             steps: resumed.steps,
             usage_steps: resumed.usage_steps,
+            inference_turns: resumed.inference_turns,
+            next_turn_index,
+            prev_transcript_len: resumed.prev_transcript_len,
         }
     }
 
@@ -141,6 +153,9 @@ impl LoopState {
             tool_budget_used: self.tool_budget_used,
             steps: self.steps,
             usage_steps: self.usage_steps.clone(),
+            inference_turns: self.inference_turns.clone(),
+            next_turn_index: self.next_turn_index,
+            prev_transcript_len: self.prev_transcript_len,
         }
     }
 
@@ -169,6 +184,7 @@ impl LoopState {
             reasoning: self.reasoning_all,
             usage,
             usage_steps: self.usage_steps,
+            inference_turns: self.inference_turns,
             upstream_provider: provider,
             tool_turns: self.tool_turns,
             tool_calls: self.tool_calls,
@@ -231,6 +247,15 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                         .iter()
                         .map(|t| t.name.clone())
                         .collect();
+                    let turn_input_json = (state.next_turn_index > 0)
+                        .then(|| {
+                            state.session.trace_messages_json(
+                                state.prev_transcript_len,
+                                decision.turn_hint.as_deref(),
+                            )
+                        })
+                        .flatten();
+                    state.prev_transcript_len = state.session.message_count();
                     let (req, prepared) = prepare_completion_request(
                         spec,
                         &decision.offered_tools,
@@ -244,18 +269,30 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                         .then(|| state.session.current_turn_index());
                     let model = client.model(spec, current_override);
 
+                    let turn_started_at_ms = now_epoch_ms();
+                    let turn_instant = std::time::Instant::now();
+                    let mut ttft_ms: Option<u64> = None;
                     let mut stream = model
                         .stream(req)
                         .map_err(|error| state.resume_err(error.into()))?;
                     let (text, reasoning) =
-                        watchdog::drain(&mut stream, spec.idle, &mut on_delta)
-                            .await
-                            .map_err(|error| state.resume_err(*error))?;
+                        watchdog::drain(&mut stream, spec.idle, &mut |delta| {
+                            if ttft_ms.is_none() {
+                                ttft_ms = Some(
+                                    u64::try_from(turn_instant.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX),
+                                );
+                            }
+                            on_delta(delta);
+                        })
+                        .await
+                        .map_err(|error| state.resume_err(*error))?;
                     state.reasoning_all.push_str(&reasoning);
                     let response = stream
                         .finish()
                         .await
                         .map_err(|error| state.resume_err(error.into()))?;
+                    let turn_ended_at_ms = now_epoch_ms().max(turn_started_at_ms);
 
                     let terminal = response
                         .finish_reason()
@@ -267,10 +304,49 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                     let served_model = LlmClient::served_model(&response);
                     let request_id = response.provider_request_id.clone();
 
-                    let has_calls = response
+                    let tool_call_details: Vec<TurnToolCall> = response
                         .choice
                         .iter()
-                        .any(|content| matches!(content, AssistantContent::ToolCall(_)));
+                        .filter_map(|content| match content {
+                            AssistantContent::ToolCall(call) => Some(TurnToolCall {
+                                id: call.id.wire().into_owned(),
+                                name: call.function.name.as_str().to_owned(),
+                                arguments: call
+                                    .function
+                                    .invalid_arguments
+                                    .clone()
+                                    .unwrap_or_else(|| {
+                                        Value::Object(call.function.arguments.clone()).to_string()
+                                    }),
+                            }),
+                            _ => None,
+                        })
+                        .collect();
+                    let emitted_tool_calls: Vec<String> = tool_call_details
+                        .iter()
+                        .map(|call| call.name.clone())
+                        .collect();
+                    let has_calls = !emitted_tool_calls.is_empty();
+                    let turn_index = state.next_turn_index;
+                    state.next_turn_index = state.next_turn_index.saturating_add(1);
+                    state.inference_turns.push(InferenceTurnReport {
+                        turn_index,
+                        started_at_ms: turn_started_at_ms,
+                        ended_at_ms: turn_ended_at_ms,
+                        ttft_ms,
+                        requested_service: spec.service.as_str().to_owned(),
+                        requested_model: spec.model.clone(),
+                        served_model: served_model.clone(),
+                        served_provider: provider.clone(),
+                        request_id: request_id.clone(),
+                        provider_generation_id: generation_id.clone(),
+                        usage: usage.clone(),
+                        input_json: turn_input_json,
+                        reasoning: reasoning.clone(),
+                        output_text: text.clone(),
+                        tool_calls: emitted_tool_calls,
+                        tool_call_details,
+                    });
 
                     if terminal || !has_calls {
                         log::debug!(
@@ -284,6 +360,8 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                             provider_generation_id = generation_id.as_deref().unwrap_or(""),
                             input_tokens = usage.input_tokens,
                             output_tokens = usage.output_tokens,
+                            cost_usd = usage.cost_usd,
+                            cost_estimated = usage.cost_estimated,
                             text_bytes = text.len(),
                             reasoning_bytes = reasoning.len();
                             "llm turn finished"
@@ -463,6 +541,8 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                                 .after_tools(
                                     &mut state.session,
                                     &mut state.usage_steps,
+                                    &mut state.inference_turns,
+                                    &mut state.next_turn_index,
                                     spec,
                                     client,
                                 )

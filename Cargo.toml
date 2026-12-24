@@ -70,7 +70,7 @@ hmac = "0.13.0"
 hyper = "1"
 log = { version = "0.4.27", features = ["kv", "kv_std"] }
 opentelemetry = "0.33.0"
-opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-client", "reqwest-rustls", "trace"] }
+opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-blocking-client", "reqwest-rustls", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["trace"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 pkcs8 = "0.10"

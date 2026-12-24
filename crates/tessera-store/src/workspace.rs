@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use tessera_core::keys::Keys;
 use tessera_core::workspace::{
-    BotRecord, GenerationStatus, RoutineRecord, ThreadMessageMeta, ThreadRecord, ToolCallSummary,
-    starter_bots,
+    BotRecord, GenerationStatus, MessageUsage, RoutineRecord, ThreadMessageMeta, ThreadRecord,
+    ToolCallSummary, starter_bots,
 };
 
 use crate::ddb::attr_s;
@@ -485,6 +485,7 @@ impl WorkspaceStore {
         error: Option<String>,
         tool_calls: Vec<ToolCallSummary>,
         plan_steps: Vec<String>,
+        usage: Option<MessageUsage>,
         settled_at_ms: u64,
     ) -> Result<(), WorkspaceStoreError> {
         let pk = self.thread_meta_pk(agent_id, thread_id);
@@ -503,6 +504,7 @@ impl WorkspaceStore {
                 meta.error = error;
                 meta.tool_calls = tool_calls;
                 meta.plan_steps = plan_steps;
+                meta.usage = usage;
                 meta.settled_at_ms = Some(settled_at_ms);
                 Ok(())
             }
@@ -521,6 +523,7 @@ impl WorkspaceStore {
                     meta.error = error.clone();
                     meta.tool_calls = tool_calls.clone();
                     meta.plan_steps = plan_steps.clone();
+                    meta.usage = usage.clone();
                     meta.settled_at_ms = Some(settled_at_ms);
                     let new_payload = encode_json(&meta)?;
 
@@ -1179,6 +1182,7 @@ mod tests {
             parent_generation_id: None,
             tool_calls: Vec::new(),
             plan_steps: Vec::new(),
+            usage: None,
             created_at_ms,
             settled_at_ms: None,
         }
@@ -1335,6 +1339,14 @@ mod tests {
             .collect();
         assert_eq!(ordered, vec!["g-a1", "g-a2", "g-b"]);
 
+        let expected_usage = MessageUsage {
+            input_tokens: 120,
+            output_tokens: 30,
+            total_tokens: 150,
+            cached_input_tokens: Some(40),
+            cost_usd: Some(0.000123),
+            cost_estimated: Some(true),
+        };
         ws.update_message_settled(
             "agent-a",
             "t-1",
@@ -1348,6 +1360,7 @@ mod tests {
                 detail: Some("3 hits".to_owned()),
             }],
             vec!["Step 1".to_owned()],
+            Some(expected_usage.clone()),
             350,
         )
         .await
@@ -1362,6 +1375,7 @@ mod tests {
         assert_eq!(settled.reply_text.as_deref(), Some("done!"));
         assert_eq!(settled.tool_calls.len(), 1);
         assert_eq!(settled.plan_steps, vec!["Step 1"]);
+        assert_eq!(settled.usage, Some(expected_usage));
         assert_eq!(settled.settled_at_ms, Some(350));
 
         assert!(
@@ -1374,6 +1388,7 @@ mod tests {
                 Some("nope".to_owned()),
                 Vec::new(),
                 Vec::new(),
+                None,
                 400,
             )
             .await
@@ -1442,5 +1457,29 @@ mod tests {
                 .is_none()
         );
         assert!(ws.list_due_routines(1_000).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_thread_message_meta_without_usage_deserializes_as_none() {
+        let raw = serde_json::json!({
+            "generationId": "g-legacy",
+            "rootGenerationId": "g-legacy",
+            "threadId": "t-1",
+            "botId": "bot-1",
+            "botHandle": "chief",
+            "botName": "Chief",
+            "prompt": "hi",
+            "replyText": "hello",
+            "status": "delivered",
+            "error": null,
+            "hop": 0,
+            "parentGenerationId": null,
+            "toolCalls": [],
+            "planSteps": [],
+            "createdAtMs": 10,
+            "settledAtMs": 20
+        });
+        let meta: ThreadMessageMeta = serde_json::from_value(raw).unwrap();
+        assert_eq!(meta.usage, None);
     }
 }

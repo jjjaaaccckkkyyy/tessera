@@ -22,10 +22,11 @@ use tessera_core::envelope::{
     incompatible_effort_for, missing_enabled_provider, prepare_envelope, resolve_route_settings,
 };
 use tessera_core::workspace::{
-    BotRecord, BotSkill, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, RoutineRecord,
-    ThreadKind, ThreadMessageMeta, ThreadRecord, ToolCallSummary, clamp_handoff_hops,
-    handoff_generation_id, normalize_bot_handle, resolve_group_mentions, routine_generation_id,
-    routine_tick_bucket, validate_group_participants, validate_routine_interval,
+    BotRecord, BotSkill, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, MessageUsage,
+    RoutineRecord, ThreadKind, ThreadMessageMeta, ThreadRecord, ToolCallSummary,
+    clamp_handoff_hops, handoff_generation_id, normalize_bot_handle, resolve_group_mentions,
+    routine_generation_id, routine_tick_bucket, validate_group_participants,
+    validate_routine_interval,
 };
 use tessera_store::context::{ContextKey, ContextStore};
 use tessera_store::steering::{AppendOutcome, validate_steering_body};
@@ -1076,6 +1077,7 @@ async fn dispatch_bot_turn<I: Inlet>(
             parent_generation_id: req.parent_generation_id.clone(),
             tool_calls: Vec::new(),
             plan_steps: Vec::new(),
+            usage: None,
             created_at_ms: now,
             settled_at_ms: None,
         };
@@ -1117,6 +1119,7 @@ async fn dispatch_bot_turn<I: Inlet>(
                         Some("inlet rejected generation".to_owned()),
                         Vec::new(),
                         Vec::new(),
+                        None,
                         now_ms(),
                     )
                     .await;
@@ -1252,6 +1255,10 @@ async fn watch_generation_settlement<I: Inlet>(
                         .get("error")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    let usage = event
+                        .payload
+                        .get("usage")
+                        .and_then(|v| serde_json::from_value::<MessageUsage>(v.clone()).ok());
                     let settled_at = now_ms();
 
                     if let Err(err) = ws
@@ -1265,6 +1272,7 @@ async fn watch_generation_settlement<I: Inlet>(
                             error.clone(),
                             tool_calls,
                             plan_steps,
+                            usage,
                             settled_at,
                         )
                         .await

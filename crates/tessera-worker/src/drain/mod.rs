@@ -118,6 +118,8 @@ pub struct DrainParts<R> {
     /// The billed-step ledger usage attaches to delivered outcomes. `None`
     /// settles without a `usage` field.
     pub usage: Option<UsageLedger>,
+    /// Durable DynamoDB-backed usage/cost store. `None` skips durable writes.
+    pub durable_usage: Option<crate::usage::DurableUsageStore>,
     /// Compacts the Agent context after over-cap delivered settles. `None`
     /// leaves the store to grow past the cap (compaction is T6's job).
     pub compactor: Option<Compactor>,
@@ -133,6 +135,7 @@ struct Shared<R> {
     default_route: InferencePolicy,
     store: Option<ClaimCheckStore>,
     usage: Option<UsageLedger>,
+    durable_usage: Option<crate::usage::DurableUsageStore>,
     compactor: Option<Compactor>,
     knobs: DrainKnobs,
     context_loader: Arc<dyn ContextLoader>,
@@ -181,6 +184,7 @@ pub fn start<R: Responder>(parts: DrainParts<R>, knobs: DrainKnobs) -> DrainHand
         default_route: parts.default_route,
         store: parts.store,
         usage: parts.usage,
+        durable_usage: parts.durable_usage,
         compactor: parts.compactor,
         context_loader: parts.context_loader,
         context: parts.context,

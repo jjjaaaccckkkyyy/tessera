@@ -17,6 +17,7 @@ use rig_core::providers::openai::{OpenAI, OpenAIConfig};
 use rig_core::providers::openrouter::extension::OpenRouterExt;
 use serde_json::{Value, json};
 use tessera_core::tools::ToolSpec;
+use tessera_core::types::{InferenceTurnReport, now_epoch_ms};
 
 use crate::isoquant::{Isoquant, IsoquantConfig};
 use crate::runner::{TurnPolicy, run_agent_loop};
@@ -135,30 +136,53 @@ impl LlmClient {
     }
 
     pub(crate) fn turn_usage(&self, spec: &GenSpec, response: &CompletionResponse) -> Usage {
-        let measured = response.usage.cost.as_ref().map(|c| c.total);
-        let mut details = measured.and_then(crate::isoquant::CostDetails::measured);
+        let raw_input_cost = response
+            .raw
+            .pointer("/usage/cost_details/upstream_inference_prompt_cost")
+            .and_then(Value::as_f64);
+        let raw_output_cost = response
+            .raw
+            .pointer("/usage/cost_details/upstream_inference_completions_cost")
+            .and_then(Value::as_f64);
+        let measured = response.usage.cost.as_ref().and_then(|c| {
+            crate::isoquant::CostDetails::from_parts(
+                c.total,
+                c.input.or(raw_input_cost),
+                c.output.or(raw_output_cost),
+                c.cache_read,
+            )
+        });
+        let has_measured = measured.is_some();
+        let mut details = measured;
+        let served_model = Self::served_model(response);
         if spec.service == RouteService::Isoquant
-            && measured.is_none()
+            && details.is_none()
             && let (Some(input), Some(output)) =
                 (response.usage.input_tokens, response.usage.output_tokens)
         {
             let cached = response.usage.cached_input_tokens.unwrap_or(0);
-            details = match &self.isoquant {
-                Some(client) => crate::isoquant::estimate_cost_details(
-                    client.pricing(),
-                    &spec.model,
-                    input,
-                    cached,
-                    output,
-                ),
-                None => crate::isoquant::estimate_cost_details(
-                    &crate::isoquant::default_isoquant_pricing(),
-                    &spec.model,
-                    input,
-                    cached,
-                    output,
-                ),
+            let default_pricing;
+            let table = match &self.isoquant {
+                Some(client) => client.pricing(),
+                None => {
+                    default_pricing = crate::isoquant::default_isoquant_pricing();
+                    &default_pricing
+                }
             };
+            details = served_model
+                .as_deref()
+                .and_then(|m| {
+                    crate::isoquant::estimate_cost_details(table, m, input, cached, output)
+                })
+                .or_else(|| {
+                    crate::isoquant::estimate_cost_details(
+                        table,
+                        &spec.model,
+                        input,
+                        cached,
+                        output,
+                    )
+                });
         }
         let router_metadata = response
             .raw
@@ -171,7 +195,7 @@ impl LlmClient {
             reasoning_tokens: response.usage.reasoning_tokens,
             cost_usd: details.as_ref().and_then(|details| details.total),
             cached_input_tokens: response.usage.cached_input_tokens,
-            cost_estimated: measured.is_none()
+            cost_estimated: !has_measured
                 && details
                     .as_ref()
                     .is_some_and(|details| details.input.is_some() || details.output.is_some()),
@@ -229,26 +253,58 @@ impl LlmClient {
                 retryable: false,
             }));
         };
+        let input_json = session.trace_messages_json(0, None);
         let (req, _) = prepare_completion_request(spec, &[], prompt, &history, None)?;
         let mut stream = self
             .model(spec, None)
             .stream(req)
             .map_err(GenError::from)
             .map_err(Box::new)?;
-        let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut on_delta).await?;
+        let turn_started_at_ms = now_epoch_ms();
+        let turn_instant = std::time::Instant::now();
+        let mut ttft_ms: Option<u64> = None;
+        let (text, reasoning) = watchdog::drain(&mut stream, spec.idle, &mut |delta| {
+            if ttft_ms.is_none() {
+                ttft_ms =
+                    Some(u64::try_from(turn_instant.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            on_delta(delta);
+        })
+        .await?;
         let response = stream
             .finish()
             .await
             .map_err(GenError::from)
             .map_err(Box::new)?;
+        let turn_ended_at_ms = now_epoch_ms().max(turn_started_at_ms);
         let usage = self.turn_usage(spec, &response);
         let served_model = Self::served_model(&response);
+        let upstream_provider = Self::upstream_provider(spec.service, &response);
         let request_id = response.provider_request_id.clone();
+        let generation_id = response.origin.response_id.clone();
         let complete_text = response.finish_reason() == Some(FinishReason::Stop)
             && !response
                 .choice
                 .iter()
                 .any(|part| matches!(part, AssistantContent::ToolCall(_)));
+        let turn_report = InferenceTurnReport {
+            turn_index: 0,
+            started_at_ms: turn_started_at_ms,
+            ended_at_ms: turn_ended_at_ms,
+            ttft_ms,
+            requested_service: spec.service.as_str().to_owned(),
+            requested_model: spec.model.clone(),
+            served_model: served_model.clone(),
+            served_provider: upstream_provider.clone(),
+            request_id: request_id.clone(),
+            provider_generation_id: generation_id.clone(),
+            usage: usage.clone(),
+            input_json,
+            reasoning: reasoning.clone(),
+            output_text: text.clone(),
+            tool_calls: Vec::new(),
+            tool_call_details: Vec::new(),
+        };
         log::debug!(
             model:% = spec.model,
             served_model = served_model.as_deref().unwrap_or(""),
@@ -256,7 +312,9 @@ impl LlmClient {
             complete_text,
             text_bytes = text.len(),
             input_tokens = usage.input_tokens,
-            output_tokens = usage.output_tokens;
+            output_tokens = usage.output_tokens,
+            cost_usd = usage.cost_usd,
+            cost_estimated = usage.cost_estimated;
             "llm single-shot completion finished"
         );
         Ok((
@@ -265,10 +323,11 @@ impl LlmClient {
                 reasoning,
                 usage: usage.clone(),
                 usage_steps: vec![usage],
-                upstream_provider: Self::upstream_provider(spec.service, &response),
+                inference_turns: vec![turn_report],
+                upstream_provider,
                 tool_turns: 0,
                 tool_calls: Vec::new(),
-                generation_id: response.origin.response_id,
+                generation_id,
                 served_model,
                 request_id,
             },

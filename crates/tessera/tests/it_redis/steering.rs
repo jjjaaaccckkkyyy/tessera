@@ -1544,7 +1544,13 @@ async fn production_path_trace_carries_tools_steering_and_spend() {
         trace_meta(&roots[0], "providerGenerationId"),
         json!("gen-mock-1")
     );
-    assert_eq!(trace_meta(&roots[0], "costUsd"), json!(0.000123));
+    let root_cost = trace_meta(&roots[0], "costUsd")
+        .as_f64()
+        .expect("root costUsd is numeric");
+    assert!(
+        (root_cost - 0.000246).abs() < 1e-9,
+        "root costUsd sums both model turns, got {root_cost}"
+    );
     let tools = exporter.roots(tessera::observability::TOOL_SPAN_NAME);
     assert_eq!(tools.len(), 1, "one observation span per executed call");
     assert_eq!(

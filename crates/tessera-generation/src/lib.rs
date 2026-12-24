@@ -20,7 +20,9 @@ pub use tessera_core::tools::{
     CallOutcome, TaskGate, ToolCall, ToolExecutor, ToolOutcome, ToolShrinkTelemetry, ToolSpec,
     error_observation, tool_definitions_size,
 };
-pub use tessera_core::types::{PromptSourceKind, ToolCallReport, Usage};
+pub use tessera_core::types::{
+    InferenceTurnReport, PromptSourceKind, ToolCallReport, TurnToolCall, Usage,
+};
 
 pub use tessera_llm::isoquant;
 pub use tessera_llm::prompt_cache;
@@ -28,7 +30,7 @@ pub use tessera_llm::{
     CostDetails, DEFAULT_ISOQUANT_BASE_URL, Delta, GenError, GenOutcome, GenSpec, Isoquant,
     IsoquantConfig, IsoquantModelPricing, IsoquantPricing, LlmClient, LoopResume, OpenRouterConfig,
     PromptCacheAnchors, Role, Turn, UserContentPart, apply_prompt_cache_breakpoints,
-    default_isoquant_pricing, estimate_cost, estimate_cost_details,
+    default_isoquant_pricing, estimate_cost, estimate_cost_details, parse_models_pricing,
     supports_explicit_cache_control,
 };
 

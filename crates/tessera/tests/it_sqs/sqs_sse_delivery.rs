@@ -90,6 +90,7 @@ async fn unregistered_sse_stream_is_poisoned_without_invoking_responder() {
             default_route: it_support::inference().default_route,
             store: None,
             usage: None,
+            durable_usage: None,
             compactor: None,
         },
         it_support::loopback::fast_knobs(),
@@ -159,6 +160,7 @@ async fn retried_settlement_uses_the_original_stored_reply() {
             default_route: it_support::inference().default_route,
             store: None,
             usage: None,
+            durable_usage: None,
             compactor: None,
         },
         DrainKnobs {
