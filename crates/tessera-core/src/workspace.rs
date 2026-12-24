@@ -282,7 +282,8 @@ pub fn derive_bot_handle<'a>(
         return base.to_owned();
     }
 
-    for suffix_num in 2u64.. {
+    let mut suffix_num = 2u64;
+    loop {
         let suffix = format!("-{suffix_num}");
         let max_prefix = MAX_BOT_HANDLE_LEN.saturating_sub(suffix.len());
         let prefix = base[..base.len().min(max_prefix)].trim_end_matches('-');
@@ -295,9 +296,8 @@ pub fn derive_bot_handle<'a>(
         if !is_reserved_bot_handle(&candidate) && !taken.contains(&candidate) {
             return candidate;
         }
+        suffix_num += 1;
     }
-
-    unreachable!("unbounded suffix loop always finds an unused handle")
 }
 
 /// Validates group thread participants: `MIN_GROUP_BOTS..=MAX_GROUP_BOTS`
@@ -748,7 +748,6 @@ mod tests {
         assert_eq!(derive_bot_handle("Everyone", []), "everyone-2");
         assert_eq!(derive_bot_handle("All", ["all-2"]), "all-3");
 
-        // Collision disambiguation ignores case and optional leading '@'
         assert_eq!(
             derive_bot_handle("Systems Builder", ["@Systems-Builder"]),
             "systems-builder-2"
@@ -762,7 +761,6 @@ mod tests {
             "teammate-3"
         );
 
-        // Max length respected even with collision suffix
         let long = "a".repeat(40);
         let first = derive_bot_handle(&long, []);
         assert_eq!(first.len(), MAX_BOT_HANDLE_LEN);
@@ -773,7 +771,6 @@ mod tests {
         assert!(second.ends_with("-2"));
         assert_eq!(normalize_bot_handle(&second).unwrap(), second);
 
-        // Trailing hyphen stripped cleanly before appending collision suffix
         let hyphen_edge = format!("{}-bc", "a".repeat(29));
         let edge_second = derive_bot_handle(&hyphen_edge, [hyphen_edge.as_str()]);
         assert_eq!(edge_second, format!("{}-2", "a".repeat(29)));

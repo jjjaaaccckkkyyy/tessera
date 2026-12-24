@@ -421,7 +421,7 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
 
         let registered = self.task_gate.task_accepted();
         let registered_now = registered && !accepted_before;
-        let blocked = available && !registered;
+        let blocked = !setup_only_bypass && available && !registered;
 
         let mcp_only = gate_substantive
             && calls.iter().all(|call| {
@@ -748,6 +748,16 @@ mod tests {
         (names, decision.turn_hint)
     }
 
+    struct RecordingPlanHook {
+        blocked: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl PlanHook for RecordingPlanHook {
+        fn on_tool_round(&self, round: &ToolRound<'_>) {
+            self.blocked.lock().unwrap().push(round.blocked);
+        }
+    }
+
     #[tokio::test]
     async fn setup_only_bypasses_task_gate_skips_tool_turn_and_hides_after_save() {
         let tools = test_tools();
@@ -763,7 +773,9 @@ mod tests {
             setup_calls: AtomicUsize::new(0),
             search_calls: AtomicUsize::new(0),
         };
-        let hook = NoopPlanHook;
+        let hook = RecordingPlanHook {
+            blocked: std::sync::Mutex::new(Vec::new()),
+        };
         let spec = test_spec();
         let mut policy: TesseraTurnPolicy<'_, _, NoBoundary> = TesseraTurnPolicy::new(
             &tools,
@@ -815,6 +827,11 @@ mod tests {
             _ => panic!("expected Continue"),
         }
         assert_eq!(executor.setup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *hook.blocked.lock().unwrap(),
+            vec![false],
+            "bypassed setup-only round must not emit blocked tool status"
+        );
 
         let (next_offered, next_hint) = offered_names(&mut policy, &spec, 0);
         assert!(
@@ -1014,7 +1031,6 @@ mod tests {
         let (next_offered, _) = offered_names(&mut policy, &spec, 0);
         assert!(next_offered.contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()));
 
-        // Now resubmit with valid register_task alongside both.
         let calls_with_reg = vec![
             call(
                 REGISTER_TASK_TOOL_NAME,

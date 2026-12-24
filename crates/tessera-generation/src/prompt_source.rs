@@ -2,7 +2,7 @@
 //!
 //! Source parity: `generation/prompts.ts` `createPromptSource` — the core
 //! walk (envelope selection, then the environment default, then the bundled
-//! template) shares one fetch budget, while persona, tools-guide, and identity
+//! template) runs under one fetch budget, while persona, tools-guide, and identity
 //! keep their own. Serving is on only while the Langfuse key pair is set;
 //! without it the bundled bodies serve and no client exists. A miss never
 //! fails a push: the level degrades behind a WARN, and an expired budget
@@ -239,8 +239,8 @@ impl PromptSource {
     }
 
     /// Resolve one push's global prompts: the core walk (envelope selection,
-    /// then the environment default, then bundled) runs under the shared
-    /// budget; persona, tools-guide, and identity keep their own budgets.
+    /// then the environment default, then bundled) runs under `budget`;
+    /// persona, tools-guide, and identity keep their own budgets.
     pub async fn resolve(
         &self,
         agent_name: Option<&str>,

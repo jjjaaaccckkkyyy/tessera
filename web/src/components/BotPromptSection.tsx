@@ -285,6 +285,25 @@ export function UnsavedChangesBar({
   );
 }
 
+export function canSavePrompt({
+  prompt,
+  draft,
+  busy,
+  loading,
+  maxBytes,
+}: {
+  prompt: AgentPromptResponse | null;
+  draft: string;
+  busy: boolean;
+  loading: boolean;
+  maxBytes?: number;
+}): boolean {
+  if (!prompt || busy || loading) return false;
+  const limit = maxBytes ?? (prompt.maxBytes || DEFAULT_AGENT_PROMPT_MAX_BYTES);
+  if (utf8ByteLength(draft) > limit) return false;
+  return draft !== prompt.body || prompt.status === "uninitialized";
+}
+
 export function PromptResetFooter({
   confirming,
   disabled,
@@ -323,10 +342,11 @@ export function PromptResetFooter({
           type="button"
           disabled={busy}
           onClick={onConfirmReset}
-          className="rounded-full px-3.5 py-1.5 text-[12px] font-bold disabled:opacity-45"
+          className="rounded-full border px-3.5 py-1.5 text-[12px] font-bold disabled:opacity-45"
           style={{
-            backgroundColor: "var(--status-error)",
-            color: "var(--accent-ink)",
+            backgroundColor: "var(--pastel-rose)",
+            borderColor: "var(--pastel-rose-border)",
+            color: "var(--pastel-rose-ink)",
           }}
         >
           {busy ? "Resetting…" : "Confirm reset"}

@@ -1246,6 +1246,32 @@
       "detail": "botId: must be at most 128 characters"
     },
     {
+      "name": "botId at the length limit",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"botId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "prompt": "hello there",
+        "generationId": "msg-1",
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "botId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "outlet": {
+          "service": "sse",
+          "target": {}
+        },
+        "sessionId": "default",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
+    },
+    {
       "name": "botId and allowAgentPromptSetup",
       "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"botId\":\"bot-1\",\"allowAgentPromptSetup\":false}",
       "normalized": {

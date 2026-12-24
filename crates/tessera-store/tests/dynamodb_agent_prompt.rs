@@ -41,17 +41,24 @@ async fn agent_prompt_store_live_dynamodb_cas_agent_init_reset_and_delete() {
         .await
         .expect("create context table");
 
+    let result = tokio::spawn(run_agent_prompt_store_test(client.clone(), table.clone())).await;
+    let _ = client.delete_table().table_name(&table).send().await;
+    match result {
+        Ok(()) => {}
+        Err(join_err) => std::panic::resume_unwind(join_err.into_panic()),
+    }
+}
+
+async fn run_agent_prompt_store_test(client: Client, table: String) {
     let keys = Keys::with_prefix(&format!(
         "t82-{}:",
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
     let store = AgentPromptStore::dynamodb(client.clone(), &table, keys.clone());
 
-    // Synthetic rev-0 read on missing row.
     let missing = store.get("owner-1", "bot-a").await.unwrap();
     assert_eq!(missing, AgentPromptRecord::uninitialized());
 
-    // Deliberate empty save from rev 0 sets status=set, origin=user, rev=1 and no TTL attribute.
     let empty_save = store
         .set_by_user("owner-1", "bot-a", "", 0, 1_000)
         .await
@@ -78,14 +85,12 @@ async fn agent_prompt_store_live_dynamodb_cas_agent_init_reset_and_delete() {
         "agent prompt items must never carry a TTL attribute"
     );
 
-    // CAS mismatch from rev 0 returns fresh current record (rev 1).
     let conflict = store
         .set_by_user("owner-1", "bot-a", "stale", 0, 1_001)
         .await
         .unwrap_err();
     assert!(matches!(conflict, AgentPromptStoreError::Conflict(cur) if cur == empty_save));
 
-    // Lawful max-byte save succeeds from rev 1 -> rev 2.
     let max_body = "x".repeat(AGENT_PROMPT_MAX_BYTES);
     let saved_max = store
         .set_by_user("owner-1", "bot-a", &max_body, 1, 1_002)
@@ -94,20 +99,17 @@ async fn agent_prompt_store_live_dynamodb_cas_agent_init_reset_and_delete() {
     assert_eq!(saved_max.revision, 2);
     assert_eq!(saved_max.body.len(), AGENT_PROMPT_MAX_BYTES);
 
-    // Exceeding max bytes fails validation before hitting DynamoDB.
     let too_large = "x".repeat(AGENT_PROMPT_MAX_BYTES + 1);
     assert!(matches!(
         store.set_by_user("owner-1", "bot-a", &too_large, 2, 1_003).await,
         Err(AgentPromptStoreError::TooLarge(n)) if n == AGENT_PROMPT_MAX_BYTES + 1
     ));
 
-    // Agent write rejected while status=set.
     assert!(matches!(
         store.set_by_agent("owner-1", "bot-a", "auto", 1_004).await,
         Err(AgentPromptStoreError::AlreadyInitialized)
     ));
 
-    // Reset updates in place (never deletes), clears origin/body, increments rev 2 -> 3.
     let reset = store.reset("owner-1", "bot-a", 2, 1_005).await.unwrap();
     assert_eq!(
         reset,
@@ -120,7 +122,6 @@ async fn agent_prompt_store_live_dynamodb_cas_agent_init_reset_and_delete() {
         }
     );
 
-    // Verify item still exists in DynamoDB with origin removed and revision=3 (no ABA).
     let reset_raw = client
         .get_item()
         .table_name(&table)
@@ -135,18 +136,15 @@ async fn agent_prompt_store_live_dynamodb_cas_agent_init_reset_and_delete() {
     assert!(!reset_raw.contains_key("origin"));
     assert_eq!(reset_raw.get("revision").unwrap().as_n().unwrap(), "3");
 
-    // Stale reset CAS returns Conflict(rev 3).
     let reset_conflict = store.reset("owner-1", "bot-a", 2, 1_006).await.unwrap_err();
     assert!(matches!(reset_conflict, AgentPromptStoreError::Conflict(cur) if cur == reset));
 
-    // Stale user write against rev 0 after reset is rejected (ABA prevented).
     let aba_conflict = store
         .set_by_user("owner-1", "bot-a", "aba", 0, 1_007)
         .await
         .unwrap_err();
     assert!(matches!(aba_conflict, AgentPromptStoreError::Conflict(cur) if cur == reset));
 
-    // Agent write rejects blank/whitespace-only bodies.
     assert!(matches!(
         store
             .set_by_agent("owner-1", "bot-a", "  \t\n ", 1_008)
@@ -154,7 +152,6 @@ async fn agent_prompt_store_live_dynamodb_cas_agent_init_reset_and_delete() {
         Err(AgentPromptStoreError::BlankBody)
     ));
 
-    // Agent write succeeds when uninitialized, advancing rev 3 -> 4.
     let agent_after_reset = store
         .set_by_agent("owner-1", "bot-a", "Fresh agent prompt", 1_009)
         .await
@@ -170,7 +167,6 @@ async fn agent_prompt_store_live_dynamodb_cas_agent_init_reset_and_delete() {
         }
     );
 
-    // Agent write on brand-new (missing) row initializes rev 0 -> 1.
     let agent_first = store
         .set_by_agent("owner-1", "bot-b", "First-touch prompt", 1_010)
         .await
@@ -180,12 +176,10 @@ async fn agent_prompt_store_live_dynamodb_cas_agent_init_reset_and_delete() {
     assert_eq!(agent_first.origin, Some(AgentPromptOrigin::Agent));
     assert_eq!(agent_first.body, "First-touch prompt");
 
-    // Reset on missing row with expected_revision=0 writes rev=1 uninitialized.
     let reset_missing = store.reset("owner-1", "bot-c", 0, 1_011).await.unwrap();
     assert_eq!(reset_missing.revision, 1);
     assert_eq!(reset_missing.status, AgentPromptStatus::Uninitialized);
 
-    // Delete is idempotent and restores synthetic rev-0 read.
     store.delete("owner-1", "bot-a").await.unwrap();
     store.delete("owner-1", "bot-a").await.unwrap();
     assert_eq!(

@@ -81,10 +81,10 @@ pub async fn run(args: McpServerArgs) -> anyhow::Result<()> {
     let workspace_deps = WorkspaceDeps::new(
         workspace_store,
         context_store,
+        agent_prompt_store,
         config.routine_min_interval_secs,
         config.routine_poll_interval_ms,
-    )
-    .with_agent_prompts(agent_prompt_store);
+    );
     let steering = SteeringDeps {
         redis: redis.clone(),
         keys: keys.clone(),

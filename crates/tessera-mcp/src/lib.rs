@@ -27,9 +27,9 @@ pub const SUPPORTED_REVISIONS: &[&str] = &[
 ];
 
 /// Tool names Tessera owns: an MCP server may not bind them.
-/// Source parity: `driver.ts` `isReservedMcpToolName` — the fetch tool and
-/// task registration (plus Tessera's retired working-line name) never bind
-/// from a server listing.
+/// Source parity: `driver.ts` `isReservedMcpToolName` — `register_task`,
+/// `report_plan`, `set_agent_prompt`, and `web_fetch` never bind from a server
+/// listing.
 pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "register_task",
     "report_plan",

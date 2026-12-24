@@ -12,6 +12,7 @@ import {
   PromptResetFooter,
   PromptStatusBanner,
   UnsavedChangesBar,
+  canSavePrompt,
   formatByteCount,
   getPromptBannerDescriptor,
   utf8ByteLength,
@@ -180,7 +181,44 @@ describe("BotPromptSection helpers and UI", () => {
     );
     expect(confirmHtml).toContain("Cancel");
     expect(confirmHtml).toContain("Confirm reset");
-    expect(confirmHtml).toContain("var(--status-error)");
+    expect(confirmHtml).toContain("var(--pastel-rose)");
+    expect(confirmHtml).toContain("var(--pastel-rose-border)");
+    expect(confirmHtml).toContain("var(--pastel-rose-ink)");
+  });
+
+  it("allows saving a blank prompt while uninitialized and disables unchanged set prompts", () => {
+    const uninitialized = makePrompt({
+      status: "uninitialized",
+      body: "",
+      origin: null,
+      revision: 0,
+      updatedAtMs: 0,
+    });
+    expect(
+      canSavePrompt({ prompt: uninitialized, draft: "", busy: false, loading: false }),
+    ).toBe(true);
+    expect(
+      canSavePrompt({ prompt: uninitialized, draft: "", busy: true, loading: false }),
+    ).toBe(false);
+    expect(
+      canSavePrompt({ prompt: uninitialized, draft: "", busy: false, loading: true }),
+    ).toBe(false);
+
+    const setPrompt = makePrompt({ status: "set", body: "Be concise.", origin: "user", revision: 1 });
+    expect(
+      canSavePrompt({ prompt: setPrompt, draft: "Be concise.", busy: false, loading: false }),
+    ).toBe(false);
+    expect(
+      canSavePrompt({ prompt: setPrompt, draft: "Be direct.", busy: false, loading: false }),
+    ).toBe(true);
+    expect(
+      canSavePrompt({
+        prompt: setPrompt,
+        draft: "a".repeat(DEFAULT_AGENT_PROMPT_MAX_BYTES + 1),
+        busy: false,
+        loading: false,
+      }),
+    ).toBe(false);
   });
 
   it("renders BotPromptTab loading, error+retry, and editable states cleanly", () => {

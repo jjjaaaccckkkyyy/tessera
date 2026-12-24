@@ -384,13 +384,7 @@ impl Responder for GenerationResponder {
         if resolved.routes.is_empty() {
             return Err(AttemptError::permanent("no inference routes"));
         }
-        // Hydrate the per-Bot Agent prompt when `botId` is present; store read
-        // errors abort the attempt retryably so Drain leaves the SQS message
-        // for visibility redelivery. Missing, uninitialized, or blank records
-        // are non-fatal. When `Uninitialized` and `allowAgentPromptSetup` is
-        // true, inject transient bundled bootstrap guidance with no provenance
-        // and arm the one-shot `set_agent_prompt` tool.
-        let (agent_prompt_body, agent_prompt_provenance, agent_prompt_setup_armed) = match (
+        let (agent_prompt_body, agent_prompt_provenance, agent_prompt_tool) = match (
             envelope.bot_id(),
             self.agent_prompts.as_ref(),
         ) {
@@ -407,7 +401,7 @@ impl Responder for GenerationResponder {
                 match record.status {
                     tessera_core::types::AgentPromptStatus::Set => {
                         if record.body.trim().is_empty() {
-                            (None, None, false)
+                            (None, None, None)
                         } else {
                             let prov = record.origin.map(|origin| {
                                 crate::observability::AgentPromptProvenance::from_body(
@@ -416,7 +410,7 @@ impl Responder for GenerationResponder {
                                     &record.body,
                                 )
                             });
-                            (Some(record.body), prov, false)
+                            (Some(record.body), prov, None)
                         }
                     }
                     tessera_core::types::AgentPromptStatus::Uninitialized => {
@@ -424,15 +418,19 @@ impl Responder for GenerationResponder {
                             (
                                 Some(prompts::AGENT_PROMPT_SETUP_GUIDANCE.to_owned()),
                                 None,
-                                true,
+                                Some(AgentPromptToolExecutor {
+                                    store: store.clone(),
+                                    owner_id: envelope.agent_id().to_owned(),
+                                    bot_id: bot_id.to_owned(),
+                                }),
                             )
                         } else {
-                            (None, None, false)
+                            (None, None, None)
                         }
                     }
                 }
             }
-            _ => (None, None, false),
+            _ => (None, None, None),
         };
         // Source parity: `agent.ts` `gordon` — the SQS delivery count is the
         // attempt number across redeliveries; off the queue it stays
@@ -539,21 +537,9 @@ impl Responder for GenerationResponder {
         if task.is_some() {
             tools.insert(0, crate::task::register_task_tool_spec());
         }
-        let agent_prompt_tool = if agent_prompt_setup_armed {
-            match (envelope.bot_id(), self.agent_prompts.as_ref()) {
-                (Some(bot_id), Some(store)) => {
-                    tools.push(tessera_core::tools::set_agent_prompt_tool_spec());
-                    Some(AgentPromptToolExecutor {
-                        store: store.clone(),
-                        owner_id: envelope.agent_id().to_owned(),
-                        bot_id: bot_id.to_owned(),
-                    })
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        if agent_prompt_tool.is_some() {
+            tools.push(tessera_core::tools::set_agent_prompt_tool_spec());
+        }
         // The working-line tool rides beside the other built-ins when the
         // tasks seam is wired and reporting resolves on for the push: the
         // knob wins, and `reportPlan: false` opts the push out.

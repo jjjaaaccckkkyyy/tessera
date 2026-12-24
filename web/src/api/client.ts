@@ -6,6 +6,7 @@
 
 import { getTokens, isTokenExpiringSoon, refreshTokens } from "../auth/tokenStore";
 import type {
+  AgentPromptConflictBody,
   AgentPromptResponse,
   BotInput,
   BotRecord,
@@ -59,6 +60,12 @@ function isAgentPromptResponse(value: unknown): value is AgentPromptResponse {
     typeof v.updatedAtMs === "number" &&
     typeof v.maxBytes === "number"
   );
+}
+
+function isAgentPromptConflictBody(value: unknown): value is AgentPromptConflictBody {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.error === "string" && isAgentPromptResponse(v.current);
 }
 
 interface ParsedError {
@@ -124,17 +131,11 @@ async function apiFetch<T>(
 
   if (!resp.ok) {
     const parsed = await parseError(resp);
-    if (
-      resp.status === 409 &&
-      parsed.data &&
-      typeof parsed.data === "object" &&
-      "current" in parsed.data &&
-      isAgentPromptResponse((parsed.data as { current?: unknown }).current)
-    ) {
+    if (resp.status === 409 && isAgentPromptConflictBody(parsed.data)) {
       throw new AgentPromptConflictError(
         resp.status,
         parsed.message,
-        (parsed.data as { current: AgentPromptResponse }).current,
+        parsed.data.current,
         parsed.data,
       );
     }

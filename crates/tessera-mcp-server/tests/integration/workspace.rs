@@ -104,10 +104,10 @@ fn setup(routine_min_interval_secs: u64, start_scheduler: bool) -> TestHarness {
     let ws_deps = WorkspaceDeps::new(
         workspace.clone(),
         context.clone(),
+        agent_prompts.clone(),
         routine_min_interval_secs,
         100,
-    )
-    .with_agent_prompts(agent_prompts.clone());
+    );
     let app = if start_scheduler {
         build_router_with_workspace_and_scheduler(deps, ws_deps)
     } else {
@@ -548,7 +548,6 @@ async fn bot_crud_duplicate_handle_and_idempotent_seed() {
 async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     let h = setup(60, false);
 
-    // Omitted handle derives normalized slug from name
     let first = send_authed(
         &h.app,
         "POST",
@@ -564,7 +563,6 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     assert_eq!(first_json["bot"]["role"], "Summarizer");
     assert!(first_json["bot"].get("instructions").is_none());
 
-    // Duplicate name auto-disambiguates with -2, then -3
     let second = send_authed(
         &h.app,
         "POST",
@@ -589,7 +587,6 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     assert_eq!(third.status(), StatusCode::CREATED);
     assert_eq!(body_json(third).await["bot"]["handle"], "field-notes-3");
 
-    // Non-ASCII name falls back to valid teammate handle
     let unicode = send_authed(
         &h.app,
         "POST",
@@ -602,7 +599,6 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     assert_eq!(unicode.status(), StatusCode::CREATED);
     assert_eq!(body_json(unicode).await["bot"]["handle"], "teammate");
 
-    // Explicit valid handle works and normalizes
     let explicit = send_authed(
         &h.app,
         "POST",
@@ -617,7 +613,6 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     assert_eq!(explicit_json["bot"]["handle"], "custom_ops");
     let explicit_id = explicit_json["bot"]["botId"].as_str().unwrap().to_owned();
 
-    // Explicit empty or invalid handle fails 400
     for bad in ["", "   ", "bad!", "everyone"] {
         let resp = send_authed(
             &h.app,
@@ -635,7 +630,6 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
         );
     }
 
-    // PATCH works without instructions and omits instructions from response
     let patched = send_authed(
         &h.app,
         "PATCH",
@@ -1117,7 +1111,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
 
     let h = setup(60, false);
 
-    // CORS preflight allows PUT specifically on the prompt route.
     let preflight = h
         .app
         .clone()
@@ -1157,7 +1150,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     let prompt_uri = format!("/v1/workspace/bots/{bot_id}/prompt");
     let reset_uri = format!("/v1/workspace/bots/{bot_id}/prompt/reset");
 
-    // Unknown bot -> 404 on GET, PUT, and reset; cross-owner bot -> 404.
     for (method, uri, body) in [
         ("GET", "/v1/workspace/bots/no-such-bot/prompt", None),
         (
@@ -1181,7 +1173,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri} {sub}");
     }
 
-    // Scope enforcement: Read can GET, cannot PUT or reset.
     let get_read = send_authed(&h.app, "GET", &prompt_uri, "agent-p", "tasks:read", None).await;
     assert_eq!(get_read.status(), StatusCode::OK);
     let initial = body_json(get_read).await;
@@ -1215,7 +1206,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     .await;
     assert_eq!(reset_denied.status(), StatusCode::FORBIDDEN);
 
-    // Oversized body -> 400.
     let too_big = "z".repeat(AGENT_PROMPT_MAX_BYTES + 1);
     let bad = send_authed(
         &h.app,
@@ -1228,7 +1218,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     .await;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    // Deliberate empty save from rev 0 -> 200, status=set, origin=user, rev=1.
     let empty_save = send_authed(
         &h.app,
         "PUT",
@@ -1246,7 +1235,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     assert_eq!(empty_json["revision"], 1);
     assert_eq!(empty_json["maxBytes"], AGENT_PROMPT_MAX_BYTES);
 
-    // Lawful max-byte save from rev 1 -> rev 2.
     let exact = "b".repeat(AGENT_PROMPT_MAX_BYTES);
     let saved = send_authed(
         &h.app,
@@ -1265,7 +1253,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
         AGENT_PROMPT_MAX_BYTES
     );
 
-    // Stale PUT -> 409 Conflict with fresh `current`.
     let conflict = send_authed(
         &h.app,
         "PUT",
@@ -1280,7 +1267,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     assert!(conflict_json["error"].is_string());
     assert_eq!(conflict_json["current"], saved_json);
 
-    // Update-in-place reset from rev 2 -> rev 3, status=uninitialized, origin=null, body="".
     let reset = send_authed(
         &h.app,
         "POST",
@@ -1298,7 +1284,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     assert!(reset_json["origin"].is_null());
     assert_eq!(reset_json["revision"], 3);
 
-    // Stale reset -> 409 Conflict with fresh `current`.
     let reset_conflict = send_authed(
         &h.app,
         "POST",
@@ -1312,7 +1297,6 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     let reset_conflict_json = body_json(reset_conflict).await;
     assert_eq!(reset_conflict_json["current"], reset_json);
 
-    // Deleting the Bot also deletes its stored Agent prompt row.
     let del = send_authed(
         &h.app,
         "DELETE",

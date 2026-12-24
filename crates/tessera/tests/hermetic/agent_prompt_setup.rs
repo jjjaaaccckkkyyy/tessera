@@ -331,14 +331,12 @@ async fn armed_turn_injects_guidance_exposes_tool_saves_hides_next_round_and_act
     .await
     .expect("turn 1 delivers");
 
-    // Verify turn 1 record saved as Agent rev 1.
     let stored = store.get("owner-1", "bot-atlas").await.unwrap();
     assert_eq!(stored.status, AgentPromptStatus::Set);
     assert_eq!(stored.origin, Some(AgentPromptOrigin::Agent));
     assert_eq!(stored.revision, 1);
     assert_eq!(stored.body, saved_body);
 
-    // Verify turn 1 trace omits AgentPromptProvenance (guidance was transient).
     let roots1 = exporter_turn1.roots("tessera.generation");
     assert_eq!(roots1.len(), 1);
     for key in [
@@ -355,9 +353,7 @@ async fn armed_turn_injects_guidance_exposes_tool_saves_hides_next_round_and_act
     let reqs = requests.lock().unwrap().clone();
     assert_eq!(reqs.len(), 2, "turn 1 makes two model calls");
 
-    // Round 1 wire assertions: prompt order, breakpoint 2, tool offered.
     let msgs0 = reqs[0]["messages"].as_array().unwrap();
-    // 0: core, 1: persona, 2: tools_guide, 3: identity, 4: guidance (agent_prompt slot), 5: systemMessage, 6: summary, 7: user
     assert_eq!(content_text(&msgs0[4]), AGENT_PROMPT_SETUP_GUIDANCE);
     assert_eq!(
         msgs0[4]["content"].as_array().unwrap().last().unwrap()["cache_control"],
@@ -367,7 +363,6 @@ async fn armed_turn_injects_guidance_exposes_tool_saves_hides_next_round_and_act
     assert_eq!(content_text(&msgs0[6]), "PRIOR SUMMARY");
     assert!(offered_tool_names(&reqs[0]).contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()));
 
-    // Round 2 wire assertions: exact JSON payload, tool hidden, system prompt unchanged, tool_turns still 0.
     assert!(
         !offered_tool_names(&reqs[1]).contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()),
         "set_agent_prompt must be hidden after save"
@@ -398,7 +393,6 @@ async fn armed_turn_injects_guidance_exposes_tool_saves_hides_next_round_and_act
         r#"{"status":"saved","revision":1,"note":"Prompt saved and will apply starting on the next turn."}"#
     );
 
-    // Turn 2: saved prompt hydrates, guidance and tool absent, AgentPromptProvenance emitted.
     let exporter_turn2 = MemoryExporter::default();
     let wire2 = json!({
         "v": 1,

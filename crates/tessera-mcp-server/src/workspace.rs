@@ -80,10 +80,10 @@ impl WorkspaceDeps {
     pub fn new(
         workspace: WorkspaceStore,
         context: ContextStore,
+        agent_prompts: AgentPromptStore,
         routine_min_interval_secs: u64,
         routine_poll_interval_ms: u64,
     ) -> Self {
-        let agent_prompts = AgentPromptStore::memory(workspace.keys().clone());
         Self {
             workspace,
             context,
@@ -92,11 +92,6 @@ impl WorkspaceDeps {
             routine_poll_interval_ms: routine_poll_interval_ms.max(100),
             routine_targets: Arc::new(Mutex::new(HashMap::new())),
         }
-    }
-
-    pub fn with_agent_prompts(mut self, agent_prompts: AgentPromptStore) -> Self {
-        self.agent_prompts = agent_prompts;
-        self
     }
 
     fn record_routine_target(&self, agent_id: &str, routine_id: &str, identity: &VerifiedIdentity) {
@@ -656,7 +651,6 @@ async fn delete_bot<I: Inlet>(
         .get_bot(&identity.agent_id, &bot_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
-    // Delete the TTL-less prompt row first so a failed delete remains retryable via DELETE.
     ws.agent_prompts
         .delete(&identity.agent_id, &bot_id)
         .await
@@ -664,10 +658,6 @@ async fn delete_bot<I: Inlet>(
     ws.workspace.delete_bot(&identity.agent_id, &bot_id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
-
-// ---------------------------------------------------------------------------
-// Per-Bot Agent Prompts
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

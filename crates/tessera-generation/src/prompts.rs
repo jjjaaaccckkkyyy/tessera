@@ -87,7 +87,7 @@ pub const BUNDLED_IDENTITY_TEMPLATE: &str = "{{#agentName}}You are {{agentName}}
 /// Bundled-only transient bootstrap guidance injected into the empty
 /// `agent_prompt` slot when a workspace Bot is `uninitialized` and
 /// `allowAgentPromptSetup` is `true` (never served from Langfuse). Reuses the
-/// Name and Role already placed in `systemMessage` by `build_bot_system_message`.
+/// Name and Role already placed in `systemMessage`.
 pub const AGENT_PROMPT_SETUP_GUIDANCE: &str = r#"## First-time setup
 Your durable Agent prompt has not been set yet. Use the Name and Role in your system message below to author it once with `set_agent_prompt`.
 - On a bare greeting, ask 1 to 2 brief clarifying questions about how they want you to work before saving the prompt with `set_agent_prompt`.

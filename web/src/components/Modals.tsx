@@ -21,6 +21,7 @@ import {
   DEFAULT_AGENT_PROMPT_MAX_BYTES,
   InitialPromptDisclosure,
   PromptResetFooter,
+  canSavePrompt,
   utf8ByteLength,
 } from "./BotPromptSection";
 import { ErrorBanner } from "./ErrorBanner";
@@ -139,13 +140,11 @@ export function BotFormModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Create-mode optional manual initial prompt
   const [manualPromptOpen, setManualPromptOpen] = useState(false);
   const [initialPrompt, setInitialPrompt] = useState("");
   const initialPromptOverLimit =
     utf8ByteLength(initialPrompt) > DEFAULT_AGENT_PROMPT_MAX_BYTES;
 
-  // Edit-mode Prompt tab state
   const [prompt, setPrompt] = useState<AgentPromptResponse | null>(null);
   const [promptDraft, setPromptDraft] = useState(initialPromptDraft ?? "");
   const [promptLoading, setPromptLoading] = useState(Boolean(bot));
@@ -161,6 +160,13 @@ export function BotFormModal({
   const promptDirty = bot !== null && prompt !== null && promptDraft !== prompt.body;
   const promptMaxBytes = prompt?.maxBytes || DEFAULT_AGENT_PROMPT_MAX_BYTES;
   const promptOverLimit = utf8ByteLength(promptDraft) > promptMaxBytes;
+  const promptCanSave = canSavePrompt({
+    prompt,
+    draft: promptDraft,
+    busy: promptBusy,
+    loading: promptLoading,
+    maxBytes: promptMaxBytes,
+  });
 
   const fetchPrompt = useCallback(
     async (opts?: { preserveDraft?: boolean }) => {
@@ -440,9 +446,7 @@ export function BotFormModal({
                 </button>
                 <button
                   type="button"
-                  disabled={
-                    promptBusy || promptLoading || !prompt || promptOverLimit || !promptDirty
-                  }
+                  disabled={!promptCanSave}
                   onClick={() => void handleSavePrompt()}
                   className="pixar-btn pixar-primary rounded-full px-5 py-2 text-[13px] font-bold disabled:opacity-45"
                 >

@@ -467,8 +467,6 @@ async fn agent_prompt_hydrates_in_order_anchors_breakpoint_2_and_emits_provenanc
 
     let (_, req_body) = server.recorded.last().await;
     let messages = req_body["messages"].as_array().unwrap();
-    // 0: core, 1: persona, 2: tools_guide (global breakpoint), 3: identity,
-    // 4: agent_prompt (agent breakpoint 2), 5: systemMessage, 6: summary, 7: user.
     assert_eq!(messages[0]["role"], "system");
     assert_eq!(messages[1]["role"], "system");
     assert_eq!(messages[2]["role"], "system");
@@ -536,8 +534,6 @@ async fn missing_uninitialized_and_blank_agent_prompts_are_non_fatal_and_omit_pr
     let server = mock_openai::start().await;
     let keys = tessera::keys::Keys::with_prefix("t85-empty:");
     let store = tessera::agent_prompt::AgentPromptStore::memory(keys);
-    // Bot "bot-uninit" is set then reset to Uninitialized; "bot-blank" is deliberately blank;
-    // "bot-missing" has no row at all.
     let s1 = store
         .set_by_user("agent-empty", "bot-uninit", "old", 0, 10)
         .await
@@ -639,7 +635,6 @@ async fn agent_prompt_store_error_fails_retryably_and_absent_bot_id_skips_store(
     )
     .with_agent_prompts(failing_store);
 
-    // With botId present, store read error MUST fail retryably.
     let with_bot = validate_envelope(
         &json!({
             "v": 1,
@@ -669,7 +664,6 @@ async fn agent_prompt_store_error_fails_retryably_and_absent_bot_id_skips_store(
         "expected Retryable, got {err:?}"
     );
 
-    // Without botId, hydration is skipped and the failing store is never called.
     let without_bot = validate_envelope(
         &json!({
             "v": 1,
