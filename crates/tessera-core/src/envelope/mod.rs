@@ -1374,7 +1374,7 @@ fn search() -> Schema {
     pre(
         removed_max_rounds,
         strict(vec![
-            opt("provider", array(entry, vec![SizeCheck::Min(1)])),
+            opt("provider", array(entry, vec![])),
             opt(
                 "content",
                 strict(vec![

@@ -49,6 +49,32 @@ pub struct SearchConfig {
     pub octen_base_url: String,
 }
 
+impl SearchConfig {
+    /// Whether `slug` has a non-blank API key configured on the worker.
+    pub fn has_provider_key(&self, slug: &str) -> bool {
+        let key = match slug {
+            "brave" => self.brave_api_key.as_deref(),
+            "exa" => self.exa_api_key.as_deref(),
+            "firecrawl" => self.firecrawl_api_key.as_deref(),
+            "octen" => self.octen_api_key.as_deref(),
+            _ => None,
+        };
+        key.is_some_and(|k| !k.trim().is_empty())
+    }
+
+    /// Allowed, implemented providers that have a non-blank API key
+    /// configured, in operator allowlist order.
+    pub fn configured_providers(&self) -> Vec<String> {
+        self.provider_allowlist
+            .iter()
+            .filter(|slug| {
+                IMPLEMENTED_PROVIDERS.contains(&slug.as_str()) && self.has_provider_key(slug)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 impl std::fmt::Debug for SearchConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SearchConfig")
@@ -905,7 +931,10 @@ pub fn search_tool_definition(with_content: bool) -> Value {
     })
 }
 
-/// Bind the push's search selection: allowlist filtering, ask resolution,
+/// Bind the push's search selection: an unset `search` field binds snippet
+/// search across allowed, implemented providers with a non-blank API key in
+/// allowlist order, `provider: []` unbinds without warnings even when other
+/// fields are set, and explicit asks run allowlist filtering, ask resolution,
 /// the content gate, the domain cap, and per-entry capability checks. `None`
 /// soft-unbinds the tool for the push; the reply still delivers.
 pub fn bind_search(
@@ -916,8 +945,23 @@ pub fn bind_search(
     let mut warnings = Vec::new();
     let search = envelope.search();
     let Some(search) = search.as_ref() else {
-        return (None, warnings);
+        let configured = config.configured_providers();
+        if configured.is_empty() {
+            return (None, warnings);
+        }
+        return (
+            Some(BoundSearch {
+                with_content: false,
+                content_budget: None,
+                ladder: configured.into_iter().map(LadderEntry::Single).collect(),
+                ask: None,
+            }),
+            warnings,
+        );
     };
+    if search.provider.as_deref().is_some_and(<[_]>::is_empty) {
+        return (None, warnings);
+    }
     let (ladder, misses) = resolve_search_ladder(config, Some(search));
     for slug in misses {
         warnings.push(BindWarning::new(
