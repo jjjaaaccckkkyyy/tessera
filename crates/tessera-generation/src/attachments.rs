@@ -176,6 +176,9 @@ pub fn estimate_parts_bytes(parts: &[UserContentPart]) -> usize {
 /// compaction summarizer: strip ambient `<system-reminder>` blocks and replace
 /// inline base64 data URLs with concise omission stubs.
 pub fn sanitize_content_for_compaction(content: &Value) -> Value {
+    if let Some(text) = content.as_str() {
+        return Value::String(tessera_core::ambient::strip_ephemeral_reminders(text));
+    }
     let Some(parts) = content.as_array() else {
         return content.clone();
     };
@@ -189,9 +192,20 @@ pub fn sanitize_content_for_compaction(content: &Value) -> Value {
         let part_type = obj.get("type").and_then(Value::as_str);
         if part_type == Some("text")
             && let Some(text) = obj.get("text").and_then(Value::as_str)
-            && super::prompts::is_ambient_block_text(text)
         {
-            continue;
+            if tessera_core::ambient::is_ephemeral_reminder_text(text) {
+                continue;
+            }
+            let stripped = tessera_core::ambient::strip_ephemeral_reminders(text);
+            if stripped != text {
+                if stripped.is_empty() {
+                    continue;
+                }
+                let mut next = obj.clone();
+                next.insert("text".into(), Value::String(stripped));
+                out.push(Value::Object(next));
+                continue;
+            }
         }
         if part_type == Some("image_url")
             && let Some(image_url) = obj.get("image_url")

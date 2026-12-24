@@ -302,6 +302,7 @@ impl LlmClient {
             input_json,
             reasoning: reasoning.clone(),
             output_text: text.clone(),
+            available_tools: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_details: Vec::new(),
         };

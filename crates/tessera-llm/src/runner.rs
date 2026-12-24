@@ -247,6 +247,8 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                         .iter()
                         .map(|t| t.name.clone())
                         .collect();
+                    let available_tools: Vec<ToolSpec> =
+                        decision.offered_tools.iter().map(|t| (*t).clone()).collect();
                     let turn_input_json = (state.next_turn_index > 0)
                         .then(|| {
                             state.session.trace_messages_json(
@@ -344,6 +346,7 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                         input_json: turn_input_json,
                         reasoning: reasoning.clone(),
                         output_text: text.clone(),
+                        available_tools,
                         tool_calls: emitted_tool_calls,
                         tool_call_details,
                     });

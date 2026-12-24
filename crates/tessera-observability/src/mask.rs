@@ -170,23 +170,50 @@ fn mask_ambient_value(value: &Value) -> Value {
     }
 }
 
-/// Mask one decoded export value: the ambient member, message `content`, and
-/// `text` parts shaped like the handler's own frames. Returns the masked
-/// value, preserving identity when nothing changed.
-fn mask_export_value(value: &Value, parent_key: Option<&str>) -> Value {
+/// Rewrite one decoded export value: optionally mask the `ambient` member,
+/// plus message `content` and `text` parts shaped like the handler's own
+/// frames. Preserves equality when nothing changed.
+fn rewrite_export_value(
+    value: &Value,
+    parent_key: Option<&str>,
+    mask_ambient_obj: bool,
+    separate_quoted_parts: bool,
+    rewrite_text: &impl Fn(&str) -> String,
+) -> Value {
     match value {
         Value::Array(members) => {
             let mut changed = false;
+            let last_idx = members.len().saturating_sub(1);
             let next: Vec<Value> = members
                 .iter()
-                .map(|member| {
-                    let masked = if parent_key == Some("messages") && member.is_string() {
-                        Value::String(mask_ambient_block_text(member.as_str().unwrap()))
+                .enumerate()
+                .map(|(index, member)| {
+                    let mut rewritten = if parent_key == Some("messages") && member.is_string() {
+                        Value::String(rewrite_text(member.as_str().unwrap()))
                     } else {
-                        mask_export_value(member, parent_key)
+                        rewrite_export_value(
+                            member,
+                            parent_key,
+                            mask_ambient_obj,
+                            separate_quoted_parts,
+                            rewrite_text,
+                        )
                     };
-                    changed |= masked != *member;
-                    masked
+                    // Langfuse's toIOPreview joins all-text content arrays with ""
+                    // and CommonMark treats a single newline as lazy blockquote
+                    // continuation, so terminate non-final quoted parts with "\n\n".
+                    if separate_quoted_parts
+                        && parent_key == Some("content")
+                        && index < last_idx
+                        && rewritten != *member
+                        && let Value::Object(obj) = &mut rewritten
+                        && let Some(Value::String(text)) = obj.get_mut("text")
+                        && !text.ends_with("\n\n")
+                    {
+                        text.push_str("\n\n");
+                    }
+                    changed |= rewritten != *member;
+                    rewritten
                 })
                 .collect();
             if changed {
@@ -199,24 +226,30 @@ fn mask_export_value(value: &Value, parent_key: Option<&str>) -> Value {
             let mut changed = false;
             let mut next = serde_json::Map::with_capacity(members.len());
             for (key, member) in members {
-                let masked = if key == "ambient" {
+                let rewritten = if mask_ambient_obj && key == "ambient" {
                     mask_ambient_value(member)
                 } else if key == "content" && member.is_string() {
-                    Value::String(mask_ambient_block_text(member.as_str().unwrap()))
+                    Value::String(rewrite_text(member.as_str().unwrap()))
                 } else if key == "text" && member.is_string() {
                     let shaped = members.get("type").is_some_and(|kind| kind == "text")
                         || members.contains_key("generationInfo")
                         || members.contains_key("message");
                     if shaped {
-                        Value::String(mask_ambient_block_text(member.as_str().unwrap()))
+                        Value::String(rewrite_text(member.as_str().unwrap()))
                     } else {
                         member.clone()
                     }
                 } else {
-                    mask_export_value(member, Some(key))
+                    rewrite_export_value(
+                        member,
+                        Some(key),
+                        mask_ambient_obj,
+                        separate_quoted_parts,
+                        rewrite_text,
+                    )
                 };
-                changed |= masked != *member;
-                next.insert(key.clone(), masked);
+                changed |= rewritten != *member;
+                next.insert(key.clone(), rewritten);
             }
             if changed {
                 Value::Object(next)
@@ -226,6 +259,13 @@ fn mask_export_value(value: &Value, parent_key: Option<&str>) -> Value {
         }
         _ => value.clone(),
     }
+}
+
+/// Mask one decoded export value: the ambient member, message `content`, and
+/// `text` parts shaped like the handler's own frames. Returns the masked
+/// value, preserving identity when nothing changed.
+fn mask_export_value(value: &Value, parent_key: Option<&str>) -> Value {
+    rewrite_export_value(value, parent_key, true, false, &mask_ambient_block_text)
 }
 
 /// Whether the encoded lane declares a JSON structure that failed to parse.
@@ -334,6 +374,67 @@ pub fn redact_json_data_urls(value: &Value) -> Value {
             Value::Object(out)
         }
         other => other.clone(),
+    }
+}
+
+/// Format one `<system-reminder type="ambient">...</system-reminder>` block
+/// as a Markdown blockquote for Langfuse traces. Everything else rides
+/// verbatim.
+pub fn quote_ambient_block_text(text: &str) -> String {
+    let Some(inner) = text
+        .strip_prefix(AMBIENT_OPEN_TAG)
+        .and_then(|rest| rest.strip_suffix(AMBIENT_CLOSE_TAG))
+    else {
+        return text.to_owned();
+    };
+    inner
+        .split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                ">".to_owned()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Rewrite `<system-reminder type="ambient">` blocks in one observation
+/// attribute value as Markdown blockquotes. Returns `None` when nothing
+/// changed.
+pub fn quote_ambient_attribute(value: &Attr) -> Option<Attr> {
+    let Attr::String(encoded) = value else {
+        return None;
+    };
+    let encoded = encoded.as_str();
+    // JSON-encoded strings escape quotes as `\"`, so match the unquoted tag prefix.
+    if !encoded.contains("<system-reminder") {
+        return None;
+    }
+    match serde_json::from_str::<Value>(encoded) {
+        Ok(decoded) => {
+            let quoted =
+                rewrite_export_value(&decoded, None, false, true, &quote_ambient_block_text);
+            if quoted == decoded {
+                None
+            } else {
+                serde_json::to_string(&quoted)
+                    .ok()
+                    .map(|s| Attr::String(s.into()))
+            }
+        }
+        Err(_) => {
+            if declares_structure(encoded) {
+                return None;
+            }
+            let quoted = quote_ambient_block_text(encoded);
+            if quoted == encoded {
+                None
+            } else {
+                Some(Attr::String(quoted.into()))
+            }
+        }
     }
 }
 

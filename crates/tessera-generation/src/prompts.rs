@@ -166,7 +166,8 @@ fn interpolate(template: &str, vars: &[(&str, &str)]) -> String {
 
 pub use tessera_core::ambient::{
     AMBIENT_CLOSE_TAG, AMBIENT_FACT_MEMBERS, AMBIENT_OPEN_TAG, AMBIENT_PLACE_PREFIX,
-    AMBIENT_TIME_PREFIX, ambient_time_body_len, ambient_time_header, is_ambient_block_text,
+    AMBIENT_TIME_PREFIX, RUNTIME_TURN_HINT_OPEN_TAG, ambient_time_body_len, ambient_time_header,
+    is_ambient_block_text, is_ephemeral_reminder_text, strip_ephemeral_reminders,
     wrap_ambient_block,
 };
 

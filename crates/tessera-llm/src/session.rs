@@ -149,10 +149,18 @@ impl RunSession {
                             }
                         }
                     }
-                    if !user_texts.is_empty() {
+                    if user_texts.len() == 1 {
                         out.push(json!({
                             "role": "user",
-                            "content": user_texts.join("\n"),
+                            "content": user_texts.into_iter().next().unwrap(),
+                        }));
+                    } else if user_texts.len() > 1 {
+                        out.push(json!({
+                            "role": "user",
+                            "content": user_texts
+                                .into_iter()
+                                .map(|text| json!({ "type": "text", "text": text }))
+                                .collect::<Vec<_>>(),
                         }));
                     }
                 }

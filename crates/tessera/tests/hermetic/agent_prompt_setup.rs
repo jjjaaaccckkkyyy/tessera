@@ -367,6 +367,30 @@ async fn armed_turn_injects_guidance_exposes_tool_saves_hides_next_round_and_act
         !offered_tool_names(&reqs[1]).contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()),
         "set_agent_prompt must be hidden after save"
     );
+    let turns1 = exporter_turn1.roots(tessera::observability::INFERENCE_SPAN_NAME);
+    assert_eq!(turns1.len(), 2, "turn 1 records two inference spans");
+    assert_eq!(
+        attr(&turns1[0], "langfuse.observation.metadata.availableTools"),
+        Some(Attr::String(
+            serde_json::to_string(&json!(["set_agent_prompt"]))
+                .unwrap()
+                .into()
+        ))
+    );
+    assert_eq!(
+        attr(&turns1[0], "langfuse.observation.metadata.toolCount"),
+        Some(Attr::String("1".into()))
+    );
+    assert!(attr(&turns1[0], "gen_ai.tool.definitions").is_some());
+    assert_eq!(
+        attr(&turns1[1], "langfuse.observation.metadata.availableTools"),
+        Some(Attr::String("[]".into()))
+    );
+    assert_eq!(
+        attr(&turns1[1], "langfuse.observation.metadata.toolCount"),
+        Some(Attr::String("0".into()))
+    );
+    assert!(attr(&turns1[1], "gen_ai.tool.definitions").is_none());
     let msgs1 = reqs[1]["messages"].as_array().unwrap();
     assert_eq!(
         content_text(&msgs1[4]),

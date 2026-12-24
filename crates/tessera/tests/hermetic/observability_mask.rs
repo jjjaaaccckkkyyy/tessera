@@ -9,7 +9,10 @@
 
 use opentelemetry::Value as Attr;
 use serde_json::json;
-use tessera::observability::{mask_ambient_block_text, mask_attribute_value};
+use tessera::observability::{
+    mask_ambient_block_text, mask_attribute_value, quote_ambient_attribute,
+    quote_ambient_block_text,
+};
 
 fn masked(input: &str) -> String {
     match mask_attribute_value(&Attr::String(input.to_owned().into())) {
@@ -218,4 +221,69 @@ fn mask_takes_a_bare_text_lane_through_the_block_grammar() {
         "[masked]"
     );
     assert_eq!(masked("hello"), "hello");
+}
+
+#[test]
+fn quote_formats_ambient_blocks_and_leaves_other_text_verbatim() {
+    assert_eq!(
+        quote_ambient_block_text(
+            r#"<system-reminder type="ambient">Current time (UTC): 2026-12-24T15:29Z.</system-reminder>"#
+        ),
+        "> Current time (UTC): 2026-12-24T15:29Z."
+    );
+    assert_eq!(
+        quote_ambient_block_text(
+            "<system-reminder type=\"ambient\">Line one\n\nLine two</system-reminder>"
+        ),
+        "> Line one\n>\n> Line two"
+    );
+    let hint =
+        r#"<system-reminder type="runtime-turn-hint">Completed tool turns: 1.</system-reminder>"#;
+    assert_eq!(quote_ambient_block_text(hint), hint);
+    let unclosed = r#"<system-reminder type="ambient">Current time (UTC): 2026-12-24T15:29Z."#;
+    assert_eq!(quote_ambient_block_text(unclosed), unclosed);
+    assert_eq!(quote_ambient_block_text("plain text"), "plain text");
+}
+
+#[test]
+fn quote_attribute_rewrites_nested_ambient_parts_without_touching_tools() {
+    let raw = r#"<system-reminder type="ambient">Current time (UTC): 2026-12-24T15:29Z.</system-reminder>"#;
+    let quoted = "> Current time (UTC): 2026-12-24T15:29Z.";
+    let hint =
+        r#"<system-reminder type="runtime-turn-hint">Completed tool turns: 1.</system-reminder>"#;
+    let tool_desc = format!("Tool mentions {raw}");
+    let encoded = serde_json::to_string(&json!({
+        "messages": [
+            raw,
+            {"role": "user", "content": raw},
+            {"role": "user", "content": [{"type": "text", "text": raw}]},
+            {"role": "user", "content": [{"type": "text", "text": raw}, {"type": "text", "text": hint}]}
+        ],
+        "tools": [{"type": "function", "function": {"name": "demo", "description": tool_desc}}]
+    }))
+    .unwrap();
+    let Some(Attr::String(out)) = quote_ambient_attribute(&Attr::String(encoded.into())) else {
+        panic!("expected rewritten attribute");
+    };
+    let parsed: serde_json::Value = serde_json::from_str(out.as_str()).unwrap();
+    assert_eq!(
+        parsed,
+        json!({
+            "messages": [
+                quoted,
+                {"role": "user", "content": quoted},
+                {"role": "user", "content": [{"type": "text", "text": quoted}]},
+                {"role": "user", "content": [{"type": "text", "text": format!("{quoted}\n\n")}, {"type": "text", "text": hint}]}
+            ],
+            "tools": [{"type": "function", "function": {"name": "demo", "description": tool_desc}}]
+        })
+    );
+    assert_eq!(
+        quote_ambient_attribute(&Attr::String(raw.into())),
+        Some(Attr::String(quoted.into()))
+    );
+    assert_eq!(
+        quote_ambient_attribute(&Attr::String(r#"{"messages":["hello"]}"#.into())),
+        None
+    );
 }

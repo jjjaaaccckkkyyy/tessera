@@ -145,6 +145,57 @@ async fn a_delivered_attempt_traces_its_tool_round_and_terminal_spend() {
             "turn {idx} carries output"
         );
     }
+    let Attr::String(turn0_in) = attr(&turns[0], "langfuse.observation.input").unwrap() else {
+        panic!("turn 0 input is JSON string");
+    };
+    let turn0_in_json: Value = serde_json::from_str(turn0_in.as_str()).unwrap();
+    assert_eq!(
+        turn0_in_json["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["web_search"],
+        "turn 0 input.tools carries offered tools: {turn0_in_json}"
+    );
+    assert!(turn0_in_json["messages"].is_array());
+    let turn0_last_content = turn0_in_json["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_array()
+        .unwrap();
+    let turn0_ambient = turn0_last_content[0]["text"].as_str().unwrap();
+    assert!(
+        turn0_ambient.starts_with("> Current time (UTC): "),
+        "turn 0 ambient should be traced as blockquote: {turn0_ambient}"
+    );
+    assert!(
+        turn0_ambient.ends_with("\n\n"),
+        "turn 0 ambient should terminate blockquote before user text: {turn0_ambient:?}"
+    );
+    assert!(
+        !turn0_ambient.contains("<system-reminder"),
+        "turn 0 ambient should not contain XML tags: {turn0_ambient}"
+    );
+    assert_eq!(turn0_last_content[1]["text"], json!("triage everything"));
+    let Attr::String(turn0_defs) = attr(&turns[0], "gen_ai.tool.definitions").unwrap() else {
+        panic!("turn 0 carries gen_ai.tool.definitions");
+    };
+    let turn0_defs_json: Value = serde_json::from_str(turn0_defs.as_str()).unwrap();
+    assert_eq!(turn0_defs_json[0]["type"], "function");
+    assert_eq!(turn0_defs_json[0]["name"], "web_search");
+    assert_eq!(own_meta(&turns[0], "availableTools"), json!(["web_search"]));
+    assert_eq!(own_meta(&turns[0], "toolCount"), json!(1));
+    assert!(
+        own_meta(&turns[0], "toolDefinitionBytes")
+            .as_u64()
+            .unwrap_or(0)
+            > 50,
+        "turn 0 carries positive toolDefinitionBytes"
+    );
     let Attr::String(turn0_out) = attr(&turns[0], "langfuse.observation.output").unwrap() else {
         panic!("turn 0 output is JSON string");
     };
@@ -159,13 +210,18 @@ async fn a_delivered_attempt_traces_its_tool_round_and_terminal_spend() {
     };
     let turn1_in_json: Value = serde_json::from_str(turn1_in.as_str()).unwrap();
     assert!(
-        turn1_in_json
+        turn1_in_json["messages"]
             .as_array()
             .unwrap()
             .iter()
             .any(|msg| msg["role"] == "tool" && msg["name"] == "web_search"),
-        "turn 1 input carries the tool result from turn 0: {turn1_in_json}"
+        "turn 1 input.messages carries the tool result from turn 0: {turn1_in_json}"
     );
+    assert_eq!(turn1_in_json["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(turn1_in_json["tools"][0]["function"]["name"], "web_search");
+    assert_eq!(own_meta(&turns[1], "availableTools"), json!(["web_search"]));
+    assert_eq!(own_meta(&turns[1], "toolCount"), json!(1));
+    assert!(attr(&turns[1], "gen_ai.tool.definitions").is_some());
     let tools = exporter.roots(tessera::observability::TOOL_SPAN_NAME);
     assert_eq!(tools.len(), 1, "one observation span per executed call");
     assert_eq!(
@@ -278,6 +334,43 @@ async fn a_tool_free_attempt_omits_tool_count_and_definition_bytes_on_legs() {
         leg0.get("toolDefinitionBytes").is_none(),
         "toolDefinitionBytes must be omitted on tool-free calls: {leg0}"
     );
+    let turns = exporter.roots(tessera::observability::INFERENCE_SPAN_NAME);
+    assert_eq!(turns.len(), 1);
+    let Attr::String(turn0_in) = attr(&turns[0], "langfuse.observation.input").unwrap() else {
+        panic!("tool-free turn input is JSON string");
+    };
+    let turn0_in_json: Value = serde_json::from_str(turn0_in.as_str()).unwrap();
+    assert!(
+        turn0_in_json.is_array(),
+        "tool-free turn keeps plain messages array in input: {turn0_in_json}"
+    );
+    let turn0_last_content = turn0_in_json.as_array().unwrap().last().unwrap()["content"]
+        .as_array()
+        .unwrap();
+    let turn0_ambient = turn0_last_content[0]["text"].as_str().unwrap();
+    assert!(
+        turn0_ambient.starts_with("> Current time (UTC): "),
+        "tool-free turn ambient should be traced as blockquote: {turn0_ambient}"
+    );
+    assert!(
+        turn0_ambient.ends_with("\n\n"),
+        "tool-free turn ambient should terminate blockquote before user text: {turn0_ambient:?}"
+    );
+    assert!(
+        !turn0_ambient.contains("<system-reminder"),
+        "tool-free turn ambient should not contain XML tags: {turn0_ambient}"
+    );
+    assert_eq!(turn0_last_content[1]["text"], json!("just say hello"));
+    assert_eq!(own_meta(&turns[0], "availableTools"), json!([]));
+    assert_eq!(own_meta(&turns[0], "toolCount"), json!(0));
+    assert!(attr(&turns[0], "gen_ai.tool.definitions").is_none());
+    assert!(
+        attr(
+            &turns[0],
+            "langfuse.observation.metadata.toolDefinitionBytes"
+        )
+        .is_none()
+    );
 }
 
 #[tokio::test]
@@ -362,13 +455,23 @@ async fn fallback_leg_preserves_monotonic_turn_indices_and_durable_usage() {
     };
     let resumed_in_json: Value = serde_json::from_str(resumed_in.as_str()).unwrap();
     assert!(
-        resumed_in_json
+        resumed_in_json["messages"]
             .as_array()
             .unwrap()
             .iter()
             .any(|msg| msg["role"] == "tool" && msg["name"] == "web_search"),
-        "resumed turn 1 input carries tool result from leg 1: {resumed_in_json}"
+        "resumed turn 1 input.messages carries tool result from leg 1: {resumed_in_json}"
     );
+    assert_eq!(
+        resumed_in_json["tools"][0]["function"]["name"],
+        "web_search"
+    );
+    assert_eq!(
+        own_meta(resumed_turn, "availableTools"),
+        json!(["web_search"])
+    );
+    assert_eq!(own_meta(resumed_turn, "toolCount"), json!(1));
+    assert!(attr(resumed_turn, "gen_ai.tool.definitions").is_some());
 
     let saved = durable
         .get(

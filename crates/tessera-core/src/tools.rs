@@ -66,6 +66,28 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
 }
 
+/// Serialize one tool specification in the OpenAI function-calling shape.
+pub fn tool_spec_openai_json(tool: &ToolSpec) -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+        }
+    })
+}
+
+/// Serialize one tool specification in the OpenTelemetry GenAI attribute shape.
+pub fn tool_spec_otel_json(tool: &ToolSpec) -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.parameters,
+    })
+}
+
 /// Measure the wire tool definitions sent on an inference leg: count and total
 /// UTF-8 byte length of each OpenAI-style function tool definition serialized
 /// as compact JSON. Returns `None` when no tools are offered.
@@ -75,18 +97,7 @@ pub fn tool_definitions_size(tools: &[ToolSpec]) -> Option<(usize, usize)> {
     }
     let bytes = tools
         .iter()
-        .map(|tool| {
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                }
-            })
-            .to_string()
-            .len()
-        })
+        .map(|tool| tool_spec_openai_json(tool).to_string().len())
         .sum();
     Some((tools.len(), bytes))
 }
@@ -346,6 +357,43 @@ mod tests {
         assert_eq!(
             parsed,
             serde_json::json!({ "error": "invalid arguments: missing required field `query`" })
+        );
+    }
+
+    #[test]
+    fn tool_spec_serializers_match_openai_and_otel_shapes() {
+        let spec = ToolSpec {
+            name: "web_search".into(),
+            description: "Search the web".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"],
+            }),
+        };
+        assert_eq!(
+            tool_spec_openai_json(&spec),
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "web_search",
+                    "description": "Search the web",
+                    "parameters": spec.parameters,
+                }
+            })
+        );
+        assert_eq!(
+            tool_spec_otel_json(&spec),
+            serde_json::json!({
+                "type": "function",
+                "name": "web_search",
+                "description": "Search the web",
+                "parameters": spec.parameters,
+            })
+        );
+        assert_eq!(
+            tool_definitions_size(std::slice::from_ref(&spec)),
+            Some((1, tool_spec_openai_json(&spec).to_string().len()))
         );
     }
 
