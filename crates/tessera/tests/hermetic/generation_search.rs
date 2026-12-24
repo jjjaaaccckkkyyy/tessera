@@ -6,7 +6,7 @@ use crate::support;
 use serde_json::{Map, Value, json};
 
 use std::{future::Future, pin::Pin, sync::Arc};
-use tessera::envelope::{InferenceRoute, SearchAsk, SearchEntry, validate_envelope};
+use tessera::envelope::{SearchAsk, SearchEntry};
 
 use tessera::generation::search::{
     AskServing, BoundSearch, MemberAsk, SearchProvider, execute_search,
@@ -42,15 +42,11 @@ fn search_config() -> SearchConfig {
 }
 
 fn envelope(wire: Value) -> tessera::envelope::Envelope {
-    validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap()
+    crate::support::envelope_from_wire(wire)
 }
 
 fn base(generation_id: &str) -> Value {
-    json!({
-        "v": 1, "agentId": "agent-t12", "agentName": "Atlas", "interfaceId": "web",
-        "prompt": "what is new", "generationId": generation_id,
-        "queuedAt": "2026-11-20T00:00:00.000Z",
-    })
+    crate::support::envelope_wire("agent-t12", "what is new", generation_id)
 }
 
 fn with_search(generation_id: &str, search: Value) -> tessera::envelope::Envelope {
@@ -456,7 +452,7 @@ mod production {
     use super::{SearchConfig, base, envelope};
     use serde_json::{Value, json};
     use tessera::drain::{GenerationResponder, Responder};
-    use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig};
+    use tessera::generation::{GenerationConfig, Generator, OpenRouterConfig};
 
     fn keyless_config() -> SearchConfig {
         SearchConfig {
@@ -477,25 +473,7 @@ mod production {
     }
 
     fn generation_config() -> GenerationConfig {
-        GenerationConfig {
-            effort_default: Effort::High,
-            effort_max: Effort::Max,
-            max_output_tokens: 3500,
-            temperature: 0.9,
-            timeout_ms: 60_000,
-            idle_timeout_ms: 35_000,
-            total_ceiling_ms: 115_000,
-            recursion_limit: Some(17),
-            compaction_enabled: false,
-            compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
-            compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
-            compaction_summary_target_tokens:
-                tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
-            compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
-            compaction_inference_routing: None,
-            has_openrouter_key: true,
-            has_isoquant_key: true,
-        }
+        crate::support::generation_config()
     }
 
     fn search_push(generation_id: &str) -> tessera::envelope::Envelope {

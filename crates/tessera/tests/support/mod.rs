@@ -92,3 +92,67 @@ pub async fn test_stream(report_plan: bool) -> tessera::outlet::OutletStream {
         .await
         .expect("discard stream opens")
 }
+
+#[allow(dead_code)]
+pub fn generation_config() -> tessera::generation::GenerationConfig {
+    tessera::generation::GenerationConfig {
+        effort_default: tessera::generation::Effort::High,
+        effort_max: tessera::generation::Effort::Max,
+        max_output_tokens: 3500,
+        temperature: 0.9,
+        timeout_ms: 60_000,
+        idle_timeout_ms: 35_000,
+        total_ceiling_ms: 115_000,
+        recursion_limit: Some(17),
+        compaction_enabled: false,
+        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+        compaction_summary_target_tokens:
+            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+        compaction_inference_routing: None,
+        has_openrouter_key: true,
+        has_isoquant_key: true,
+    }
+}
+
+#[allow(dead_code)]
+pub fn envelope_wire(agent_id: &str, prompt: &str, generation_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "v": 1,
+        "agentId": agent_id,
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "prompt": prompt,
+        "generationId": generation_id,
+        "queuedAt": "2026-11-20T00:00:00.000Z",
+    })
+}
+
+#[allow(dead_code)]
+pub fn envelope_from_wire(wire: serde_json::Value) -> tessera::envelope::Envelope {
+    envelope_with_route(
+        wire,
+        &[tessera::envelope::InferenceRoute::openrouter(
+            "operator/default",
+        )],
+    )
+}
+
+#[allow(dead_code)]
+pub fn envelope_with_route(
+    wire: serde_json::Value,
+    route: &[tessera::envelope::InferenceRoute],
+) -> tessera::envelope::Envelope {
+    tessera::envelope::validate_envelope(&wire, route).expect("test envelope validates")
+}
+
+#[allow(dead_code)]
+pub fn with_field(
+    mut wire: serde_json::Value,
+    key: &str,
+    value: serde_json::Value,
+) -> serde_json::Value {
+    wire[key] = value;
+    wire
+}

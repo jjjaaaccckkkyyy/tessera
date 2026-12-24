@@ -5,7 +5,6 @@
 use crate::support;
 
 use serde_json::{Value, json};
-use tessera::envelope::{InferenceRoute, validate_envelope};
 use tessera::generation::fetch::{
     FetchConfig, bind_fetch, extract_html_text, normalize_hostname, valid_working_lines,
 };
@@ -28,15 +27,11 @@ fn fetch_config() -> FetchConfig {
 }
 
 fn envelope(wire: Value) -> tessera::envelope::Envelope {
-    validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap()
+    crate::support::envelope_from_wire(wire)
 }
 
 fn base(generation_id: &str) -> Value {
-    json!({
-        "v": 1, "agentId": "agent-t12", "agentName": "Atlas", "interfaceId": "web",
-        "prompt": "read this page", "generationId": generation_id,
-        "queuedAt": "2026-11-20T00:00:00.000Z",
-    })
+    crate::support::envelope_wire("agent-t12", "read this page", generation_id)
 }
 
 fn with_fetch(generation_id: &str, fetch: Value) -> tessera::envelope::Envelope {
@@ -207,7 +202,7 @@ mod production {
     use super::{FetchConfig, base, envelope};
     use serde_json::{Value, json};
     use tessera::drain::{GenerationResponder, Responder};
-    use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig};
+    use tessera::generation::{GenerationConfig, Generator, OpenRouterConfig};
 
     fn test_fetch_config() -> FetchConfig {
         FetchConfig {
@@ -227,25 +222,7 @@ mod production {
     }
 
     fn generation_config() -> GenerationConfig {
-        GenerationConfig {
-            effort_default: Effort::High,
-            effort_max: Effort::Max,
-            max_output_tokens: 3500,
-            temperature: 0.9,
-            timeout_ms: 60_000,
-            idle_timeout_ms: 35_000,
-            total_ceiling_ms: 115_000,
-            recursion_limit: Some(17),
-            compaction_enabled: false,
-            compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
-            compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
-            compaction_summary_target_tokens:
-                tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
-            compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
-            compaction_inference_routing: None,
-            has_openrouter_key: true,
-            has_isoquant_key: true,
-        }
+        crate::support::generation_config()
     }
 
     fn fetch_push(generation_id: &str) -> tessera::envelope::Envelope {
