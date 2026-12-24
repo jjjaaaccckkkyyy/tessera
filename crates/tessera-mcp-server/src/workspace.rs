@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, patch, post};
 use chrono::Utc;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tessera_auth::VerifiedIdentity;
 use tessera_core::effort::Effort;
@@ -21,13 +21,15 @@ use tessera_core::envelope::{
     AgentIdentity, InferenceSettingsDefaults, PrepareEnvelopeInput, RouteService,
     incompatible_effort_for, missing_enabled_provider, prepare_envelope, resolve_route_settings,
 };
+use tessera_core::types::{AGENT_PROMPT_MAX_BYTES, AgentPromptOrigin, AgentPromptStatus};
 use tessera_core::workspace::{
     BotRecord, BotSkill, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, MessageUsage,
     RoutineRecord, ThreadKind, ThreadMessageMeta, ThreadRecord, ToolCallSummary,
-    clamp_handoff_hops, handoff_generation_id, normalize_bot_handle, resolve_group_mentions,
-    routine_generation_id, routine_tick_bucket, validate_group_participants,
-    validate_routine_interval,
+    clamp_handoff_hops, derive_bot_handle, handoff_generation_id, normalize_bot_handle,
+    resolve_group_mentions, routine_generation_id, routine_tick_bucket,
+    validate_group_participants, validate_routine_interval,
 };
+use tessera_store::agent_prompt::{AgentPromptRecord, AgentPromptStore, AgentPromptStoreError};
 use tessera_store::context::{ContextKey, ContextStore};
 use tessera_store::steering::{AppendOutcome, validate_steering_body};
 use tessera_store::workspace::{WorkspaceStore, WorkspaceStoreError};
@@ -68,6 +70,7 @@ pub struct RoutineDispatchTarget {
 pub struct WorkspaceDeps {
     pub workspace: WorkspaceStore,
     pub context: ContextStore,
+    pub agent_prompts: AgentPromptStore,
     pub routine_min_interval_secs: u64,
     pub routine_poll_interval_ms: u64,
     pub routine_targets: Arc<Mutex<HashMap<String, RoutineDispatchTarget>>>,
@@ -77,12 +80,14 @@ impl WorkspaceDeps {
     pub fn new(
         workspace: WorkspaceStore,
         context: ContextStore,
+        agent_prompts: AgentPromptStore,
         routine_min_interval_secs: u64,
         routine_poll_interval_ms: u64,
     ) -> Self {
         Self {
             workspace,
             context,
+            agent_prompts,
             routine_min_interval_secs: routine_min_interval_secs.max(1),
             routine_poll_interval_ms: routine_poll_interval_ms.max(100),
             routine_targets: Arc::new(Mutex::new(HashMap::new())),
@@ -130,6 +135,14 @@ pub(crate) fn workspace_routes<I: Inlet>() -> Router<Arc<AppState<I>>> {
         .route(
             "/v1/workspace/bots/{bot_id}",
             patch(update_bot::<I>).delete(delete_bot::<I>),
+        )
+        .route(
+            "/v1/workspace/bots/{bot_id}/prompt",
+            get(get_bot_prompt::<I>).put(put_bot_prompt::<I>),
+        )
+        .route(
+            "/v1/workspace/bots/{bot_id}/prompt/reset",
+            post(reset_bot_prompt::<I>),
         )
         .route(
             "/v1/workspace/threads",
@@ -455,12 +468,11 @@ async fn get_me<I: Inlet>(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateBotRequest {
-    handle: String,
+    #[serde(default)]
+    handle: Option<String>,
     name: String,
     #[serde(default)]
     role: String,
-    #[serde(default)]
-    instructions: String,
     #[serde(default)]
     service: Option<String>,
     #[serde(default)]
@@ -482,8 +494,6 @@ struct UpdateBotRequest {
     name: Option<String>,
     #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
-    instructions: Option<String>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     service: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
@@ -511,7 +521,6 @@ async fn create_bot<I: Inlet>(
     Json(req): Json<CreateBotRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
-    let handle = normalize_bot_handle(&req.handle).map_err(WorkspaceError::BadRequest)?;
     let name = require_non_empty(&req.name, "name must not be empty")?;
     let service = parse_optional_service(req.service.as_deref())?;
     let model = trimmed_non_empty(req.model.as_deref());
@@ -520,11 +529,18 @@ async fn create_bot<I: Inlet>(
         .map_err(WorkspaceError::BadRequest)?;
 
     let existing = ws.workspace.list_bots(&identity.agent_id).await?;
-    if existing.iter().any(|b| b.handle == handle) {
-        return Err(WorkspaceError::Conflict(format!(
-            "bot handle '@{handle}' already exists"
-        )));
-    }
+    let handle = match req.handle {
+        Some(raw) => {
+            let normalized = normalize_bot_handle(&raw).map_err(WorkspaceError::BadRequest)?;
+            if existing.iter().any(|b| b.handle == normalized) {
+                return Err(WorkspaceError::Conflict(format!(
+                    "bot handle '@{normalized}' already exists"
+                )));
+            }
+            normalized
+        }
+        None => derive_bot_handle(name, existing.iter().map(|b| b.handle.as_str())),
+    };
 
     let now = now_ms();
     let avatar_color = trimmed_non_empty(req.avatar_color.as_deref()).unwrap_or_else(|| {
@@ -535,7 +551,6 @@ async fn create_bot<I: Inlet>(
         handle,
         name: name.to_owned(),
         role: req.role.trim().to_owned(),
-        instructions: req.instructions.trim().to_owned(),
         service,
         model,
         effort,
@@ -599,9 +614,6 @@ async fn update_bot<I: Inlet>(
     if let Some(role) = req.role {
         bot.role = role.trim().to_owned();
     }
-    if let Some(instructions) = req.instructions {
-        bot.instructions = instructions.trim().to_owned();
-    }
     if let Some(service_patch) = req.service {
         bot.service = parse_optional_service(service_patch.as_deref())?;
     }
@@ -639,8 +651,146 @@ async fn delete_bot<I: Inlet>(
         .get_bot(&identity.agent_id, &bot_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+    ws.agent_prompts
+        .delete(&identity.agent_id, &bot_id)
+        .await
+        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
     ws.workspace.delete_bot(&identity.agent_id, &bot_id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentPromptResponse {
+    bot_id: String,
+    status: AgentPromptStatus,
+    body: String,
+    origin: Option<AgentPromptOrigin>,
+    revision: u64,
+    updated_at_ms: u64,
+    max_bytes: usize,
+}
+
+impl AgentPromptResponse {
+    fn from_record(bot_id: String, record: AgentPromptRecord) -> Self {
+        Self {
+            bot_id,
+            status: record.status,
+            body: record.body,
+            origin: record.origin,
+            revision: record.revision,
+            updated_at_ms: record.updated_at_ms,
+            max_bytes: AGENT_PROMPT_MAX_BYTES,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutBotPromptRequest {
+    body: String,
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetBotPromptRequest {
+    expected_revision: u64,
+}
+
+fn map_agent_prompt_err(bot_id: String, err: AgentPromptStoreError) -> WorkspaceError {
+    match err {
+        AgentPromptStoreError::TooLarge(_) | AgentPromptStoreError::BlankBody => {
+            WorkspaceError::BadRequest(err.to_string())
+        }
+        AgentPromptStoreError::Invalid(msg) => WorkspaceError::BadRequest(msg),
+        AgentPromptStoreError::AlreadyInitialized => WorkspaceError::Conflict(err.to_string()),
+        AgentPromptStoreError::Conflict(current) => {
+            let body = json!({
+                "error": "agent prompt revision conflict",
+                "current": AgentPromptResponse::from_record(bot_id, current),
+            });
+            WorkspaceError::Response(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
+        }
+        AgentPromptStoreError::Unavailable(msg) => {
+            log::warn!(error:% = msg; "agent prompt store unavailable");
+            WorkspaceError::Response(Box::new(service_unavailable()))
+        }
+    }
+}
+
+async fn get_bot_prompt<I: Inlet>(
+    State(state): State<Arc<AppState<I>>>,
+    Path(bot_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, WorkspaceError> {
+    let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Read).await?;
+    ws.workspace
+        .get_bot(&identity.agent_id, &bot_id)
+        .await?
+        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+    let record = ws
+        .agent_prompts
+        .get(&identity.agent_id, &bot_id)
+        .await
+        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+    Ok((
+        StatusCode::OK,
+        Json(AgentPromptResponse::from_record(bot_id, record)),
+    )
+        .into_response())
+}
+
+async fn put_bot_prompt<I: Inlet>(
+    State(state): State<Arc<AppState<I>>>,
+    Path(bot_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<PutBotPromptRequest>,
+) -> Result<Response, WorkspaceError> {
+    let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
+    ws.workspace
+        .get_bot(&identity.agent_id, &bot_id)
+        .await?
+        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+    let record = ws
+        .agent_prompts
+        .set_by_user(
+            &identity.agent_id,
+            &bot_id,
+            &req.body,
+            req.expected_revision,
+            now_ms(),
+        )
+        .await
+        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+    Ok((
+        StatusCode::OK,
+        Json(AgentPromptResponse::from_record(bot_id, record)),
+    )
+        .into_response())
+}
+
+async fn reset_bot_prompt<I: Inlet>(
+    State(state): State<Arc<AppState<I>>>,
+    Path(bot_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ResetBotPromptRequest>,
+) -> Result<Response, WorkspaceError> {
+    let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
+    ws.workspace
+        .get_bot(&identity.agent_id, &bot_id)
+        .await?
+        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+    let record = ws
+        .agent_prompts
+        .reset(&identity.agent_id, &bot_id, req.expected_revision, now_ms())
+        .await
+        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+    Ok((
+        StatusCode::OK,
+        Json(AgentPromptResponse::from_record(bot_id, record)),
+    )
+        .into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -861,9 +1011,6 @@ fn build_bot_system_message(
     if !bot.role.trim().is_empty() {
         parts.push(format!("Role: {}.", bot.role.trim()));
     }
-    if !bot.instructions.trim().is_empty() {
-        parts.push(bot.instructions.trim().to_owned());
-    }
     if thread.kind == ThreadKind::Group && participants.len() > 1 {
         let roster: Vec<String> = participants
             .iter()
@@ -899,6 +1046,7 @@ struct DispatchRequest<'a> {
     parent_generation_id: Option<String>,
     hop: u8,
     report_plan: bool,
+    allow_agent_prompt_setup: bool,
     override_service: Option<RouteService>,
     override_model: Option<&'a str>,
     override_effort: Option<&'a str>,
@@ -979,6 +1127,8 @@ async fn dispatch_bot_turn<I: Inlet>(
             report_plan: Some(req.report_plan),
             inference,
             effort: eff_effort.map(str::to_owned),
+            bot_id: Some(req.bot.bot_id.clone()),
+            allow_agent_prompt_setup: Some(req.allow_agent_prompt_setup),
             system_message: Some(system_message),
             ..PrepareEnvelopeInput::default()
         },
@@ -1437,6 +1587,7 @@ async fn dispatch_group_handoffs<I: Inlet>(
                 parent_generation_id: Some(ctx.generation_id.clone()),
                 hop: next_hop,
                 report_plan: ctx.report_plan,
+                allow_agent_prompt_setup: false,
                 override_service: None,
                 override_model: None,
                 override_effort: None,
@@ -1556,6 +1707,7 @@ async fn send_thread_message<I: Inlet>(
                 parent_generation_id: None,
                 hop: 0,
                 report_plan,
+                allow_agent_prompt_setup: thread.kind == ThreadKind::Direct,
                 override_service,
                 override_model: req.model.as_deref(),
                 override_effort: req.effort.as_deref(),
@@ -1911,6 +2063,7 @@ async fn run_routine_now<I: Inlet>(
             parent_generation_id: None,
             hop: 0,
             report_plan: true,
+            allow_agent_prompt_setup: false,
             override_service: None,
             override_model: None,
             override_effort: None,
@@ -2028,6 +2181,7 @@ pub(crate) async fn run_due_routines_once<I: Inlet>(
                 parent_generation_id: None,
                 hop: 0,
                 report_plan: true,
+                allow_agent_prompt_setup: false,
                 override_service: None,
                 override_model: None,
                 override_effort: None,
@@ -2072,4 +2226,60 @@ pub(crate) fn spawn_routine_scheduler<I: Inlet>(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_bot(id: &str, handle: &str, name: &str, role: &str) -> BotRecord {
+        BotRecord {
+            bot_id: id.to_owned(),
+            handle: handle.to_owned(),
+            name: name.to_owned(),
+            role: role.to_owned(),
+            service: None,
+            model: None,
+            effort: None,
+            skills: Vec::new(),
+            avatar_color: "#f59e0b".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    fn test_thread(kind: ThreadKind, participant_bot_ids: Vec<&str>) -> ThreadRecord {
+        ThreadRecord {
+            thread_id: "t-1".to_owned(),
+            title: "Main".to_owned(),
+            kind,
+            participant_bot_ids: participant_bot_ids.into_iter().map(str::to_owned).collect(),
+            max_handoff_hops: 3,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_message_at_ms: None,
+            last_preview: None,
+        }
+    }
+
+    #[test]
+    fn build_bot_system_message_keeps_identity_role_and_group_roster() {
+        let chief = test_bot("b1", "chief", "Chief of Staff", "Coordinator");
+        let builder = test_bot("b2", "builder", "Systems Builder", "Architecture");
+        let direct = test_thread(ThreadKind::Direct, vec!["b1"]);
+        let group = test_thread(ThreadKind::Group, vec!["b1", "b2"]);
+
+        let direct_msg = build_bot_system_message(&chief, &direct, std::slice::from_ref(&chief));
+        assert_eq!(
+            direct_msg,
+            "You are Chief of Staff (@chief).\n\nRole: Coordinator."
+        );
+
+        let group_msg = build_bot_system_message(&chief, &group, &[chief.clone(), builder]);
+        assert!(group_msg.starts_with("You are Chief of Staff (@chief).\n\nRole: Coordinator."));
+        assert!(
+            group_msg
+                .contains("Group thread teammates: @builder (Systems Builder — Architecture).")
+        );
+    }
 }

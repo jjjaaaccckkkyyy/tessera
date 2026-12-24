@@ -12,7 +12,6 @@ export interface BotRecord {
   handle: string;
   name: string;
   role: string;
-  instructions: string;
   service: RouteService | null;
   model: string | null;
   effort: string | null;
@@ -202,11 +201,28 @@ export interface TokenResponse {
   token_type?: string;
 }
 
+export type AgentPromptStatus = "uninitialized" | "set";
+export type AgentPromptOrigin = "agent" | "user" | null;
+
+export interface AgentPromptResponse {
+  botId: string;
+  status: AgentPromptStatus;
+  body: string;
+  origin: AgentPromptOrigin;
+  revision: number;
+  updatedAtMs: number;
+  maxBytes: number;
+}
+
+export interface AgentPromptConflictBody {
+  error: string;
+  current: AgentPromptResponse;
+}
+
 export interface BotInput {
-  handle: string;
+  handle?: string;
   name: string;
   role?: string;
-  instructions?: string;
   service?: RouteService | null;
   model?: string | null;
   effort?: string | null;

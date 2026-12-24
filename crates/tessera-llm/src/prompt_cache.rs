@@ -1,7 +1,7 @@
 //! Route-gated OpenRouter prompt cache breakpoints.
 //!
 //! Attaches `cache_control: { type: "ephemeral" }` to up to 4 wire message
-//! breakpoints (`global_system_idx`, `mind_system_idx`, `history_end_idx`, and
+//! breakpoints (`global_system_idx`, `agent_system_idx`, `history_end_idx`, and
 //! the last `tool` message after `current_turn_idx`) on OpenRouter models that
 //! honor explicit cache control. Isoquant and unsupported OpenRouter slugs
 //! pass through untouched.
@@ -17,8 +17,8 @@ use crate::RouteService;
 pub struct PromptCacheAnchors {
     /// Last static global system message (core / persona / tools-guide).
     pub global_system_idx: Option<usize>,
-    /// Agent-scoped identity system message.
-    pub mind_system_idx: Option<usize>,
+    /// Last agent-scoped system message (per-Bot Agent prompt, or identity when omitted).
+    pub agent_system_idx: Option<usize>,
     /// Incoming Human turn index on the wire.
     pub current_turn_idx: Option<usize>,
 }
@@ -119,7 +119,7 @@ pub fn apply_prompt_cache_breakpoints(
     {
         targets.insert(idx);
     }
-    if let Some(idx) = anchors.mind_system_idx
+    if let Some(idx) = anchors.agent_system_idx
         && idx < messages.len()
     {
         targets.insert(idx);

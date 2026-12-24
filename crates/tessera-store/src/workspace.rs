@@ -102,6 +102,10 @@ impl WorkspaceStore {
         }
     }
 
+    pub fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
     pub fn bots_pk(&self, agent_id: &str) -> String {
         format!("{}ws:bots:{agent_id}", self.keys.prefix())
     }

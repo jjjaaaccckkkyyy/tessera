@@ -23,19 +23,22 @@ pub(super) fn map_generation_error(error: crate::generation::GenError) -> Attemp
 }
 
 /// The settled trace's prompt provenance, read off the served levels. The
-/// persona triple rides only when the persona message emitted; the dynamic
-/// triple rides whenever the level resolved, with the empty marker when the
-/// served body was trimmed-empty and the message never emitted.
+/// persona and tools-guide triples ride only when their messages emitted; the
+/// per-Bot Agent prompt triple rides only when a saved non-empty record was
+/// injected.
 pub(super) struct Provenance {
     prompt: Option<crate::observability::PromptProvenance>,
     identity: Option<crate::observability::PromptProvenance>,
     persona: Option<crate::observability::PromptProvenance>,
     tools_guide: Option<crate::observability::PromptProvenance>,
-    dynamic: Option<crate::observability::DynamicProvenance>,
+    agent_prompt: Option<crate::observability::AgentPromptProvenance>,
 }
 
 impl Provenance {
-    pub(super) fn from_resolved(served: &crate::generation::ResolvedPrompts) -> Self {
+    pub(super) fn from_resolved(
+        served: &crate::generation::ResolvedPrompts,
+        agent_prompt: Option<crate::observability::AgentPromptProvenance>,
+    ) -> Self {
         Self {
             prompt: Some(served.core.provenance()),
             identity: Some(served.identity.provenance()),
@@ -49,7 +52,7 @@ impl Provenance {
             } else {
                 Some(served.tools_guide.provenance())
             },
-            dynamic: served.dynamic.as_ref().map(|dynamic| dynamic.provenance()),
+            agent_prompt,
         }
     }
 
@@ -67,7 +70,7 @@ impl Provenance {
             identity: self.identity.clone(),
             persona: self.persona.clone(),
             tools_guide: self.tools_guide.clone(),
-            dynamic: self.dynamic.clone(),
+            agent_prompt: self.agent_prompt.clone(),
             bounds: bounds.clone(),
             legs,
         }
@@ -87,7 +90,7 @@ impl Provenance {
             identity: self.identity.clone(),
             persona: self.persona.clone(),
             tools_guide: self.tools_guide.clone(),
-            dynamic: self.dynamic.clone(),
+            agent_prompt: self.agent_prompt.clone(),
             bounds: bounds.clone(),
             legs,
         }

@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::envelope::RouteService;
 
+/// Maximum byte length of a normalized bot handle.
+pub const MAX_BOT_HANDLE_LEN: usize = 32;
 /// Minimum number of bots in a group thread.
 pub const MIN_GROUP_BOTS: usize = 2;
 /// Maximum number of bots in a group thread.
@@ -72,7 +74,6 @@ pub struct BotRecord {
     pub handle: String,
     pub name: String,
     pub role: String,
-    pub instructions: String,
     #[serde(default, with = "opt_route_service")]
     pub service: Option<RouteService>,
     pub model: Option<String>,
@@ -198,6 +199,10 @@ pub struct RoutineRecord {
     pub updated_at_ms: u64,
 }
 
+fn is_reserved_bot_handle(handle: &str) -> bool {
+    matches!(handle, "everyone" | "all")
+}
+
 /// Normalizes and validates a bot handle.
 ///
 /// Strips one optional leading `@`, ASCII-lowercases the remainder, enforces
@@ -208,8 +213,10 @@ pub fn normalize_bot_handle(raw: &str) -> Result<String, String> {
     let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let normalized = stripped.to_ascii_lowercase();
 
-    if normalized.is_empty() || normalized.len() > 32 {
-        return Err("handle must be 1 to 32 characters long".to_owned());
+    if normalized.is_empty() || normalized.len() > MAX_BOT_HANDLE_LEN {
+        return Err(format!(
+            "handle must be 1 to {MAX_BOT_HANDLE_LEN} characters long"
+        ));
     }
 
     let mut bytes = normalized.bytes();
@@ -225,11 +232,72 @@ pub fn normalize_bot_handle(raw: &str) -> Result<String, String> {
         ));
     }
 
-    if matches!(normalized.as_str(), "everyone" | "all") {
+    if is_reserved_bot_handle(&normalized) {
         return Err(format!("handle '{normalized}' is reserved"));
     }
 
     Ok(normalized)
+}
+
+/// Derives a normalized, non-colliding bot handle from `name`.
+///
+/// Slugifies ASCII alphanumeric runs separated by `-`, falls back to
+/// `"teammate"` when `name` contains no ASCII letters or digits, respects
+/// [`MAX_BOT_HANDLE_LEN`] even after appending collision suffixes (`-2`, `-3`,
+/// ...), and avoids reserved handles (`everyone`, `all`).
+pub fn derive_bot_handle<'a>(
+    name: &str,
+    existing_handles: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let mut slug = String::with_capacity(name.len().min(MAX_BOT_HANDLE_LEN));
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let raw_base = if trimmed.is_empty() {
+        "teammate"
+    } else {
+        trimmed
+    };
+    let max_len = raw_base.len().min(MAX_BOT_HANDLE_LEN);
+    let base = raw_base[..max_len].trim_end_matches('-');
+    let base = if base.is_empty() { "teammate" } else { base };
+
+    let taken: HashSet<String> = existing_handles
+        .into_iter()
+        .map(|h| {
+            let trimmed = h.trim();
+            trimmed
+                .strip_prefix('@')
+                .unwrap_or(trimmed)
+                .to_ascii_lowercase()
+        })
+        .collect();
+
+    if !is_reserved_bot_handle(base) && !taken.contains(base) {
+        return base.to_owned();
+    }
+
+    let mut suffix_num = 2u64;
+    loop {
+        let suffix = format!("-{suffix_num}");
+        let max_prefix = MAX_BOT_HANDLE_LEN.saturating_sub(suffix.len());
+        let prefix = base[..base.len().min(max_prefix)].trim_end_matches('-');
+        let prefix = if prefix.is_empty() {
+            "teammate"
+        } else {
+            prefix
+        };
+        let candidate = format!("{prefix}{suffix}");
+        if !is_reserved_bot_handle(&candidate) && !taken.contains(&candidate) {
+            return candidate;
+        }
+        suffix_num += 1;
+    }
 }
 
 /// Validates group thread participants: `MIN_GROUP_BOTS..=MAX_GROUP_BOTS`
@@ -539,7 +607,6 @@ pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
             handle: "chief".to_owned(),
             name: "Chief of Staff".to_owned(),
             role: "Coordinator & Strategist".to_owned(),
-            instructions: "Break ambiguous goals into clear, prioritized plans. Delegate deep research to @researcher and implementation work to @builder when operating in a group thread, then synthesize a crisp final answer.".to_owned(),
             service: None,
             model: None,
             effort: None,
@@ -566,7 +633,6 @@ pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
             handle: "researcher".to_owned(),
             name: "Research Analyst".to_owned(),
             role: "Evidence & Synthesis".to_owned(),
-            instructions: "Verify claims against primary sources, compare tradeoffs objectively, and call out unknowns explicitly. Hand actionable specifications off to @builder or @chief only when needed.".to_owned(),
             service: None,
             model: None,
             effort: None,
@@ -593,7 +659,6 @@ pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
             handle: "builder".to_owned(),
             name: "Systems Builder".to_owned(),
             role: "Code & Architecture".to_owned(),
-            instructions: "Design minimal, maintainable technical solutions with concrete interfaces, edge cases, and verification steps. Favor direct code over speculation.".to_owned(),
             service: None,
             model: None,
             effort: None,
@@ -628,7 +693,6 @@ mod tests {
             handle: handle.to_owned(),
             name: handle.to_owned(),
             role: "test".to_owned(),
-            instructions: String::new(),
             service: None,
             model: None,
             effort: None,
@@ -670,6 +734,47 @@ mod tests {
             );
         }
         assert!(normalize_bot_handle(&"a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn derive_bot_handle_slugifies_falls_back_and_disambiguates() {
+        assert_eq!(derive_bot_handle("Systems Builder", []), "systems-builder");
+        assert_eq!(
+            derive_bot_handle("  @My  Cool!! Bot_v2  ", []),
+            "my-cool-bot-v2"
+        );
+        assert_eq!(derive_bot_handle("🤖 日本語", []), "teammate");
+        assert_eq!(derive_bot_handle("   ", []), "teammate");
+        assert_eq!(derive_bot_handle("Everyone", []), "everyone-2");
+        assert_eq!(derive_bot_handle("All", ["all-2"]), "all-3");
+
+        assert_eq!(
+            derive_bot_handle("Systems Builder", ["@Systems-Builder"]),
+            "systems-builder-2"
+        );
+        assert_eq!(
+            derive_bot_handle("Systems Builder", ["systems-builder", "systems-builder-2"]),
+            "systems-builder-3"
+        );
+        assert_eq!(
+            derive_bot_handle("🤖", ["teammate", "teammate-2"]),
+            "teammate-3"
+        );
+
+        let long = "a".repeat(40);
+        let first = derive_bot_handle(&long, []);
+        assert_eq!(first.len(), MAX_BOT_HANDLE_LEN);
+        assert_eq!(normalize_bot_handle(&first).unwrap(), first);
+
+        let second = derive_bot_handle(&long, [first.as_str()]);
+        assert_eq!(second.len(), MAX_BOT_HANDLE_LEN);
+        assert!(second.ends_with("-2"));
+        assert_eq!(normalize_bot_handle(&second).unwrap(), second);
+
+        let hyphen_edge = format!("{}-bc", "a".repeat(29));
+        let edge_second = derive_bot_handle(&hyphen_edge, [hyphen_edge.as_str()]);
+        assert_eq!(edge_second, format!("{}-2", "a".repeat(29)));
+        assert_eq!(normalize_bot_handle(&edge_second).unwrap(), edge_second);
     }
 
     #[test]
@@ -818,6 +923,7 @@ mod tests {
         assert_eq!(json["botId"], "bot-chief");
         assert_eq!(json["avatarColor"], "#f59e0b");
         assert_eq!(json["service"], "isoquant");
+        assert!(json.get("instructions").is_none());
         assert!(json["skills"][0]["promptTemplate"].is_string());
 
         let round_trip: BotRecord = serde_json::from_value(json).unwrap();
@@ -836,6 +942,7 @@ mod tests {
         let mut colors = HashSet::new();
         for bot in &bots {
             assert_eq!(normalize_bot_handle(&bot.handle).unwrap(), bot.handle);
+            assert!(!bot.role.trim().is_empty());
             assert!(handles.insert(bot.handle.clone()));
             assert!(colors.insert(bot.avatar_color.clone()));
             assert_eq!(bot.skills.len(), 2);

@@ -196,7 +196,8 @@ fn prepare_envelope_preserves_generation_knobs_and_validates_bounds() {
             effort: Some("high".into()),
             max_output_tokens: Some(4096),
             temperature: Some(0.0),
-            dynamic_prompt: Some("analyst_v2".into()),
+            bot_id: Some("bot-analyst".into()),
+            allow_agent_prompt_setup: Some(false),
             system_message: Some("Be concise.".into()),
             generation: Some(json!({ "totalMs": 30000, "idleMs": 10000, "maxTurn": 4 })),
             inline_compact: Some(false),
@@ -213,7 +214,8 @@ fn prepare_envelope_preserves_generation_knobs_and_validates_bounds() {
     assert_eq!(env.effort(), Some("high"));
     assert_eq!(env.max_output_tokens(), Some(4096));
     assert_eq!(env.temperature(), Some(0.0));
-    assert_eq!(env.dynamic_prompt(), Some("analyst_v2"));
+    assert_eq!(env.bot_id(), Some("bot-analyst"));
+    assert!(!env.allow_agent_prompt_setup());
     assert_eq!(env.system_message(), Some("Be concise."));
     assert_eq!(env.generation_bounds().total_ms, Some(30000));
     assert_eq!(env.generation_bounds().idle_ms, Some(10000));

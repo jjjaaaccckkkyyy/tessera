@@ -22,7 +22,8 @@ use crate::{BetweenTurns, LoopLimits};
 use futures::future::join_all;
 use serde_json::Value;
 use tessera_core::tools::{
-    REGISTER_TASK_TOOL_NAME, TaskGate, ToolCall, ToolExecutor, ToolOutcome, ToolSpec,
+    REGISTER_TASK_TOOL_NAME, SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR,
+    SET_AGENT_PROMPT_TOOL_NAME, TaskGate, ToolCall, ToolExecutor, ToolOutcome, ToolSpec,
     parse_register_task_arguments,
 };
 use tessera_llm::{
@@ -34,9 +35,21 @@ use tessera_llm::{
 /// into a budget-naming error observation.
 pub(crate) const TOOL_CONTEXT_MAX_BYTES: u64 = 1_048_576;
 
+fn is_bookkeeping_tool(name: &str) -> bool {
+    name == REGISTER_TASK_TOOL_NAME
+        || name == REPORT_PLAN_TOOL_NAME
+        || name == SET_AGENT_PROMPT_TOOL_NAME
+}
+
+fn is_set_agent_prompt_terminal(outcome: &ToolOutcome) -> bool {
+    !outcome.is_error
+        || outcome.error.as_deref() == Some(SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR)
+}
+
 struct TaskGatePolicy<'a> {
     gate: Option<&'a dyn TaskGate>,
     accepted_before_turn: bool,
+    agent_prompt_settled: bool,
 }
 
 impl<'a> TaskGatePolicy<'a> {
@@ -44,7 +57,12 @@ impl<'a> TaskGatePolicy<'a> {
         Self {
             gate,
             accepted_before_turn: false,
+            agent_prompt_settled: false,
         }
+    }
+
+    fn mark_agent_prompt_settled(&mut self) {
+        self.agent_prompt_settled = true;
     }
 
     fn registration_available(&self) -> bool {
@@ -69,7 +87,11 @@ impl<'a> TaskGatePolicy<'a> {
         };
         tools
             .iter()
-            .filter(|tool| !answer_only && tool.name != hidden)
+            .filter(|tool| {
+                !answer_only
+                    && tool.name != hidden
+                    && !(self.agent_prompt_settled && tool.name == SET_AGENT_PROMPT_TOOL_NAME)
+            })
             .collect()
     }
 }
@@ -285,11 +307,12 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
         let accepted_before = self.task_gate.accepted_before_turn;
         let available = self.task_gate.registration_available();
         let register_name = REGISTER_TASK_TOOL_NAME;
-        let report_name = REPORT_PLAN_TOOL_NAME;
 
-        let substantive = calls
+        let has_setup = calls
             .iter()
-            .any(|call| call.name != register_name && call.name != report_name);
+            .any(|call| call.name == SET_AGENT_PROMPT_TOOL_NAME);
+        let substantive = calls.iter().any(|call| !is_bookkeeping_tool(&call.name));
+        let setup_only_bypass = has_setup && !substantive;
 
         let register_positions: Vec<usize> = calls
             .iter()
@@ -305,13 +328,12 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
         });
 
         let gate_substantive = calls.iter().any(|call| {
-            call.name != register_name
-                && call.name != report_name
+            !is_bookkeeping_tool(&call.name)
                 && call.invalid_arguments.is_none()
                 && self.tools.iter().any(|tool| tool.name == call.name)
         });
 
-        if !accepted_before && single_valid && !gate_substantive {
+        if !accepted_before && single_valid && !gate_substantive && !has_setup {
             log::debug!(
                 step = ctx.steps,
                 tool_turns = ctx.tool_turns,
@@ -322,7 +344,7 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
             let mut answers = Vec::with_capacity(calls.len());
             let mut reports = Vec::with_capacity(calls.len());
             for call in calls {
-                let outcome = if call.name == register_name || call.name == report_name {
+                let outcome = if call.name == register_name || call.name == REPORT_PLAN_TOOL_NAME {
                     ToolOutcome::ok(r#"{"status":"skipped","reason":"no substantive tool work"}"#)
                 } else if call.invalid_arguments.is_some() {
                     ToolOutcome::error("invalid tool arguments")
@@ -341,8 +363,10 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
 
         let mut by_index: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
         let mut timings: Vec<Option<(u64, u64)>> = vec![None; calls.len()];
-        let rejected =
-            available && !accepted_before && (register_positions.len() != 1 || !single_valid);
+        let rejected = !setup_only_bypass
+            && available
+            && !accepted_before
+            && (register_positions.len() != 1 || !single_valid);
         if rejected {
             log::debug!(
                 step = ctx.steps,
@@ -384,7 +408,7 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
                 by_index[index] = Some(outcome);
                 timings[index] = span;
             }
-            if available && !self.task_gate.task_accepted() {
+            if available && !setup_only_bypass && !self.task_gate.task_accepted() {
                 for slot in &mut by_index {
                     if slot.is_none() {
                         *slot = Some(ToolOutcome::error(
@@ -397,12 +421,11 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
 
         let registered = self.task_gate.task_accepted();
         let registered_now = registered && !accepted_before;
-        let blocked = available && !registered;
+        let blocked = !setup_only_bypass && available && !registered;
 
         let mcp_only = gate_substantive
             && calls.iter().all(|call| {
-                call.name == register_name
-                    || call.name == report_name
+                is_bookkeeping_tool(&call.name)
                     || call.invalid_arguments.is_some()
                     || !ctx.offered_names.iter().any(|name| name == &call.name)
                     || (call.name != "web_search" && call.name != "web_fetch")
@@ -467,6 +490,12 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
         }
 
         self.plan.notify_and_reconcile(&round, calls, &mut outcomes);
+
+        for (call, outcome) in calls.iter().zip(outcomes.iter()) {
+            if call.name == SET_AGENT_PROMPT_TOOL_NAME && is_set_agent_prompt_terminal(outcome) {
+                self.task_gate.mark_agent_prompt_settled();
+            }
+        }
 
         let mut answers = Vec::with_capacity(calls.len());
         let mut reports = Vec::with_capacity(calls.len());
@@ -590,6 +619,521 @@ fn clamp_tool_budget(
             remaining,
             max_bytes = TOOL_CONTEXT_MAX_BYTES;
             "tool output exceeds the per-attempt tool context budget; clamped to an error observation"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use serde_json::{Map, json};
+    use tessera_core::tools::{SET_AGENT_PROMPT_UNAVAILABLE_ERROR, set_agent_prompt_tool_spec};
+
+    use super::*;
+    use crate::plan::{NoopPlanHook, report_plan_tool_spec};
+
+    struct TestGate {
+        available: bool,
+        accepted: AtomicBool,
+    }
+
+    impl TaskGate for TestGate {
+        fn registration_available(&self) -> bool {
+            self.available
+        }
+
+        fn task_accepted(&self) -> bool {
+            self.accepted.load(Ordering::SeqCst)
+        }
+    }
+
+    struct StubExecutor<'a> {
+        gate: Option<&'a TestGate>,
+        setup_outcome: ToolOutcome,
+        setup_calls: AtomicUsize,
+        search_calls: AtomicUsize,
+    }
+
+    impl ToolExecutor for StubExecutor<'_> {
+        async fn execute(&self, call: &ToolCall) -> ToolOutcome {
+            match call.name.as_str() {
+                REGISTER_TASK_TOOL_NAME => {
+                    if let Some(gate) = self.gate {
+                        gate.accepted.store(true, Ordering::SeqCst);
+                    }
+                    ToolOutcome::ok(r#"{"status":"accepted"}"#)
+                }
+                SET_AGENT_PROMPT_TOOL_NAME => {
+                    self.setup_calls.fetch_add(1, Ordering::SeqCst);
+                    self.setup_outcome.clone()
+                }
+                REPORT_PLAN_TOOL_NAME => ToolOutcome::ok(r#"{"status":"accepted"}"#),
+                "web_search" => {
+                    self.search_calls.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok(r#"[]"#)
+                }
+                other => ToolOutcome::error(format!("unknown tool: {other}")),
+            }
+        }
+    }
+
+    struct NoBoundary;
+
+    impl BetweenTurns for NoBoundary {
+        async fn between_turns(&mut self) -> Vec<Turn> {
+            Vec::new()
+        }
+    }
+
+    fn test_spec() -> GenSpec {
+        GenSpec {
+            service: tessera_core::envelope::RouteService::OpenRouter,
+            model: "test/model".into(),
+            messages: vec![],
+            prompt: "hi".into(),
+            prompt_parts: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            effort: None,
+            routing: Default::default(),
+            idle: Duration::from_secs(10),
+            session_id: None,
+            cache_anchors: None,
+        }
+    }
+
+    fn test_tools() -> Vec<ToolSpec> {
+        vec![
+            tessera_core::tools::register_task_tool_spec(),
+            report_plan_tool_spec(),
+            set_agent_prompt_tool_spec(),
+            ToolSpec {
+                name: "web_search".into(),
+                description: "search".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ]
+    }
+
+    fn call(name: &str, args: Value) -> PendingCall {
+        let map = match args {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        PendingCall {
+            id: format!("call-{name}"),
+            name: name.into(),
+            arguments: map,
+            invalid_arguments: None,
+        }
+    }
+
+    fn offered_names(
+        policy: &mut TesseraTurnPolicy<'_, StubExecutor<'_>, NoBoundary>,
+        spec: &GenSpec,
+        tool_turns: u64,
+    ) -> (Vec<String>, Option<String>) {
+        let decision = policy.before_model(&BeforeModelCtx {
+            tool_turns,
+            steps: 0,
+            answer_only: false,
+            spec,
+        });
+        let names = decision
+            .offered_tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        (names, decision.turn_hint)
+    }
+
+    struct RecordingPlanHook {
+        blocked: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl PlanHook for RecordingPlanHook {
+        fn on_tool_round(&self, round: &ToolRound<'_>) {
+            self.blocked.lock().unwrap().push(round.blocked);
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_only_bypasses_task_gate_skips_tool_turn_and_hides_after_save() {
+        let tools = test_tools();
+        let gate = TestGate {
+            available: true,
+            accepted: AtomicBool::new(false),
+        };
+        let executor = StubExecutor {
+            gate: Some(&gate),
+            setup_outcome: ToolOutcome::ok(
+                r#"{"status":"saved","revision":1,"note":"Prompt saved and will apply starting on the next turn."}"#,
+            ),
+            setup_calls: AtomicUsize::new(0),
+            search_calls: AtomicUsize::new(0),
+        };
+        let hook = RecordingPlanHook {
+            blocked: std::sync::Mutex::new(Vec::new()),
+        };
+        let spec = test_spec();
+        let mut policy: TesseraTurnPolicy<'_, _, NoBoundary> = TesseraTurnPolicy::new(
+            &tools,
+            &executor,
+            Some(&gate),
+            &hook,
+            None,
+            LoopLimits::default(),
+        );
+
+        let (initial_offered, initial_hint) = offered_names(&mut policy, &spec, 0);
+        assert!(initial_offered.contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()));
+        assert_eq!(
+            initial_hint.as_deref(),
+            Some(
+                r#"<system-reminder type="runtime-turn-hint">Completed tool turns: 0. Suggested total: 6.</system-reminder>"#
+            )
+        );
+
+        let calls = vec![call(
+            SET_AGENT_PROMPT_TOOL_NAME,
+            json!({"prompt": "Be concise."}),
+        )];
+        let mut budget = 0;
+        let decision = policy
+            .execute_tools(
+                &calls,
+                &mut ToolBatchCtx {
+                    steps: 0,
+                    tool_turns: 0,
+                    model_text: "",
+                    offered_names: &initial_offered,
+                    tool_budget_used: &mut budget,
+                },
+            )
+            .await;
+        match decision {
+            ToolBatchDecision::Continue {
+                increment_tool_turn,
+                answers,
+                ..
+            } => {
+                assert!(
+                    !increment_tool_turn,
+                    "setup-only batch must not count toward tool_turns"
+                );
+                assert!(answers[0].contains(r#""status":"saved""#));
+            }
+            _ => panic!("expected Continue"),
+        }
+        assert_eq!(executor.setup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *hook.blocked.lock().unwrap(),
+            vec![false],
+            "bypassed setup-only round must not emit blocked tool status"
+        );
+
+        let (next_offered, next_hint) = offered_names(&mut policy, &spec, 0);
+        assert!(
+            !next_offered.contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()),
+            "set_agent_prompt must be hidden after successful save"
+        );
+        assert!(
+            next_hint
+                .as_deref()
+                .unwrap()
+                .contains("Completed tool turns: 0."),
+            "runtime_turn_hint stays at 0 after setup-only batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_with_report_plan_bypasses_gate_and_does_not_count_tool_turn() {
+        let tools = test_tools();
+        let gate = TestGate {
+            available: true,
+            accepted: AtomicBool::new(false),
+        };
+        let executor = StubExecutor {
+            gate: Some(&gate),
+            setup_outcome: ToolOutcome::ok(r#"{"status":"saved","revision":1}"#),
+            setup_calls: AtomicUsize::new(0),
+            search_calls: AtomicUsize::new(0),
+        };
+        let hook = NoopPlanHook;
+        let spec = test_spec();
+        let mut policy: TesseraTurnPolicy<'_, _, NoBoundary> = TesseraTurnPolicy::new(
+            &tools,
+            &executor,
+            Some(&gate),
+            &hook,
+            None,
+            LoopLimits::default(),
+        );
+
+        let (offered, _) = offered_names(&mut policy, &spec, 0);
+        let calls = vec![
+            call(SET_AGENT_PROMPT_TOOL_NAME, json!({"prompt": "Be concise."})),
+            call(REPORT_PLAN_TOOL_NAME, json!({"plan": "Setting up"})),
+        ];
+        let mut budget = 0;
+        let decision = policy
+            .execute_tools(
+                &calls,
+                &mut ToolBatchCtx {
+                    steps: 0,
+                    tool_turns: 0,
+                    model_text: "",
+                    offered_names: &offered,
+                    tool_budget_used: &mut budget,
+                },
+            )
+            .await;
+        match decision {
+            ToolBatchDecision::Continue {
+                increment_tool_turn,
+                reports,
+                ..
+            } => {
+                assert!(!increment_tool_turn);
+                assert!(reports[0].ok);
+                assert!(reports[1].ok);
+            }
+            _ => panic!("expected Continue"),
+        }
+        assert_eq!(executor.setup_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn setup_with_register_task_only_executes_setup_without_short_circuiting() {
+        let tools = test_tools();
+        let gate = TestGate {
+            available: true,
+            accepted: AtomicBool::new(false),
+        };
+        let executor = StubExecutor {
+            gate: Some(&gate),
+            setup_outcome: ToolOutcome::ok(r#"{"status":"saved","revision":1}"#),
+            setup_calls: AtomicUsize::new(0),
+            search_calls: AtomicUsize::new(0),
+        };
+        let hook = NoopPlanHook;
+        let spec = test_spec();
+        let mut policy: TesseraTurnPolicy<'_, _, NoBoundary> = TesseraTurnPolicy::new(
+            &tools,
+            &executor,
+            Some(&gate),
+            &hook,
+            None,
+            LoopLimits::default(),
+        );
+
+        let (offered, _) = offered_names(&mut policy, &spec, 0);
+        let calls = vec![
+            call(
+                REGISTER_TASK_TOOL_NAME,
+                json!({"description": "Setup", "estimatedTurns": 1}),
+            ),
+            call(SET_AGENT_PROMPT_TOOL_NAME, json!({"prompt": "Be concise."})),
+        ];
+        let mut budget = 0;
+        let decision = policy
+            .execute_tools(
+                &calls,
+                &mut ToolBatchCtx {
+                    steps: 0,
+                    tool_turns: 0,
+                    model_text: "",
+                    offered_names: &offered,
+                    tool_budget_used: &mut budget,
+                },
+            )
+            .await;
+        match decision {
+            ToolBatchDecision::Continue {
+                increment_tool_turn,
+                answers,
+                reports,
+                ..
+            } => {
+                assert!(!increment_tool_turn);
+                assert!(answers[0].contains("skipped"));
+                assert!(reports[1].ok);
+            }
+            _ => panic!("expected Continue instead of short-circuit"),
+        }
+        assert_eq!(executor.setup_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn setup_paired_with_substantive_tool_enforces_normal_task_gate() {
+        let tools = test_tools();
+        let gate = TestGate {
+            available: true,
+            accepted: AtomicBool::new(false),
+        };
+        let executor = StubExecutor {
+            gate: Some(&gate),
+            setup_outcome: ToolOutcome::ok(r#"{"status":"saved","revision":1}"#),
+            setup_calls: AtomicUsize::new(0),
+            search_calls: AtomicUsize::new(0),
+        };
+        let hook = NoopPlanHook;
+        let spec = test_spec();
+        let mut policy: TesseraTurnPolicy<'_, _, NoBoundary> = TesseraTurnPolicy::new(
+            &tools,
+            &executor,
+            Some(&gate),
+            &hook,
+            None,
+            LoopLimits::default(),
+        );
+
+        let (offered, _) = offered_names(&mut policy, &spec, 0);
+        let calls = vec![
+            call(SET_AGENT_PROMPT_TOOL_NAME, json!({"prompt": "Be concise."})),
+            call("web_search", json!({"query": "news"})),
+        ];
+        let mut budget = 0;
+        let decision = policy
+            .execute_tools(
+                &calls,
+                &mut ToolBatchCtx {
+                    steps: 0,
+                    tool_turns: 0,
+                    model_text: "",
+                    offered_names: &offered,
+                    tool_budget_used: &mut budget,
+                },
+            )
+            .await;
+        match decision {
+            ToolBatchDecision::Continue {
+                increment_tool_turn,
+                reports,
+                ..
+            } => {
+                assert!(!increment_tool_turn);
+                assert!(!reports[0].ok);
+                assert!(!reports[1].ok);
+                assert!(
+                    reports[1]
+                        .error
+                        .as_deref()
+                        .unwrap()
+                        .contains("register_task")
+                );
+            }
+            _ => panic!("expected Continue with gate rejection"),
+        }
+        assert_eq!(executor.setup_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.search_calls.load(Ordering::SeqCst), 0);
+        let (next_offered, _) = offered_names(&mut policy, &spec, 0);
+        assert!(next_offered.contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()));
+
+        let calls_with_reg = vec![
+            call(
+                REGISTER_TASK_TOOL_NAME,
+                json!({"description": "Search news", "estimatedTurns": 1}),
+            ),
+            call(SET_AGENT_PROMPT_TOOL_NAME, json!({"prompt": "Be concise."})),
+            call("web_search", json!({"query": "news"})),
+        ];
+        let decision = policy
+            .execute_tools(
+                &calls_with_reg,
+                &mut ToolBatchCtx {
+                    steps: 1,
+                    tool_turns: 0,
+                    model_text: "",
+                    offered_names: &next_offered,
+                    tool_budget_used: &mut budget,
+                },
+            )
+            .await;
+        match decision {
+            ToolBatchDecision::Continue {
+                increment_tool_turn,
+                reports,
+                ..
+            } => {
+                assert!(
+                    increment_tool_turn,
+                    "substantive call counts toward tool_turns"
+                );
+                assert!(reports.iter().all(|r| r.ok));
+            }
+            _ => panic!("expected Continue"),
+        }
+        assert_eq!(executor.setup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(executor.search_calls.load(Ordering::SeqCst), 1);
+        let (after_offered, _) = offered_names(&mut policy, &spec, 1);
+        assert!(!after_offered.contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn already_initialized_hides_tool_while_transient_error_keeps_it_offered() {
+        let tools = test_tools();
+        let hook = NoopPlanHook;
+        let spec = test_spec();
+
+        let already = StubExecutor {
+            gate: None,
+            setup_outcome: ToolOutcome::error(SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR),
+            setup_calls: AtomicUsize::new(0),
+            search_calls: AtomicUsize::new(0),
+        };
+        let mut policy_already: TesseraTurnPolicy<'_, _, NoBoundary> =
+            TesseraTurnPolicy::new(&tools, &already, None, &hook, None, LoopLimits::default());
+        let (offered, _) = offered_names(&mut policy_already, &spec, 0);
+        let calls = vec![call(
+            SET_AGENT_PROMPT_TOOL_NAME,
+            json!({"prompt": "Be concise."}),
+        )];
+        let mut budget = 0;
+        let _ = policy_already
+            .execute_tools(
+                &calls,
+                &mut ToolBatchCtx {
+                    steps: 0,
+                    tool_turns: 0,
+                    model_text: "",
+                    offered_names: &offered,
+                    tool_budget_used: &mut budget,
+                },
+            )
+            .await;
+        let (next_already, _) = offered_names(&mut policy_already, &spec, 0);
+        assert!(
+            !next_already.contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()),
+            "AlreadyInitialized must hide set_agent_prompt for remaining rounds"
+        );
+
+        let transient = StubExecutor {
+            gate: None,
+            setup_outcome: ToolOutcome::error(SET_AGENT_PROMPT_UNAVAILABLE_ERROR),
+            setup_calls: AtomicUsize::new(0),
+            search_calls: AtomicUsize::new(0),
+        };
+        let mut policy_transient: TesseraTurnPolicy<'_, _, NoBoundary> =
+            TesseraTurnPolicy::new(&tools, &transient, None, &hook, None, LoopLimits::default());
+        let (offered, _) = offered_names(&mut policy_transient, &spec, 0);
+        let _ = policy_transient
+            .execute_tools(
+                &calls,
+                &mut ToolBatchCtx {
+                    steps: 0,
+                    tool_turns: 0,
+                    model_text: "",
+                    offered_names: &offered,
+                    tool_budget_used: &mut budget,
+                },
+            )
+            .await;
+        let (next_transient, _) = offered_names(&mut policy_transient, &spec, 0);
+        assert!(
+            next_transient.contains(&SET_AGENT_PROMPT_TOOL_NAME.to_owned()),
+            "transient error must not hide set_agent_prompt"
         );
     }
 }

@@ -5,7 +5,7 @@ pub use tessera_core::{digest_proof, envelope, keys, outlet};
 pub use tessera_mcp_server::intake;
 pub use tessera_observability as observability;
 pub use tessera_queue::{claim_check, sqs};
-pub use tessera_store::{context, record, redis_client, steering, task, usage};
+pub use tessera_store::{agent_prompt, context, record, redis_client, steering, task, usage};
 pub use tessera_worker::{compaction, drain};
 
 pub mod cli;

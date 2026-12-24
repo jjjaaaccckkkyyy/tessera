@@ -708,6 +708,8 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_send_prompt_streaming() {
         assert_eq!(env["prompt"], "Hello Tessera!");
         assert!(env.get("messageId").is_none());
         assert!(env.get("messageText").is_none());
+        assert!(env.get("botId").is_none());
+        assert!(env.get("allowAgentPromptSetup").is_none());
         assert_eq!(env["sessionId"], "thread-42");
         assert_eq!(env["interfaceId"], "web");
         assert_eq!(env["reportPlan"], true);

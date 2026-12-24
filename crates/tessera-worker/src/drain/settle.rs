@@ -1592,4 +1592,92 @@ mod tests {
             task.abort();
         }
     }
+
+    #[tokio::test]
+    async fn agent_prompt_store_error_aborts_stream_and_abandons_sqs() {
+        let aborted = Arc::new(AtomicUsize::new(0));
+        let mut registry = OutletRegistry::new(knobs());
+        registry.register(Arc::new(FaultService {
+            name: "fault",
+            open_err: None,
+            finish_err: None,
+            settle_on_exhausted: false,
+            aborted: Arc::clone(&aborted),
+        }));
+        let creds = aws_sdk_dynamodb::config::Credentials::new("test", "test", None, None, "test");
+        let ddb_cfg = aws_sdk_dynamodb::Config::builder()
+            .behavior_version_latest()
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .credentials_provider(creds)
+            .endpoint_url("http://127.0.0.1:1")
+            .retry_config(aws_sdk_dynamodb::config::retry::RetryConfig::disabled())
+            .build();
+        let failing_store = crate::agent_prompt::AgentPromptStore::dynamodb(
+            aws_sdk_dynamodb::Client::from_conf(ddb_cfg),
+            "unused-table",
+            Keys::with_prefix("t85-drain:"),
+        );
+        let gen_config = crate::generation::GenerationConfig {
+            effort_default: crate::generation::Effort::High,
+            effort_max: crate::generation::Effort::Max,
+            max_output_tokens: 3500,
+            temperature: 0.9,
+            timeout_ms: 60_000,
+            idle_timeout_ms: 35_000,
+            total_ceiling_ms: 115_000,
+            recursion_limit: Some(17),
+            compaction_enabled: false,
+            compaction_token_threshold: crate::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
+            compaction_keep_messages: crate::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
+            compaction_summary_target_tokens:
+                crate::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
+            compaction_timeout_ms: crate::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
+            compaction_inference_routing: None,
+            has_openrouter_key: true,
+            has_isoquant_key: true,
+        };
+        let responder = crate::drain::GenerationResponder::new(
+            crate::generation::Generator::openrouter(crate::generation::OpenRouterConfig::new(
+                "sk-or-test",
+            )),
+            gen_config,
+        )
+        .with_agent_prompts(failing_store);
+        let (shared, _commands, _store, sqs_deletes, tasks) =
+            shared_for_test(registry, responder, None).await;
+        let env = validate_envelope(
+            &json!({
+                "v": 1,
+                "agentId": "agent-1",
+                "interfaceId": "web",
+                "botId": "bot-1",
+                "prompt": "hi",
+                "generationId": "m-prompt-down",
+                "queuedAt": "2026-12-20T00:00:00.000Z",
+                "outlet": {"service": "fault", "target": {}}
+            }),
+            &[crate::envelope::InferenceRoute::openrouter(
+                "operator/default",
+            )],
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let hold = super::super::start_hold(&shared, "r-prompt", &cancel).await;
+        run_generation(
+            &shared,
+            &env,
+            &received("r-prompt", 1),
+            hold,
+            cancel,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+
+        assert_eq!(aborted.load(Ordering::SeqCst), 1);
+        assert_eq!(sqs_deletes.load(Ordering::SeqCst), 0);
+        for task in tasks {
+            task.abort();
+        }
+    }
 }
