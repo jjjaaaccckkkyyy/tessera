@@ -412,8 +412,10 @@ pub type InferencePolicy = Vec<InferenceRoute>;
 /// Whether the envelope carried a `generation` field, plus each asked bound.
 /// The effective bounds derive in `tessera::generation` against the operator
 /// ceilings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AskedBounds {
+    #[serde(skip)]
     pub present: bool,
     pub total_ms: Option<u64>,
     pub idle_ms: Option<u64>,
@@ -422,36 +424,46 @@ pub struct AskedBounds {
 }
 /// One rung of a search provider preference: a single provider, or a merge
 /// tier the ring fuses with reciprocal rank fusion.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged)]
 pub enum SearchEntry {
     Single(String),
     Tier(Vec<String>),
 }
 
 /// The envelope's `content` ask: page bodies riding search results.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchContentAsk {
+    #[serde(default)]
     pub summaries: bool,
     pub budget_tokens: Option<u64>,
 }
 
 /// The envelope's `search` field, when the push carried one. Operator
 /// allowlists and capability checks apply at generation bind time (T12).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchAsk {
     pub provider: Option<Vec<SearchEntry>>,
     pub content: Option<SearchContentAsk>,
     pub since: Option<String>,
+    #[serde(default)]
     pub include_domains: Vec<String>,
+    #[serde(default)]
     pub exclude_domains: Vec<String>,
+    #[serde(default)]
     pub snippets: bool,
+    #[serde(default)]
     pub native: Map<String, Value>,
 }
 
 /// The envelope's `fetch` field, when the push carried one. Operator method
 /// and limit caps apply at generation bind time (T12).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FetchAsk {
+    #[serde(default)]
     pub off: bool,
     pub methods: Option<Vec<String>>,
     pub timeout_ms: Option<u64>,
@@ -460,7 +472,8 @@ pub struct FetchAsk {
 }
 
 /// The envelope's core prompt selection. Serving is T10's.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PromptSelection {
     pub name: String,
     pub label: Option<String>,
@@ -470,10 +483,13 @@ pub struct PromptSelection {
 /// `order` and `allow_fallbacks` ride typed; every other accepted
 /// `openrouter_provider` key rides `extra` verbatim, so pinning, exclusion,
 /// and price prefs reach the wire without per-field plumbing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct ProviderRouting {
+    #[serde(default)]
     pub order: Vec<String>,
+    #[serde(default)]
     pub allow_fallbacks: Option<bool>,
+    #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
 }
 
@@ -502,6 +518,12 @@ impl Envelope {
 
     fn str_field(&self, key: &str) -> &str {
         self.json[key].as_str().unwrap_or_default()
+    }
+
+    fn deserialized<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.json
+            .get(key)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
 
     /// Per-push generation identifier (`generationId`).
@@ -541,10 +563,7 @@ impl Envelope {
 
     /// Parsed `outlet` descriptor stamped onto the normalized envelope.
     pub fn outlet(&self) -> OutletDescriptor {
-        self.json
-            .get("outlet")
-            .and_then(|v| serde_json::from_value::<OutletDescriptor>(v.clone()).ok())
-            .unwrap_or_default()
+        self.deserialized("outlet").unwrap_or_default()
     }
 
     pub fn outlet_service(&self) -> &str {
@@ -638,104 +657,21 @@ impl Envelope {
     /// at all plus each member. The store (T5/T6) owns context; prompts
     /// (T10) own `prompt` serving.
     pub fn generation_bounds(&self) -> AskedBounds {
-        match self.json.get("generation") {
-            None => AskedBounds::default(),
-            Some(bounds) => AskedBounds {
-                present: true,
-                total_ms: bounds.get("totalMs").and_then(Value::as_u64),
-                idle_ms: bounds.get("idleMs").and_then(Value::as_u64),
-                max_turn: bounds.get("maxTurn").and_then(Value::as_u64),
-                recursion_limit: bounds.get("recursionLimit").and_then(Value::as_u64),
-            },
-        }
+        let Some(raw) = self.json.get("generation") else {
+            return AskedBounds::default();
+        };
+        let mut bounds: AskedBounds = serde_json::from_value(raw.clone()).unwrap_or_default();
+        bounds.present = true;
+        bounds
     }
     /// The envelope's `search` selection, when the push carried one.
     pub fn search(&self) -> Option<SearchAsk> {
-        let search = self.json.get("search")?;
-        let provider = search
-            .get("provider")
-            .and_then(Value::as_array)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        Value::String(slug) => Some(SearchEntry::Single(slug.clone())),
-                        Value::Array(tier) => {
-                            let slugs: Vec<String> = tier
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect();
-                            if slugs.is_empty() {
-                                None
-                            } else {
-                                Some(SearchEntry::Tier(slugs))
-                            }
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            });
-        let content = search.get("content").map(|content| SearchContentAsk {
-            summaries: content
-                .get("summaries")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            budget_tokens: content.get("budgetTokens").and_then(Value::as_u64),
-        });
-        let strings = |key: &str| {
-            search
-                .get(key)
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        Some(SearchAsk {
-            provider,
-            content,
-            since: search
-                .get("since")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            include_domains: strings("includeDomains"),
-            exclude_domains: strings("excludeDomains"),
-            snippets: search
-                .get("snippets")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            native: search
-                .get("native")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default(),
-        })
+        self.deserialized("search")
     }
 
     /// The envelope's `fetch` selection, when the push carried one.
     pub fn fetch(&self) -> Option<FetchAsk> {
-        let fetch = self.json.get("fetch")?;
-        Some(FetchAsk {
-            off: fetch.get("off").and_then(Value::as_bool).unwrap_or(false),
-            methods: fetch
-                .get("methods")
-                .and_then(Value::as_array)
-                .map(|methods| {
-                    methods
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                }),
-            max_hops: fetch.get("maxHops").and_then(Value::as_u64),
-            timeout_ms: fetch.get("timeoutMs").and_then(Value::as_u64),
-            max_response_bytes: fetch.get("maxResponseBytes").and_then(Value::as_u64),
-        })
+        self.deserialized("fetch")
     }
 
     /// The inference policy in fallback order: the envelope's own routes, or
@@ -746,14 +682,7 @@ impl Envelope {
 
     /// Optional Langfuse system prompt template selector (`systemPromptTemplate`).
     pub fn system_prompt_template(&self) -> Option<PromptSelection> {
-        let prompt = self.json.get("systemPromptTemplate")?;
-        Some(PromptSelection {
-            name: prompt.get("name")?.as_str()?.to_owned(),
-            label: prompt
-                .get("label")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        })
+        self.deserialized("systemPromptTemplate")
     }
 
     /// The inlet-selected dynamic prompt level, when the producer chose one.
@@ -797,35 +726,7 @@ impl Envelope {
     /// key rides `extra` verbatim. The envelope schema admits only known
     /// provider keys, so `extra` holds validated prefs, nothing arbitrary.
     pub fn provider_routing(&self) -> ProviderRouting {
-        let provider = self.json.get("openrouter_provider");
-        ProviderRouting {
-            order: provider
-                .and_then(|p| p.get("order"))
-                .and_then(Value::as_array)
-                .map(|order| {
-                    order
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            allow_fallbacks: provider
-                .and_then(|p| p.get("allow_fallbacks"))
-                .and_then(Value::as_bool),
-            extra: provider
-                .and_then(Value::as_object)
-                .map(|object| {
-                    object
-                        .iter()
-                        .filter(|(key, _)| {
-                            key.as_str() != "order" && key.as_str() != "allow_fallbacks"
-                        })
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        }
+        self.deserialized("openrouter_provider").unwrap_or_default()
     }
 }
 
