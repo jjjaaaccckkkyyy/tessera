@@ -35,7 +35,7 @@ use crate::workspace::{WorkspaceDeps, spawn_routine_scheduler, workspace_routes}
 
 pub const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
-const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str =
     "authorization, x-id-token, content-type, last-event-id, mcp-protocol-version, x-request-id";
 const CORS_EXPOSE_HEADERS: &str = "x-outlet-id";

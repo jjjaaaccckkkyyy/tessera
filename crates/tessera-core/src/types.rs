@@ -27,6 +27,43 @@ pub const DEFAULT_OPENROUTER_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
 
 /// The Langfuse cloud default base URL.
 pub const DEFAULT_LANGFUSE_BASE_URL: &str = "https://cloud.langfuse.com";
+
+/// Maximum UTF-8 byte length for a per-Bot Agent prompt body (16 KiB).
+pub const AGENT_PROMPT_MAX_BYTES: usize = 16 * 1024;
+
+/// Lifecycle state of a durable per-Bot Agent prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPromptStatus {
+    Uninitialized,
+    Set,
+}
+
+impl AgentPromptStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Uninitialized => "uninitialized",
+            Self::Set => "set",
+        }
+    }
+}
+
+/// Who wrote the active per-Bot Agent prompt body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPromptOrigin {
+    Agent,
+    User,
+}
+
+impl AgentPromptOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::User => "user",
+        }
+    }
+}
 /// Default Langfuse prompt names owned by Tessera.
 pub const DEFAULT_CORE_PROMPT_NAME: &str = "tessera-core";
 pub const DEFAULT_IDENTITY_PROMPT_NAME: &str = "tessera-identity";
