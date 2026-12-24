@@ -1005,9 +1005,32 @@
       "detail": "search.maxRounds: was removed; use generation.maxTurn for the shared advisory turn suggestion"
     },
     {
-      "name": "search provider non-empty",
+      "name": "search provider empty disables search",
       "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"search\":{\"provider\":[]}}",
-      "detail": "search.provider: Too small: expected array to have >=1 items"
+      "normalized": {
+        "v": 1,
+        "agentId": "agent-1",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "prompt": "hello there",
+        "generationId": "msg-1",
+        "retries": 0,
+        "queuedAt": "2026-11-20T12:00:00.000Z",
+        "search": {
+          "provider": []
+        },
+        "outlet": {
+          "service": "sse",
+          "target": {}
+        },
+        "sessionId": "default",
+        "inference": [
+          {
+            "service": "openrouter",
+            "model": "deepseek/deepseek-v4.1-flash-1017"
+          }
+        ]
+      }
     },
     {
       "name": "search provider names",

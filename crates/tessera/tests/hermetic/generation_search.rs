@@ -68,10 +68,106 @@ fn ask() -> SearchAsk {
 }
 
 #[test]
-fn silent_pushes_bind_nothing() {
+fn silent_pushes_bind_configured_providers_in_allowlist_order() {
     let (bound, warnings) = bind_search(&search_config(), &envelope(base("m-silent")), 0);
-    assert!(bound.is_none(), "no search field, no search tool");
+    let bound = bound.expect("configured providers bind snippet search on silent pushes");
+    assert!(!bound.with_content);
+    assert!(bound.ask.is_none());
+    assert_eq!(
+        bound.ladder,
+        vec![
+            LadderEntry::Single("brave".into()),
+            LadderEntry::Single("exa".into()),
+            LadderEntry::Single("firecrawl".into()),
+            LadderEntry::Single("octen".into()),
+        ]
+    );
     assert!(warnings.is_empty());
+
+    let mut narrowed = search_config();
+    narrowed.provider_allowlist = vec!["octen".into(), "exa".into()];
+    let (bound, warnings) = bind_search(&narrowed, &envelope(base("m-silent-narrow")), 0);
+    let bound = bound.expect("allowlist-narrowed providers still bind");
+    assert!(!bound.with_content);
+    assert!(bound.ask.is_none());
+    assert_eq!(
+        bound.ladder,
+        vec![
+            LadderEntry::Single("octen".into()),
+            LadderEntry::Single("exa".into()),
+        ]
+    );
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn silent_pushes_only_bind_providers_with_non_blank_keys() {
+    let mut config = search_config();
+    config.brave_api_key = Some("   ".into());
+    config.exa_api_key = Some("exa-key".into());
+    config.firecrawl_api_key = None;
+    config.octen_api_key = None;
+    let (bound, warnings) = bind_search(&config, &envelope(base("m-silent-partial")), 0);
+    let bound = bound.expect("non-blank exa key binds snippet search");
+    assert!(!bound.with_content);
+    assert!(bound.ask.is_none());
+    assert_eq!(bound.ladder, vec![LadderEntry::Single("exa".into())]);
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn silent_pushes_bind_nothing_when_no_allowed_provider_is_configured() {
+    let mut all_none = search_config();
+    all_none.brave_api_key = None;
+    all_none.exa_api_key = None;
+    all_none.firecrawl_api_key = None;
+    all_none.octen_api_key = None;
+    let (bound, warnings) = bind_search(&all_none, &envelope(base("m-silent-none")), 0);
+    assert!(bound.is_none(), "no keys configured binds nothing");
+    assert!(warnings.is_empty());
+
+    let mut disallowed = all_none;
+    disallowed.exa_api_key = Some("exa-key".into());
+    disallowed.provider_allowlist = vec!["brave".into()];
+    let (bound, warnings) = bind_search(&disallowed, &envelope(base("m-silent-disallowed")), 0);
+    assert!(
+        bound.is_none(),
+        "keyed provider outside allowlist binds nothing"
+    );
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn empty_provider_list_unbinds_without_warnings() {
+    let env = with_search("m-empty", json!({"provider": []}));
+    let (bound, warnings) = bind_search(&search_config(), &env, 0);
+    assert!(bound.is_none(), "provider: [] unbinds web_search");
+    assert!(warnings.is_empty(), "provider: [] emits no warnings");
+
+    let env = with_search("m-empty-since", json!({"provider": [], "since": "24h"}));
+    let (bound, warnings) = bind_search(&search_config(), &env, 0);
+    assert!(
+        bound.is_none(),
+        "provider: [] unbinds even when other fields are set"
+    );
+    assert!(
+        warnings.is_empty(),
+        "provider: [] with since emits no warnings"
+    );
+
+    let mut off_wire = base("m-off-rejected");
+    off_wire["search"] = json!({"off": true});
+    assert!(
+        tessera::envelope::validate_envelope(&off_wire, &[]).is_err(),
+        "search.off is rejected by strict schema"
+    );
+
+    let mut empty_tier_wire = base("m-empty-tier-rejected");
+    empty_tier_wire["search"] = json!({"provider": [[]]});
+    assert!(
+        tessera::envelope::validate_envelope(&empty_tier_wire, &[]).is_err(),
+        "nested empty tier is still invalid"
+    );
 }
 
 #[test]
@@ -537,6 +633,75 @@ mod production {
             tool_names(&bodies[1]).contains(&"web_search".to_owned()),
             "the tool stays bound on the next turn: {}",
             bodies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_push_binds_web_search_when_configured_and_skips_when_keyless() {
+        let server = super::support::mock_openai::start().await;
+        let mut configured = keyless_config();
+        configured.brave_api_key = Some("test-key".into());
+        configured.brave_base_url = "http://127.0.0.1:1".into();
+        let responder = GenerationResponder::new(
+            Generator::openrouter(
+                OpenRouterConfig::new("sk-or-test").with_base_url(server.base_url.clone()),
+            ),
+            generation_config(),
+        )
+        .with_search(configured);
+        let mut wire = base("m-prod-silent-configured");
+        wire["inference"] = json!([{"service": "openrouter", "model": "mock/search-then-answer"}]);
+        let stream = crate::support::test_stream(false).await;
+        let reply = responder
+            .respond(
+                &envelope(wire),
+                tessera::context::LoadedContext::default(),
+                stream.emitter(),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("a configured silent push delivers");
+        assert_eq!(reply.reply_text, "Searched and done.");
+        let bodies = server.recorded.bodies().await;
+        assert_eq!(
+            bodies.len(),
+            2,
+            "one tool round, then the answer: {bodies:?}"
+        );
+        assert!(
+            tool_names(&bodies[0]).contains(&"web_search".to_owned()),
+            "configured silent push binds web_search: {}",
+            bodies[0]
+        );
+
+        let keyless_server = super::support::mock_openai::start().await;
+        let keyless_responder = GenerationResponder::new(
+            Generator::openrouter(
+                OpenRouterConfig::new("sk-or-test").with_base_url(keyless_server.base_url.clone()),
+            ),
+            generation_config(),
+        )
+        .with_search(keyless_config());
+        let mut keyless_wire = base("m-prod-silent-keyless");
+        keyless_wire["inference"] = json!([{"service": "openrouter", "model": "mock/plain"}]);
+        let stream = crate::support::test_stream(false).await;
+        let reply = keyless_responder
+            .respond(
+                &envelope(keyless_wire),
+                tessera::context::LoadedContext::default(),
+                stream.emitter(),
+                None,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("a keyless silent push delivers");
+        assert_eq!(reply.reply_text, "Hello world");
+        let keyless_bodies = keyless_server.recorded.bodies().await;
+        assert!(
+            !tool_names(&keyless_bodies[0]).contains(&"web_search".to_owned()),
+            "keyless silent push skips web_search: {}",
+            keyless_bodies[0]
         );
     }
 }

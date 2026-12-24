@@ -263,9 +263,10 @@ impl GenerationResponder {
         self
     }
 
-    /// Binds the `web_search` tool for pushes that ask for it: the ladder,
-    /// the content gate, and per-entry capability checks resolve per push.
-    /// Without a seam no search tool is offered.
+    /// Binds the `web_search` tool per push: unset `search` binds implicitly
+    /// when at least one allowed provider is configured, `search.provider: []`
+    /// unbinds, and explicit asks resolve the ladder, content gate, and
+    /// capability checks. Without a seam no search tool is offered.
     pub fn with_search(mut self, config: crate::generation::SearchConfig) -> Self {
         self.search = Some(SearchState {
             config,
