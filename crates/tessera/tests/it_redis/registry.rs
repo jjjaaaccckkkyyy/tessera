@@ -75,7 +75,6 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
     let wire = serde_json::json!({
         "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
         "generationId": "msg-trim-1",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         "mcp": {"tools": ["t2"]},
     });
@@ -99,7 +98,6 @@ async fn a_named_beyond_cap_tool_stays_unbound() {
     let open = serde_json::json!({
         "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
         "generationId": "msg-trim-2",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
     });
     let open = validate_envelope(
@@ -127,7 +125,6 @@ fn actor_envelope(generation_id: &str, assertion: Option<&str>) -> tessera::enve
     let mut wire = serde_json::json!({
         "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
         "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
     if let Some(assertion) = assertion {
@@ -292,7 +289,6 @@ async fn concurrent_pushes_share_one_live_discovery() {
     let wire = serde_json::json!({
         "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
         "generationId": "msg-shared-discovery",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
     let envelope = validate_envelope(

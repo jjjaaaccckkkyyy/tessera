@@ -58,7 +58,6 @@ fn envelope(report_plan: Option<bool>) -> Envelope {
         "outlet": {"service": "callback"},
         "prompt": "do the work",
         "generationId": "m-plan-1",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z"
     });
     if let Some(flag) = report_plan {

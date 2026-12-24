@@ -13,8 +13,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use support::{mock_langfuse, mock_openai};
 use tessera::drain::{GenerationResponder, Responder};
-use tessera::envelope::{InferenceRoute, PromptSelection, validate_envelope};
-use tessera::generation::{Effort, GenerationConfig, PromptServingConfig, PromptSource};
+use tessera::envelope::PromptSelection;
+use tessera::generation::{GenerationConfig, PromptServingConfig, PromptSource};
 use tokio_util::sync::CancellationToken;
 
 fn serving_config(base_url: String) -> PromptServingConfig {
@@ -32,44 +32,19 @@ fn serving_config(base_url: String) -> PromptServingConfig {
 }
 
 fn generation_config() -> GenerationConfig {
-    GenerationConfig {
-        effort_default: Effort::High,
-        effort_max: Effort::Max,
-        max_output_tokens: 3500,
-        temperature: 0.9,
-        timeout_ms: 60_000,
-        idle_timeout_ms: 35_000,
-        total_ceiling_ms: 115_000,
-        recursion_limit: Some(17),
-        compaction_enabled: false,
-        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
-        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
-        compaction_summary_target_tokens:
-            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
-        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
-        compaction_inference_routing: None,
-        has_openrouter_key: true,
-        has_isoquant_key: true,
-    }
+    crate::support::generation_config()
 }
 
 fn envelope(wire: Value) -> tessera::envelope::Envelope {
-    validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap()
+    crate::support::envelope_from_wire(wire)
 }
 
 fn base(generation_id: &str) -> Value {
-    json!({
-        "v": 1, "agentId": "agent-t10", "agentName": "Atlas", "interfaceId": "web",
-        "prompt": "hello there", "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
-        "queuedAt": "2026-11-20T00:00:00.000Z",
-    })
+    crate::support::envelope_wire("agent-t10", "hello there", generation_id)
 }
 
 fn with(wire: Value, key: &str, value: Value) -> Value {
-    let mut wire = wire;
-    wire[key] = value;
-    wire
+    crate::support::with_field(wire, key, value)
 }
 
 #[tokio::test]

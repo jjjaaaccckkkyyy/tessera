@@ -83,7 +83,6 @@ fn base_wire(attachments: Value) -> Value {
         "interfaceId": "web",
         "prompt": "please inspect these",
         "generationId": "m-att-1",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-12-15T10:00:00.000Z",
         "attachments": attachments,
     })
@@ -290,22 +289,17 @@ async fn responder_sends_multimodal_parts_and_langfuse_redacts_data_urls_uncondi
     // Explicitly mask_ambient = false: attachment base64 must STILL be redacted!
     let tracer = Tracer::with_exporter(exporter.clone(), false, None);
     let config = GenerationConfig {
-        effort_default: Effort::High,
         effort_max: Effort::High,
-        max_output_tokens: 3500,
-        temperature: 0.9,
         timeout_ms: 10_000,
         idle_timeout_ms: 5_000,
         total_ceiling_ms: 30_000,
         recursion_limit: Some(25),
-        compaction_enabled: false,
         compaction_token_threshold: 150_000,
         compaction_keep_messages: 20,
         compaction_summary_target_tokens: 8_000,
         compaction_timeout_ms: 30_000,
-        compaction_inference_routing: None,
-        has_openrouter_key: true,
         has_isoquant_key: false,
+        ..crate::support::generation_config()
     };
     let responder = GenerationResponder::new(
         Generator::openrouter(

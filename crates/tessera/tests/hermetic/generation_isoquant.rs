@@ -190,7 +190,6 @@ async fn missing_isoquant_config_falls_back_to_the_openrouter_route() {
     let wire = json!({
         "v": 1, "agentId": "agent-i2", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "hello", "generationId": "m-iq-no-config",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [
             {"service": "isoquant", "model": "glm-5.3-flash"},
@@ -350,25 +349,7 @@ impl BetweenTurns for NoBoundary {
 }
 
 fn config() -> GenerationConfig {
-    GenerationConfig {
-        effort_default: Effort::High,
-        effort_max: Effort::Max,
-        max_output_tokens: 3500,
-        temperature: 0.9,
-        timeout_ms: 60_000,
-        idle_timeout_ms: 35_000,
-        total_ceiling_ms: 115_000,
-        recursion_limit: Some(17),
-        compaction_enabled: false,
-        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
-        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
-        compaction_summary_target_tokens:
-            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
-        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
-        compaction_inference_routing: None,
-        has_openrouter_key: true,
-        has_isoquant_key: true,
-    }
+    crate::support::generation_config()
 }
 
 #[test]
@@ -376,7 +357,6 @@ fn resolve_orders_routes_across_services() {
     let wire = json!({
         "v": 1, "agentId": "agent-i2", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "hello", "generationId": "m-iq-order",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [
             {"service": "isoquant", "model": "glm-5.3-flash"},
@@ -414,7 +394,6 @@ async fn a_failed_openrouter_leg_falls_back_to_the_isoquant_route() {
     let wire = json!({
         "v": 1, "agentId": "agent-i2", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "hello", "generationId": "m-iq-fallback",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [
             {"service": "openrouter", "model": "mock/http-500"},

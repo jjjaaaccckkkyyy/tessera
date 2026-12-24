@@ -9,9 +9,7 @@ use crate::support;
 use it_support::{inference, redis_url, run_suffix};
 use tessera::drain::{GenerationResponder, Responder};
 use tessera::envelope::validate_envelope;
-use tessera::generation::{
-    Effort, GenerationConfig, Generator, OpenRouterConfig, ToolCall, ToolExecutor,
-};
+use tessera::generation::{GenerationConfig, Generator, OpenRouterConfig, ToolCall, ToolExecutor};
 use tessera::keys::Keys;
 use tessera::task::{
     EstimateSource, TaskKnobs, TaskLister, TaskRegistration, TaskRegistry, TaskToolExecutor,
@@ -66,25 +64,7 @@ async fn teardown(keys: &Keys) {
 }
 
 fn generation_config() -> GenerationConfig {
-    GenerationConfig {
-        effort_default: Effort::High,
-        effort_max: Effort::Max,
-        max_output_tokens: 3500,
-        temperature: 0.9,
-        timeout_ms: 60_000,
-        idle_timeout_ms: 35_000,
-        total_ceiling_ms: 115_000,
-        recursion_limit: Some(17),
-        compaction_enabled: false,
-        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
-        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
-        compaction_summary_target_tokens:
-            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
-        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
-        compaction_inference_routing: None,
-        has_openrouter_key: true,
-        has_isoquant_key: true,
-    }
+    crate::support::generation_config()
 }
 
 fn envelope(generation_id: &str, model: &str) -> tessera::envelope::Envelope {
@@ -92,7 +72,6 @@ fn envelope(generation_id: &str, model: &str) -> tessera::envelope::Envelope {
         "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "triage everything, then report back",
         "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": model}],
     });
@@ -103,7 +82,6 @@ fn task_envelope(generation_id: &str) -> tessera::envelope::Envelope {
         "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "triage everything, then report back",
         "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
     });
     validate_envelope(&wire, &inference().default_route).expect("the fixture is valid")
@@ -310,7 +288,6 @@ async fn one_agents_list_never_joins_anothers_entries() {
         let wire = serde_json::json!({
             "v": 1, "agentId": agent, "interfaceId": "web",
             "prompt": "hi", "generationId": generation_id,
-            "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-20T00:00:00.000Z",
         });
         validate_envelope(&wire, &inference().default_route).expect("valid")
@@ -364,7 +341,6 @@ fn search_envelope(generation_id: &str, model: &str) -> tessera::envelope::Envel
         "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
         "prompt": "search before registering",
         "generationId": generation_id,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "search": {"provider": ["brave"]},
         "inference": [{"service": "openrouter", "model": model}],

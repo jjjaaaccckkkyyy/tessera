@@ -89,7 +89,7 @@ flowchart TD
     In["PrepareEnvelopeInput + AgentIdentity"] --> Prep["Stamp v=1, agentId, agentName, generationId, prompt, outlet"]
     Prep --> Pre{"Removed root keys or model+inference?"}
     Pre -->|"Yes"| E400["Validation error (first Issue detail)"]
-    Pre -->|"No"| Req{"Required fields valid (v=1, agentId, interfaceId, generationId, prompt, triage, queuedAt)?"}
+    Pre -->|"No"| Req{"Required fields valid (v=1, agentId, interfaceId, generationId, prompt, queuedAt)?"}
     Req -->|"No"| E400
     Req -->|"Yes"| Def["Apply defaults (retries=0, sessionId=default, outlet=sse)"]
     Def --> Sid{"sessionId non-blank and <= 256 UTF-16 units?"}
@@ -109,7 +109,7 @@ flowchart TD
     Canon --> Done["Normalized Envelope"]
 ```
 
-Legacy root keys (`messageId`, `messageText`, `bundle`, `provider`, `persona`, `context`, `conversationId`, `outletId`, `PreferredOutlet`, `preferredOutlet`, and `replyTo`) and object-shaped `prompt` values are rejected. Langfuse prompt template selection uses `systemPromptTemplate`. Legacy `model` cannot be combined with `inference`. Nested preprocessors also reject `providers`, `quantization`, and `allowFallbacks` inside `model`, `maxRounds` inside `search`/`fetch`/`generation`/`mcp`, and operator-only `tokenEnv`/`auth` keys on inline MCP servers.
+Legacy root keys (`messageId`, `messageText`, `bundle`, `provider`, `persona`, `context`, `conversationId`, `outletId`, `PreferredOutlet`, `preferredOutlet`, `replyTo`, and `triage`) and object-shaped `prompt` values are rejected. Langfuse prompt template selection uses `systemPromptTemplate`. Legacy `model` cannot be combined with `inference`. Nested preprocessors also reject `providers`, `quantization`, and `allowFallbacks` inside `model`, `maxRounds` inside `search`/`fetch`/`generation`/`mcp`, and operator-only `tokenEnv`/`auth` keys on inline MCP servers.
 
 `attachments` enforces these hard bounds.
 

@@ -718,7 +718,6 @@ mod tests {
             "interfaceId": "web",
             "prompt": "hello",
             "generationId": generation_id,
-            "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-20T00:00:00.000Z"
         });
         if let Some(sid) = session_id {
@@ -738,7 +737,6 @@ mod tests {
             "prompt": "hello",
             "generationId": generation_id,
             "outlet": {"service": service, "target": {}},
-            "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
         });
         validate_envelope(&wire, &[InferenceRoute::openrouter("a/b")]).unwrap()

@@ -26,7 +26,6 @@ fn envelope() -> Envelope {
         "outlet": {"service": "callback"},
         "prompt": "hi",
         "generationId": "m-1",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z"
     });
     validate_envelope(

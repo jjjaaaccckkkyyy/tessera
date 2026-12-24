@@ -71,7 +71,6 @@ async fn unregistered_sse_stream_is_poisoned_without_invoking_responder() {
         "outlet": {"service": "sse", "target": {"outletId": "unregistered-outlet"}},
         "prompt": "hello",
         "generationId": missing_msg,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
     infra.send_envelope(&wire_fail).await;
@@ -130,7 +129,6 @@ async fn retried_settlement_uses_the_original_stored_reply() {
         "outlet": {"service": "sse", "target": {"outletId": outlet_id}},
         "prompt": "second push",
         "generationId": retry_msg,
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
     let env_retry = validate(&wire_retry).unwrap();

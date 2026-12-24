@@ -1,6 +1,7 @@
 //! First-party identity, OAuth 2.1 authorization server, BFF sessions, and stateless ECDSA P-256 (`ES256`) JWT verification.
 
 mod config;
+mod ddb;
 mod identity;
 mod keys;
 mod oauth;

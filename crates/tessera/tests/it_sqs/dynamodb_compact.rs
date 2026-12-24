@@ -21,7 +21,7 @@ use tessera::compaction::{COMPACTION_RETAIN_MESSAGES, Compacted, Compactor};
 use tessera::context::{CompactRewriteOutcome, ContextStore, ensure_context_table};
 use tessera::drain::{GenerationResponder, Responder};
 use tessera::envelope::{Envelope, validate_envelope};
-use tessera::generation::{Effort, GenerationConfig};
+use tessera::generation::GenerationConfig;
 use tessera::keys::Keys;
 use tessera::observability::{AttemptSettlement, AttemptStart, SettledOutcome, Tracer};
 use tessera::outlet::CallbackBody;
@@ -44,25 +44,7 @@ async fn dynamodb_client(endpoint: &str) -> DynamoClient {
 }
 
 fn config() -> GenerationConfig {
-    GenerationConfig {
-        effort_default: Effort::High,
-        effort_max: Effort::Max,
-        max_output_tokens: 3500,
-        temperature: 0.9,
-        timeout_ms: 60_000,
-        idle_timeout_ms: 35_000,
-        total_ceiling_ms: 115_000,
-        recursion_limit: Some(17),
-        compaction_enabled: false,
-        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
-        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
-        compaction_summary_target_tokens:
-            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
-        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
-        compaction_inference_routing: None,
-        has_openrouter_key: true,
-        has_isoquant_key: true,
-    }
+    crate::support::generation_config()
 }
 
 struct Harness {
@@ -140,7 +122,6 @@ impl Harness {
             "interfaceId": self.interface,
             "prompt": text,
             "generationId": generation_id,
-            "triage": {"confidence": 1, "gate": 0.5, "questions": []},
             "queuedAt": "2026-11-18T10:00:00.000Z",
             "inference": [{"service": "openrouter", "model": model}],
         });

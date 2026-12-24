@@ -65,7 +65,7 @@ fn every_reference_case_matches_detail_or_normalized_bytes() {
 fn base() -> Value {
     json!({
         "v": 1, "agentId": "agent-1", "interfaceId": "web", "prompt": "hi",
-        "generationId": "m-1", "triage": {"confidence": 1, "gate": 0.5, "questions": []},
+        "generationId": "m-1",
         "queuedAt": "2026-11-20T12:00:00.000Z"
     })
 }
@@ -102,18 +102,18 @@ fn integral_floats_normalize_like_javascript_numbers() {
     let route = vec![InferenceRoute::openrouter("a/b")];
     let wire: Value = serde_json::from_str(
         r#"{"v":1.0,"agentId":"a","interfaceId":"web","prompt":"","generationId":"m",
-            "triage":{"confidence":1.0,"gate":-0.0,"questions":[2.0]},"retries":3.0,
-            "queuedAt":"2026-11-20T12:00:00Z","temperature":0.5}"#,
+            "retries":3.0,"queuedAt":"2026-11-20T12:00:00Z","temperature":0.5,
+            "outlet":{"service":"sse","target":{"count":1.0,"zero":-0.0,"items":[2.0]}}}"#,
     )
     .unwrap();
     let json = validate_envelope(&wire, &route).unwrap().to_json();
     assert!(json.contains(r#""v":1,"#), "{json}");
-    assert!(
-        json.contains(r#""triage":{"confidence":1,"gate":0,"questions":[2]}"#),
-        "{json}"
-    );
     assert!(json.contains(r#""retries":3,"#), "{json}");
     assert!(json.contains(r#""temperature":0.5"#), "{json}");
+    assert!(
+        json.contains(r#""target":{"count":1,"zero":0,"items":[2]}"#),
+        "{json}"
+    );
 }
 
 #[test]
@@ -305,7 +305,6 @@ fn per_route_overrides_null_omissions_and_inline_compact_validate() {
         "interfaceId": "web",
         "prompt": "hi",
         "generationId": "m-1",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inlineCompact": true,
     });
@@ -323,7 +322,6 @@ fn system_message_validates_non_blank_and_preserves_verbatim_whitespace() {
         "interfaceId": "web",
         "prompt": "hi",
         "generationId": "m-sysmsg",
-        "triage": {"confidence": 1, "gate": 0.5, "questions": []},
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "systemMessage": "  Keep leading/trailing whitespace.  ",
     });

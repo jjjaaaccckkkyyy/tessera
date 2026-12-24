@@ -2,6 +2,7 @@
 //! steering, tasks and usage.
 
 pub mod context;
+mod ddb;
 pub mod record;
 pub mod redis_client;
 pub mod steering;

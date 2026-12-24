@@ -1057,7 +1057,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
 /// drain and settles it through the loopback outlet with a verified proof.
 #[tokio::test]
 async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
-    use tessera::generation::{Effort, GenerationConfig, Generator, OpenRouterConfig};
+    use tessera::generation::{Generator, OpenRouterConfig};
 
     let infra = Infra::with_dlq(2).await;
     let receiver = OutletReceiver::start(OUTLET_SECRET).await;
@@ -1066,25 +1066,7 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
         Generator::openrouter(
             OpenRouterConfig::new("sk-or-test").with_base_url(mock.base_url.clone()),
         ),
-        GenerationConfig {
-            effort_default: Effort::High,
-            effort_max: Effort::Max,
-            max_output_tokens: 3500,
-            temperature: 0.9,
-            timeout_ms: 60_000,
-            idle_timeout_ms: 35_000,
-            total_ceiling_ms: 115_000,
-            recursion_limit: Some(17),
-            compaction_enabled: false,
-            compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
-            compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
-            compaction_summary_target_tokens:
-                tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
-            compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
-            compaction_inference_routing: None,
-            has_openrouter_key: true,
-            has_isoquant_key: true,
-        },
+        crate::support::generation_config(),
     );
     let drain = infra.start_drain(&receiver.url(), responder, fast_knobs());
     let generation_id = id("model");

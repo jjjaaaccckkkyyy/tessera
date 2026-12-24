@@ -129,22 +129,13 @@ fn inference_config() -> tessera::config::InferenceConfig {
 fn gen_config() -> GenerationConfig {
     GenerationConfig {
         effort_default: Effort::Low,
-        effort_max: Effort::Max,
         max_output_tokens: 1024,
         temperature: 0.2,
         timeout_ms: 30_000,
         idle_timeout_ms: 15_000,
         total_ceiling_ms: 60_000,
-        recursion_limit: Some(17),
-        compaction_enabled: false,
-        compaction_token_threshold: tessera::generation::DEFAULT_INLINE_COMPACT_TOKEN_THRESHOLD,
-        compaction_keep_messages: tessera::generation::DEFAULT_INLINE_COMPACT_KEEP_MESSAGES,
-        compaction_summary_target_tokens:
-            tessera::generation::DEFAULT_INLINE_COMPACT_SUMMARY_TARGET_TOKENS,
-        compaction_timeout_ms: tessera::generation::DEFAULT_INLINE_COMPACT_TIMEOUT_MS,
-        compaction_inference_routing: None,
-        has_openrouter_key: true,
         has_isoquant_key: false,
+        ..crate::support::generation_config()
     }
 }
 
