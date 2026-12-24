@@ -7,8 +7,8 @@ mod tools;
 
 use settler::{Provenance, build_delivered_extra, last_error_message, map_generation_error};
 use tools::{
-    CombinedExecutor, FetchExecutor, MidTurnSteering, SearchExecutor, drain_boundary,
-    record_tool_calls, tool_spec_from_definition, usage_frame,
+    AgentPromptToolExecutor, CombinedExecutor, FetchExecutor, MidTurnSteering, SearchExecutor,
+    drain_boundary, record_tool_calls, tool_spec_from_definition, usage_frame,
 };
 
 use std::future::Future;
@@ -387,36 +387,53 @@ impl Responder for GenerationResponder {
         // Hydrate the per-Bot Agent prompt when `botId` is present; store read
         // errors abort the attempt retryably so Drain leaves the SQS message
         // for visibility redelivery. Missing, uninitialized, or blank records
-        // are non-fatal.
-        let (agent_prompt_body, agent_prompt_provenance) =
-            match (envelope.bot_id(), self.agent_prompts.as_ref()) {
-                (Some(bot_id), Some(store)) => {
-                    let record = store.get(envelope.agent_id(), bot_id).await.map_err(|err| {
-                    log::warn!(
-                        error:% = err,
-                        agent_id = envelope.agent_id(),
-                        bot_id;
-                        "agent prompt load failed — failing attempt retryably for SQS redelivery"
-                    );
-                    AttemptError::Retryable(format!("agent prompt load failed: {err}"))
-                })?;
-                    if record.status == tessera_core::types::AgentPromptStatus::Set
-                        && !record.body.trim().is_empty()
-                    {
-                        let prov = record.origin.map(|origin| {
-                            crate::observability::AgentPromptProvenance::from_body(
-                                origin,
-                                record.revision,
-                                &record.body,
+        // are non-fatal. When `Uninitialized` and `allowAgentPromptSetup` is
+        // true, inject transient bundled bootstrap guidance with no provenance
+        // and arm the one-shot `set_agent_prompt` tool.
+        let (agent_prompt_body, agent_prompt_provenance, agent_prompt_setup_armed) = match (
+            envelope.bot_id(),
+            self.agent_prompts.as_ref(),
+        ) {
+            (Some(bot_id), Some(store)) => {
+                let record = store.get(envelope.agent_id(), bot_id).await.map_err(|err| {
+                        log::warn!(
+                            error:% = err,
+                            agent_id = envelope.agent_id(),
+                            bot_id;
+                            "agent prompt load failed — failing attempt retryably for SQS redelivery"
+                        );
+                        AttemptError::Retryable(format!("agent prompt load failed: {err}"))
+                    })?;
+                match record.status {
+                    tessera_core::types::AgentPromptStatus::Set => {
+                        if record.body.trim().is_empty() {
+                            (None, None, false)
+                        } else {
+                            let prov = record.origin.map(|origin| {
+                                crate::observability::AgentPromptProvenance::from_body(
+                                    origin,
+                                    record.revision,
+                                    &record.body,
+                                )
+                            });
+                            (Some(record.body), prov, false)
+                        }
+                    }
+                    tessera_core::types::AgentPromptStatus::Uninitialized => {
+                        if envelope.allow_agent_prompt_setup() {
+                            (
+                                Some(prompts::AGENT_PROMPT_SETUP_GUIDANCE.to_owned()),
+                                None,
+                                true,
                             )
-                        });
-                        (Some(record.body), prov)
-                    } else {
-                        (None, None)
+                        } else {
+                            (None, None, false)
+                        }
                     }
                 }
-                _ => (None, None),
-            };
+            }
+            _ => (None, None, false),
+        };
         // Source parity: `agent.ts` `gordon` — the SQS delivery count is the
         // attempt number across redeliveries; off the queue it stays
         // `retries + 1`.
@@ -522,6 +539,21 @@ impl Responder for GenerationResponder {
         if task.is_some() {
             tools.insert(0, crate::task::register_task_tool_spec());
         }
+        let agent_prompt_tool = if agent_prompt_setup_armed {
+            match (envelope.bot_id(), self.agent_prompts.as_ref()) {
+                (Some(bot_id), Some(store)) => {
+                    tools.push(tessera_core::tools::set_agent_prompt_tool_spec());
+                    Some(AgentPromptToolExecutor {
+                        store: store.clone(),
+                        owner_id: envelope.agent_id().to_owned(),
+                        bot_id: bot_id.to_owned(),
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         // The working-line tool rides beside the other built-ins when the
         // tasks seam is wired and reporting resolves on for the push: the
         // knob wins, and `reportPlan: false` opts the push out.
@@ -820,6 +852,7 @@ impl Responder for GenerationResponder {
             );
             let executor = CombinedExecutor {
                 task: task.clone(),
+                agent_prompt: agent_prompt_tool.clone(),
                 search: bound_search.clone().and_then(|bound| {
                     self.search.as_ref().map(|state| SearchExecutor {
                         bound,

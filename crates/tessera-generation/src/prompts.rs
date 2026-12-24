@@ -84,6 +84,17 @@ pub const BUNDLED_TOOLS_GUIDE_TEMPLATE: &str = "use web_fetch for api calls or f
 /// the identity names them; without one it renders bare.
 pub const BUNDLED_IDENTITY_TEMPLATE: &str = "{{#agentName}}You are {{agentName}}, an{{/agentName}}{{^agentName}}You are an{{/agentName}} agent working for the person messaging you.";
 
+/// Bundled-only transient bootstrap guidance injected into the empty
+/// `agent_prompt` slot when a workspace Bot is `uninitialized` and
+/// `allowAgentPromptSetup` is `true` (never served from Langfuse). Reuses the
+/// Name and Role already placed in `systemMessage` by `build_bot_system_message`.
+pub const AGENT_PROMPT_SETUP_GUIDANCE: &str = r#"## First-time setup
+Your durable Agent prompt has not been set yet. Use the Name and Role in your system message below to author it once with `set_agent_prompt`.
+- On a bare greeting, ask 1 to 2 brief clarifying questions about how they want you to work before saving the prompt with `set_agent_prompt`.
+- On a concrete task, draft and save a concise starter prompt from your Role (and any preferences they shared) immediately via `set_agent_prompt`, and still answer the task in this turn.
+- Keep the prompt concise: at most ~3,000 tokens (hard limit 16,384 UTF-8 bytes).
+- `set_agent_prompt` is one-shot per initialization cycle and takes effect starting on the next turn; do not call it again after saving."#;
+
 /// The per-turn hint attached transiently as a `<system-reminder>` on every
 /// tool-loop turn: completed tool turns and the suggested total. Advisory,
 /// never a limit. Source parity: `platform/ambient.ts` `runtimeTurnHint`.

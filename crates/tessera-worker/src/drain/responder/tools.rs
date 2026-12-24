@@ -145,17 +145,94 @@ pub(super) fn record_tool_calls(
 }
 
 /// Routes one model-requested call: `register_task` to the task seam,
-/// `web_search` and `web_fetch` to the bound rings, everything else to the
-/// bound MCP tools. Without a tasks seam the working-lines tool is never
-/// offered, so its calls can only arrive from a forged history and are
-/// refused; unbound search, fetch, and MCP siblings answer unbound the same
-/// way.
+/// `set_agent_prompt` to the one-shot setup seam, `web_search` and `web_fetch`
+/// to the bound rings, everything else to the bound MCP tools. Without a tasks
+/// seam the working-lines tool is never offered, so its calls can only arrive
+/// from a forged history and are refused; unbound setup, search, fetch, and MCP
+/// siblings answer unbound the same way.
 #[derive(Clone)]
 pub(super) struct CombinedExecutor {
     pub(super) task: Option<crate::task::TaskToolExecutor>,
+    pub(super) agent_prompt: Option<AgentPromptToolExecutor>,
     pub(super) search: Option<SearchExecutor>,
     pub(super) fetch: Option<FetchExecutor>,
     pub(super) mcp: Option<crate::generation::mcp::McpExecutor>,
+}
+
+/// One-shot `set_agent_prompt` executor scoped to `(owner_id, bot_id)`.
+#[derive(Clone)]
+pub(super) struct AgentPromptToolExecutor {
+    pub(super) store: crate::agent_prompt::AgentPromptStore,
+    pub(super) owner_id: String,
+    pub(super) bot_id: String,
+}
+
+#[derive(serde::Serialize)]
+struct SetAgentPromptSaved<'a> {
+    status: &'static str,
+    revision: u64,
+    note: &'a str,
+}
+
+impl crate::generation::ToolExecutor for AgentPromptToolExecutor {
+    async fn execute(&self, call: &crate::generation::ToolCall) -> crate::generation::ToolOutcome {
+        let prompt = match tessera_core::tools::parse_set_agent_prompt_arguments(&call.arguments) {
+            Ok(prompt) => prompt,
+            Err(message) => return crate::generation::ToolOutcome::error(message),
+        };
+        let now_ms = tessera_core::types::now_epoch_ms();
+        match self
+            .store
+            .set_by_agent(&self.owner_id, &self.bot_id, &prompt, now_ms)
+            .await
+        {
+            Ok(record) => {
+                let text = serde_json::to_string(&SetAgentPromptSaved {
+                    status: "saved",
+                    revision: record.revision,
+                    note: tessera_core::tools::SET_AGENT_PROMPT_SAVED_NOTE,
+                })
+                .expect("SetAgentPromptSaved serialization cannot fail");
+                crate::generation::ToolOutcome::ok(text)
+            }
+            Err(
+                crate::agent_prompt::AgentPromptStoreError::BlankBody
+                | crate::agent_prompt::AgentPromptStoreError::TooLarge(_),
+            ) => crate::generation::ToolOutcome::error(
+                tessera_core::tools::SET_AGENT_PROMPT_VALIDATION_ERROR,
+            ),
+            Err(crate::agent_prompt::AgentPromptStoreError::AlreadyInitialized) => {
+                crate::generation::ToolOutcome::error(
+                    tessera_core::tools::SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR,
+                )
+            }
+            Err(crate::agent_prompt::AgentPromptStoreError::Conflict(err)) => {
+                log::warn!(
+                    revision = err.revision,
+                    owner_id = self.owner_id,
+                    bot_id = self.bot_id;
+                    "unexpected conflict saving agent prompt"
+                );
+                crate::generation::ToolOutcome::error(
+                    tessera_core::tools::SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR,
+                )
+            }
+            Err(
+                crate::agent_prompt::AgentPromptStoreError::Unavailable(err)
+                | crate::agent_prompt::AgentPromptStoreError::Invalid(err),
+            ) => {
+                log::warn!(
+                    error:% = err,
+                    owner_id = self.owner_id,
+                    bot_id = self.bot_id;
+                    "transient store error saving agent prompt; failing soft"
+                );
+                crate::generation::ToolOutcome::error(
+                    tessera_core::tools::SET_AGENT_PROMPT_UNAVAILABLE_ERROR,
+                )
+            }
+        }
+    }
 }
 
 /// One bound `web_search` call: the resolved ladder plus the registry the
@@ -326,6 +403,14 @@ impl crate::generation::ToolExecutor for CombinedExecutor {
                 Some(executor) => executor.execute(call).await,
                 None => crate::generation::ToolOutcome::error(
                     "register_task is not bound for this push",
+                ),
+            };
+        }
+        if call.name == tessera_core::tools::SET_AGENT_PROMPT_TOOL_NAME {
+            return match &self.agent_prompt {
+                Some(executor) => executor.execute(call).await,
+                None => crate::generation::ToolOutcome::error(
+                    "set_agent_prompt is not bound for this push",
                 ),
             };
         }
