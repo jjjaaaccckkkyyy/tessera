@@ -81,13 +81,12 @@ describe("web UI components", () => {
     expect(openHtml).toContain("Toggle Activity drawer");
   });
 
-  it("AuthScreen renders initial error alert and email sign-in controls", () => {
-    const html = renderToStaticMarkup(
-      <AuthScreen initialError="Session expired" theme="dark" onToggleTheme={vi.fn()} />,
-    );
+  it("AuthScreen renders initial error alert, email sign-in controls, and no dark mode toggle", () => {
+    const html = renderToStaticMarkup(<AuthScreen initialError="Session expired" />);
     expect(html).toContain('role="alert"');
     expect(html).toContain("Session expired");
     expect(html).toContain("email");
+    expect(html).not.toMatch(/dark mode|Switch to dark/i);
   });
 
   it("ActivityDrawer shows empty task state when open and hides when closed", () => {

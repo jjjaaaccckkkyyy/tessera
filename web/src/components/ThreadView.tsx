@@ -2,7 +2,9 @@ import { useEffect, useRef } from "react";
 import { Menu, PanelRight, Plus, Sparkles, Users } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
 import type { BotRecord, ThreadRecord, WorkspaceMe } from "../types/api";
+import { PASTEL_TONES } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
+import { BrandMark } from "./BrandMark";
 import { Composer } from "./Composer";
 import { ErrorBanner } from "./ErrorBanner";
 import { MessageBubble } from "./MessageBubble";
@@ -33,7 +35,6 @@ interface ThreadViewProps {
 }
 
 export function ThreadView({
-  me,
   thread,
   bots,
   bubbles,
@@ -65,10 +66,6 @@ export function ThreadView({
     : [];
 
   const primaryBot = thread?.kind === "direct" ? participants[0] ?? null : null;
-  const routeService = primaryBot?.service || me?.defaultService || "default";
-  const routeModel = primaryBot?.model || me?.defaultModel || null;
-  const modelPill = routeModel ? `${routeService} · ${routeModel}` : routeService;
-
   const lastBubbleTextLen = bubbles.length > 0 ? bubbles[bubbles.length - 1].text.length : 0;
 
   useEffect(() => {
@@ -80,9 +77,8 @@ export function ThreadView({
       className="flex min-w-0 flex-1 flex-col"
       style={{ backgroundColor: "var(--bg-canvas)" }}
     >
-      {/* Top Thread Header */}
       <header
-        className="flex h-12 shrink-0 items-center gap-2.5 border-b px-3 lg:px-4"
+        className="flex h-16 shrink-0 items-center gap-3 border-b px-4 lg:px-6"
         style={{
           borderColor: "var(--border-hairline)",
           backgroundColor: "var(--bg-canvas)",
@@ -92,14 +88,14 @@ export function ThreadView({
           type="button"
           onClick={onOpenMobileSidebar}
           aria-label="Open navigation"
-          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] lg:hidden"
+          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl hover:bg-[var(--bg-hover)] lg:hidden"
           style={{ color: "var(--text-secondary)" }}
         >
-          <Menu className="h-4 w-4" />
+          <Menu className="h-5 w-5" />
         </button>
 
         {thread ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             {thread.kind === "direct" && primaryBot ? (
               <BotAvatar
                 name={primaryBot.name}
@@ -107,58 +103,63 @@ export function ThreadView({
                 size="sm"
                 running={runningGenerations.length > 0}
               />
+            ) : participants.length > 0 ? (
+              <div className="flex shrink-0 -space-x-1.5">
+                {participants.slice(0, 3).map((p) => (
+                  <span
+                    key={p.botId}
+                    className="inline-flex rounded-[10px] border-2"
+                    style={{ borderColor: "var(--bg-canvas)" }}
+                  >
+                    <BotAvatar name={p.name} color={p.avatarColor} size="xs" />
+                  </span>
+                ))}
+              </div>
             ) : (
               <span
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px]"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[11px]"
                 style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  color: "var(--text-secondary)",
+                  backgroundColor: "var(--pastel-coral)",
+                  color: "var(--pastel-coral-ink)",
                 }}
               >
-                <Users className="h-3.5 w-3.5" />
+                <Users className="h-4 w-4" />
               </span>
             )}
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <h1 className="m-0 truncate text-[13.5px] font-semibold">
+              <div className="flex items-baseline gap-2">
+                <h1 className="font-display m-0 truncate text-[18px] leading-tight font-semibold">
                   {thread.title}
                 </h1>
-                {thread.kind === "group" && (
+                {primaryBot && (
                   <span
-                    className="shrink-0 rounded border px-1.5 py-0 font-mono text-[10px]"
-                    style={{
-                      borderColor: "var(--border-hairline)",
-                      color: "var(--text-muted)",
-                    }}
-                    title="Maximum bot-to-bot handoff hops"
+                    className="hidden shrink-0 text-[12.5px] font-semibold sm:inline"
+                    style={{ color: "var(--text-muted)" }}
                   >
-                    max {thread.maxHandoffHops} hops
+                    @{primaryBot.handle}
                   </span>
                 )}
               </div>
-              <div
-                className="truncate font-mono text-[10.5px]"
-                style={{ color: "var(--text-muted)" }}
-              >
-                {participants.map((p) => `@${p.handle}`).join(" · ") || "No participants"}
-              </div>
+              {thread.kind === "group" ? (
+                <div
+                  className="truncate text-[12px] font-semibold"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {participants.map((p) => `@${p.handle}`).join(" · ") || "No participants"}
+                </div>
+              ) : primaryBot?.role ? (
+                <div
+                  className="truncate text-[12px] font-semibold"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {primaryBot.role}
+                </div>
+              ) : null}
             </div>
-            {primaryBot && (
-              <span
-                className="hidden shrink-0 rounded-md border px-2 py-0.5 font-mono text-[11px] sm:inline"
-                style={{
-                  borderColor: "var(--border-hairline)",
-                  backgroundColor: "var(--bg-surface)",
-                  color: "var(--text-secondary)",
-                }}
-              >
-                {modelPill}
-              </span>
-            )}
           </div>
         ) : (
-          <div className="min-w-0 flex-1 text-[13px] font-medium" style={{ color: "var(--text-muted)" }}>
-            Tessera Workspace
+          <div className="font-display min-w-0 flex-1 text-[17px] font-semibold" style={{ color: "var(--text-secondary)" }}>
+            Tessera
           </div>
         )}
 
@@ -167,67 +168,59 @@ export function ThreadView({
           onClick={onToggleActivity}
           aria-label="Toggle activity drawer"
           aria-pressed={activityOpen}
-          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+          className="pixar-btn inline-flex h-11 w-11 shrink-0 items-center justify-center gap-2 rounded-full border text-[13px] font-bold sm:h-9 sm:w-auto sm:px-3.5"
           style={{
-            borderColor: activityOpen ? "var(--border-strong)" : "var(--border-hairline)",
-            backgroundColor: activityOpen ? "var(--bg-elevated)" : "transparent",
-            color: "var(--text-secondary)",
+            borderColor: activityOpen ? "var(--pastel-lavender-border)" : "var(--border-hairline)",
+            backgroundColor: activityOpen ? "var(--pastel-lavender)" : "var(--bg-elevated)",
+            color: activityOpen ? "var(--pastel-lavender-ink)" : "var(--text-secondary)",
+            boxShadow: "var(--shadow-card)",
           }}
-          title="Toggle Activity (⌘.)"
+          title="Activity (⌘.)"
         >
-          <PanelRight className="h-3.5 w-3.5" />
+          {runningGenerations.length > 0 && (
+            <span
+              className="h-2 w-2 rounded-full"
+              style={{ backgroundColor: "var(--status-live)" }}
+            />
+          )}
+          <PanelRight className="h-4 w-4" />
           <span className="hidden sm:inline">Activity</span>
         </button>
       </header>
 
-      {/* Inline Error Banner */}
       {error && (
-        <div className="mx-auto w-full max-w-3xl px-4 pt-3">
+        <div className="mx-auto w-full max-w-2xl px-5 pt-4">
           <ErrorBanner message={error} onRetry={onRetryLoad} onDismiss={onDismissError} />
         </div>
       )}
 
-      {/* Message Timeline */}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {!thread ? (
           <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center px-6 text-center">
-            <div
-              className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl font-mono text-[15px] font-bold"
-              style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-hover)" }}
-            >
-              T
-            </div>
-            <h2 className="m-0 text-[16px] font-semibold">
-              {hasAnyBots ? "Pick a teammate to start" : "Welcome to Tessera"}
+            <BrandMark size="lg" className="mb-5" />
+            <h2 className="font-display m-0 text-[24px] font-semibold">
+              {hasAnyBots ? "Pick a teammate to chat" : "Welcome to Tessera"}
             </h2>
-            <p className="mt-1.5 mb-5 text-[13px]" style={{ color: "var(--text-secondary)" }}>
+            <p className="mt-2 mb-6 text-[15px]" style={{ color: "var(--text-secondary)" }}>
               {hasAnyBots
-                ? "Select a teammate or group chat from the sidebar, or press ⌘K to jump anywhere."
-                : "Add the three starter teammates (Chief, Researcher, Builder) or create your own custom bot."}
+                ? "Choose a teammate or group chat on the left to start a conversation."
+                : "Start with three friendly teammates or create your own custom companion."}
             </p>
             {hasAnyBots ? (
               <button
                 type="button"
                 onClick={onNewBot}
-                className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-[13px] font-medium hover:bg-[var(--bg-hover)]"
-                style={{
-                  borderColor: "var(--border-strong)",
-                  color: "var(--text-primary)",
-                }}
+                className="pixar-btn pixar-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-[14px] font-bold"
               >
                 <Plus className="h-4 w-4" />
                 New teammate
               </button>
             ) : (
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
                   type="button"
                   onClick={onSeedBots}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-[13px] font-medium"
-                  style={{
-                    backgroundColor: "var(--accent)",
-                    color: "var(--accent-ink)",
-                  }}
+                  className="pixar-btn pixar-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-[14px] font-bold"
                 >
                   <Sparkles className="h-4 w-4" />
                   Add starter teammates
@@ -235,8 +228,9 @@ export function ThreadView({
                 <button
                   type="button"
                   onClick={onNewBot}
-                  className="rounded-lg border px-3 py-2 text-[13px]"
+                  className="pixar-btn rounded-full border px-4 py-2.5 text-[14px] font-bold"
                   style={{
+                    backgroundColor: "var(--bg-elevated)",
                     borderColor: "var(--border-hairline)",
                     color: "var(--text-secondary)",
                   }}
@@ -249,60 +243,75 @@ export function ThreadView({
         ) : loading ? (
           <MessageListSkeleton />
         ) : bubbles.length === 0 ? (
-          <div className="mx-auto flex h-full max-w-lg flex-col items-center justify-center px-6 text-center">
+          <div className="mx-auto flex h-full max-w-xl flex-col items-center justify-center px-6 py-8 text-center">
             {primaryBot ? (
               <>
-                <BotAvatar name={primaryBot.name} color={primaryBot.avatarColor} size="lg" className="mb-3" />
-                <h2 className="m-0 text-[15px] font-semibold">{primaryBot.name}</h2>
-                <p className="mt-0.5 mb-0 font-mono text-[11.5px]" style={{ color: "var(--text-muted)" }}>
-                  @{primaryBot.handle}
-                  {primaryBot.role ? ` · ${primaryBot.role}` : ""}
-                </p>
+                <BotAvatar
+                  name={primaryBot.name}
+                  color={primaryBot.avatarColor}
+                  size="lg"
+                  className="mb-4"
+                />
+                <h2 className="font-display m-0 text-[26px] font-semibold">
+                  Hi, I&apos;m {primaryBot.name}
+                </h2>
                 {primaryBot.instructions && (
-                  <p className="mt-2.5 mb-4 max-w-md text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
+                  <p className="mt-2.5 mb-7 max-w-md text-[15px]" style={{ color: "var(--text-secondary)" }}>
                     {primaryBot.instructions}
                   </p>
                 )}
               </>
             ) : (
               <>
-                <h2 className="m-0 text-[15px] font-semibold">{thread.title}</h2>
-                <p className="mt-1.5 mb-4 text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
-                  Mention teammates with <code className="font-mono">@handle</code> or{" "}
-                  <code className="font-mono">@everyone</code> to kick off a multi-bot discussion.
+                <span
+                  className="mb-4 flex h-14 w-14 items-center justify-center rounded-[20px]"
+                  style={{
+                    backgroundColor: "var(--pastel-coral)",
+                    color: "var(--pastel-coral-ink)",
+                    boxShadow: "var(--shadow-card)",
+                  }}
+                >
+                  <Users className="h-7 w-7" />
+                </span>
+                <h2 className="font-display m-0 text-[24px] font-semibold">{thread.title}</h2>
+                <p className="mt-2 mb-6 max-w-md text-[15px]" style={{ color: "var(--text-secondary)" }}>
+                  Mention teammates with <strong>@handle</strong> or <strong>@everyone</strong> to start a group chat.
                 </p>
               </>
             )}
 
-            {/* Skill quick-launch chips */}
             {primaryBot && primaryBot.skills.length > 0 && (
-              <div className="mt-2 flex flex-wrap justify-center gap-2">
-                {primaryBot.skills.map((skill) => (
-                  <button
-                    key={skill.id}
-                    type="button"
-                    onClick={() => onDraftChange(skill.promptTemplate)}
-                    className="rounded-lg border px-3 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
-                    style={{
-                      backgroundColor: "var(--bg-surface)",
-                      borderColor: "var(--border-hairline)",
-                    }}
-                  >
-                    <div className="text-[12.5px] font-medium" style={{ color: "var(--text-primary)" }}>
-                      {skill.name}
-                    </div>
-                    {skill.description && (
-                      <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                        {skill.description}
+              <div className="grid w-full max-w-lg grid-cols-1 gap-3 sm:grid-cols-2">
+                {primaryBot.skills.map((skill, idx) => {
+                  const tone = PASTEL_TONES[idx % PASTEL_TONES.length];
+                  return (
+                    <button
+                      key={skill.id}
+                      type="button"
+                      onClick={() => onDraftChange(skill.promptTemplate)}
+                      className="pixar-card pixar-pastel-card rounded-3xl border p-4 text-left"
+                      style={{
+                        backgroundColor: tone.bg,
+                        borderColor: tone.border,
+                        color: tone.ink,
+                      }}
+                    >
+                      <div className="font-display text-[15.5px] font-semibold">
+                        {skill.name}
                       </div>
-                    )}
-                  </button>
-                ))}
+                      {skill.description && (
+                        <div className="mt-1 text-[13px] leading-snug" style={{ color: "var(--text-secondary)" }}>
+                          {skill.description}
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
         ) : (
-          <div className="mx-auto max-w-3xl space-y-4 px-4 py-5">
+          <div className="mx-auto max-w-2xl space-y-5 px-4 py-6 sm:px-6">
             {bubbles.map((bubble) => {
               const bot = bubble.botId
                 ? botMap.get(bubble.botId)
@@ -331,28 +340,6 @@ export function ThreadView({
           </div>
         )}
       </div>
-
-      {/* Persistent Skill Chips Strip when bot has skills & thread already has messages */}
-      {thread && primaryBot && primaryBot.skills.length > 0 && bubbles.length > 0 && (
-        <div className="mx-auto flex w-full max-w-3xl flex-wrap gap-1.5 px-4 pb-1">
-          {primaryBot.skills.map((skill) => (
-            <button
-              key={skill.id}
-              type="button"
-              onClick={() => onDraftChange(skill.promptTemplate)}
-              className="rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
-              style={{
-                borderColor: "var(--border-hairline)",
-                backgroundColor: "var(--bg-surface)",
-                color: "var(--text-secondary)",
-              }}
-              title={skill.description}
-            >
-              {skill.name}
-            </button>
-          ))}
-        </div>
-      )}
 
       {/* Composer */}
       {thread && (

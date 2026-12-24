@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Fingerprint, KeyRound, Mail, Moon, Sun } from "lucide-react";
+import { Fingerprint, KeyRound, Mail } from "lucide-react";
 import {
   beginAuthorizeRedirect,
   isWebAuthnAvailable,
@@ -8,17 +8,16 @@ import {
   startEmailOtp,
   verifyEmailOtp,
 } from "../auth/oauthFlow";
+import { BrandMark } from "./BrandMark";
 import { ErrorBanner } from "./ErrorBanner";
 
 interface AuthScreenProps {
   initialError?: string | null;
-  theme: "dark" | "light";
-  onToggleTheme: () => void;
 }
 
 type Step = "email" | "otp" | "enroll-passkey";
 
-export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthScreenProps) {
+export function AuthScreen({ initialError = null }: AuthScreenProps) {
   const [step, setStep] = useState<Step>("email");
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
@@ -102,53 +101,74 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
 
   return (
     <div
-      className="relative flex min-h-[100dvh] flex-col items-center justify-center px-4 py-10"
-      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
+      className="auth-backdrop relative flex min-h-[100dvh] flex-col items-center justify-center overflow-hidden px-4 py-12"
+      style={{ color: "var(--text-primary)" }}
     >
-      <button
-        type="button"
-        onClick={onToggleTheme}
-        aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-        className="absolute top-4 right-4 inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors"
-        style={{
-          backgroundColor: "var(--bg-surface)",
-          borderColor: "var(--border-hairline)",
-          color: "var(--text-secondary)",
-        }}
+      <svg
+        aria-hidden="true"
+        className="pointer-events-none fixed bottom-16 left-20 hidden h-44 w-44 sm:block"
+        viewBox="0 0 180 180"
+        fill="none"
       >
-        {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-      </button>
+        <defs>
+          <filter id="pebbleShadowL" x="-20%" y="-20%" width="140%" height="140%">
+            <feDropShadow dx="0" dy="8" stdDeviation="8" floodColor="#4A3422" floodOpacity="0.09" />
+          </filter>
+        </defs>
+        <g filter="url(#pebbleShadowL)">
+          <rect x="16" y="74" width="60" height="60" rx="20" fill="var(--pastel-coral-border)" />
+          <rect x="24" y="81" width="44" height="10" rx="5" fill="#FFFFFF" fillOpacity="0.45" />
+          <rect x="92" y="106" width="44" height="44" rx="15" fill="var(--pastel-butter-border)" />
+          <rect x="98" y="111" width="32" height="7" rx="3.5" fill="#FFFFFF" fillOpacity="0.45" />
+          <rect x="52" y="18" width="40" height="40" rx="14" fill="var(--pastel-lavender-border)" />
+          <rect x="58" y="23" width="28" height="7" rx="3.5" fill="#FFFFFF" fillOpacity="0.45" />
+        </g>
+      </svg>
+      <svg
+        aria-hidden="true"
+        className="pointer-events-none fixed right-24 bottom-20 hidden h-36 w-36 sm:block"
+        viewBox="0 0 150 150"
+        fill="none"
+      >
+        <defs>
+          <filter id="pebbleShadowR" x="-20%" y="-20%" width="140%" height="140%">
+            <feDropShadow dx="0" dy="8" stdDeviation="8" floodColor="#4A3422" floodOpacity="0.09" />
+          </filter>
+        </defs>
+        <g filter="url(#pebbleShadowR)">
+          <rect x="64" y="54" width="58" height="58" rx="19" fill="var(--pastel-sky-border)" />
+          <rect x="72" y="61" width="42" height="10" rx="5" fill="#FFFFFF" fillOpacity="0.48" />
+          <rect x="18" y="24" width="38" height="38" rx="13" fill="var(--pastel-mint-border)" />
+          <rect x="24" y="29" width="26" height="6" rx="3" fill="#FFFFFF" fillOpacity="0.48" />
+        </g>
+      </svg>
 
       <div
-        className="w-full max-w-sm rounded-xl border p-6"
+        className="relative z-10 w-full max-w-[400px] rounded-[32px] border p-8 sm:p-9"
         style={{
-          backgroundColor: "var(--bg-surface)",
+          backgroundColor: "var(--bg-elevated)",
           borderColor: "var(--border-hairline)",
+          boxShadow: "var(--shadow-float)",
         }}
       >
-        <div className="mb-6 flex items-center gap-2.5">
-          <div
-            className="flex h-8 w-8 items-center justify-center rounded-lg font-mono text-[13px] font-bold"
-            style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
-          >
-            T
-          </div>
-          <div>
-            <h1 className="m-0 text-[16px] font-semibold tracking-tight">Tessera</h1>
-            <p className="m-0 text-[12px]" style={{ color: "var(--text-muted)" }}>
-              Multi-bot workspace
-            </p>
-          </div>
+        <div className="mb-7 flex flex-col items-center text-center">
+          <BrandMark size="lg" className="mb-4" />
+          <h1 className="font-display m-0 text-[26px] leading-tight font-semibold tracking-tight">
+            Welcome to Tessera
+          </h1>
+          <p className="mt-1.5 mb-0 text-[15px]" style={{ color: "var(--text-secondary)" }}>
+            Your team of helpful AI companions
+          </p>
         </div>
 
-        {error && <ErrorBanner message={error} onDismiss={() => setError(null)} className="mb-4" />}
+        {error && <ErrorBanner message={error} onDismiss={() => setError(null)} className="mb-5" />}
 
         {step === "email" && (
-          <form onSubmit={(e) => void handleStartOtp(e)} className="space-y-3.5">
+          <form onSubmit={(e) => void handleStartOtp(e)} className="space-y-4">
             <div>
               <label
                 htmlFor="auth-email"
-                className="mb-1.5 block text-[12px] font-medium"
+                className="mb-1.5 block text-[13px] font-bold"
                 style={{ color: "var(--text-secondary)" }}
               >
                 Email address
@@ -162,9 +182,9 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
-                className="w-full rounded-lg border px-3 py-2 text-[13.5px] outline-none"
+                className="w-full rounded-2xl border px-4 py-3 text-[15px] transition-shadow outline-none"
                 style={{
-                  backgroundColor: "var(--bg-elevated)",
+                  backgroundColor: "var(--bg-canvas)",
                   borderColor: "var(--border-hairline)",
                   color: "var(--text-primary)",
                 }}
@@ -173,9 +193,8 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
 
             <button
               type="submit"
-              disabled={busy || !email.trim()}
-              className="flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2 text-[13.5px] font-medium transition-opacity disabled:opacity-45"
-              style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+              disabled={busy}
+              className="pixar-btn pixar-primary flex w-full items-center justify-center gap-2 rounded-full px-4 py-3 text-[15px] font-bold disabled:opacity-60"
             >
               <Mail className="h-4 w-4" />
               {busy ? "Sending code…" : "Continue with email"}
@@ -187,8 +206,8 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
                 style={{ backgroundColor: "var(--border-hairline)" }}
               />
               <span
-                className="relative px-2 font-mono text-[10.5px]"
-                style={{ backgroundColor: "var(--bg-surface)", color: "var(--text-muted)" }}
+                className="relative px-3 text-[12px] font-semibold"
+                style={{ backgroundColor: "var(--bg-elevated)", color: "var(--text-muted)" }}
               >
                 or
               </span>
@@ -198,9 +217,9 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
               type="button"
               disabled={busy || !webAuthnReady}
               onClick={() => void handlePasskeyLogin()}
-              className="flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-[13px] font-medium transition-opacity disabled:opacity-40"
+              className="pixar-btn flex w-full items-center justify-center gap-2 rounded-full border px-4 py-2.5 text-[14px] font-bold disabled:opacity-55"
               style={{
-                backgroundColor: "var(--bg-elevated)",
+                backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-hairline)",
                 color: "var(--text-primary)",
               }}
@@ -212,14 +231,15 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
         )}
 
         {step === "otp" && (
-          <form onSubmit={(e) => void handleVerifyOtp(e)} className="space-y-3.5">
-            <p className="m-0 text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
-              Enter the one-time code sent to <strong style={{ color: "var(--text-primary)" }}>{email}</strong>.
+          <form onSubmit={(e) => void handleVerifyOtp(e)} className="space-y-4">
+            <p className="m-0 text-center text-[14px]" style={{ color: "var(--text-secondary)" }}>
+              Enter the code sent to{" "}
+              <strong style={{ color: "var(--text-primary)" }}>{email}</strong>.
             </p>
             <div>
               <label
                 htmlFor="auth-otp"
-                className="mb-1.5 block text-[12px] font-medium"
+                className="mb-1.5 block text-[13px] font-bold"
                 style={{ color: "var(--text-secondary)" }}
               >
                 Verification code
@@ -234,10 +254,10 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
                 placeholder="123456"
-                className="w-full rounded-lg border px-3 py-2 font-mono text-[15px] tracking-widest outline-none"
+                className="w-full rounded-2xl border px-4 py-3 text-center font-mono text-[18px] tracking-[0.25em] outline-none"
                 style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  borderColor: "var(--border-hairline)",
+                  backgroundColor: "var(--bg-canvas)",
+                  borderColor: "var(--border-strong)",
                   color: "var(--text-primary)",
                 }}
               />
@@ -245,9 +265,8 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
 
             <button
               type="submit"
-              disabled={busy || !code.trim()}
-              className="flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2 text-[13.5px] font-medium transition-opacity disabled:opacity-45"
-              style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+              disabled={busy}
+              className="pixar-btn pixar-primary flex w-full items-center justify-center gap-2 rounded-full px-4 py-3 text-[15px] font-bold disabled:opacity-60"
             >
               <KeyRound className="h-4 w-4" />
               {busy ? "Verifying…" : "Verify and continue"}
@@ -260,7 +279,7 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
                 setCode("");
                 setError(null);
               }}
-              className="w-full rounded-lg px-3 py-1.5 text-[12.5px]"
+              className="w-full rounded-full px-3 py-2 text-[13px] font-semibold"
               style={{ color: "var(--text-secondary)" }}
             >
               Use a different email
@@ -269,17 +288,17 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
         )}
 
         {step === "enroll-passkey" && (
-          <div className="space-y-3.5">
-            <div>
-              <h2 className="m-0 text-[14px] font-semibold">Add a passkey (optional)</h2>
-              <p className="mt-1 mb-0 text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
+          <div className="space-y-4">
+            <div className="text-center">
+              <h2 className="font-display m-0 text-[18px] font-semibold">Add a passkey</h2>
+              <p className="mt-1 mb-0 text-[14px]" style={{ color: "var(--text-secondary)" }}>
                 Sign in faster next time without waiting for an email code.
               </p>
             </div>
             <div>
               <label
                 htmlFor="auth-display-name"
-                className="mb-1.5 block text-[12px] font-medium"
+                className="mb-1.5 block text-[13px] font-bold"
                 style={{ color: "var(--text-secondary)" }}
               >
                 Display name (optional)
@@ -290,10 +309,10 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 placeholder="Alex"
-                className="w-full rounded-lg border px-3 py-2 text-[13.5px] outline-none"
+                className="w-full rounded-2xl border px-4 py-3 text-[15px] outline-none"
                 style={{
-                  backgroundColor: "var(--bg-elevated)",
-                  borderColor: "var(--border-hairline)",
+                  backgroundColor: "var(--bg-canvas)",
+                  borderColor: "var(--border-strong)",
                   color: "var(--text-primary)",
                 }}
               />
@@ -302,8 +321,7 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
               type="button"
               disabled={busy}
               onClick={() => void handleRegisterPasskey()}
-              className="flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2 text-[13.5px] font-medium transition-opacity disabled:opacity-45"
-              style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+              className="pixar-btn pixar-primary flex w-full items-center justify-center gap-2 rounded-full px-4 py-3 text-[15px] font-bold disabled:opacity-60"
             >
               <Fingerprint className="h-4 w-4" />
               {busy ? "Registering…" : "Register passkey"}
@@ -312,9 +330,10 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
               type="button"
               disabled={busy}
               onClick={() => void beginAuthorizeRedirect()}
-              className="w-full rounded-lg border px-3 py-2 text-[13px]"
+              className="pixar-btn w-full rounded-full border px-4 py-2.5 text-[14px] font-bold"
               style={{
                 borderColor: "var(--border-hairline)",
+                backgroundColor: "var(--bg-surface)",
                 color: "var(--text-secondary)",
               }}
             >
@@ -322,10 +341,6 @@ export function AuthScreen({ initialError = null, theme, onToggleTheme }: AuthSc
             </button>
           </div>
         )}
-
-        <p className="mt-5 mb-0 text-center font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-          Same-origin OAuth PKCE · in-memory tokens
-        </p>
       </div>
     </div>
   );

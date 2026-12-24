@@ -3,7 +3,6 @@ import {
   Activity,
   ChevronDown,
   ChevronRight,
-  Cpu,
   ListChecks,
   Radio,
   Wrench,
@@ -38,7 +37,7 @@ export function ActivityDrawer({
   durableDuplicatesIgnored,
   ephemeralAfterTerminalIgnored,
 }: ActivityDrawerProps) {
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [expandedTool, setExpandedTool] = useState<number | null>(null);
   const [nowSecs, setNowSecs] = useState(() => Math.floor(Date.now() / 1000));
 
@@ -63,48 +62,37 @@ export function ActivityDrawer({
       }}
     >
       <div
-        className="flex h-12 shrink-0 items-center justify-between border-b px-3.5"
+        className="flex h-16 shrink-0 items-center justify-between border-b px-4"
         style={{ borderColor: "var(--border-hairline)" }}
       >
         <div className="flex items-center gap-2">
-          <Cpu className="h-4 w-4" style={{ color: "var(--accent-hover)" }} />
-          <span className="text-[13px] font-semibold">Activity</span>
+          <span
+            className="flex h-7 w-7 items-center justify-center rounded-xl"
+            style={{ backgroundColor: "var(--pastel-lavender)", color: "var(--pastel-lavender-ink)" }}
+          >
+            <Activity className="h-4 w-4" />
+          </span>
+          <span className="font-display text-[17px] font-semibold">Activity</span>
         </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close activity drawer"
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
+          className="inline-flex h-8 w-8 items-center justify-center rounded-xl transition-colors hover:bg-[var(--bg-hover)]"
           style={{ color: "var(--text-secondary)" }}
         >
           <X className="h-4 w-4" />
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3.5">
-        {/* Live Tasks */}
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4">
         <section>
-          <div className="mb-2 flex items-center justify-between">
-            <h3
-              className="m-0 flex items-center gap-1.5 text-[11px] font-medium tracking-wider uppercase"
-              style={{ color: "var(--text-muted)" }}
-            >
-              <Activity className="h-3.5 w-3.5" />
-              Live Tasks
-            </h3>
-            <span
-              className="rounded px-1.5 py-0 font-mono text-[10.5px]"
-              style={{
-                backgroundColor: "var(--bg-elevated)",
-                color: "var(--text-secondary)",
-              }}
-            >
-              {tasks.length}
-            </span>
-          </div>
+          <h3 className="m-0 mb-2.5 text-[13px] font-extrabold" style={{ color: "var(--text-secondary)" }}>
+            Live tasks
+          </h3>
           {tasks.length === 0 ? (
             <div
-              className="rounded-lg border px-3 py-3 text-[12px]"
+              className="rounded-2xl border px-3.5 py-3.5 text-[13px]"
               style={{
                 borderColor: "var(--border-hairline)",
                 backgroundColor: "var(--bg-elevated)",
@@ -114,40 +102,47 @@ export function ActivityDrawer({
               No background tasks running.
             </div>
           ) : (
-            <ul className="m-0 list-none space-y-2 p-0">
+            <ul className="m-0 list-none space-y-2.5 p-0">
               {tasks.map((task) => (
                 <li
                   key={task.generationId}
-                  className="rounded-lg border p-2.5 text-[12px]"
+                  className="rounded-2xl border p-3 text-[13px]"
                   style={{
-                    borderColor: "var(--border-hairline)",
+                    borderColor: "var(--pastel-mint-border)",
                     backgroundColor: "var(--bg-elevated)",
+                    boxShadow: "var(--shadow-card)",
                   }}
                 >
-                  <div className="font-medium" style={{ color: "var(--text-primary)" }}>
+                  <div className="font-bold" style={{ color: "var(--text-primary)" }}>
                     {task.description}
                   </div>
                   <div
-                    className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px]"
+                    className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px] font-medium"
                     style={{ color: "var(--text-muted)" }}
                   >
-                    <span>{shortId(task.generationId, 10)}</span>
-                    <span>~{task.estimatedTurns}t</span>
+                    <span>~{task.estimatedTurns} turns</span>
                     {task.steers > 0 && (
-                      <span style={{ color: "var(--accent-hover)" }}>{task.steers} steer</span>
+                      <span
+                        className="rounded-full px-2 py-0.5 font-bold"
+                        style={{
+                          backgroundColor: "var(--pastel-butter)",
+                          color: "var(--pastel-butter-ink)",
+                        }}
+                      >
+                        {task.steers} note{task.steers === 1 ? "" : "s"}
+                      </span>
                     )}
                     <span>{formatRelativeTime(Date.parse(task.registeredAt))}</span>
                   </div>
                   {task.latestSteer && (
                     <div
-                      className="mt-1.5 rounded border px-2 py-1 font-mono text-[10.5px]"
+                      className="mt-2 rounded-xl px-2.5 py-1.5 text-[12px] font-medium"
                       style={{
-                        borderColor: "var(--border-hairline)",
-                        backgroundColor: "var(--bg-surface)",
-                        color: "var(--text-secondary)",
+                        backgroundColor: "var(--pastel-butter)",
+                        color: "var(--pastel-butter-ink)",
                       }}
                     >
-                      Steer: {task.latestSteer}
+                      Guide: {task.latestSteer}
                     </div>
                   )}
                 </li>
@@ -156,91 +151,69 @@ export function ActivityDrawer({
           )}
         </section>
 
-        <div className="h-px" style={{ backgroundColor: "var(--border-hairline)" }} />
-
-        {/* Focused Generation Timeline */}
         <section>
-          <h3
-            className="m-0 mb-2 flex items-center gap-1.5 text-[11px] font-medium tracking-wider uppercase"
-            style={{ color: "var(--text-muted)" }}
-          >
-            <ListChecks className="h-3.5 w-3.5" />
-            Execution Trace
-          </h3>
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <h3
+              className="m-0 flex items-center gap-1.5 text-[13px] font-extrabold"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <ListChecks className="h-4 w-4" />
+              Current reply
+            </h3>
+            {focusedBubble && (
+              <span
+                className="rounded-full px-2.5 py-0.5 text-[12px] font-bold"
+                style={{
+                  backgroundColor:
+                    focusedBubble.status === "failed"
+                      ? "var(--pastel-rose)"
+                      : "var(--pastel-mint)",
+                  color:
+                    focusedBubble.status === "failed"
+                      ? "var(--pastel-rose-ink)"
+                      : "var(--pastel-mint-ink)",
+                }}
+              >
+                {focusedBubble.status}
+              </span>
+            )}
+          </div>
           {!focusedBubble ? (
             <div
-              className="rounded-lg border px-3 py-3 text-[12px]"
+              className="rounded-2xl border px-3.5 py-3.5 text-[13px]"
               style={{
                 borderColor: "var(--border-hairline)",
                 backgroundColor: "var(--bg-elevated)",
                 color: "var(--text-muted)",
               }}
             >
-              Select or send a message to inspect its plan, tools, and provenance.
+              Select a reply to view its steps and tools.
             </div>
           ) : (
             <div className="space-y-3">
-              {/* Provenance */}
-              <div
-                className="rounded-lg border p-2.5 font-mono text-[11px]"
-                style={{
-                  borderColor: "var(--border-hairline)",
-                  backgroundColor: "var(--bg-elevated)",
-                }}
-              >
-                <div className="flex justify-between gap-2 py-0.5">
-                  <span style={{ color: "var(--text-muted)" }}>generationId</span>
-                  <span className="truncate" title={focusedBubble.generationId ?? ""}>
-                    {shortId(focusedBubble.generationId, 16)}
-                  </span>
-                </div>
-                <div className="flex justify-between gap-2 py-0.5">
-                  <span style={{ color: "var(--text-muted)" }}>status</span>
-                  <span
-                    style={{
-                      color:
-                        focusedBubble.status === "failed"
-                          ? "var(--status-error)"
-                          : focusedBubble.status === "delivered"
-                            ? "var(--status-live)"
-                            : "var(--accent-hover)",
-                    }}
-                  >
-                    {focusedBubble.status}
-                  </span>
-                </div>
-                <div className="flex justify-between gap-2 py-0.5">
-                  <span style={{ color: "var(--text-muted)" }}>bot / hop</span>
-                  <span>
-                    @{focusedBubble.botHandle || "bot"} · hop {focusedBubble.hop}
-                  </span>
-                </div>
-              </div>
-
-              {/* Plan steps */}
               {focusedBubble.planSteps.length > 0 && (
                 <div>
-                  <div
-                    className="mb-1 text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    Plan steps ({focusedBubble.planSteps.length})
+                  <div className="mb-1.5 text-[12.5px] font-bold" style={{ color: "var(--text-secondary)" }}>
+                    Plan steps
                   </div>
-                  <ol className="m-0 list-none space-y-1 p-0">
+                  <ol className="m-0 list-none space-y-1.5 p-0">
                     {focusedBubble.planSteps.map((step) => (
                       <li
                         key={step.stepKey}
-                        className="flex items-start gap-2 rounded-md border px-2.5 py-1.5 text-[12px]"
+                        className="flex items-start gap-2.5 rounded-2xl border px-3 py-2 text-[13px]"
                         style={{
                           borderColor: "var(--border-hairline)",
                           backgroundColor: "var(--bg-elevated)",
                         }}
                       >
                         <span
-                          className="font-mono text-[10.5px]"
-                          style={{ color: "var(--text-muted)" }}
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[12px] font-bold"
+                          style={{
+                            backgroundColor: "var(--pastel-butter)",
+                            color: "var(--pastel-butter-ink)",
+                          }}
                         >
-                          {step.iteration}.
+                          {step.iteration}
                         </span>
                         <span className="min-w-0 flex-1">{step.text}</span>
                       </li>
@@ -249,23 +222,22 @@ export function ActivityDrawer({
                 </div>
               )}
 
-              {/* Tools */}
               {focusedBubble.tools.length > 0 && (
                 <div>
                   <div
-                    className="mb-1 flex items-center gap-1 text-[11px] font-medium"
+                    className="mb-1.5 flex items-center gap-1.5 text-[12.5px] font-bold"
                     style={{ color: "var(--text-secondary)" }}
                   >
-                    <Wrench className="h-3 w-3" />
-                    Tool calls ({focusedBubble.tools.length})
+                    <Wrench className="h-3.5 w-3.5" />
+                    Tool calls
                   </div>
-                  <ul className="m-0 list-none space-y-1 p-0">
+                  <ul className="m-0 list-none space-y-1.5 p-0">
                     {focusedBubble.tools.map((tool) => {
                       const isOpen = expandedTool === tool.seq;
                       return (
                         <li
                           key={tool.seq}
-                          className="overflow-hidden rounded-md border"
+                          className="overflow-hidden rounded-2xl border"
                           style={{
                             borderColor: "var(--border-hairline)",
                             backgroundColor: "var(--bg-elevated)",
@@ -274,26 +246,31 @@ export function ActivityDrawer({
                           <button
                             type="button"
                             onClick={() => setExpandedTool(isOpen ? null : tool.seq)}
-                            className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left"
+                            className="flex w-full items-center gap-2 px-3 py-2 text-left"
                           >
-                            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
-                              {tool.name}
+                            <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">
+                              {tool.name.replace(/[_-]+/g, " ")}
                             </span>
                             <span
-                              className="font-mono text-[10px]"
-                              style={{ color: "var(--text-muted)" }}
-                            >
-                              {tool.status}
-                            </span>
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              title={tool.status}
+                              aria-label={tool.status}
+                              style={{
+                                backgroundColor:
+                                  tool.status === "failed"
+                                    ? "var(--status-error)"
+                                    : "var(--status-live)",
+                              }}
+                            />
                             {isOpen ? (
-                              <ChevronDown className="h-3 w-3 shrink-0" style={{ color: "var(--text-muted)" }} />
+                              <ChevronDown className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
                             ) : (
-                              <ChevronRight className="h-3 w-3 shrink-0" style={{ color: "var(--text-muted)" }} />
+                              <ChevronRight className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
                             )}
                           </button>
                           {isOpen && (
                             <div
-                              className="border-t px-2.5 py-1.5 font-mono text-[11px] break-words whitespace-pre-wrap"
+                              className="border-t px-3 py-2 text-[12.5px] break-words whitespace-pre-wrap"
                               style={{
                                 borderColor: "var(--border-hairline)",
                                 backgroundColor: "var(--bg-code)",
@@ -310,21 +287,17 @@ export function ActivityDrawer({
                 </div>
               )}
 
-              {/* Live Reasoning */}
               {focusedBubble.reasoning && (
                 <div>
-                  <div
-                    className="mb-1 text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
+                  <div className="mb-1.5 text-[12.5px] font-bold" style={{ color: "var(--text-secondary)" }}>
                     Reasoning
                   </div>
                   <div
-                    className="max-h-48 overflow-y-auto rounded-md border px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap"
+                    className="max-h-48 overflow-y-auto rounded-2xl border px-3 py-2.5 text-[12.5px] leading-relaxed whitespace-pre-wrap"
                     style={{
-                      borderColor: "var(--border-hairline)",
-                      backgroundColor: "var(--bg-code)",
-                      color: "var(--text-secondary)",
+                      borderColor: "var(--pastel-lavender-border)",
+                      backgroundColor: "var(--pastel-lavender)",
+                      color: "var(--text-primary)",
                     }}
                   >
                     {focusedBubble.reasoning}
@@ -335,32 +308,29 @@ export function ActivityDrawer({
           )}
         </section>
 
-        <div className="h-px" style={{ backgroundColor: "var(--border-hairline)" }} />
-
-        {/* Collapsible Connection & Replay Inspector */}
         <section>
           <button
             type="button"
             onClick={() => setInspectorOpen((v) => !v)}
-            className="flex w-full items-center justify-between text-left"
+            className="flex w-full items-center justify-between rounded-2xl px-1 py-1 text-left"
             aria-expanded={inspectorOpen}
           >
             <span
-              className="flex items-center gap-1.5 text-[11px] font-medium tracking-wider uppercase"
-              style={{ color: "var(--text-muted)" }}
+              className="flex items-center gap-1.5 text-[13px] font-extrabold"
+              style={{ color: "var(--text-secondary)" }}
             >
-              <Radio className="h-3.5 w-3.5" />
-              Connection &amp; Replay
+              <Radio className="h-4 w-4" />
+              Connection details
             </span>
             {inspectorOpen ? (
-              <ChevronDown className="h-3.5 w-3.5" style={{ color: "var(--text-muted)" }} />
+              <ChevronDown className="h-4 w-4" style={{ color: "var(--text-muted)" }} />
             ) : (
-              <ChevronRight className="h-3.5 w-3.5" style={{ color: "var(--text-muted)" }} />
+              <ChevronRight className="h-4 w-4" style={{ color: "var(--text-muted)" }} />
             )}
           </button>
           {inspectorOpen && (
             <div
-              className="mt-2 space-y-1 rounded-lg border p-2.5 font-mono text-[11px]"
+              className="mt-2 space-y-1.5 rounded-2xl border p-3 font-mono text-[12px]"
               style={{
                 borderColor: "var(--border-hairline)",
                 backgroundColor: "var(--bg-elevated)",
@@ -388,6 +358,14 @@ export function ActivityDrawer({
                 <span style={{ color: "var(--text-muted)" }}>dups suppressed</span>
                 <span>{durableDuplicatesIgnored + ephemeralAfterTerminalIgnored}</span>
               </div>
+              {focusedBubble?.generationId && (
+                <div className="flex justify-between gap-2">
+                  <span style={{ color: "var(--text-muted)" }}>generationId</span>
+                  <span className="truncate" title={focusedBubble.generationId}>
+                    {shortId(focusedBubble.generationId, 16)}
+                  </span>
+                </div>
+              )}
             </div>
           )}
         </section>
@@ -405,7 +383,8 @@ export function ActivityDrawer({
           type="button"
           aria-label="Close activity panel"
           onClick={onClose}
-          className="absolute inset-0 bg-black/55"
+          className="absolute inset-0"
+          style={{ backgroundColor: "var(--backdrop)" }}
         />
         <aside className="relative z-10 h-full w-80 max-w-[90vw]">{body}</aside>
       </div>
