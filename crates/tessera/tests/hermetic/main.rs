@@ -1,6 +1,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod agent_prompt_setup;
 mod attachments;
 mod claim_check;
 mod cli;

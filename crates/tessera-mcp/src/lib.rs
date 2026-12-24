@@ -30,7 +30,12 @@ pub const SUPPORTED_REVISIONS: &[&str] = &[
 /// Source parity: `driver.ts` `isReservedMcpToolName` — the fetch tool and
 /// task registration (plus Tessera's retired working-line name) never bind
 /// from a server listing.
-pub const RESERVED_TOOL_NAMES: &[&str] = &["register_task", "report_plan", "web_fetch"];
+pub const RESERVED_TOOL_NAMES: &[&str] = &[
+    "register_task",
+    "report_plan",
+    "set_agent_prompt",
+    "web_fetch",
+];
 
 /// The newest revision, offered when a server pins none.
 pub fn latest_revision() -> &'static str {
@@ -980,7 +985,12 @@ mod tests {
     }
     #[test]
     fn reserved_names_cover_the_daemon_tools() {
-        for name in ["register_task", "report_plan", "web_fetch"] {
+        for name in [
+            "register_task",
+            "report_plan",
+            "set_agent_prompt",
+            "web_fetch",
+        ] {
             assert!(
                 RESERVED_TOOL_NAMES.contains(&name),
                 "{name} must stay reserved"

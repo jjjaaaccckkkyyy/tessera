@@ -380,11 +380,16 @@ mod tests {
         let mut raw = record_bytes(&[tool()], 999);
         raw[11] = b'2';
         assert!(decode(&raw, 1).is_none());
-        let reserved = ListedTool {
-            name: "register_task".into(),
-            ..tool()
-        };
-        assert!(decode(&record_bytes(&[reserved], 999), 1).is_none());
+        for name in ["register_task", "set_agent_prompt"] {
+            let reserved = ListedTool {
+                name: name.into(),
+                ..tool()
+            };
+            assert!(
+                decode(&record_bytes(&[reserved], 999), 1).is_none(),
+                "{name} must be rejected from external MCP catalog"
+            );
+        }
     }
 
     #[test]

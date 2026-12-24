@@ -560,6 +560,7 @@ async fn missing_uninitialized_and_blank_agent_prompts_are_non_fatal_and_omit_pr
             "agentName": "Atlas",
             "interfaceId": "web",
             "botId": bot_id,
+            "allowAgentPromptSetup": false,
             "systemMessage": "CALLER SYSTEM",
             "prompt": "hi",
             "generationId": format!("m-t85-{bot_id}"),
