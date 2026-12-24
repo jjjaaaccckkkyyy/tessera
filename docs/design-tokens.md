@@ -55,12 +55,12 @@ Always pair a pastel fill with its matching `-border` and `-ink` token to keep c
 
 | Family | Fill | Border | Ink | Vivid | Semantic role |
 | --- | --- | --- | --- | --- | --- |
-| Sky | `--pastel-sky` (`#E7F2FF`) | `--pastel-sky-border` (`#C0DCFF`) | `--pastel-sky-ink` (`#1B4EA8`) | — | Human message bubbles, `Add skill` button, `Add starter teammates` button, Teammates palette tag, first starter card |
+| Sky | `--pastel-sky` (`#E7F2FF`) | `--pastel-sky-border` (`#C0DCFF`) | `--pastel-sky-ink` (`#1B4EA8`) | — | Human message bubbles, `Add starter teammates` button, Teammates palette tag |
 | Coral | `--pastel-coral` (`#FFECE4`) | `--pastel-coral-border` (`#FFCBB8`) | `--pastel-coral-ink` (`#9A331E`) | `--pastel-coral-vivid` (`#F06E5B`) | Active group chat row, group header icon, Group Chats palette tag, first streaming dot |
 | Mint | `--pastel-mint` (`#E3F7EE`) | `--pastel-mint-border` (`#B2E7D1`) | `--pastel-mint-ink` (`#146347`) | — | Live task card border, Activity reply status pill (`running` and `delivered`), tool call chips, `Copied` confirmation state |
 | Butter | `--pastel-butter` (`#FFF4D2`) | `--pastel-butter-border` (`#F2D47E`) | `--pastel-butter-ink` (`#754B00`) | — | Steering/guiding banner, steering note chips, numbered plan steps, enabled routine icon, Routines palette tag |
 | Lavender | `--pastel-lavender` (`#F2EBFF`) | `--pastel-lavender-border` (`#D9C6FF`) | `--pastel-lavender-ink` (`#4A2C9D`) | — | `@mention` chips, `<kbd>` shortcut badges, active Activity button and header icon, reasoning cards, Actions palette tag |
-| Rose | `--pastel-rose` (`#FFE8F0`) | `--pastel-rose-border` (`#FFBDD4`) | `--pastel-rose-ink` (`#9A1E43`) | — | Error banners, failed replies, destructive `Delete` buttons, skill-delete hover |
+| Rose | `--pastel-rose` (`#FFE8F0`) | `--pastel-rose-border` (`#FFBDD4`) | `--pastel-rose-ink` (`#9A1E43`) | — | Error banners, failed replies, destructive `Delete` buttons |
 
 ### Status tokens
 
@@ -73,7 +73,6 @@ Always pair a pastel fill with its matching `-border` and `-ink` token to keep c
 ### Companion and brand palettes
 
 - **`BOT_COLOR_SWATCHES`** (`web/src/utils/format.ts`): `#F06E5B`, `#3C8CE7`, `#2FB085`, `#E39E25`, `#8B6CE8`, `#E05D8C`, `#2FA4B8`, `#E8823A`. Use these for teammate avatars and color picker marbles.
-- **`PASTEL_TONES`** (`web/src/utils/format.ts`): cycles starter skill cards through Sky, Coral, Mint, Butter, and Lavender. Rose stays reserved for errors and destructive actions.
 - **`BrandMark`** (`web/src/components/BrandMark.tsx`): 4 rounded tiles (`rx="6"` in `40x40` viewBox) filled with `#F06E5B` (top-left), `#3C8CE7` (top-right), `#F2B83A` (bottom-left), and `#2FB085` (bottom-right). Each tile carries a top white specular highlight pill (`fillOpacity="0.34"` on coral/blue/green, `0.38` on yellow). Sizes: `sm` (`28px`), `md` (`34px`), `lg` (`48px`).
 
 ## Typography
@@ -137,7 +136,7 @@ Reusable surface classes in `web/src/index.css`:
 
 - **Viewport shell.** `.app-shell` fixes height to `100dvh` with `overflow: hidden` and safe-area inset padding (`env(safe-area-inset-top)` / `env(safe-area-inset-bottom)`).
 - **Persistent regions.** Top headers are `h-16` (`64px`). Desktop sidebar is `w-64` expanded and `w-16` collapsed. Activity drawer is `w-80` (`max-w-[90vw]` on mobile) and starts closed by default. Message stream and composer center inside `max-w-2xl`.
-- **Mobile touch targets.** Use `44px` minimum targets on mobile (`< sm`) for interactive header buttons (`h-11 w-11 sm:h-9 sm:w-auto`), composer submit (`h-11 w-11`), and code-block `Copy` pills (`min-h-[44px] sm:min-h-[28px]`). Keep skill delete buttons at least `h-9 w-9`.
+- **Mobile touch targets.** Use `44px` minimum targets on mobile (`< sm`) for interactive header buttons (`h-11 w-11 sm:h-9 sm:w-auto`), composer submit (`h-11 w-11`), and code-block `Copy` pills (`min-h-[44px] sm:min-h-[28px]`).
 - **Hover-revealed row actions.** Use `.touch-reveal` (fades in on `.group:hover`, `.group:focus-within`, and `:focus`; defaults to `opacity: 0.85` on `@media (hover: none)`). Pair with `group-hover:pr-7 group-focus-within:pr-7` on sidebar label containers so titles stay untruncated when idle.
 
 ## Motion and focus states
@@ -153,5 +152,5 @@ Reusable surface classes in `web/src/index.css`:
 - **Reuse CSS tokens.** Reference `var(--...)` variables or `@theme inline` classes. Reserve raw hex values strictly for `BrandMark`, `BOT_COLOR_SWATCHES`, and token definitions inside `web/src/index.css`.
 - **Keep every view bright and high-contrast.** Pair every pastel fill with its matching `-ink` token and verify `>= 4.5:1` contrast (`>= 3.0:1` for large bold text) and `>= 12px` text size on desktop and `390x844` mobile.
 - **One primary action per view.** Reserve `.pixar-primary` for the single main CTA (for example, `Continue with email`, `Save changes`, active `Send`). Keep secondary actions on `--bg-surface` or `--bg-elevated`. Isolate destructive actions in `--pastel-rose` on the left edge.
-- **Progressive disclosure over clutter.** Keep Activity closed by default, collapse technical IDs (such as `generationId`) inside `Connection details`, collapse `Model & routing` and skill forms inside modals, and collapse per-message plan/tool/reasoning details into a single summary pill.
+- **Progressive disclosure over clutter.** Keep Activity closed by default, collapse technical IDs (such as `generationId`) inside `Connection details`, collapse `Model & routing` inside modals, and collapse per-message plan/tool/reasoning details into a single summary pill.
 - **Keep tokens and docs in sync.** When changing or adding a token in `web/src/index.css` or `web/src/utils/format.ts`, update this document in the same diff and run `npm --prefix web run typecheck && npm --prefix web test && npm --prefix web run build`.

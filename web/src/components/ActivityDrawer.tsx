@@ -248,9 +248,19 @@ export function ActivityDrawer({
                             onClick={() => setExpandedTool(isOpen ? null : tool.seq)}
                             className="flex w-full items-center gap-2 px-3 py-2 text-left"
                           >
-                            <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">
-                              {tool.name.replace(/[_-]+/g, " ")}
-                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[13px] font-semibold">
+                                {tool.name.replace(/[_-]+/g, " ")}
+                              </div>
+                              {!isOpen && tool.detail && (
+                                <div
+                                  className="truncate text-[12px]"
+                                  style={{ color: "var(--text-muted)" }}
+                                >
+                                  {tool.detail}
+                                </div>
+                              )}
+                            </div>
                             <span
                               className="h-2 w-2 shrink-0 rounded-full"
                               title={tool.status}

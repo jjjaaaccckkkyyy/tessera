@@ -37,7 +37,6 @@ const sampleBot: BotRecord = {
   service: null,
   model: null,
   effort: null,
-  skills: [],
   avatarColor: "#2FB085",
   createdAtMs: 1,
   updatedAtMs: 1,

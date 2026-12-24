@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Brain,
@@ -6,13 +6,23 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Globe,
   ListChecks,
+  Search,
   Wrench,
 } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
 import type { BotRecord } from "../types/api";
 import { formatTime } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
+import {
+  PLAN_TICKER_INTERVAL_MS,
+  clampTickerIndex,
+  deriveThinkingLines,
+  nextTickerIndex,
+  type ThinkingLine,
+  type ThinkingLineKind,
+} from "./thinkingLines";
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
@@ -131,10 +141,129 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
   return out;
 }
 
-function humanizeToolName(name: string): string {
-  const cleaned = name.replace(/[_-]+/g, " ").trim();
-  if (!cleaned) return "Tool";
-  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+function renderThinkingIcon(kind: ThinkingLineKind) {
+  switch (kind) {
+    case "search":
+      return (
+        <Search
+          className="h-3.5 w-3.5 shrink-0"
+          style={{ color: "var(--pastel-sky-ink)" }}
+        />
+      );
+    case "fetch":
+      return (
+        <Globe
+          className="h-3.5 w-3.5 shrink-0"
+          style={{ color: "var(--pastel-mint-ink)" }}
+        />
+      );
+    case "plan":
+      return (
+        <ListChecks
+          className="h-3.5 w-3.5 shrink-0"
+          style={{ color: "var(--pastel-butter-ink)" }}
+        />
+      );
+    case "tool":
+      return (
+        <Wrench
+          className="h-3.5 w-3.5 shrink-0"
+          style={{ color: "var(--pastel-mint-ink)" }}
+        />
+      );
+  }
+}
+
+function thinkingBadgeStyle(kind: ThinkingLineKind) {
+  switch (kind) {
+    case "search":
+      return {
+        backgroundColor: "var(--pastel-sky)",
+        borderColor: "var(--pastel-sky-border)",
+      };
+    case "plan":
+      return {
+        backgroundColor: "var(--pastel-butter)",
+        borderColor: "var(--pastel-butter-border)",
+      };
+    case "fetch":
+    case "tool":
+      return {
+        backgroundColor: "var(--pastel-mint)",
+        borderColor: "var(--pastel-mint-border)",
+      };
+  }
+}
+
+function PlanTicker({ lines }: { lines: ThinkingLine[] }) {
+  const [cursor, setCursor] = useState<{ count: number; index: number }>(() => ({
+    count: lines.length,
+    index: Math.max(0, lines.length - 1),
+  }));
+
+  const activeIndex =
+    cursor.count === lines.length
+      ? clampTickerIndex(cursor.index, lines.length)
+      : lines.length - 1;
+  const activeLine = lines[activeIndex];
+
+  useEffect(() => {
+    setCursor({ count: lines.length, index: Math.max(0, lines.length - 1) });
+    if (lines.length <= 1) return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+
+    const timer = window.setInterval(() => {
+      setCursor((prev) => ({
+        count: lines.length,
+        index: nextTickerIndex(prev.count === lines.length ? prev.index : lines.length - 1, lines.length),
+      }));
+    }, PLAN_TICKER_INTERVAL_MS);
+
+    return () => window.clearInterval(timer);
+  }, [lines.length]);
+
+  if (!activeLine) return null;
+
+  return (
+    <div
+      data-testid="plan-ticker"
+      role="status"
+      aria-live="polite"
+      className="flex items-center gap-2 px-1 py-0.5 text-[13px]"
+    >
+      <span
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border"
+        style={thinkingBadgeStyle(activeLine.kind)}
+      >
+        {renderThinkingIcon(activeLine.kind)}
+      </span>
+      <div
+        key={activeLine.id}
+        className="plan-ticker-line flex min-w-0 flex-1 items-center"
+      >
+        <span
+          className="truncate font-semibold"
+          style={{ color: "var(--text-secondary)" }}
+          title={activeLine.label}
+        >
+          {activeLine.label}
+        </span>
+        <span className="streaming-dots" aria-label="Generating">
+          <span />
+          <span />
+          <span />
+        </span>
+      </div>
+      {lines.length > 1 && (
+        <span
+          className="shrink-0 text-[12px] font-medium tabular-nums"
+          style={{ color: "var(--text-muted)" }}
+        >
+          {activeIndex + 1}/{lines.length}
+        </span>
+      )}
+    </div>
+  );
 }
 
 function SafeMarkdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
@@ -313,19 +442,16 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
     }
   };
 
-  const hasDetails =
-    Boolean(bubble.reasoning) || bubble.planSteps.length > 0 || bubble.tools.length > 0;
-  const summaryParts: string[] = [];
-  if (bubble.planSteps.length > 0) {
-    summaryParts.push(`${bubble.planSteps.length} ${bubble.planSteps.length === 1 ? "step" : "steps"}`);
-  }
-  if (bubble.tools.length > 0) {
-    summaryParts.push(`${bubble.tools.length} ${bubble.tools.length === 1 ? "tool" : "tools"}`);
-  }
-  if (bubble.reasoning && summaryParts.length === 0) {
-    summaryParts.push("Thinking");
-  }
-  const summaryLabel = summaryParts.join(" · ");
+  const thinkingLines = deriveThinkingLines(bubble);
+  const showPlanTicker = isRunning && !bubble.text && thinkingLines.length > 0;
+  const hasDetails = Boolean(bubble.reasoning) || thinkingLines.length > 0;
+  const showDetailsToggle = hasDetails;
+  const summaryLabel =
+    thinkingLines.length > 0
+      ? `${thinkingLines.length} ${thinkingLines.length === 1 ? "step" : "steps"}`
+      : bubble.reasoning
+        ? "Thinking"
+        : "";
 
   return (
     <article
@@ -348,7 +474,7 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
               {formatTime(bubble.createdAtMs)}
             </span>
           )}
-          {hasDetails && (
+          {showDetailsToggle && (
             <button
               type="button"
               onClick={(e) => {
@@ -386,7 +512,7 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
           )}
         </header>
 
-        {hasDetails && detailsOpen && (
+        {showDetailsToggle && detailsOpen && (
           <div
             className="space-y-2 rounded-2xl border px-3.5 py-3 text-[13px]"
             style={{
@@ -395,42 +521,22 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
               color: "var(--text-secondary)",
             }}
           >
-            {bubble.planSteps.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {bubble.planSteps.map((step) => (
-                  <span
-                    key={step.stepKey}
-                    className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[12px] font-semibold"
-                    style={{
-                      borderColor: "var(--pastel-butter-border)",
-                      backgroundColor: "var(--pastel-butter)",
-                      color: "var(--pastel-butter-ink)",
-                    }}
-                  >
-                    <ListChecks className="h-3 w-3" />
-                    {step.text}
-                  </span>
+            {thinkingLines.length > 0 && (
+              <ul className="m-0 list-none space-y-1.5 p-0">
+                {thinkingLines.map((line) => (
+                  <li key={line.id} className="flex items-start gap-2 text-[13px] leading-snug">
+                    <span
+                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border"
+                      style={thinkingBadgeStyle(line.kind)}
+                    >
+                      {renderThinkingIcon(line.kind)}
+                    </span>
+                    <span className="min-w-0 flex-1 break-words" style={{ color: "var(--text-primary)" }}>
+                      {line.label}
+                    </span>
+                  </li>
                 ))}
-              </div>
-            )}
-            {bubble.tools.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {bubble.tools.map((tool) => (
-                  <span
-                    key={`${bubble.key}-tool-${tool.seq}`}
-                    className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] font-semibold"
-                    style={{
-                      borderColor: "var(--pastel-mint-border)",
-                      backgroundColor: "var(--pastel-mint)",
-                      color: "var(--pastel-mint-ink)",
-                    }}
-                    title={tool.detail || tool.text}
-                  >
-                    <Wrench className="h-3 w-3" />
-                    {humanizeToolName(tool.name)}
-                  </span>
-                ))}
-              </div>
+              </ul>
             )}
             {bubble.reasoning && (
               <div
@@ -447,7 +553,9 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
           </div>
         )}
 
-        {!isFailed && (
+        {showPlanTicker && <PlanTicker lines={thinkingLines} />}
+
+        {!isFailed && !showPlanTicker && (
           <div
             className="rounded-[22px] rounded-tl-[6px] border px-4.5 py-3.5 text-[15px] leading-relaxed transition-shadow"
             style={{

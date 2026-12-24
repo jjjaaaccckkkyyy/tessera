@@ -1,12 +1,5 @@
 export type RouteService = "openrouter" | "isoquant";
 
-export interface BotSkill {
-  id: string;
-  name: string;
-  description: string;
-  promptTemplate: string;
-}
-
 export interface BotRecord {
   botId: string;
   handle: string;
@@ -15,7 +8,6 @@ export interface BotRecord {
   service: RouteService | null;
   model: string | null;
   effort: string | null;
-  skills: BotSkill[];
   avatarColor: string;
   createdAtMs: number;
   updatedAtMs: number;
@@ -242,7 +234,6 @@ export interface BotInput {
   service?: RouteService | null;
   model?: string | null;
   effort?: string | null;
-  skills?: BotSkill[];
   avatarColor?: string;
 }
 

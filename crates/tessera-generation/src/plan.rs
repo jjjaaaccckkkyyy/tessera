@@ -102,6 +102,34 @@ impl PlanReporter {
     }
 }
 
+/// Extracts a concise user-facing detail string for built-in tools whose
+/// arguments carry human-readable status. Arbitrary MCP tool arguments are
+/// never forwarded.
+pub fn tool_call_detail(call: &RoundCall<'_>) -> Option<String> {
+    let args = call.arguments?;
+    match call.name {
+        "register_task" => args
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(collapse_whitespace)
+            .filter(|desc| !desc.is_empty())
+            .map(|desc| bounded_preview(&desc)),
+        REPORT_PLAN_TOOL_NAME => report_plan_text(args),
+        "web_search" => args
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .map(collapse_whitespace)
+            .filter(|query| !query.is_empty())
+            .map(|query| bounded_preview(&query)),
+        "web_fetch" => args
+            .get("workingLines")
+            .and_then(serde_json::Value::as_str)
+            .filter(|lines| tessera_tools::fetch::valid_working_lines(lines))
+            .map(collapse_whitespace),
+        _ => None,
+    }
+}
+
 /// Emits one [`OutletEvent::Tool`] frame per call in `round`, in call order.
 /// Not gated by `reportPlan` so tool progress streams even when plan reporting is off.
 pub fn emit_tool_round(emitter: &OutletEmitter, round: &ToolRound<'_>) {
@@ -110,10 +138,11 @@ pub fn emit_tool_round(emitter: &OutletEmitter, round: &ToolRound<'_>) {
     }
     let status = if round.blocked { "blocked" } else { "started" };
     for call in round.calls {
+        let detail = (!round.blocked).then(|| tool_call_detail(call)).flatten();
         emitter.emit(OutletEvent::Tool(ToolEvent {
             name: call.name.to_owned(),
             status: status.to_owned(),
-            detail: None,
+            detail,
         }));
     }
 }
@@ -359,4 +388,90 @@ pub fn bounded_preview(text: &str) -> String {
         bytes += size;
     }
     format!("{}…", kept.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_call_detail_extracts_builtin_summaries_and_omits_unknown_tools() {
+        let reg_args =
+            json!({"description": "  Investigate   CI   flakiness  ", "estimatedTurns": 3});
+        assert_eq!(
+            tool_call_detail(&RoundCall {
+                name: "register_task",
+                arguments: Some(&reg_args),
+            }),
+            Some("Investigate CI flakiness".to_owned())
+        );
+
+        let plan_args = json!({"text": "  Comparing   recent   logs  "});
+        assert_eq!(
+            tool_call_detail(&RoundCall {
+                name: REPORT_PLAN_TOOL_NAME,
+                arguments: Some(&plan_args),
+            }),
+            Some("Comparing recent logs".to_owned())
+        );
+
+        let search_args = json!({"query": "  rust  async   cancellation  "});
+        assert_eq!(
+            tool_call_detail(&RoundCall {
+                name: "web_search",
+                arguments: Some(&search_args),
+            }),
+            Some("rust async cancellation".to_owned())
+        );
+
+        let fetch_args = json!({"workingLines": "  Reading release notes  "});
+        assert_eq!(
+            tool_call_detail(&RoundCall {
+                name: "web_fetch",
+                arguments: Some(&fetch_args),
+            }),
+            Some("Reading release notes".to_owned())
+        );
+
+        let mcp_args = json!({"secret": "token", "description": "do not leak"});
+        assert_eq!(
+            tool_call_detail(&RoundCall {
+                name: "mcp_custom_tool",
+                arguments: Some(&mcp_args),
+            }),
+            None
+        );
+
+        let blank_reg = json!({"description": "   ", "estimatedTurns": 1});
+        assert_eq!(
+            tool_call_detail(&RoundCall {
+                name: "register_task",
+                arguments: Some(&blank_reg),
+            }),
+            None
+        );
+
+        let bad_plan = json!({"text": "ok", "extra": true});
+        assert_eq!(
+            tool_call_detail(&RoundCall {
+                name: REPORT_PLAN_TOOL_NAME,
+                arguments: Some(&bad_plan),
+            }),
+            None
+        );
+
+        let long_query = (0..25)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let long_args = json!({"query": long_query});
+        let detail = tool_call_detail(&RoundCall {
+            name: "web_search",
+            arguments: Some(&long_args),
+        })
+        .expect("bounded detail");
+        assert!(detail.ends_with('…'));
+        assert!(detail.split_whitespace().count() <= PLAN_TEXT_MAX_WORDS);
+    }
 }

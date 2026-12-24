@@ -261,6 +261,7 @@ async fn tool_round_emits_tool_events_even_when_report_plan_is_disabled() {
             let parsed: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed["name"], json!("web_search"));
             assert_eq!(parsed["status"], json!("started"));
+            assert_eq!(parsed["detail"], json!("rust"));
         }
         other => panic!("expected live tool delta, got {other:?}"),
     }
@@ -272,6 +273,125 @@ async fn tool_round_emits_tool_events_even_when_report_plan_is_disabled() {
     let replay = streams.read(&outlet_id, "0-0").await.unwrap();
     assert_eq!(replay.len(), 1);
     assert_eq!(replay[0].kind, "reply");
+}
+
+#[tokio::test]
+async fn tool_round_populates_builtin_details_and_omits_mcp_and_blocked_details() {
+    let streams = Streams::memory();
+    let outlet_id = streams
+        .register("agent-sse", "user-1", "client-1")
+        .await
+        .unwrap();
+    let mut sub = streams.subscribe(&outlet_id).await.unwrap();
+    let env = validate(&sse_wire(Some(&outlet_id))).unwrap();
+    let reg = OutletRegistry::with_sse(
+        StreamKnobs {
+            report_plan_enabled: true,
+            ..StreamKnobs::default()
+        },
+        streams.clone(),
+    );
+    let stream = open_sse(&reg, &env).await.unwrap();
+    let reporter = PlanReporter::new(
+        stream.emitter(),
+        env.agent_id(),
+        env.interface_id(),
+        env.generation_id(),
+        "attempt-details",
+    );
+
+    let reg_args = json!({"description": "Look up release dates", "estimatedTurns": 2});
+    let search_args = json!({"query": "tessera release date"});
+    let mcp_args = json!({"query": "must not leak"});
+    let round1_calls = [
+        RoundCall {
+            name: "register_task",
+            arguments: Some(&reg_args),
+        },
+        RoundCall {
+            name: "web_search",
+            arguments: Some(&search_args),
+        },
+        RoundCall {
+            name: "mcp_private",
+            arguments: Some(&mcp_args),
+        },
+    ];
+    reporter.on_tool_round(&ToolRound {
+        iteration: 1,
+        calls: &round1_calls,
+        blocked: false,
+        registered: true,
+        registered_now: true,
+        mcp_only: false,
+    });
+
+    async fn next_tool_delta(sub: &mut tessera_transport::LiveSubscription) -> Value {
+        loop {
+            let signal = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .expect("tool event should arrive")
+                .expect("subscription should stay open");
+            match signal {
+                tessera_transport::LiveSignal::Delta { kind, text, .. } => {
+                    assert_eq!(kind, "tool");
+                    return serde_json::from_str::<Value>(&text).unwrap();
+                }
+                tessera_transport::LiveSignal::DurableWake { .. } => continue,
+            }
+        }
+    }
+
+    let mut received = Vec::new();
+    for _ in 0..3 {
+        received.push(next_tool_delta(&mut sub).await);
+    }
+    assert_eq!(received[0]["name"], json!("register_task"));
+    assert_eq!(received[0]["status"], json!("started"));
+    assert_eq!(received[0]["detail"], json!("Look up release dates"));
+    assert_eq!(received[1]["name"], json!("web_search"));
+    assert_eq!(received[1]["status"], json!("started"));
+    assert_eq!(received[1]["detail"], json!("tessera release date"));
+    assert_eq!(received[2]["name"], json!("mcp_private"));
+    assert_eq!(received[2]["status"], json!("started"));
+    assert!(received[2]["detail"].is_null());
+
+    // Blocked round must never leak unvalidated arguments.
+    let blocked_calls = [RoundCall {
+        name: "web_search",
+        arguments: Some(&search_args),
+    }];
+    reporter.on_tool_round(&ToolRound {
+        iteration: 2,
+        calls: &blocked_calls,
+        blocked: true,
+        registered: false,
+        registered_now: false,
+        mcp_only: false,
+    });
+    let blocked = next_tool_delta(&mut sub).await;
+    assert_eq!(blocked["name"], json!("web_search"));
+    assert_eq!(blocked["status"], json!("blocked"));
+    assert!(blocked["detail"].is_null());
+
+    // Valid report_plan call emits its validated text in detail.
+    let plan_args = json!({"text": "Synthesizing findings"});
+    let plan_calls = [RoundCall {
+        name: "report_plan",
+        arguments: Some(&plan_args),
+    }];
+    reporter.on_tool_round(&ToolRound {
+        iteration: 3,
+        calls: &plan_calls,
+        blocked: false,
+        registered: true,
+        registered_now: false,
+        mcp_only: true,
+    });
+    let plan = next_tool_delta(&mut sub).await;
+    assert_eq!(plan["name"], json!("report_plan"));
+    assert_eq!(plan["status"], json!("started"));
+    assert_eq!(plan["detail"], json!("Synthesizing findings"));
 }
 
 #[tokio::test]
