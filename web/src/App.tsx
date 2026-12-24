@@ -86,7 +86,13 @@ export function App() {
   const [activityOpen, setActivityOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [botModal, setBotModal] = useState<{ open: boolean; bot: BotRecord | null }>({
+  const [botModal, setBotModal] = useState<{
+    open: boolean;
+    bot: BotRecord | null;
+    initialTab?: "details" | "prompt";
+    initialPromptDraft?: string;
+    initialPromptError?: string | null;
+  }>({
     open: false,
     bot: null,
   });
@@ -443,7 +449,11 @@ export function App() {
   }, [activeThreadId, handleSelectBot, refreshWorkspace, showToast]);
 
   const handleSaveBot = useCallback(
-    async (input: BotInput, botId?: string) => {
+    async (
+      input: BotInput,
+      botId?: string,
+      initialPrompt?: string,
+    ): Promise<boolean | void> => {
       if (botId) {
         const res = await workspaceApi.updateBot(botId, input);
         setBots((prev) => prev.map((b) => (b.botId === botId ? res.bot : b)));
@@ -451,8 +461,28 @@ export function App() {
       } else {
         const res = await workspaceApi.createBot(input);
         setBots((prev) => [...prev, res.bot]);
-        showToast(`Created ${res.bot.name}`);
         void handleSelectBot(res.bot);
+        if (initialPrompt && initialPrompt.trim().length > 0) {
+          try {
+            await workspaceApi.updateBotPrompt(res.bot.botId, {
+              body: initialPrompt,
+              expectedRevision: 0,
+            });
+          } catch (err) {
+            const msg =
+              err instanceof Error ? err.message : "Failed to save initial prompt.";
+            showToast(`Created ${res.bot.name}, prompt save failed`);
+            setBotModal({
+              open: true,
+              bot: res.bot,
+              initialTab: "prompt",
+              initialPromptDraft: initialPrompt,
+              initialPromptError: `Created ${res.bot.name}, but saving the initial prompt failed: ${msg}`,
+            });
+            return false;
+          }
+        }
+        showToast(`Created ${res.bot.name}`);
       }
     },
     [handleSelectBot, showToast],
@@ -883,9 +913,13 @@ export function App() {
 
       {botModal.open && (
         <BotFormModal
+          key={botModal.bot?.botId ?? "new"}
           bot={botModal.bot}
           existingBots={bots}
           me={me}
+          initialTab={botModal.initialTab}
+          initialPromptDraft={botModal.initialPromptDraft}
+          initialPromptError={botModal.initialPromptError}
           onSave={handleSaveBot}
           onDelete={botModal.bot ? handleDeleteBot : undefined}
           onClose={() => setBotModal({ open: false, bot: null })}

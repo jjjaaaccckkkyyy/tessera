@@ -6,6 +6,7 @@
 
 import { getTokens, isTokenExpiringSoon, refreshTokens } from "../auth/tokenStore";
 import type {
+  AgentPromptResponse,
   BotInput,
   BotRecord,
   RoutineInput,
@@ -22,33 +23,74 @@ import type {
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly data?: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, data?: unknown) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.data = data;
   }
 }
 
-async function parseError(resp: Response): Promise<string> {
+export class AgentPromptConflictError extends ApiError {
+  readonly current: AgentPromptResponse;
+
+  constructor(status: number, message: string, current: AgentPromptResponse, data?: unknown) {
+    super(status, message, data);
+    this.name = "AgentPromptConflictError";
+    this.current = current;
+  }
+}
+
+export function isAgentPromptConflictError(err: unknown): err is AgentPromptConflictError {
+  return err instanceof AgentPromptConflictError;
+}
+
+function isAgentPromptResponse(value: unknown): value is AgentPromptResponse {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.botId === "string" &&
+    (v.status === "uninitialized" || v.status === "set") &&
+    typeof v.body === "string" &&
+    (v.origin === "agent" || v.origin === "user" || v.origin === null) &&
+    typeof v.revision === "number" &&
+    typeof v.updatedAtMs === "number" &&
+    typeof v.maxBytes === "number"
+  );
+}
+
+interface ParsedError {
+  message: string;
+  data?: unknown;
+}
+
+async function parseError(resp: Response): Promise<ParsedError> {
   const raw = await resp.text().catch(() => "");
-  if (!raw) return `Request failed (${resp.status})`;
+  if (!raw) return { message: `Request failed (${resp.status})` };
   try {
     const parsed = JSON.parse(raw) as {
       error?: string | { message?: string };
       message?: string;
       error_description?: string;
     };
-    if (typeof parsed.message === "string") return parsed.message;
-    if (typeof parsed.error_description === "string") return parsed.error_description;
-    if (typeof parsed.error === "string") return parsed.error;
-    if (parsed.error && typeof parsed.error === "object" && typeof parsed.error.message === "string") {
-      return parsed.error.message;
+    let message: string | null = null;
+    if (typeof parsed.message === "string") message = parsed.message;
+    else if (typeof parsed.error_description === "string") message = parsed.error_description;
+    else if (typeof parsed.error === "string") message = parsed.error;
+    else if (
+      parsed.error &&
+      typeof parsed.error === "object" &&
+      typeof parsed.error.message === "string"
+    ) {
+      message = parsed.error.message;
     }
+    return { message: message ?? raw.slice(0, 200), data: parsed };
   } catch {
     // plain text fallback
   }
-  return raw.slice(0, 200);
+  return { message: raw.slice(0, 200) };
 }
 
 async function apiFetch<T>(
@@ -81,7 +123,22 @@ async function apiFetch<T>(
   }
 
   if (!resp.ok) {
-    throw new ApiError(resp.status, await parseError(resp));
+    const parsed = await parseError(resp);
+    if (
+      resp.status === 409 &&
+      parsed.data &&
+      typeof parsed.data === "object" &&
+      "current" in parsed.data &&
+      isAgentPromptResponse((parsed.data as { current?: unknown }).current)
+    ) {
+      throw new AgentPromptConflictError(
+        resp.status,
+        parsed.message,
+        (parsed.data as { current: AgentPromptResponse }).current,
+        parsed.data,
+      );
+    }
+    throw new ApiError(resp.status, parsed.message, parsed.data);
   }
 
   if (resp.status === 204) {
@@ -124,6 +181,38 @@ export const workspaceApi = {
     return apiFetch<void>(`/v1/workspace/bots/${encodeURIComponent(botId)}`, {
       method: "DELETE",
     });
+  },
+
+  getBotPrompt(botId: string): Promise<AgentPromptResponse> {
+    return apiFetch<AgentPromptResponse>(
+      `/v1/workspace/bots/${encodeURIComponent(botId)}/prompt`,
+    );
+  },
+
+  updateBotPrompt(
+    botId: string,
+    input: { body: string; expectedRevision: number },
+  ): Promise<AgentPromptResponse> {
+    return apiFetch<AgentPromptResponse>(
+      `/v1/workspace/bots/${encodeURIComponent(botId)}/prompt`,
+      {
+        method: "PUT",
+        body: JSON.stringify(input),
+      },
+    );
+  },
+
+  resetBotPrompt(
+    botId: string,
+    input: { expectedRevision: number },
+  ): Promise<AgentPromptResponse> {
+    return apiFetch<AgentPromptResponse>(
+      `/v1/workspace/bots/${encodeURIComponent(botId)}/prompt/reset`,
+      {
+        method: "POST",
+        body: JSON.stringify(input),
+      },
+    );
   },
 
   listThreads(): Promise<{ threads: ThreadRecord[] }> {
