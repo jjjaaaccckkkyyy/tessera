@@ -27,11 +27,11 @@ use tessera_core::types::{
     prompt_generation_session_id,
 };
 use tessera_core::workspace::{
-    BotRecord, BotSkill, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, MessageUsage,
-    RoutineRecord, ThreadKind, ThreadMessageMeta, ThreadRecord, ToolCallSummary,
-    clamp_handoff_hops, derive_bot_handle, handoff_generation_id, normalize_bot_handle,
-    resolve_group_mentions, routine_generation_id, routine_tick_bucket,
-    validate_group_participants, validate_routine_interval,
+    BotRecord, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, MessageUsage, RoutineRecord,
+    ThreadKind, ThreadMessageMeta, ThreadRecord, ToolCallSummary, clamp_handoff_hops,
+    derive_bot_handle, handoff_generation_id, normalize_bot_handle, resolve_group_mentions,
+    routine_generation_id, routine_tick_bucket, validate_group_participants,
+    validate_routine_interval,
 };
 use tessera_store::agent_prompt::{AgentPromptRecord, AgentPromptStore, AgentPromptStoreError};
 use tessera_store::context::{ContextKey, ContextStore};
@@ -579,8 +579,6 @@ struct CreateBotRequest {
     #[serde(default)]
     effort: Option<String>,
     #[serde(default)]
-    skills: Vec<BotSkill>,
-    #[serde(default)]
     avatar_color: Option<String>,
 }
 
@@ -599,8 +597,6 @@ struct UpdateBotRequest {
     model: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     effort: Option<Option<String>>,
-    #[serde(default)]
-    skills: Option<Vec<BotSkill>>,
     #[serde(default)]
     avatar_color: Option<String>,
 }
@@ -653,7 +649,6 @@ async fn create_bot<I: Inlet>(
         service,
         model,
         effort,
-        skills: req.skills,
         avatar_color,
         created_at_ms: now,
         updated_at_ms: now,
@@ -729,9 +724,6 @@ async fn update_bot<I: Inlet>(
         bot.effort.as_deref(),
     )
     .map_err(WorkspaceError::BadRequest)?;
-    if let Some(skills) = req.skills {
-        bot.skills = skills;
-    }
     if let Some(color) = trimmed_non_empty(req.avatar_color.as_deref()) {
         bot.avatar_color = color;
     }
@@ -847,27 +839,6 @@ fn build_bot_prompt_generation_system_message(bot: &BotRecord) -> String {
     let mut parts = vec![format!("Teammate profile: {} (@{}).", bot.name, bot.handle)];
     if !bot.role.trim().is_empty() {
         parts.push(format!("Role: {}.", bot.role.trim()));
-    }
-    if !bot.skills.is_empty() {
-        let skills: Vec<String> = bot
-            .skills
-            .iter()
-            .filter(|s| !s.name.trim().is_empty() || !s.description.trim().is_empty())
-            .map(|s| {
-                let name = s.name.trim();
-                let desc = s.description.trim();
-                if !name.is_empty() && !desc.is_empty() {
-                    format!("- {name}: {desc}")
-                } else if !name.is_empty() {
-                    format!("- {name}")
-                } else {
-                    format!("- {desc}")
-                }
-            })
-            .collect();
-        if !skills.is_empty() {
-            parts.push(format!("Skills:\n{}", skills.join("\n")));
-        }
     }
     parts.join("\n\n")
 }
@@ -2522,7 +2493,6 @@ mod tests {
             service: None,
             model: None,
             effort: None,
-            skills: Vec::new(),
             avatar_color: "#f59e0b".to_owned(),
             created_at_ms: 1,
             updated_at_ms: 1,

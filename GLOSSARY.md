@@ -165,7 +165,7 @@ The durable, per-**Bot** system prompt stored by Tessera and injected ahead of t
 _Avoid_: Dynamic prompt, bot instructions, system prompt template
 
 **Bot**:
-A workspace teammate owned by one **Owner**, presented as a **Teammate** in the web UI, with a display name, an auto-derived `@handle`, a role, reusable skill templates, and an optional route override. Its durable system behavior lives in its **Agent prompt** rather than inline instructions, and it is distinct from the core protocol **Agent** identity (`sub`) that owns all **Bots** and **Sessions** in the workspace.
+A workspace teammate owned by one **Owner**, presented as a **Teammate** in the web UI, with a display name, an auto-derived `@handle`, a role, and an optional route override. Its durable system behavior lives in its **Agent prompt** rather than inline instructions, and it is distinct from the core protocol **Agent** identity (`sub`) that owns all **Bots** and **Sessions** in the workspace.
 
 **Thread (Direct / Group)**:
 A workspace conversation (`ThreadRecord`) bound 1:1 to a **Session** (`session_id = thread_id` in `ContextStore`). Direct threads address one **Bot**; group threads contain 2 to 6 unique **Bots** and route `@mention` **Handoffs** with a bounded hop budget and per-root dispatch cap.

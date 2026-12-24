@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Plus, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Trash2, X } from "lucide-react";
 import { ApiError, isAgentPromptConflictError, workspaceApi } from "../api/client";
 import { listOAuthSessions, revokeOAuthSession } from "../auth/oauthFlow";
 import type {
@@ -7,7 +7,6 @@ import type {
   AgentPromptResponse,
   BotInput,
   BotRecord,
-  BotSkill,
   RouteService,
   RoutineInput,
   ThreadInput,
@@ -139,8 +138,6 @@ export function BotFormModal({
   const [model, setModel] = useState(bot?.model ?? "");
   const [effort, setEffort] = useState(bot?.effort ?? "");
   const [avatarColor, setAvatarColor] = useState(bot?.avatarColor ?? BOT_COLOR_SWATCHES[0]);
-  const [skills, setSkills] = useState<BotSkill[]>(bot?.skills ?? []);
-  const [expandedSkillIdx, setExpandedSkillIdx] = useState<number | null>(null);
   const [routingOpen, setRoutingOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -477,30 +474,6 @@ export function BotFormModal({
     }
   };
 
-  const addSkill = () => {
-    setSkills((prev) => {
-      const next = [
-        ...prev,
-        {
-          id: `skill-${Date.now()}-${prev.length}`,
-          name: "",
-          description: "",
-          promptTemplate: "",
-        },
-      ];
-      setExpandedSkillIdx(next.length - 1);
-      return next;
-    });
-  };
-
-  const updateSkill = (idx: number, patch: Partial<BotSkill>) => {
-    setSkills((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
-  };
-
-  const removeSkill = (idx: number) => {
-    setSkills((prev) => prev.filter((_, i) => i !== idx));
-  };
-
   const derivedHandle = bot
     ? bot.handle
     : deriveBotHandle(
@@ -525,14 +498,6 @@ export function BotFormModal({
         model: model.trim() || null,
         effort: effort.trim() || null,
         avatarColor,
-        skills: skills
-          .filter((s) => s.name.trim() && s.promptTemplate.trim())
-          .map((s) => ({
-            ...s,
-            name: s.name.trim(),
-            description: s.description.trim(),
-            promptTemplate: s.promptTemplate.trim(),
-          })),
       };
       const maybeInitialPrompt =
         !bot && initialPrompt.trim().length > 0 ? initialPrompt : undefined;
@@ -857,118 +822,6 @@ export function BotFormModal({
             onChange={setInitialPrompt}
           />
         )}
-
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[13px] font-bold" style={{ color: "var(--text-secondary)" }}>
-              Quick-launch skills ({skills.length})
-            </span>
-            <button
-              type="button"
-              onClick={addSkill}
-              className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[12px] font-bold hover:bg-[var(--bg-hover)]"
-              style={{
-                borderColor: "var(--pastel-sky-border)",
-                backgroundColor: "var(--pastel-sky)",
-                color: "var(--pastel-sky-ink)",
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add skill
-            </button>
-          </div>
-          {skills.map((skill, idx) => {
-            const isOpen = expandedSkillIdx === idx;
-            return (
-              <div
-                key={skill.id}
-                className="overflow-hidden rounded-2xl border"
-                style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
-              >
-                <div className="flex items-center gap-2 px-3.5 py-2">
-                  <button
-                    type="button"
-                    onClick={() => setExpandedSkillIdx(isOpen ? null : idx)}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                    aria-expanded={isOpen}
-                  >
-                    {isOpen ? (
-                      <ChevronDown className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
-                    ) : (
-                      <ChevronRight className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[13.5px] font-bold" style={{ color: "var(--text-primary)" }}>
-                        {skill.name || "Untitled skill"}
-                      </div>
-                      {!isOpen && skill.description && (
-                        <div className="truncate text-[12px]" style={{ color: "var(--text-muted)" }}>
-                          {skill.description}
-                        </div>
-                      )}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      removeSkill(idx);
-                      if (expandedSkillIdx === idx) setExpandedSkillIdx(null);
-                    }}
-                    aria-label="Remove skill"
-                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-[var(--pastel-rose)] hover:text-[var(--pastel-rose-ink)]"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                {isOpen && (
-                  <div
-                    className="space-y-2.5 border-t px-3.5 py-3"
-                    style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-elevated)" }}
-                  >
-                    <div>
-                      <label className="mb-1 block text-[12px] font-bold" style={{ color: "var(--text-secondary)" }}>
-                        Title
-                      </label>
-                      <input
-                        value={skill.name}
-                        onChange={(e) => updateSkill(idx, { name: e.target.value })}
-                        placeholder="Skill name"
-                        className="w-full rounded-xl border px-3 py-2 text-[13px] outline-none"
-                        style={inputStyle}
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[12px] font-bold" style={{ color: "var(--text-secondary)" }}>
-                        Summary
-                      </label>
-                      <input
-                        value={skill.description}
-                        onChange={(e) => updateSkill(idx, { description: e.target.value })}
-                        placeholder="Short description"
-                        className="w-full rounded-xl border px-3 py-2 text-[13px] outline-none"
-                        style={inputStyle}
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[12px] font-bold" style={{ color: "var(--text-secondary)" }}>
-                        Prompt
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={skill.promptTemplate}
-                        onChange={(e) => updateSkill(idx, { promptTemplate: e.target.value })}
-                        placeholder="Prompt template…"
-                        className="w-full resize-none rounded-xl border px-3 py-2 font-mono text-[12.5px] outline-none"
-                        style={inputStyle}
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
 
         <div
           className="mt-1 border-t pt-3"

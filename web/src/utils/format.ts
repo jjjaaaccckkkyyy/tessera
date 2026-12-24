@@ -100,11 +100,3 @@ export const BOT_COLOR_SWATCHES = [
   "#2FA4B8",
   "#E8823A",
 ];
-
-export const PASTEL_TONES = [
-  { bg: "var(--pastel-sky)", border: "var(--pastel-sky-border)", ink: "var(--pastel-sky-ink)" },
-  { bg: "var(--pastel-coral)", border: "var(--pastel-coral-border)", ink: "var(--pastel-coral-ink)" },
-  { bg: "var(--pastel-mint)", border: "var(--pastel-mint-border)", ink: "var(--pastel-mint-ink)" },
-  { bg: "var(--pastel-butter)", border: "var(--pastel-butter-border)", ink: "var(--pastel-butter-ink)" },
-  { bg: "var(--pastel-lavender)", border: "var(--pastel-lavender-border)", ink: "var(--pastel-lavender-ink)" },
-] as const;

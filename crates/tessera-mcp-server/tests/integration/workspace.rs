@@ -1340,13 +1340,7 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
         Some(json!({
             "handle": "planner",
             "name": "Planner Bot",
-            "role": "Execution planner",
-            "skills": [{
-                "id": "sk-1",
-                "name": "Roadmaps",
-                "description": "Breaks initiatives into milestones",
-                "promptTemplate": "Outline milestones."
-            }]
+            "role": "Execution planner"
         })),
     )
     .await;
@@ -1448,8 +1442,6 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
     assert!(sys_msg.contains("Planner Bot"));
     assert!(sys_msg.contains("@planner"));
     assert!(sys_msg.contains("Execution planner"));
-    assert!(sys_msg.contains("Roadmaps"));
-    assert!(sys_msg.contains("Breaks initiatives into milestones"));
     let prompt1 = env1["prompt"].as_str().unwrap();
     assert!(!prompt1.contains("<current_prompt>"));
     assert!(!prompt1.contains("<user_steering>"));
