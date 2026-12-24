@@ -1,9 +1,22 @@
 //! Shared value types crossing generation, observability, store, and config seams.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::tools::{FetchCallStats, ToolShrinkTelemetry};
+
+/// Current wall-clock timestamp in Unix epoch milliseconds.
+pub fn now_epoch_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
 
 /// How long a committed generationId absorbs retries, and the generation
 /// record TTL: every record write refreshes it.
@@ -131,12 +144,26 @@ pub struct DynamicProvenance {
 }
 
 /// The priced cost breakdown behind `Usage::cost_usd`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CostDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cache_read: Option<f64>,
+}
+
+fn add_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x + y),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
 }
 
 impl CostDetails {
@@ -155,14 +182,41 @@ impl CostDetails {
         members
     }
 
+    pub fn from_parts(
+        total: f64,
+        input: Option<f64>,
+        output: Option<f64>,
+        input_cache_read: Option<f64>,
+    ) -> Option<Self> {
+        if !(total.is_finite() && total >= 0.0) {
+            return None;
+        }
+        let sanitize = |v: Option<f64>| v.filter(|x| x.is_finite() && *x >= 0.0);
+        Some(Self {
+            total: Some(total),
+            input: sanitize(input),
+            output: sanitize(output),
+            input_cache_read: sanitize(input_cache_read),
+        })
+    }
+
     pub fn measured(total: f64) -> Option<Self> {
-        if total.is_finite() && total >= 0.0 {
-            Some(Self {
-                total: Some(total),
-                ..Self::default()
-            })
-        } else {
-            None
+        Self::from_parts(total, None, None, None)
+    }
+
+    pub fn add(&self, other: &Self) -> Self {
+        let self_itemized = self.input.is_some() || self.output.is_some();
+        let other_itemized = other.input.is_some() || other.output.is_some();
+        let both_itemized = self_itemized && other_itemized;
+        Self {
+            total: add_opt_f64(self.total, other.total),
+            input: self.input.zip(other.input).map(|(x, y)| x + y),
+            output: self.output.zip(other.output).map(|(x, y)| x + y),
+            input_cache_read: if both_itemized {
+                add_opt_f64(self.input_cache_read, other.input_cache_read)
+            } else {
+                None
+            },
         }
     }
 }
@@ -180,13 +234,55 @@ pub struct Usage {
     pub cost_details: Option<CostDetails>,
 }
 
+impl Usage {
+    /// Sum token counts, USD cost, and cost breakdowns across model steps.
+    pub fn sum_steps(steps: &[Self]) -> Self {
+        let mut out = Self::default();
+        for step in steps {
+            if let Some(v) = step.input_tokens {
+                let acc = out.input_tokens.get_or_insert(0);
+                *acc = acc.saturating_add(v);
+            }
+            if let Some(v) = step.output_tokens {
+                let acc = out.output_tokens.get_or_insert(0);
+                *acc = acc.saturating_add(v);
+            }
+            if let Some(v) = step.reasoning_tokens {
+                let acc = out.reasoning_tokens.get_or_insert(0);
+                *acc = acc.saturating_add(v);
+            }
+            if let Some(v) = step.cached_input_tokens {
+                let acc = out.cached_input_tokens.get_or_insert(0);
+                *acc = acc.saturating_add(v);
+            }
+            if let Some(v) = step.cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+                *out.cost_usd.get_or_insert(0.0) += v;
+            }
+            if let Some(d) = &step.cost_details {
+                out.cost_details = Some(match &out.cost_details {
+                    Some(acc) => acc.add(d),
+                    None => d.clone(),
+                });
+            }
+            out.cost_estimated |= step.cost_estimated;
+            if let Some(meta) = &step.router_metadata {
+                out.router_metadata = Some(meta.clone());
+            }
+        }
+        out
+    }
+}
+
 /// One executed tool call's report for the delivered outcome and trace span.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolCallReport {
     pub tool: String,
+    pub call_id: Option<String>,
     pub ok: bool,
     pub error: Option<String>,
     pub latency_ms: u64,
+    pub started_at_ms: Option<u64>,
+    pub ended_at_ms: Option<u64>,
     pub result_count: usize,
     pub provider: Option<String>,
     pub tier: Option<Vec<String>>,
@@ -197,4 +293,112 @@ pub struct ToolCallReport {
     pub ask: Option<Vec<String>>,
     pub output: String,
     pub round_index: u64,
+}
+
+/// One structured tool call emitted by an assistant turn for trace output.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// One executed LLM inference turn's timing, routing, and usage report.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InferenceTurnReport {
+    pub turn_index: u64,
+    pub started_at_ms: u64,
+    pub ended_at_ms: u64,
+    pub ttft_ms: Option<u64>,
+    pub requested_service: String,
+    pub requested_model: String,
+    pub served_model: Option<String>,
+    pub served_provider: Option<String>,
+    pub request_id: Option<String>,
+    pub provider_generation_id: Option<String>,
+    pub usage: Usage,
+    pub input_json: Option<String>,
+    pub reasoning: String,
+    pub output_text: String,
+    pub tool_calls: Vec<String>,
+    pub tool_call_details: Vec<TurnToolCall>,
+}
+
+/// Which billable operation produced a durable [`UsageRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageRecordKind {
+    Generation,
+    Compaction,
+}
+
+impl UsageRecordKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Generation => "generation",
+            Self::Compaction => "compaction",
+        }
+    }
+}
+
+/// Durable per-generation or per-compaction token and USD cost record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecord {
+    pub agent_id: String,
+    pub session_id: String,
+    pub generation_id: String,
+    pub kind: UsageRecordKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_nano_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub cost_estimated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_details: Option<CostDetails>,
+    pub steps: u64,
+    pub recorded_at_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cost_details_add_drops_partial_breakdown_when_mixing_total_only() {
+        let itemized_a = CostDetails {
+            total: Some(0.10),
+            input: Some(0.06),
+            output: Some(0.03),
+            input_cache_read: Some(0.01),
+        };
+        let itemized_b = CostDetails {
+            total: Some(0.05),
+            input: Some(0.02),
+            output: Some(0.03),
+            input_cache_read: None,
+        };
+        let both = itemized_a.add(&itemized_b);
+        assert!((both.total.unwrap() - 0.15).abs() < 1e-12);
+        assert!((both.input.unwrap() - 0.08).abs() < 1e-12);
+        assert!((both.output.unwrap() - 0.06).abs() < 1e-12);
+        assert!((both.input_cache_read.unwrap() - 0.01).abs() < 1e-12);
+
+        let total_only = CostDetails::measured(0.04).unwrap();
+        let mixed = itemized_a.add(&total_only);
+        assert!((mixed.total.unwrap() - 0.14).abs() < 1e-12);
+        assert_eq!(mixed.input, None);
+        assert_eq!(mixed.output, None);
+        assert_eq!(mixed.input_cache_read, None);
+    }
 }

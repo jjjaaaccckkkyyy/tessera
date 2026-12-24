@@ -23,6 +23,8 @@
 //!      retirement, and TTL refresh.
 //!    - S3 claim-check delete and SQS `DeleteMessage` (only for
 //!      `Disposition::Delete`).
+//!    - Durable usage fallback write (when the responder did not already
+//!      record a richer generation `UsageRecord`).
 //!    - Compaction for delivered outcomes only.
 
 use super::Claim;
@@ -392,6 +394,54 @@ pub(super) async fn resume_post_finish_settle<R: Responder>(
         }
         shared.delete(receipt).await;
     }
+    if body.outcome == Outcome::Delivered
+        && let Some(durable) = &shared.durable_usage
+        && let Some(usage_val) = body.extra.get("usage")
+        && let Ok(total) = serde_json::from_value::<crate::usage::UsageTotal>(usage_val.clone())
+        && durable
+            .get(
+                envelope.agent_id(),
+                envelope.generation_id(),
+                tessera_core::types::UsageRecordKind::Generation,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        let cost_usd = total.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+        let steps = body
+            .extra
+            .get("toolTurns")
+            .and_then(serde_json::Value::as_u64)
+            .map_or(1, |t| t.saturating_add(1));
+        let record = tessera_core::types::UsageRecord {
+            agent_id: envelope.agent_id().to_owned(),
+            session_id: envelope.session_id().to_owned(),
+            generation_id: envelope.generation_id().to_owned(),
+            kind: tessera_core::types::UsageRecordKind::Generation,
+            service: None,
+            model: None,
+            input_tokens: total.input_tokens.max(0) as u64,
+            output_tokens: total.output_tokens.max(0) as u64,
+            total_tokens: total.total_tokens.max(0) as u64,
+            cached_input_tokens: total.cached_input_tokens.unwrap_or(0).max(0) as u64,
+            reasoning_tokens: 0,
+            cost_nano_usd: crate::usage::cost_usd_to_nano_usd(cost_usd),
+            cost_usd,
+            cost_estimated: total.cost_estimated.unwrap_or(false),
+            cost_details: None,
+            steps,
+            recorded_at_ms: crate::record::now_ms(),
+        };
+        if let Err(error) = durable.put(&record).await {
+            log::warn!(
+                error:%,
+                generation_id = envelope.generation_id();
+                "durable usage write failed"
+            );
+        }
+    }
     if let Some(compactor) = &shared.compactor {
         match compactor.compact_settled(envelope, &body, parent).await {
             Ok(crate::compaction::Compacted::Compacted { kept }) => {
@@ -679,6 +729,7 @@ mod tests {
             default_route: vec![InferenceRoute::openrouter("a/b")],
             store: None,
             usage: None,
+            durable_usage: None,
             compactor: None,
             knobs: DrainKnobs {
                 loops: 1,
@@ -1469,6 +1520,74 @@ mod tests {
         assert_eq!(a.messages[1].text, "ok:ctx=0");
         assert_eq!(b.messages[1].text, "ok:ctx=0");
         assert_eq!(sqs_deletes.load(Ordering::SeqCst), 2);
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn delivered_settle_persists_durable_generation_usage() {
+        let streams = Streams::memory();
+        let registry = OutletRegistry::with_sse(knobs(), streams);
+        let (mut shared, _cmds, _store, _deletes, tasks) = shared_for_test(
+            registry,
+            CountingResponder {
+                calls: Arc::new(AtomicUsize::new(0)),
+                reply: "unused",
+            },
+            None,
+        )
+        .await;
+        let durable = crate::usage::DurableUsageStore::memory(shared.keys.clone());
+        shared.durable_usage = Some(durable.clone());
+
+        let env = envelope_sse("m-durable-1", Some("sess-d"), None);
+        let mut extra = Map::new();
+        extra.insert(
+            "usage".into(),
+            json!({
+                "inputTokens": 120,
+                "outputTokens": 30,
+                "totalTokens": 150,
+                "cachedInputTokens": 25,
+                "costUsd": 0.000246,
+                "costEstimated": true
+            }),
+        );
+        extra.insert("toolTurns".into(), json!(2));
+        let body = CallbackBody::delivered(&env, "final reply".to_string(), extra);
+
+        resume_post_finish_settle(
+            &shared,
+            SettleContext {
+                envelope: &env,
+                receipt: "r-d1",
+                disposition: Disposition::Delete,
+                claim: None,
+                parent: None,
+            },
+            body,
+        )
+        .await;
+
+        let saved = durable
+            .get(
+                "agent-1",
+                "m-durable-1",
+                tessera_core::types::UsageRecordKind::Generation,
+            )
+            .await
+            .unwrap()
+            .expect("delivered settle persists generation UsageRecord");
+        assert_eq!(saved.input_tokens, 120);
+        assert_eq!(saved.output_tokens, 30);
+        assert_eq!(saved.total_tokens, 150);
+        assert_eq!(saved.cached_input_tokens, 25);
+        assert_eq!(saved.cost_usd, Some(0.000246));
+        assert_eq!(saved.cost_nano_usd, Some(246_000));
+        assert!(saved.cost_estimated);
+        assert_eq!(saved.steps, 3);
+
         for task in tasks {
             task.abort();
         }

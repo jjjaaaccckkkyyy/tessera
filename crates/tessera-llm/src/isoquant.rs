@@ -54,6 +54,14 @@ pub type IsoquantPricing = BTreeMap<String, IsoquantModelPricing>;
 pub fn default_isoquant_pricing() -> IsoquantPricing {
     IsoquantPricing::from([
         (
+            "deepseek-v4.1-flash".to_owned(),
+            IsoquantModelPricing {
+                input_usd_per_million: 0.060,
+                output_usd_per_million: 0.390,
+                cached_input_usd_per_million: Some(0.005),
+            },
+        ),
+        (
             "deepseek-v4.1-flash-1017-fast".to_owned(),
             IsoquantModelPricing {
                 input_usd_per_million: 0.035,
@@ -70,6 +78,54 @@ pub fn default_isoquant_pricing() -> IsoquantPricing {
             },
         ),
     ])
+}
+
+fn parse_nano_usd_per_million(value: Option<&serde_json::Value>) -> Option<f64> {
+    let raw = match value? {
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        serde_json::Value::Number(n) => n.as_f64()?,
+        _ => return None,
+    };
+    (raw.is_finite() && raw >= 0.0).then_some(raw / 1_000.0)
+}
+
+/// Parse Isoquant `GET /v1/models` JSON into per-model USD/million rates.
+///
+/// Isoquant encodes prices under `data[].isoquant.pricing` in nano-USD per
+/// token (1 nano-USD/token = $0.001/M tokens), as strings or JSON numbers.
+pub fn parse_models_pricing(body: &serde_json::Value) -> IsoquantPricing {
+    let mut pricing = IsoquantPricing::new();
+    let Some(models) = body.get("data").and_then(serde_json::Value::as_array) else {
+        return pricing;
+    };
+    for entry in models {
+        let Some(id) = entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(rates) = entry.pointer("/isoquant/pricing") else {
+            continue;
+        };
+        let (Some(input), Some(output)) = (
+            parse_nano_usd_per_million(rates.get("input_nano_usd_per_token")),
+            parse_nano_usd_per_million(rates.get("output_nano_usd_per_token")),
+        ) else {
+            continue;
+        };
+        let cached_input = parse_nano_usd_per_million(rates.get("cached_input_nano_usd_per_token"));
+        pricing.insert(
+            id.to_owned(),
+            IsoquantModelPricing {
+                input_usd_per_million: input,
+                output_usd_per_million: output,
+                cached_input_usd_per_million: cached_input,
+            },
+        );
+    }
+    pricing
 }
 
 /// Configuration for the [`Isoquant`] Rig provider client: API key, Chat
@@ -114,6 +170,30 @@ impl IsoquantConfig {
     pub fn with_pricing(mut self, pricing: IsoquantPricing) -> Self {
         self.pricing = pricing;
         self
+    }
+
+    /// Fetch live per-model pricing from `GET {base_url}/models`.
+    pub async fn fetch_pricing(&self) -> Result<IsoquantPricing, String> {
+        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .map_err(|err| format!("build http client: {err}"))?;
+        let resp = client
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|err| format!("fetch {url}: {err}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("fetch {url}: HTTP {status}"));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|err| format!("decode {url}: {err}"))?;
+        Ok(parse_models_pricing(&body))
     }
 
     /// Convert into Rig's [`OpenAIConfig`] bound to the [`ISOQUANT`] dialect.
@@ -321,5 +401,74 @@ mod tests {
         assert_eq!(model.wire.provider(), "isoquant");
         assert_eq!(model.wire.describe().name, "isoquant");
         assert!(model.wire.accepts("glm-5.3-flash").foreign_reasoning);
+    }
+
+    #[test]
+    fn default_pricing_includes_deepseek_v4_1_flash() {
+        let pricing = default_isoquant_pricing();
+        let deepseek = pricing
+            .get("deepseek-v4.1-flash")
+            .expect("deepseek-v4.1-flash rate present");
+        assert_eq!(deepseek.input_usd_per_million, 0.060);
+        assert_eq!(deepseek.output_usd_per_million, 0.390);
+        assert_eq!(deepseek.cached_input_usd_per_million, Some(0.005));
+    }
+
+    #[test]
+    fn parse_models_pricing_reads_string_and_numeric_nano_usd_rates() {
+        let body = serde_json::json!({
+            "data": [
+                {
+                    "id": "deepseek-v4.1-flash",
+                    "isoquant": {
+                        "pricing": {
+                            "input_nano_usd_per_token": "60",
+                            "output_nano_usd_per_token": "390",
+                            "cached_input_nano_usd_per_token": "5"
+                        }
+                    }
+                },
+                {
+                    "id": "glm-5.3-flash",
+                    "isoquant": {
+                        "pricing": {
+                            "input_nano_usd_per_token": 70,
+                            "output_nano_usd_per_token": 150,
+                            "cached_input_nano_usd_per_token": 29
+                        }
+                    }
+                },
+                {
+                    "id": "missing-pricing"
+                },
+                {
+                    "id": "bad-rate",
+                    "isoquant": {
+                        "pricing": {
+                            "input_nano_usd_per_token": "-1",
+                            "output_nano_usd_per_token": "100"
+                        }
+                    }
+                }
+            ]
+        });
+        let pricing = parse_models_pricing(&body);
+        assert_eq!(pricing.len(), 2);
+        assert_eq!(
+            pricing["deepseek-v4.1-flash"],
+            IsoquantModelPricing {
+                input_usd_per_million: 0.060,
+                output_usd_per_million: 0.390,
+                cached_input_usd_per_million: Some(0.005),
+            }
+        );
+        assert_eq!(
+            pricing["glm-5.3-flash"],
+            IsoquantModelPricing {
+                input_usd_per_million: 0.070,
+                output_usd_per_million: 0.150,
+                cached_input_usd_per_million: Some(0.029),
+            }
+        );
     }
 }

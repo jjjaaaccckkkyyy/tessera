@@ -22,12 +22,14 @@ use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanExporter, SpanProcessor};
 use serde_json::Value;
 
-use tessera_core::types::{CostDetails, LangfuseConfig, ToolCallReport, Usage};
+use tessera_core::types::{
+    CostDetails, InferenceTurnReport, LangfuseConfig, ToolCallReport, Usage,
+};
 
 /// The root span name. The source names it `gordon.generation`; Tessera owns
 /// its traces under its own name (ADR-0002/0006 renames).
 pub const SPAN_NAME: &str = "tessera.generation";
-/// One child span per inference leg, carrying the assembled messages.
+/// One child span per inference turn, carrying the assembled messages.
 pub const INFERENCE_SPAN_NAME: &str = "tessera.generation.inference";
 /// One child span per executed tool call: the tool observation the attempt
 /// recorded for the call. Failed calls (error observations) end ERROR with
@@ -47,6 +49,8 @@ const OUTPUT: &str = "langfuse.observation.output";
 const GEN_AI_INPUT_MESSAGES: &str = "gen_ai.input.messages";
 const GEN_AI_OUTPUT_MESSAGES: &str = "gen_ai.output.messages";
 const GEN_AI_SYSTEM_INSTRUCTIONS: &str = "gen_ai.system_instructions";
+const GEN_AI_TOOL_NAME: &str = "gen_ai.tool.name";
+const GEN_AI_TOOL_CALL_ID: &str = "gen_ai.tool.call.id";
 const GEN_AI_TOOL_ARGUMENTS: &str = "gen_ai.tool.call.arguments";
 const GEN_AI_TOOL_RESULT: &str = "gen_ai.tool.call.result";
 const OBSERVATION_TYPE: &str = "langfuse.observation.type";
@@ -55,6 +59,53 @@ const STATUS_MESSAGE: &str = "langfuse.observation.status_message";
 const MODEL_NAME: &str = "langfuse.observation.model.name";
 const SERVED_MODEL: &str = "langfuse.observation.served_model";
 const USAGE_DETAILS: &str = "langfuse.observation.usage_details";
+const COST_DETAILS: &str = "langfuse.observation.cost_details";
+
+fn ms_to_system_time(ms: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms)
+}
+
+fn build_usage_details(
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+) -> Option<String> {
+    let mut details = serde_json::Map::new();
+    match (input_tokens, cached_input_tokens) {
+        (Some(input), cached) => {
+            let cache_read = cached.unwrap_or(0).min(input);
+            details.insert(
+                "input".into(),
+                Value::from(input.saturating_sub(cache_read)),
+            );
+            if cache_read > 0 {
+                details.insert("input_cache_read".into(), Value::from(cache_read));
+            }
+        }
+        (None, Some(cache_read)) if cache_read > 0 => {
+            details.insert("input_cache_read".into(), Value::from(cache_read));
+        }
+        (None, _) => {}
+    }
+    match (output_tokens, reasoning_tokens) {
+        (Some(output), reasoning) => {
+            let reasoning_count = reasoning.unwrap_or(0).min(output);
+            details.insert(
+                "output".into(),
+                Value::from(output.saturating_sub(reasoning_count)),
+            );
+            if reasoning_count > 0 {
+                details.insert("reasoning".into(), Value::from(reasoning_count));
+            }
+        }
+        (None, Some(reasoning_count)) if reasoning_count > 0 => {
+            details.insert("reasoning".into(), Value::from(reasoning_count));
+        }
+        (None, _) => {}
+    }
+    (!details.is_empty()).then(|| Value::Object(details).to_string())
+}
 
 pub use tessera_core::types::{DynamicProvenance, PromptProvenance, PromptSourceKind};
 
@@ -94,6 +145,9 @@ pub struct InferenceLeg {
     pub ttft_ms: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
     pub tool_count: Option<usize>,
     pub tool_definition_bytes: Option<usize>,
 }
@@ -481,6 +535,9 @@ impl Tracer {
             .span_builder(COMPACTION_SPAN_NAME)
             .with_start_time(SystemTime::now());
         let mut span = inner.tracer.build_with_context(builder, &parent_cx);
+        if write.model.is_some() || write.usage.is_some() {
+            span.set_attribute(KeyValue::new(OBSERVATION_TYPE, "generation"));
+        }
         if let Some(context) = &write.trace_context {
             span.set_attribute(json_attr(
                 "langfuse.trace.metadata.agentId",
@@ -499,6 +556,41 @@ impl Tracer {
             "langfuse.observation.metadata.outcome",
             &Value::String(write.outcome.label().into()),
         ));
+        let input_attr = match write.input {
+            Some(input) => input.to_owned(),
+            None => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("action".into(), Value::String("compaction_check".into()));
+                if let Some(gate) = write.gate {
+                    obj.insert("gate".into(), Value::String(gate.into()));
+                }
+                if let Some(model) = write.model {
+                    obj.insert("model".into(), Value::String(model.into()));
+                }
+                Value::Object(obj).to_string()
+            }
+        };
+        let output_attr = match write.output {
+            Some(output) => output.to_owned(),
+            None => {
+                let mut obj = serde_json::Map::new();
+                let skipped = write.outcome == CompactionOutcome::Skipped;
+                obj.insert("skipped".into(), Value::Bool(skipped));
+                obj.insert(
+                    "outcome".into(),
+                    Value::String(write.outcome.label().into()),
+                );
+                if let Some(gate) = write.gate {
+                    obj.insert("reason".into(), Value::String(gate.into()));
+                }
+                if let Some(error) = write.outcome.error_message() {
+                    obj.insert("error".into(), Value::String(error.into()));
+                }
+                Value::Object(obj).to_string()
+            }
+        };
+        span.set_attribute(KeyValue::new(INPUT, input_attr));
+        span.set_attribute(KeyValue::new(OUTPUT, output_attr));
         if let Some(message) = write.outcome.error_message() {
             span.set_attribute(KeyValue::new(LEVEL, "ERROR"));
             span.set_attribute(KeyValue::new(STATUS_MESSAGE, message.to_owned()));
@@ -527,23 +619,30 @@ impl Tracer {
             }
         }
         if let Some(usage) = write.usage {
-            let mut details = serde_json::Map::new();
-            if let Some(input) = usage.input_tokens {
-                details.insert("input".into(), Value::from(input));
+            if let Some(encoded) = build_usage_details(
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cached_input_tokens,
+                usage.reasoning_tokens,
+            ) {
+                span.set_attribute(KeyValue::new(USAGE_DETAILS, encoded));
             }
-            if let Some(output) = usage.output_tokens {
-                details.insert("output".into(), Value::from(output));
-            }
-            if !details.is_empty() {
-                span.set_attribute(KeyValue::new(
-                    USAGE_DETAILS,
-                    Value::Object(details).to_string(),
-                ));
+            if let Some(cost_details) = &usage.cost_details {
+                let members = cost_details.to_json();
+                if !members.is_empty() {
+                    span.set_attribute(json_attr(COST_DETAILS, &Value::Object(members)));
+                }
             }
             if let Some(cost) = usage.cost_usd {
                 span.set_attribute(json_attr(
                     "langfuse.observation.metadata.costUsd",
                     &Value::from(cost),
+                ));
+            }
+            if usage.cost_estimated {
+                span.set_attribute(json_attr(
+                    "langfuse.observation.metadata.costEstimated",
+                    &Value::Bool(true),
                 ));
             }
         }
@@ -680,6 +779,10 @@ pub struct CompactionWrite<'a> {
     /// Why a skip (or failure) happened: `under-cap`, `non-delivered`,
     /// `no-route`, `no-key`, `inference-timeout`, ...
     pub gate: Option<&'a str>,
+    /// Optional structured JSON input describing the compaction check.
+    pub input: Option<&'a str>,
+    /// Optional structured JSON output describing the skip or compaction result.
+    pub output: Option<&'a str>,
 }
 
 /// One open attempt. A disabled tracer's attempt records nothing.
@@ -717,6 +820,16 @@ impl Attempt {
     /// Open one inference leg's child span carrying the assembled messages
     /// the model actually saw. A disabled tracer returns a no-op.
     pub fn start_generation(&self, model: &str, input_json: &str) -> GenerationSpan {
+        self.start_generation_at(model, input_json, SystemTime::now())
+    }
+
+    /// Open one inference leg's child span with an explicit wall-clock start time.
+    pub fn start_generation_at(
+        &self,
+        model: &str,
+        input_json: &str,
+        started_at: SystemTime,
+    ) -> GenerationSpan {
         let Some(inner) = &self.inner else {
             return GenerationSpan { span: None };
         };
@@ -724,7 +837,7 @@ impl Attempt {
             .tracer
             .tracer
             .span_builder(INFERENCE_SPAN_NAME)
-            .with_start_time(SystemTime::now())
+            .with_start_time(started_at)
             .with_attributes(vec![
                 KeyValue::new("session.id", inner.session.clone()),
                 KeyValue::new("user.id", self.user_id()),
@@ -739,29 +852,214 @@ impl Attempt {
         GenerationSpan { span: Some(span) }
     }
 
+    /// Record one completed LLM inference turn with real wall-clock timestamps,
+    /// full usage breakdown, cost details, and routing metadata.
+    pub fn record_inference_turn(&self, turn: &InferenceTurnReport, input_json: Option<&str>) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let start_time = ms_to_system_time(turn.started_at_ms);
+        let end_time = ms_to_system_time(turn.ended_at_ms.max(turn.started_at_ms));
+        let output_attr = if !turn.tool_call_details.is_empty()
+            || (turn.output_text.is_empty() && !turn.reasoning.is_empty())
+        {
+            let mut msg = serde_json::Map::new();
+            msg.insert("role".into(), Value::String("assistant".into()));
+            if turn.output_text.is_empty() {
+                msg.insert("content".into(), Value::Null);
+            } else {
+                msg.insert("content".into(), Value::String(turn.output_text.clone()));
+            }
+            if !turn.reasoning.is_empty() {
+                msg.insert("reasoning".into(), Value::String(turn.reasoning.clone()));
+            }
+            if !turn.tool_call_details.is_empty() {
+                msg.insert(
+                    "tool_calls".into(),
+                    Value::Array(
+                        turn.tool_call_details
+                            .iter()
+                            .map(|call| {
+                                serde_json::json!({
+                                    "id": call.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": call.name,
+                                        "arguments": call.arguments,
+                                    }
+                                })
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+            Some(Value::Object(msg).to_string())
+        } else if !turn.output_text.is_empty() {
+            Some(turn.output_text.clone())
+        } else {
+            None
+        };
+        let mut attrs = vec![
+            KeyValue::new("session.id", inner.session.clone()),
+            KeyValue::new("user.id", self.user_id()),
+            KeyValue::new(OBSERVATION_TYPE, "generation"),
+            KeyValue::new(MODEL_NAME, turn.requested_model.clone()),
+        ];
+        if let Some(input) = input_json.or(turn.input_json.as_deref()) {
+            attrs.push(KeyValue::new(INPUT, input.to_owned()));
+        }
+        if let Some(output) = output_attr {
+            attrs.push(KeyValue::new(OUTPUT, output));
+        }
+        let builder = inner
+            .tracer
+            .tracer
+            .span_builder(INFERENCE_SPAN_NAME)
+            .with_start_time(start_time)
+            .with_attributes(attrs);
+        let mut span = inner
+            .tracer
+            .tracer
+            .build_with_context(builder, &inner.root_context);
+        if let Some(encoded) = build_usage_details(
+            turn.usage.input_tokens,
+            turn.usage.output_tokens,
+            turn.usage.cached_input_tokens,
+            turn.usage.reasoning_tokens,
+        ) {
+            span.set_attribute(KeyValue::new(USAGE_DETAILS, encoded));
+        }
+        if let Some(model) = turn.served_model.as_deref() {
+            span.set_attribute(KeyValue::new(SERVED_MODEL, model.to_owned()));
+        }
+        if let Some(provider) = turn.served_provider.as_deref() {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.servedProvider",
+                &Value::String(provider.into()),
+            ));
+        }
+        if let Some(request_id) = turn.request_id.as_deref() {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.requestId",
+                &Value::String(request_id.into()),
+            ));
+        }
+        if let Some(provider_generation_id) = turn.provider_generation_id.as_deref() {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.providerGenerationId",
+                &Value::String(provider_generation_id.into()),
+            ));
+        }
+        if let Some(router) = turn.usage.router_metadata.as_ref() {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.openrouter",
+                router,
+            ));
+        }
+        if let Some(details) = turn.usage.cost_details.as_ref() {
+            let members = details.to_json();
+            if !members.is_empty() {
+                span.set_attribute(json_attr(COST_DETAILS, &Value::Object(members)));
+            }
+        }
+        if turn.usage.cost_estimated {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.costEstimated",
+                &Value::Bool(true),
+            ));
+        }
+        span.set_attribute(json_attr(
+            "langfuse.observation.metadata.requestedService",
+            &Value::String(turn.requested_service.clone()),
+        ));
+        span.set_attribute(json_attr(
+            "langfuse.observation.metadata.turnIndex",
+            &Value::from(turn.turn_index),
+        ));
+        if let Some(ttft_ms) = turn.ttft_ms {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.ttftMs",
+                &Value::from(ttft_ms),
+            ));
+        }
+        if !turn.tool_calls.is_empty() {
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.toolCalls",
+                &Value::Array(
+                    turn.tool_calls
+                        .iter()
+                        .map(|name| Value::String(name.clone()))
+                        .collect(),
+                ),
+            ));
+        }
+        span.end_with_timestamp(end_time);
+    }
+
     /// Opens one tool round's span, parented onto the root: the loop
     /// owner opens one per executed batch and records every member call
     /// under it, mirroring the source round/member nesting. A disabled
     /// tracer returns a no-op round.
     pub fn start_tool_round(&self) -> ToolRound {
+        self.start_tool_round_inner(SystemTime::now(), None, &[])
+    }
+
+    /// Opens one tool round's span at an explicit wall-clock start time with
+    /// round index and member tool names.
+    pub fn start_tool_round_at(
+        &self,
+        round_index: u64,
+        started_at: SystemTime,
+        tools: &[&str],
+    ) -> ToolRound {
+        self.start_tool_round_inner(started_at, Some(round_index), tools)
+    }
+
+    fn start_tool_round_inner(
+        &self,
+        started_at: SystemTime,
+        round_index: Option<u64>,
+        tools: &[&str],
+    ) -> ToolRound {
         let Some(inner) = &self.inner else {
-            return ToolRound { span: None };
+            return ToolRound {
+                span: None,
+                started_at,
+            };
         };
+        let mut attrs = vec![
+            KeyValue::new("session.id", inner.session.clone()),
+            KeyValue::new("user.id", self.user_id()),
+            KeyValue::new(OBSERVATION_TYPE, "tool"),
+        ];
+        if let Some(index) = round_index {
+            attrs.push(json_attr(
+                "langfuse.observation.metadata.roundIndex",
+                &Value::from(index),
+            ));
+            attrs.push(json_attr(
+                "langfuse.observation.metadata.toolCount",
+                &Value::from(tools.len()),
+            ));
+            attrs.push(json_attr(
+                "langfuse.observation.metadata.tools",
+                &Value::Array(tools.iter().map(|t| Value::String((*t).into())).collect()),
+            ));
+        }
         let builder = inner
             .tracer
             .tracer
             .span_builder(TOOL_ROUND_SPAN_NAME)
-            .with_start_time(SystemTime::now())
-            .with_attributes(vec![
-                KeyValue::new("session.id", inner.session.clone()),
-                KeyValue::new("user.id", self.user_id()),
-                KeyValue::new(OBSERVATION_TYPE, "tool"),
-            ]);
+            .with_start_time(started_at)
+            .with_attributes(attrs);
         let span = inner
             .tracer
             .tracer
             .build_with_context(builder, &inner.root_context);
-        ToolRound { span: Some(span) }
+        ToolRound {
+            span: Some(span),
+            started_at,
+        }
     }
 
     /// Records one executed tool call as a member observation of the
@@ -780,21 +1078,36 @@ impl Attempt {
         let parent = round
             .and_then(|round| round.context())
             .unwrap_or_else(|| inner.root_context.clone());
+        let start_time = report
+            .started_at_ms
+            .map(ms_to_system_time)
+            .unwrap_or_else(|| round.map(|r| r.started_at).unwrap_or_else(SystemTime::now));
+        let end_time = report
+            .ended_at_ms
+            .map(ms_to_system_time)
+            .unwrap_or_else(|| start_time + std::time::Duration::from_millis(report.latency_ms))
+            .max(start_time);
         let builder = inner
             .tracer
             .tracer
             .span_builder(TOOL_SPAN_NAME)
-            .with_start_time(SystemTime::now())
+            .with_start_time(start_time)
             .with_attributes(vec![
                 KeyValue::new("session.id", inner.session.clone()),
                 KeyValue::new("user.id", self.user_id()),
                 KeyValue::new(OBSERVATION_TYPE, "tool"),
+                KeyValue::new(GEN_AI_TOOL_NAME, report.tool.clone()),
             ]);
         let mut span = inner.tracer.tracer.build_with_context(builder, &parent);
+        if let Some(call_id) = report.call_id.as_deref() {
+            span.set_attribute(KeyValue::new(GEN_AI_TOOL_CALL_ID, call_id.to_owned()));
+        }
         if let Some(input) = report.input.as_deref() {
             span.set_attribute(KeyValue::new(INPUT, input.to_owned()));
+            span.set_attribute(KeyValue::new(GEN_AI_TOOL_ARGUMENTS, input.to_owned()));
         }
         span.set_attribute(KeyValue::new(OUTPUT, report.output.clone()));
+        span.set_attribute(KeyValue::new(GEN_AI_TOOL_RESULT, report.output.clone()));
         let mut metadata = serde_json::Map::new();
         metadata.insert("tool".into(), Value::String(report.tool.clone()));
         if let Some(provider) = report.provider.as_deref() {
@@ -861,7 +1174,7 @@ impl Attempt {
                 span.set_attribute(KeyValue::new(STATUS_MESSAGE, error.to_owned()));
             }
         }
-        span.end();
+        span.end_with_timestamp(end_time);
     }
 
     /// Stages the steering ids the attempt applied: `settle` reports them as
@@ -1079,6 +1392,15 @@ fn leg_json(leg: &InferenceLeg) -> Value {
     if let Some(output_tokens) = leg.output_tokens {
         leg_json.insert("outputTokens".into(), Value::from(output_tokens));
     }
+    if let Some(cached) = leg.cached_input_tokens {
+        leg_json.insert("cachedInputTokens".into(), Value::from(cached));
+    }
+    if let Some(reasoning) = leg.reasoning_tokens {
+        leg_json.insert("reasoningTokens".into(), Value::from(reasoning));
+    }
+    if let Some(cost_usd) = leg.cost_usd {
+        leg_json.insert("costUsd".into(), Value::from(cost_usd));
+    }
     if let Some(tool_count) = leg.tool_count {
         leg_json.insert("toolCount".into(), Value::from(tool_count));
     }
@@ -1096,6 +1418,7 @@ fn leg_json(leg: &InferenceLeg) -> Value {
 /// marking an executed-but-empty batch.
 pub struct ToolRound {
     span: Option<Span>,
+    started_at: SystemTime,
 }
 
 impl ToolRound {
@@ -1106,16 +1429,38 @@ impl ToolRound {
             .map(|span| Context::current().with_remote_span_context(span.span_context().clone()))
     }
 
-    /// End the round span.
-    pub fn end(mut self) {
-        if let Some(mut span) = self.span.take() {
-            span.end();
+    /// Attach compact JSON input/output summaries to the round span.
+    pub fn set_io(&mut self, input_json: &str, output_json: &str) {
+        if let Some(span) = self.span.as_mut() {
+            span.set_attribute(KeyValue::new(INPUT, input_json.to_owned()));
+            span.set_attribute(KeyValue::new(OUTPUT, output_json.to_owned()));
         }
+    }
+
+    /// End the round span at an explicit wall-clock timestamp.
+    pub fn end_at(mut self, ended_at: SystemTime) {
+        if let Some(mut span) = self.span.take() {
+            let end_time = ended_at.max(self.started_at);
+            let latency_ms = end_time
+                .duration_since(self.started_at)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            span.set_attribute(json_attr(
+                "langfuse.observation.metadata.latencyMs",
+                &Value::from(latency_ms),
+            ));
+            span.end_with_timestamp(end_time);
+        }
+    }
+
+    /// End the round span.
+    pub fn end(self) {
+        self.end_at(SystemTime::now());
     }
 }
 
-/// One open inference leg. The consuming finishers end the span; dropping
-/// without finishing exports nothing.
+/// One open inference leg. OpenTelemetry SDK ends any started span on drop, so
+/// callers only open a `GenerationSpan` when they are ready to finish it.
 pub struct GenerationSpan {
     span: Option<Span>,
 }
@@ -1124,6 +1469,7 @@ pub struct GenerationSpan {
 /// the turn, the upstream provider OpenRouter routed to, and the transport
 /// request id — the source `openRouterInferenceMetadata` capture members
 /// that survive without the SDK's response observation.
+#[derive(Default)]
 pub struct GenerationAttribution<'a> {
     pub served_model: Option<&'a str>,
     pub served_provider: Option<&'a str>,
@@ -1134,6 +1480,9 @@ pub struct GenerationAttribution<'a> {
     /// The priced breakdown behind the billed cost: a measured `{total}`
     /// or an estimated `{input, output, input_cache_read?}`.
     pub cost_details: Option<&'a CostDetails>,
+    pub cached_input_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_estimated: bool,
 }
 
 impl GenerationSpan {
@@ -1151,18 +1500,13 @@ impl GenerationSpan {
     ) {
         if let Some(mut span) = self.span.take() {
             span.set_attribute(KeyValue::new(OUTPUT, reply_text.to_owned()));
-            let mut usage = serde_json::Map::new();
-            if let Some(input) = input_tokens {
-                usage.insert("input".into(), Value::from(input));
-            }
-            if let Some(output) = output_tokens {
-                usage.insert("output".into(), Value::from(output));
-            }
-            if !usage.is_empty() {
-                span.set_attribute(KeyValue::new(
-                    USAGE_DETAILS,
-                    Value::Object(usage).to_string(),
-                ));
+            if let Some(encoded) = build_usage_details(
+                input_tokens,
+                output_tokens,
+                attribution.cached_input_tokens,
+                attribution.reasoning_tokens,
+            ) {
+                span.set_attribute(KeyValue::new(USAGE_DETAILS, encoded));
             }
             if let Some(model) = attribution.served_model {
                 span.set_attribute(KeyValue::new(SERVED_MODEL, model.to_owned()));
@@ -1188,11 +1532,14 @@ impl GenerationSpan {
             if let Some(details) = attribution.cost_details {
                 let members = details.to_json();
                 if !members.is_empty() {
-                    span.set_attribute(json_attr(
-                        "langfuse.observation.cost_details",
-                        &Value::Object(members),
-                    ));
+                    span.set_attribute(json_attr(COST_DETAILS, &Value::Object(members)));
                 }
+            }
+            if attribution.cost_estimated {
+                span.set_attribute(json_attr(
+                    "langfuse.observation.metadata.costEstimated",
+                    &Value::Bool(true),
+                ));
             }
             span.end();
         }

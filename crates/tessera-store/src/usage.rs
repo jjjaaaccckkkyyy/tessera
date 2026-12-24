@@ -6,8 +6,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use aws_sdk_dynamodb::Client as DynamoClient;
+use aws_sdk_dynamodb::types::AttributeValue;
 use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
+use tessera_core::keys::Keys;
+use tessera_core::types::{UsageRecord, UsageRecordKind};
+
+use crate::ddb::attr_s;
 
 /// One nanodollar is 1e-9 USD: the integer unit cost accrues in.
 pub const NANO_USD_PER_USD: f64 = 1_000_000_000.0;
@@ -373,4 +379,269 @@ fn total_from_entry(entry: &MemoryEntry) -> Option<UsageTotal> {
         field(entry.estimated_steps),
         field(entry.missing_steps),
     ])
+}
+
+/// Convert a USD float to rounded integer nanodollars when finite and non-negative.
+pub fn cost_usd_to_nano_usd(cost_usd: Option<f64>) -> Option<u64> {
+    let cost = cost_usd.filter(|c| c.is_finite() && *c >= 0.0)?;
+    Some((cost * NANO_USD_PER_USD).round() as u64)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DurableUsageError {
+    #[error("durable usage store unavailable: {0}")]
+    Unavailable(String),
+    #[error("durable usage record invalid: {0}")]
+    Invalid(String),
+}
+
+#[derive(Clone)]
+enum DurableBackend {
+    Dynamo {
+        client: DynamoClient,
+        table_name: String,
+    },
+    Memory(Arc<Mutex<HashMap<String, HashMap<String, UsageRecord>>>>),
+}
+
+/// Durable per-generation and per-compaction usage/cost store sharing the
+/// DynamoDB context table `(pk: S, sk: S)` with zero extra tables.
+///
+/// Keys:
+/// - `pk = "{prefix}usage:{agent_id}"`
+/// - `sk = "{generation_id}#{kind}"`
+#[derive(Clone)]
+pub struct DurableUsageStore {
+    backend: DurableBackend,
+    keys: Keys,
+}
+
+impl DurableUsageStore {
+    pub fn dynamodb(client: DynamoClient, table_name: impl Into<String>, keys: Keys) -> Self {
+        Self {
+            backend: DurableBackend::Dynamo {
+                client,
+                table_name: table_name.into(),
+            },
+            keys,
+        }
+    }
+
+    pub fn memory(keys: Keys) -> Self {
+        Self {
+            backend: DurableBackend::Memory(Arc::new(Mutex::new(HashMap::new()))),
+            keys,
+        }
+    }
+
+    fn pk(&self, agent_id: &str) -> String {
+        format!("{}usage:{agent_id}", self.keys.prefix())
+    }
+
+    fn sk(generation_id: &str, kind: UsageRecordKind) -> String {
+        format!("{generation_id}#{}", kind.as_str())
+    }
+
+    pub async fn put(&self, record: &UsageRecord) -> Result<(), DurableUsageError> {
+        let pk = self.pk(&record.agent_id);
+        let sk = Self::sk(&record.generation_id, record.kind);
+        match &self.backend {
+            DurableBackend::Memory(mem) => {
+                mem.lock()
+                    .expect("durable usage memory lock")
+                    .entry(pk)
+                    .or_default()
+                    .insert(sk, record.clone());
+                Ok(())
+            }
+            DurableBackend::Dynamo { client, table_name } => {
+                let payload = serde_json::to_string(record)
+                    .map_err(|err| DurableUsageError::Invalid(err.to_string()))?;
+                client
+                    .put_item()
+                    .table_name(table_name)
+                    .item("pk", AttributeValue::S(pk))
+                    .item("sk", AttributeValue::S(sk))
+                    .item("payload", AttributeValue::S(payload))
+                    .send()
+                    .await
+                    .map_err(|err| DurableUsageError::Unavailable(err.to_string()))?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn get(
+        &self,
+        agent_id: &str,
+        generation_id: &str,
+        kind: UsageRecordKind,
+    ) -> Result<Option<UsageRecord>, DurableUsageError> {
+        let pk = self.pk(agent_id);
+        let sk = Self::sk(generation_id, kind);
+        match &self.backend {
+            DurableBackend::Memory(mem) => Ok(mem
+                .lock()
+                .expect("durable usage memory lock")
+                .get(&pk)
+                .and_then(|entries| entries.get(&sk))
+                .cloned()),
+            DurableBackend::Dynamo { client, table_name } => {
+                let out = client
+                    .get_item()
+                    .table_name(table_name)
+                    .key("pk", AttributeValue::S(pk))
+                    .key("sk", AttributeValue::S(sk))
+                    .send()
+                    .await
+                    .map_err(|err| DurableUsageError::Unavailable(err.to_string()))?;
+                let Some(item) = out.item() else {
+                    return Ok(None);
+                };
+                let Some(raw) = attr_s(item, "payload") else {
+                    return Err(DurableUsageError::Invalid("missing payload".into()));
+                };
+                serde_json::from_str(raw)
+                    .map(Some)
+                    .map_err(|err| DurableUsageError::Invalid(err.to_string()))
+            }
+        }
+    }
+
+    /// List all usage records for one agent, newest first.
+    pub async fn list_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<UsageRecord>, DurableUsageError> {
+        let pk = self.pk(agent_id);
+        let mut items = match &self.backend {
+            DurableBackend::Memory(mem) => mem
+                .lock()
+                .expect("durable usage memory lock")
+                .get(&pk)
+                .map(|entries| entries.values().cloned().collect::<Vec<_>>())
+                .unwrap_or_default(),
+            DurableBackend::Dynamo { client, table_name } => {
+                let mut rows = Vec::new();
+                let mut start_key = None;
+                loop {
+                    let mut req = client
+                        .query()
+                        .table_name(table_name)
+                        .key_condition_expression("pk = :pk")
+                        .expression_attribute_values(":pk", AttributeValue::S(pk.clone()));
+                    if let Some(key) = start_key.take() {
+                        req = req.set_exclusive_start_key(Some(key));
+                    }
+                    let out = req
+                        .send()
+                        .await
+                        .map_err(|err| DurableUsageError::Unavailable(err.to_string()))?;
+                    for item in out.items() {
+                        if let Some(raw) = attr_s(item, "payload") {
+                            let record: UsageRecord = serde_json::from_str(raw)
+                                .map_err(|err| DurableUsageError::Invalid(err.to_string()))?;
+                            rows.push(record);
+                        }
+                    }
+                    match out.last_evaluated_key() {
+                        Some(key) if !key.is_empty() => start_key = Some(key.clone()),
+                        _ => break,
+                    }
+                }
+                rows
+            }
+        };
+        items.sort_by(|a, b| {
+            b.recorded_at_ms
+                .cmp(&a.recorded_at_ms)
+                .then_with(|| b.generation_id.cmp(&a.generation_id))
+                .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+        });
+        Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tessera_core::types::CostDetails;
+
+    fn sample_record(
+        agent_id: &str,
+        generation_id: &str,
+        kind: UsageRecordKind,
+        recorded_at_ms: u64,
+        cost_usd: f64,
+    ) -> UsageRecord {
+        UsageRecord {
+            agent_id: agent_id.into(),
+            session_id: "thr-1".into(),
+            generation_id: generation_id.into(),
+            kind,
+            service: Some("isoquant".into()),
+            model: Some("deepseek-v4.1-flash".into()),
+            input_tokens: 1_000,
+            output_tokens: 200,
+            total_tokens: 1_200,
+            cached_input_tokens: 100,
+            reasoning_tokens: 50,
+            cost_nano_usd: cost_usd_to_nano_usd(Some(cost_usd)),
+            cost_usd: Some(cost_usd),
+            cost_estimated: true,
+            cost_details: CostDetails::from_parts(
+                cost_usd,
+                Some(0.000054),
+                Some(0.000078),
+                Some(0.0000005),
+            ),
+            steps: 1,
+            recorded_at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_usage_store_memory_isolates_agents_and_kinds() {
+        let store = DurableUsageStore::memory(Keys::with_prefix("test:"));
+        let gen_a = sample_record(
+            "agent-a",
+            "g-1",
+            UsageRecordKind::Generation,
+            100,
+            0.0001325,
+        );
+        let cmp_a = sample_record("agent-a", "g-1", UsageRecordKind::Compaction, 200, 0.00004);
+        let gen_b = sample_record("agent-b", "g-1", UsageRecordKind::Generation, 300, 0.0002);
+
+        store.put(&gen_a).await.unwrap();
+        store.put(&cmp_a).await.unwrap();
+        store.put(&gen_b).await.unwrap();
+
+        assert_eq!(
+            store
+                .get("agent-a", "g-1", UsageRecordKind::Generation)
+                .await
+                .unwrap(),
+            Some(gen_a.clone())
+        );
+        assert_eq!(
+            store
+                .get("agent-a", "g-1", UsageRecordKind::Compaction)
+                .await
+                .unwrap(),
+            Some(cmp_a.clone())
+        );
+        assert_eq!(
+            store
+                .get("agent-b", "g-1", UsageRecordKind::Compaction)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let list_a = store.list_for_agent("agent-a").await.unwrap();
+        assert_eq!(list_a, vec![cmp_a, gen_a]);
+        let list_b = store.list_for_agent("agent-b").await.unwrap();
+        assert_eq!(list_b, vec![gen_b]);
+    }
 }

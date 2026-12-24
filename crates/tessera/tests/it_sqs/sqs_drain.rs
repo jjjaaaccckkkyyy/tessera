@@ -210,6 +210,7 @@ async fn a_kill_mid_generation_redelivers_and_still_settles_exactly_once() {
             default_route: it_support::inference().default_route,
             store: None,
             usage: None,
+            durable_usage: None,
             compactor: None,
         };
         let _drain = tessera::drain::start(parts, fast_knobs());

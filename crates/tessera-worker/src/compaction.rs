@@ -58,22 +58,58 @@ pub enum Compacted {
 #[derive(Clone, Debug)]
 struct CompactionDetail {
     outcome: crate::observability::CompactionOutcome,
+    service: Option<String>,
     model: Option<String>,
     prompt: Option<crate::observability::CompactionPromptMeta>,
     usage: Option<crate::generation::Usage>,
     provider_generation_id: Option<String>,
     gate: Option<String>,
+    input: Option<String>,
+    output: Option<String>,
+}
+
+fn compaction_output_json(
+    outcome: crate::observability::CompactionOutcome,
+    gate: Option<&str>,
+) -> String {
+    let mut obj = Map::new();
+    obj.insert(
+        "skipped".into(),
+        Value::Bool(outcome == crate::observability::CompactionOutcome::Skipped),
+    );
+    obj.insert("outcome".into(), Value::String(outcome.label().into()));
+    if let Some(reason) = gate {
+        obj.insert("reason".into(), Value::String(reason.into()));
+    }
+    Value::Object(obj).to_string()
+}
+
+fn settle_outcome_label(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Delivered => "delivered",
+        Outcome::FailedDeterministic => "failed-deterministic",
+    }
 }
 
 impl CompactionDetail {
-    fn skipped(gate: &str) -> Self {
+    fn skipped(gate: &str, input: String) -> Self {
         Self {
             outcome: crate::observability::CompactionOutcome::Skipped,
+            service: None,
             model: None,
             prompt: None,
             usage: None,
             provider_generation_id: None,
             gate: Some(gate.into()),
+            input: Some(input),
+            output: Some(
+                serde_json::json!({
+                    "skipped": true,
+                    "outcome": "skipped",
+                    "reason": gate,
+                })
+                .to_string(),
+            ),
         }
     }
 }
@@ -193,6 +229,7 @@ pub struct Compactor {
     config: GenerationConfig,
     store: ContextStore,
     tracer: crate::observability::Tracer,
+    durable_usage: Option<crate::usage::DurableUsageStore>,
 }
 
 impl std::fmt::Debug for Compactor {
@@ -202,6 +239,7 @@ impl std::fmt::Debug for Compactor {
             .field("config", &self.config)
             .field("store", &"<context store>")
             .field("tracer", &"<attempt tracer>")
+            .field("durable_usage", &self.durable_usage.is_some())
             .finish()
     }
 }
@@ -213,6 +251,7 @@ impl Compactor {
             config,
             store,
             tracer: crate::observability::Tracer::disabled(),
+            durable_usage: None,
         }
     }
 
@@ -220,6 +259,12 @@ impl Compactor {
     /// the rewrite still lands, but no compaction span rides the trace.
     pub fn with_tracer(mut self, tracer: crate::observability::Tracer) -> Self {
         self.tracer = tracer;
+        self
+    }
+
+    /// Persists durable compaction token and cost usage when set.
+    pub fn with_durable_usage(mut self, store: crate::usage::DurableUsageStore) -> Self {
+        self.durable_usage = Some(store);
         self
     }
 
@@ -244,6 +289,17 @@ impl Compactor {
         // span, like the source outcome.
         if let Err(error) = &outcome {
             if parent.is_some() {
+                let input_json = serde_json::json!({
+                    "settleOutcome": settle_outcome_label(body.outcome),
+                    "cap": CONTEXT_MESSAGE_CAP,
+                })
+                .to_string();
+                let output_json = serde_json::json!({
+                    "skipped": false,
+                    "outcome": "sink_failed",
+                    "reason": "store-unavailable",
+                })
+                .to_string();
                 self.tracer
                     .write_compaction(crate::observability::CompactionWrite {
                         parent,
@@ -258,12 +314,45 @@ impl Compactor {
                         usage: None,
                         provider_generation_id: None,
                         gate: Some("store-unavailable"),
+                        input: Some(&input_json),
+                        output: Some(&output_json),
                     });
             }
             log::warn!(error:%; "compaction store unavailable");
             return outcome.map(|(compacted, _)| compacted);
         }
         let (compacted, detail) = outcome.expect("checked Err above");
+        if let (Some(durable), Some(usage)) = (&self.durable_usage, &detail.usage) {
+            let input_tokens = usage.input_tokens.unwrap_or(0);
+            let output_tokens = usage.output_tokens.unwrap_or(0);
+            let cost_usd = usage.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+            let record = tessera_core::types::UsageRecord {
+                agent_id: envelope.agent_id().to_owned(),
+                session_id: envelope.session_id().to_owned(),
+                generation_id: envelope.generation_id().to_owned(),
+                kind: tessera_core::types::UsageRecordKind::Compaction,
+                service: detail.service.clone(),
+                model: detail.model.clone(),
+                input_tokens,
+                output_tokens,
+                total_tokens: input_tokens.saturating_add(output_tokens),
+                cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
+                reasoning_tokens: usage.reasoning_tokens.unwrap_or(0),
+                cost_nano_usd: crate::usage::cost_usd_to_nano_usd(cost_usd),
+                cost_usd,
+                cost_estimated: usage.cost_estimated,
+                cost_details: usage.cost_details.clone(),
+                steps: 1,
+                recorded_at_ms: crate::record::now_ms(),
+            };
+            if let Err(error) = durable.put(&record).await {
+                log::warn!(
+                    error:%,
+                    generation_id = envelope.generation_id();
+                    "durable compaction usage write failed"
+                );
+            }
+        }
         if parent.is_some() {
             self.tracer
                 .write_compaction(crate::observability::CompactionWrite {
@@ -279,6 +368,8 @@ impl Compactor {
                     usage: detail.usage.as_ref(),
                     provider_generation_id: detail.provider_generation_id.as_deref(),
                     gate: detail.gate.as_deref(),
+                    input: detail.input.as_deref(),
+                    output: detail.output.as_deref(),
                 });
         }
         Ok(compacted)
@@ -299,13 +390,24 @@ impl Compactor {
             is_fallback: true,
         };
         if body.outcome != Outcome::Delivered {
+            let input_json = serde_json::json!({
+                "settleOutcome": settle_outcome_label(body.outcome),
+                "cap": CONTEXT_MESSAGE_CAP,
+            })
+            .to_string();
             return Ok((
                 Compacted::Skipped,
-                CompactionDetail::skipped("non-delivered-outcome"),
+                CompactionDetail::skipped("non-delivered-outcome", input_json),
             ));
         }
         let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
         let context = self.store.load(&key).await?.context;
+        let check_input_json = serde_json::json!({
+            "messageCount": context.messages.len(),
+            "cap": CONTEXT_MESSAGE_CAP,
+            "retainMessages": COMPACTION_RETAIN_MESSAGES,
+        })
+        .to_string();
         match compact_loaded(
             &self.generator,
             &self.config,
@@ -317,17 +419,23 @@ impl Compactor {
         )
         .await
         {
-            LoadedCompaction::Skipped(skipped) => Ok((
-                Compacted::Skipped,
-                CompactionDetail {
-                    outcome: skipped.outcome,
-                    model: skipped.model,
-                    prompt: skipped.prompt,
-                    usage: skipped.usage,
-                    provider_generation_id: skipped.provider_generation_id,
-                    gate: skipped.gate,
-                },
-            )),
+            LoadedCompaction::Skipped(skipped) => {
+                let output_json = compaction_output_json(skipped.outcome, skipped.gate.as_deref());
+                Ok((
+                    Compacted::Skipped,
+                    CompactionDetail {
+                        outcome: skipped.outcome,
+                        service: skipped.service,
+                        model: skipped.model,
+                        prompt: skipped.prompt,
+                        usage: skipped.usage,
+                        provider_generation_id: skipped.provider_generation_id,
+                        gate: skipped.gate,
+                        input: Some(check_input_json),
+                        output: Some(output_json),
+                    },
+                ))
+            }
             LoadedCompaction::Compacted(loaded) => {
                 let read_len = u64::try_from(context.messages.len()).unwrap_or(u64::MAX);
                 let retain = u64::try_from(COMPACTION_RETAIN_MESSAGES).unwrap_or(0);
@@ -339,15 +447,22 @@ impl Compactor {
                 {
                     crate::context::CompactRewriteOutcome::Missing => {
                         log::warn!("compaction rewrite found no stored value — nothing trimmed");
+                        let output_json = compaction_output_json(
+                            crate::observability::CompactionOutcome::Skipped,
+                            Some("rewrite-missed"),
+                        );
                         Ok((
                             Compacted::Skipped,
                             CompactionDetail {
                                 outcome: crate::observability::CompactionOutcome::Skipped,
+                                service: Some(loaded.service),
                                 model: Some(loaded.model),
                                 prompt: Some(prompt_meta),
                                 usage: Some(loaded.usage),
                                 provider_generation_id: loaded.provider_generation_id,
                                 gate: Some("rewrite-missed".into()),
+                                input: Some(check_input_json),
+                                output: Some(output_json),
                             },
                         ))
                     }
@@ -356,29 +471,47 @@ impl Compactor {
                             expected_revision = context.revision;
                             "compaction rewrite aborted on stale revision — concurrent compactor won"
                         );
+                        let output_json = compaction_output_json(
+                            crate::observability::CompactionOutcome::Skipped,
+                            Some("stale-revision"),
+                        );
                         Ok((
                             Compacted::Skipped,
                             CompactionDetail {
                                 outcome: crate::observability::CompactionOutcome::Skipped,
+                                service: Some(loaded.service),
                                 model: Some(loaded.model),
                                 prompt: Some(prompt_meta),
                                 usage: Some(loaded.usage),
                                 provider_generation_id: loaded.provider_generation_id,
                                 gate: Some("stale-revision".into()),
+                                input: Some(check_input_json),
+                                output: Some(output_json),
                             },
                         ))
                     }
                     crate::context::CompactRewriteOutcome::Rewritten(kept) => {
                         log::info!(kept; "compacted Agent context into a fresh summary");
+                        let output_json = serde_json::json!({
+                            "skipped": false,
+                            "outcome": "compacted",
+                            "dropped": drop_first,
+                            "kept": kept,
+                            "summary": loaded.summary,
+                        })
+                        .to_string();
                         Ok((
                             Compacted::Compacted { kept },
                             CompactionDetail {
                                 outcome: crate::observability::CompactionOutcome::Compacted,
+                                service: Some(loaded.service),
                                 model: Some(loaded.model),
                                 prompt: Some(prompt_meta),
                                 usage: Some(loaded.usage),
                                 provider_generation_id: loaded.provider_generation_id,
                                 gate: None,
+                                input: Some(check_input_json),
+                                output: Some(output_json),
                             },
                         ))
                     }
@@ -394,6 +527,7 @@ pub struct LoadedSummary {
     pub summary: String,
     pub usage: crate::generation::Usage,
     pub provider_generation_id: Option<String>,
+    pub service: String,
     pub model: String,
 }
 
@@ -401,6 +535,7 @@ pub struct LoadedSummary {
 #[derive(Clone, Debug)]
 pub struct LoadedSkip {
     pub outcome: crate::observability::CompactionOutcome,
+    pub service: Option<String>,
     pub model: Option<String>,
     pub prompt: Option<crate::observability::CompactionPromptMeta>,
     pub usage: Option<crate::generation::Usage>,
@@ -422,6 +557,7 @@ fn loaded_skip(outcome: crate::observability::CompactionOutcome, gate: &str) -> 
     log::debug!(outcome:?, gate; "compaction skipped");
     LoadedCompaction::Skipped(LoadedSkip {
         outcome,
+        service: None,
         model: None,
         prompt: None,
         usage: None,
@@ -482,6 +618,7 @@ pub async fn compact_loaded(
         log::warn!("compaction skipped: no key for the first route, store stays over cap");
         return loaded_skip(CompactionOutcome::Skipped, "no-key-for-route");
     }
+    let service = route.service.as_str().to_owned();
     let model = route.model.clone();
     let messages = compaction_messages(envelope, context, body, prompt_body);
     let prompt = messages
@@ -508,6 +645,7 @@ pub async fn compact_loaded(
                 log::warn!("compaction inference timed out — store stays over cap");
                 return LoadedCompaction::Skipped(LoadedSkip {
                     outcome: CompactionOutcome::DeadlineExceeded,
+                    service: Some(service),
                     model: Some(model),
                     prompt: Some(prompt_meta.clone()),
                     usage: None,
@@ -520,6 +658,7 @@ pub async fn compact_loaded(
                 let message = error.to_string();
                 return LoadedCompaction::Skipped(LoadedSkip {
                     outcome: CompactionOutcome::InferenceFailed,
+                    service: Some(service),
                     model: Some(model),
                     prompt: Some(prompt_meta.clone()),
                     usage: None,
@@ -535,6 +674,7 @@ pub async fn compact_loaded(
         log::warn!("compaction output malformed — store stays over cap");
         return LoadedCompaction::Skipped(LoadedSkip {
             outcome: CompactionOutcome::InferenceFailed,
+            service: Some(service),
             model: Some(model),
             prompt: Some(prompt_meta.clone()),
             usage: Some(usage),
@@ -546,6 +686,7 @@ pub async fn compact_loaded(
         summary,
         usage,
         provider_generation_id,
+        service,
         model,
     })
 }

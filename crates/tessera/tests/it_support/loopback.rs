@@ -243,6 +243,7 @@ impl Infra {
             default_route: inference().default_route,
             store: self.store(),
             usage: Some(tessera::usage::UsageLedger::memory()),
+            durable_usage: None,
             compactor: None,
         }
     }

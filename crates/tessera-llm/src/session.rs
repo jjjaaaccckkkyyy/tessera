@@ -7,10 +7,12 @@
 //! synchronize `Transcript` and `AgentRun` by hand.
 
 use rig_agent::run::{AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, ToolAnswer};
-use rig_core::completion::message::{DocumentData, DocumentSourceKind, UserContent};
+use rig_core::completion::message::{
+    DocumentData, DocumentSourceKind, ToolResultContent, UserContent,
+};
 use rig_core::completion::{AssistantContent, AssistantMessage, Message};
 use rig_core::message::{CallId, ToolName};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tessera_core::envelope::decoded_base64_bytes;
 
 use crate::wire::PROMPT_PARTS_SENTINEL;
@@ -87,6 +89,125 @@ impl RunSession {
     /// Snapshot the current transcript for resumable fallback legs.
     pub(crate) fn snapshot(&self) -> TranscriptSnapshot {
         self.transcript.clone()
+    }
+
+    pub(crate) fn message_count(&self) -> usize {
+        self.transcript.messages.len()
+    }
+
+    /// Render the delta messages added since `from_index` (plus optional
+    /// transient `turn_hint`) as OpenAI/Langfuse chat message JSON for tracing.
+    pub(crate) fn trace_messages_json(
+        &self,
+        from_index: usize,
+        turn_hint: Option<&str>,
+    ) -> Option<String> {
+        let messages = &self.transcript.messages;
+        let slice = if from_index < messages.len() {
+            &messages[from_index..]
+        } else if !messages.is_empty() {
+            let start = messages
+                .iter()
+                .rposition(|m| matches!(m, Message::Assistant(_)))
+                .unwrap_or(messages.len() - 1);
+            &messages[start..]
+        } else {
+            &[]
+        };
+
+        let mut out: Vec<Value> = Vec::new();
+        for message in slice {
+            match message {
+                Message::System { content } => {
+                    out.push(json!({ "role": "system", "content": content }));
+                }
+                Message::User { content } => {
+                    let mut user_texts: Vec<String> = Vec::new();
+                    for part in content {
+                        match part {
+                            UserContent::ToolResult(res) => {
+                                let joined = res
+                                    .content
+                                    .iter()
+                                    .map(|item| match item {
+                                        ToolResultContent::Text(t) => t.text.clone(),
+                                        ToolResultContent::Json { value } => value.to_string(),
+                                        other => serde_json::to_string(other).unwrap_or_default(),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                out.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": res.call.wire(),
+                                    "name": res.name.as_str(),
+                                    "content": joined,
+                                }));
+                            }
+                            UserContent::Text(t) => user_texts.push(t.text.clone()),
+                            other => {
+                                user_texts.push(serde_json::to_string(other).unwrap_or_default());
+                            }
+                        }
+                    }
+                    if !user_texts.is_empty() {
+                        out.push(json!({
+                            "role": "user",
+                            "content": user_texts.join("\n"),
+                        }));
+                    }
+                }
+                Message::Assistant(turn) => {
+                    let mut texts: Vec<String> = Vec::new();
+                    let mut reasoning_parts: Vec<String> = Vec::new();
+                    let mut tool_calls: Vec<Value> = Vec::new();
+                    for part in &turn.content {
+                        match part {
+                            AssistantContent::Text(t) if !t.text.is_empty() => {
+                                texts.push(t.text.clone());
+                            }
+                            AssistantContent::Reasoning(r) if !r.text.is_empty() => {
+                                reasoning_parts.push(r.text.clone());
+                            }
+                            AssistantContent::ToolCall(call) => {
+                                let arguments =
+                                    call.function.invalid_arguments.clone().unwrap_or_else(|| {
+                                        Value::Object(call.function.arguments.clone()).to_string()
+                                    });
+                                tool_calls.push(json!({
+                                    "id": call.id.wire(),
+                                    "type": "function",
+                                    "function": {
+                                        "name": call.function.name.as_str(),
+                                        "arguments": arguments,
+                                    }
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut msg = serde_json::Map::new();
+                    msg.insert("role".into(), json!("assistant"));
+                    if texts.is_empty() {
+                        msg.insert("content".into(), Value::Null);
+                    } else {
+                        msg.insert("content".into(), json!(texts.join("")));
+                    }
+                    if !reasoning_parts.is_empty() {
+                        msg.insert("reasoning".into(), json!(reasoning_parts.join("")));
+                    }
+                    if !tool_calls.is_empty() {
+                        msg.insert("tool_calls".into(), Value::Array(tool_calls));
+                    }
+                    out.push(Value::Object(msg));
+                }
+            }
+        }
+        if let Some(hint) = turn_hint {
+            out.push(json!({ "role": "user", "content": hint }));
+        }
+        (!out.is_empty())
+            .then(|| serde_json::to_string(&out).ok())
+            .flatten()
     }
 
     /// Whether an in-flight compaction summary currently lives in the transcript.

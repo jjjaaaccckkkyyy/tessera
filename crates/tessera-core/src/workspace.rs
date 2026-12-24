@@ -140,9 +140,24 @@ pub struct ToolCallSummary {
     pub detail: Option<String>,
 }
 
+/// Compact token and cost usage persisted with a settled thread message.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_estimated: Option<bool>,
+}
+
 /// Per-generation thread metadata persisted at send time so mid-stream page
 /// reloads never orphan an in-flight AI bubble before `ContextStore` commits.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadMessageMeta {
     pub generation_id: String,
@@ -159,6 +174,8 @@ pub struct ThreadMessageMeta {
     pub parent_generation_id: Option<String>,
     pub tool_calls: Vec<ToolCallSummary>,
     pub plan_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<MessageUsage>,
     pub created_at_ms: u64,
     pub settled_at_ms: Option<u64>,
 }

@@ -26,8 +26,8 @@ use tessera_core::tools::{
     parse_register_task_arguments,
 };
 use tessera_llm::{
-    BeforeModelCtx, BeforeModelDecision, GenSpec, LlmClient, PendingCall, RunSession, ToolBatchCtx,
-    ToolBatchDecision, ToolCallReport, Turn, TurnPolicy, Usage,
+    BeforeModelCtx, BeforeModelDecision, GenSpec, InferenceTurnReport, LlmClient, PendingCall,
+    RunSession, ToolBatchCtx, ToolBatchDecision, ToolCallReport, Turn, TurnPolicy, Usage,
 };
 
 /// Per-attempt tool-context budget: accumulated tool output past this clamps
@@ -144,6 +144,8 @@ impl InlineCompactPolicy {
         &self,
         session: &mut RunSession,
         usage_steps: &mut Vec<Usage>,
+        inference_turns: &mut Vec<InferenceTurnReport>,
+        next_turn_index: &mut u64,
         spec: &GenSpec,
         client: &LlmClient,
     ) -> bool {
@@ -207,6 +209,11 @@ impl InlineCompactPolicy {
             .and_then(|outcome| outcome.ok())
             .and_then(|(outcome, complete_text)| {
                 usage_steps.push(outcome.usage);
+                for mut turn in outcome.inference_turns {
+                    turn.turn_index = *next_turn_index;
+                    *next_turn_index = next_turn_index.saturating_add(1);
+                    inference_turns.push(turn);
+                }
                 complete_text.then_some(outcome.text)
             })
             .unwrap_or_default();
@@ -322,7 +329,7 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
                 } else {
                     ToolOutcome::error(format!("unknown tool: {}", call.name))
                 };
-                reports.push(report_for_call(call, &outcome, ctx.steps));
+                reports.push(report_for_call(call, &outcome, ctx.steps, None));
                 answers.push(outcome.text);
             }
             return ToolBatchDecision::ShortCircuit {
@@ -333,6 +340,7 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
         }
 
         let mut by_index: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
+        let mut timings: Vec<Option<(u64, u64)>> = vec![None; calls.len()];
         let rejected =
             available && !accepted_before && (register_positions.len() != 1 || !single_valid);
         if rejected {
@@ -372,7 +380,9 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
             }
             if !accepted_before && single_valid && gate_substantive {
                 let index = register_index.expect("a single valid registration executes");
-                by_index[index] = Some(execute_one(self.executor, &calls[index]).await);
+                let (outcome, span) = execute_one(self.executor, &calls[index]).await;
+                by_index[index] = Some(outcome);
+                timings[index] = span;
             }
             if available && !self.task_gate.task_accepted() {
                 for slot in &mut by_index {
@@ -428,13 +438,17 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
             .filter(|index| by_index[*index].is_none())
             .collect();
         let executor = self.executor;
-        let rest: Vec<(usize, ToolOutcome)> = join_all(pending_indices.iter().map(|&index| {
+        let rest = join_all(pending_indices.iter().map(|&index| {
             let call = &calls[index];
-            async move { (index, execute_one(executor, call).await) }
+            async move {
+                let (outcome, span) = execute_one(executor, call).await;
+                (index, outcome, span)
+            }
         }))
         .await;
-        for (index, outcome) in rest {
+        for (index, outcome, span) in rest {
             by_index[index] = Some(outcome);
+            timings[index] = span;
         }
 
         let mut outcomes: Vec<ToolOutcome> = by_index
@@ -456,8 +470,8 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
 
         let mut answers = Vec::with_capacity(calls.len());
         let mut reports = Vec::with_capacity(calls.len());
-        for (call, outcome) in calls.iter().zip(outcomes) {
-            reports.push(report_for_call(call, &outcome, ctx.steps));
+        for ((call, outcome), span) in calls.iter().zip(outcomes).zip(timings) {
+            reports.push(report_for_call(call, &outcome, ctx.steps, span));
             answers.push(outcome.text);
         }
         clamp_tool_budget(&mut answers, &mut reports, ctx.tool_budget_used);
@@ -474,12 +488,21 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
         &'a mut self,
         session: &'a mut RunSession,
         usage_steps: &'a mut Vec<Usage>,
+        inference_turns: &'a mut Vec<InferenceTurnReport>,
+        next_turn_index: &'a mut u64,
         spec: &'a GenSpec,
         client: &'a LlmClient,
     ) {
         self.steering.drain(session).await;
         self.compaction
-            .maybe_compact(session, usage_steps, spec, client)
+            .maybe_compact(
+                session,
+                usage_steps,
+                inference_turns,
+                next_turn_index,
+                spec,
+                client,
+            )
             .await;
     }
 
@@ -488,7 +511,11 @@ impl<E: ToolExecutor, B: BetweenTurns> TurnPolicy for TesseraTurnPolicy<'_, E, B
     }
 }
 
-async fn execute_one(executor: &impl ToolExecutor, call: &PendingCall) -> ToolOutcome {
+async fn execute_one(
+    executor: &impl ToolExecutor,
+    call: &PendingCall,
+) -> (ToolOutcome, Option<(u64, u64)>) {
+    let started_at_ms = tessera_core::types::now_epoch_ms();
     let started = std::time::Instant::now();
     let mut outcome = match &call.invalid_arguments {
         Some(raw) => ToolOutcome::error(format!("invalid tool arguments: {raw}")),
@@ -502,18 +529,27 @@ async fn execute_one(executor: &impl ToolExecutor, call: &PendingCall) -> ToolOu
                 .await
         }
     };
+    let ended_at_ms = tessera_core::types::now_epoch_ms().max(started_at_ms);
     if call.invalid_arguments.is_none() {
         outcome.latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
-    outcome
+    (outcome, Some((started_at_ms, ended_at_ms)))
 }
 
-fn report_for_call(call: &PendingCall, outcome: &ToolOutcome, round_index: u64) -> ToolCallReport {
+fn report_for_call(
+    call: &PendingCall,
+    outcome: &ToolOutcome,
+    round_index: u64,
+    timing: Option<(u64, u64)>,
+) -> ToolCallReport {
     ToolCallReport {
         tool: call.name.clone(),
+        call_id: Some(call.id.clone()),
         ok: !outcome.is_error,
         error: outcome.error.clone(),
         latency_ms: outcome.latency_ms,
+        started_at_ms: timing.map(|(s, _)| s),
+        ended_at_ms: timing.map(|(_, e)| e),
         result_count: outcome.result_count,
         provider: outcome.provider.clone(),
         tier: outcome.tier.clone(),

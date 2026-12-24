@@ -15,7 +15,7 @@ use tessera_store::context::{ContextLoader, ContextStore};
 use tessera_store::redis_client;
 use tessera_store::steering::SteeringDeps;
 use tessera_store::task::{TaskKnobs, TaskRegistry};
-use tessera_store::usage::UsageLedger;
+use tessera_store::usage::{DurableUsageStore, UsageLedger};
 use tessera_transport::Streams;
 use tokio_util::sync::CancellationToken;
 
@@ -80,7 +80,29 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
         openrouter = openrouter.with_base_url(base_url.clone());
     }
     let mut generator = Generator::openrouter(openrouter);
-    if let Some(isoquant) = config.inference.isoquant_config() {
+    if let Some(mut isoquant) = config.inference.isoquant_config() {
+        match isoquant.fetch_pricing().await {
+            Ok(live) if !live.is_empty() => {
+                let defaults = tessera_generation::default_isoquant_pricing();
+                let mut merged = defaults.clone();
+                for (model, rate) in live {
+                    merged.insert(model, rate);
+                }
+                for (model, rate) in &config.inference.isoquant_pricing {
+                    if defaults.get(model) != Some(rate) {
+                        merged.insert(model.clone(), rate.clone());
+                    }
+                }
+                log::info!(models = merged.len(); "loaded live isoquant pricing");
+                isoquant = isoquant.with_pricing(merged);
+            }
+            Ok(_) => {
+                log::warn!("isoquant /v1/models returned no pricing; using configured defaults");
+            }
+            Err(error) => {
+                log::warn!(error:%; "isoquant live pricing fetch failed; using configured defaults");
+            }
+        }
         generator = generator.with_isoquant(isoquant);
     }
 
@@ -94,6 +116,8 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
         redis.clone(),
         config.redis.key_prefix.clone(),
     );
+    let durable_usage =
+        DurableUsageStore::dynamodb(db.clone(), &config.context_table, keys.clone());
     let context_store = ContextStore::dynamodb(
         db,
         &config.context_table,
@@ -123,7 +147,8 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
         generation_config.clone(),
         context_store.clone(),
     )
-    .with_tracer(tracer.clone());
+    .with_tracer(tracer.clone())
+    .with_durable_usage(durable_usage.clone());
 
     let context_loader: Arc<dyn ContextLoader> = Arc::new(context_store.clone());
     let responder = GenerationResponder::new(generator, generation_config)
@@ -135,6 +160,7 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
         .with_search(config.search.clone())
         .with_fetch(config.fetch.clone())
         .with_usage(usage.clone())
+        .with_durable_usage(durable_usage.clone())
         .with_plans(config.outlet.report_plan_enabled);
 
     let health_listener = if config.health_port > 0 {
@@ -159,6 +185,7 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
             default_route: config.inference.default_route.clone(),
             store,
             usage: Some(usage),
+            durable_usage: Some(durable_usage),
             compactor: Some(compactor),
         },
         DrainKnobs::from_worker_knobs(

@@ -136,8 +136,7 @@ fn one_trace_per_attempt_with_user_identity_and_settlement_metadata() {
             served_model: Some("mock"),
             served_provider: Some("MockProvider"),
             request_id: Some("req-1"),
-            router_metadata: None,
-            cost_details: None,
+            ..Default::default()
         },
     );
     attempt.settle(delivered("hello"));
@@ -245,6 +244,9 @@ fn a_failed_attempt_is_an_error_trace_with_the_status_message() {
             ttft_ms: None,
             input_tokens: None,
             output_tokens: None,
+            cached_input_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: None,
             reason: None,
             tool_count: None,
             tool_definition_bytes: None,
@@ -329,6 +331,9 @@ fn inference_legs_include_tool_count_and_bytes_only_when_present() {
                 ttft_ms: None,
                 input_tokens: None,
                 output_tokens: None,
+                cached_input_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: None,
                 tool_count: Some(count),
                 tool_definition_bytes: Some(bytes),
             },
@@ -347,6 +352,9 @@ fn inference_legs_include_tool_count_and_bytes_only_when_present() {
                 ttft_ms: Some(12),
                 input_tokens: Some(10),
                 output_tokens: Some(5),
+                cached_input_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: None,
                 tool_count: Some(count),
                 tool_definition_bytes: Some(bytes),
             },
@@ -410,6 +418,7 @@ fn a_priced_leg_reports_cost_details_and_served_attribution() {
             request_id: Some("req-9"),
             router_metadata: Some(&router),
             cost_details: Some(&details),
+            ..Default::default()
         },
     );
     attempt.settle(delivered("done"));
@@ -463,11 +472,7 @@ fn without_the_key_pair_there_is_no_tracer_and_no_spans() {
         None,
         None,
         GenerationAttribution {
-            served_model: None,
-            served_provider: None,
-            request_id: None,
-            router_metadata: None,
-            cost_details: None,
+            ..Default::default()
         },
     );
     attempt.settle(delivered("untraced"));
@@ -561,9 +566,12 @@ fn tool_observations_ride_as_member_spans_of_a_round() {
     let attempt = tracer.begin_attempt(&start("agent-7"));
     let search = ToolCallReport {
         tool: "web_search".into(),
+        call_id: Some("call-search-1".into()),
         ok: true,
         error: None,
         latency_ms: 12,
+        started_at_ms: Some(1_700_000_000_000),
+        ended_at_ms: Some(1_700_000_000_012),
         result_count: 3,
         provider: Some("brave".into()),
         tier: Some(vec!["brave".into()]),
@@ -577,9 +585,12 @@ fn tool_observations_ride_as_member_spans_of_a_round() {
     };
     let fetch = ToolCallReport {
         tool: "web_fetch".into(),
+        call_id: Some("call-fetch-1".into()),
         ok: false,
         error: Some("fetch timed out".into()),
         latency_ms: 34,
+        started_at_ms: Some(1_700_000_000_005),
+        ended_at_ms: Some(1_700_000_000_039),
         result_count: 0,
         provider: None,
         tier: None,
@@ -594,7 +605,11 @@ fn tool_observations_ride_as_member_spans_of_a_round() {
         output: r#"{"error":"fetch timed out"}"#.into(),
         round_index: 0,
     };
-    let round = attempt.start_tool_round();
+    let mut round = attempt.start_tool_round();
+    round.set_io(
+        r#"[{"tool":"web_search","arguments":{"image":"data:image/png;base64,AAAA"}}]"#,
+        r#"[{"tool":"web_search","ok":true,"output":"ok"}]"#,
+    );
     attempt.record_tool_observation(&search, Some(&round));
     attempt.record_tool_observation(&fetch, Some(&round));
     round.end();
@@ -609,6 +624,19 @@ fn tool_observations_ride_as_member_spans_of_a_round() {
         rounds[0].parent_span_id,
         roots[0].span_context.span_id(),
         "rounds parent onto the attempt root"
+    );
+    let Attr::String(round_in) = attr(&rounds[0], "langfuse.observation.input").unwrap() else {
+        panic!("round input present");
+    };
+    assert!(
+        !round_in.as_str().contains("data:image/png;base64,AAAA"),
+        "round input goes through data-URL redaction: {round_in}"
+    );
+    assert_eq!(
+        attr(&rounds[0], "langfuse.observation.output"),
+        Some(Attr::String(
+            r#"[{"tool":"web_search","ok":true,"output":"ok"}]"#.into()
+        ))
     );
     let tools = exporter.roots(tessera::observability::TOOL_SPAN_NAME);
     assert_eq!(tools.len(), 2, "one observation span per executed call");
@@ -629,6 +657,23 @@ fn tool_observations_ride_as_member_spans_of_a_round() {
         );
     }
     assert_eq!(own_meta(&tools[0], "tool"), json!("web_search"));
+    assert_eq!(
+        attr(&tools[0], "gen_ai.tool.name"),
+        Some(Attr::String("web_search".into()))
+    );
+    assert_eq!(
+        attr(&tools[0], "gen_ai.tool.call.id"),
+        Some(Attr::String("call-search-1".into()))
+    );
+    assert_eq!(
+        attr(&tools[0], "gen_ai.tool.call.arguments"),
+        Some(Attr::String(r#"{"query":"mars news"}"#.into()))
+    );
+    assert_eq!(
+        attr(&tools[0], "gen_ai.tool.call.result"),
+        Some(Attr::String(r#"[{"title":"mars"}]"#.into()))
+    );
+    assert!(tools[0].start_time <= tools[0].end_time);
     assert!(
         attr(&tools[0], "langfuse.observation.level").is_none(),
         "an ok observation is not an error"
@@ -734,6 +779,8 @@ fn compaction_writes_an_outcome_span_parented_on_the_attempt() {
         usage: None,
         provider_generation_id: Some("gen-10"),
         gate: None,
+        input: None,
+        output: None,
     });
     tracer.flush();
 
@@ -778,6 +825,8 @@ fn a_failed_compaction_ends_error_with_gate_metadata() {
         usage: None,
         provider_generation_id: None,
         gate: Some("inference-timeout"),
+        input: None,
+        output: None,
     });
     tracer.flush();
 
@@ -814,6 +863,8 @@ fn a_parentless_compaction_write_roots_its_own_trace() {
         usage: None,
         provider_generation_id: None,
         gate: Some("under-cap"),
+        input: None,
+        output: None,
     });
     tracer.flush();
 
@@ -833,6 +884,97 @@ fn a_parentless_compaction_write_roots_its_own_trace() {
     );
     assert_eq!(own_meta(&spans[0], "outcome"), json!("skipped"));
     assert_eq!(own_meta(&spans[0], "gate"), json!("under-cap"));
+    let Attr::String(input_json) = attr(&spans[0], "langfuse.observation.input").unwrap() else {
+        panic!("compaction input present");
+    };
+    let input_val: Value = serde_json::from_str(input_json.as_str()).unwrap();
+    assert_eq!(input_val["action"], json!("compaction_check"));
+    assert_eq!(input_val["gate"], json!("under-cap"));
+    let Attr::String(output_json) = attr(&spans[0], "langfuse.observation.output").unwrap() else {
+        panic!("compaction output present");
+    };
+    let output_val: Value = serde_json::from_str(output_json.as_str()).unwrap();
+    assert_eq!(output_val["skipped"], json!(true));
+    assert_eq!(output_val["outcome"], json!("skipped"));
+    assert_eq!(output_val["reason"], json!("under-cap"));
+    assert!(
+        attr(&spans[0], "langfuse.observation.type").is_none(),
+        "skipped compaction without model/usage remains a plain span"
+    );
+}
+
+#[test]
+fn compaction_reports_full_usage_and_cost_details() {
+    use tessera::observability::{CompactionOutcome, CompactionTraceContext, CompactionWrite};
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let usage = tessera::generation::Usage {
+        input_tokens: Some(1_000),
+        output_tokens: Some(250),
+        reasoning_tokens: Some(40),
+        cached_input_tokens: Some(300),
+        cost_usd: Some(0.000141),
+        cost_estimated: true,
+        router_metadata: None,
+        cost_details: Some(tessera::generation::CostDetails {
+            total: Some(0.000141),
+            input: Some(0.000042),
+            output: Some(0.0000975),
+            input_cache_read: Some(0.0000015),
+        }),
+    };
+    tracer.write_compaction(CompactionWrite {
+        parent: None,
+        trace_context: Some(CompactionTraceContext {
+            agent_id: "agent-cmp-cost".into(),
+            interface_id: "web".into(),
+            generation_id: "m-cmp-cost".into(),
+        }),
+        outcome: CompactionOutcome::Compacted,
+        model: Some("deepseek-v4.1-flash"),
+        prompt: None,
+        usage: Some(&usage),
+        provider_generation_id: Some("gen-cmp-1"),
+        gate: None,
+        input: None,
+        output: None,
+    });
+    tracer.flush();
+
+    let spans = exporter.roots(tessera::observability::COMPACTION_SPAN_NAME);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(
+        attr(&spans[0], "langfuse.observation.type"),
+        Some(Attr::String("generation".into()))
+    );
+    let Attr::String(usage_json) = attr(&spans[0], "langfuse.observation.usage_details").unwrap()
+    else {
+        panic!("usage_details present");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(usage_json.as_str()).unwrap(),
+        json!({
+            "input": 700,
+            "output": 210,
+            "input_cache_read": 300,
+            "reasoning": 40
+        })
+    );
+    let Attr::String(cost_json) = attr(&spans[0], "langfuse.observation.cost_details").unwrap()
+    else {
+        panic!("cost_details present");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(cost_json.as_str()).unwrap(),
+        json!({
+            "total": 0.000141,
+            "input": 0.000042,
+            "output": 0.0000975,
+            "input_cache_read": 0.0000015
+        })
+    );
+    assert_eq!(own_meta(&spans[0], "costEstimated"), json!(true));
+    assert_eq!(own_meta(&spans[0], "costUsd"), json!(0.000141));
 }
 
 #[test]
@@ -861,4 +1003,85 @@ fn a_ferried_parent_roots_the_attempt_in_the_intake_trace() {
     let roots = exporter.roots("tessera.generation");
     assert_eq!(roots.len(), 2);
     assert_ne!(roots[1].span_context.trace_id(), parent.trace_id());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_tracer_exports_otlp_batches_over_http_inside_tokio() {
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, StatusCode, header},
+        routing::post,
+    };
+    use base64::Engine as _;
+    use tessera_core::types::{LangfuseConfig, LangfuseCredentials};
+
+    type Recorded = Arc<Mutex<Vec<(Option<String>, Option<String>, usize)>>>;
+
+    let recorded: Recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/api/public/otel/v1/traces",
+            post(
+                |State(log): State<Recorded>, headers: HeaderMap, body: Bytes| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let content_type = headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    log.lock().unwrap().push((auth, content_type, body.len()));
+                    StatusCode::OK
+                },
+            ),
+        )
+        .with_state(recorded.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback OTLP receiver");
+    let addr = listener.local_addr().expect("receiver local addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tracer = Tracer::new(&LangfuseConfig {
+        credentials: Some(LangfuseCredentials {
+            public_key: "pk-test".into(),
+            secret_key: "sk-test".into(),
+        }),
+        base_url: format!("http://{addr}"),
+        environment: Some("test".into()),
+        ..LangfuseConfig::empty()
+    });
+    let attempt = tracer.begin_attempt(&start("agent-otlp"));
+    attempt.settle(delivered("otlp reply"));
+    tracer.flush();
+    drop(tracer);
+
+    server.abort();
+
+    let captured = recorded.lock().unwrap();
+    let expected_auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("pk-test:sk-test")
+    );
+    assert_eq!(
+        captured.len(),
+        1,
+        "expected exactly one OTLP batch POST, got {captured:?}"
+    );
+    assert_eq!(captured[0].0.as_deref(), Some(expected_auth.as_str()));
+    assert!(
+        captured[0]
+            .1
+            .as_deref()
+            .is_some_and(|ct| ct.contains("application/x-protobuf")),
+        "unexpected content-type: {:?}",
+        captured[0].1
+    );
+    assert!(captured[0].2 > 0, "expected non-empty OTLP protobuf body");
 }

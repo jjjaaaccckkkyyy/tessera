@@ -370,6 +370,199 @@ fn a_skipped_compaction_writes_its_outcome_span() {
             trace_meta(&spans[0], "outcome"),
             serde_json::json!("skipped")
         );
+        let Attr::String(input_json) = spans[0]
+            .attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == "langfuse.observation.input")
+            .expect("skipped compaction carries input")
+            .value
+            .clone()
+        else {
+            panic!("compaction input is a string");
+        };
+        let input_val: Value = serde_json::from_str(input_json.as_str()).unwrap();
+        assert_eq!(input_val["settleOutcome"], json!("failed-deterministic"));
+        assert_eq!(
+            input_val["cap"],
+            json!(tessera::context::CONTEXT_MESSAGE_CAP)
+        );
+        let Attr::String(output_json) = spans[0]
+            .attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == "langfuse.observation.output")
+            .expect("skipped compaction carries output")
+            .value
+            .clone()
+        else {
+            panic!("compaction output is a string");
+        };
+        let output_val: Value = serde_json::from_str(output_json.as_str()).unwrap();
+        assert_eq!(output_val["skipped"], json!(true));
+        assert_eq!(output_val["reason"], json!("non-delivered-outcome"));
         assert!(server.recorded.bodies().await.is_empty());
+    });
+}
+
+#[test]
+fn under_cap_compaction_records_message_count_and_skip_reason() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = support::mock_openai::start().await;
+        let keys = tessera::keys::Keys::with_prefix("test:");
+        let store = ContextStore::memory(keys, 3_600);
+        let key =
+            tessera::context::ContextKey::new("agent-t6", tessera::envelope::DEFAULT_SESSION_ID);
+        store.append_delivered(&key, "hi", "hello").await.unwrap();
+
+        let exporter = MemoryExporter::default();
+        let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+        let compactor = Compactor::new(
+            tessera::generation::Generator::openrouter(
+                tessera::generation::OpenRouterConfig::new("sk-or-test")
+                    .with_base_url(server.base_url.clone()),
+            ),
+            config(),
+            store,
+        )
+        .with_tracer(tracer.clone());
+        let attempt = tracer.begin_attempt(&AttemptStart {
+            agent_id: "agent-t6",
+            session_id: "web",
+            interface_id: "web",
+            outlet_service: "sse",
+            agent_name: Some("Atlas"),
+            generation_id: "m-under-cap",
+            prompt: "hi",
+            ambient: None,
+            system_message: None,
+            attachments: None,
+            model: "mock/compact",
+            routing: None,
+            inference: Some(json!(["mock/compact"])),
+            attempt: 1,
+            parent: None,
+        });
+        let parent = attempt.span_context().unwrap();
+        attempt.settle(AttemptSettlement {
+            outcome: SettledOutcome::Delivered {
+                reply_text: "hello".into(),
+            },
+            prompt: None,
+            identity: None,
+            persona: None,
+            tools_guide: None,
+            dynamic: None,
+            bounds: None,
+            legs: vec![],
+        });
+        let env = envelope(base("m-under-cap"));
+        let body = CallbackBody::delivered(&env, "hello".to_string(), Map::new());
+        assert_eq!(
+            compactor
+                .compact_settled(&env, &body, Some(&parent))
+                .await
+                .unwrap(),
+            Compacted::Skipped
+        );
+        tracer.flush();
+        let spans = exporter.roots(tessera::observability::COMPACTION_SPAN_NAME);
+        assert_eq!(spans.len(), 1);
+        let Attr::String(input_json) = spans[0]
+            .attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == "langfuse.observation.input")
+            .unwrap()
+            .value
+            .clone()
+        else {
+            panic!("compaction input is a string");
+        };
+        let input_val: Value = serde_json::from_str(input_json.as_str()).unwrap();
+        assert_eq!(input_val["messageCount"], json!(2));
+        assert_eq!(
+            input_val["cap"],
+            json!(tessera::context::CONTEXT_MESSAGE_CAP)
+        );
+        let Attr::String(output_json) = spans[0]
+            .attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == "langfuse.observation.output")
+            .unwrap()
+            .value
+            .clone()
+        else {
+            panic!("compaction output is a string");
+        };
+        let output_val: Value = serde_json::from_str(output_json.as_str()).unwrap();
+        assert_eq!(output_val["skipped"], json!(true));
+        assert_eq!(output_val["outcome"], json!("skipped"));
+        assert_eq!(output_val["reason"], json!("under-cap"));
+    });
+}
+
+#[test]
+fn compaction_persists_durable_usage_record() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = support::mock_openai::start().await;
+        let keys = tessera::keys::Keys::with_prefix("test:");
+        let store = ContextStore::memory(keys.clone(), 3_600);
+        let durable = tessera::usage::DurableUsageStore::memory(keys);
+        let key =
+            tessera::context::ContextKey::new("agent-t6", tessera::envelope::DEFAULT_SESSION_ID);
+
+        // Push store strictly over CONTEXT_MESSAGE_CAP (200).
+        let pairs = tessera::context::CONTEXT_MESSAGE_CAP / 2 + 1;
+        for i in 0..pairs {
+            store
+                .append_delivered(&key, &format!("u {i}"), &format!("a {i}"))
+                .await
+                .unwrap();
+        }
+
+        let compactor = Compactor::new(
+            tessera::generation::Generator::openrouter(
+                tessera::generation::OpenRouterConfig::new("sk-or-test")
+                    .with_base_url(server.base_url.clone()),
+            ),
+            config(),
+            store,
+        )
+        .with_durable_usage(durable.clone());
+
+        let env = envelope(json!({
+            "v": 1,
+            "agentId": "agent-t6",
+            "interfaceId": "web",
+            "prompt": "and then?",
+            "generationId": "m-compact-usage",
+            "queuedAt": "2026-11-20T00:00:00.000Z",
+            "inference": [{"service": "openrouter", "model": "mock/compact"}]
+        }));
+        let body = CallbackBody::delivered(&env, "final reply".to_string(), Map::new());
+
+        let outcome = compactor.compact_settled(&env, &body, None).await.unwrap();
+        assert!(matches!(outcome, Compacted::Compacted { .. }));
+
+        let saved = durable
+            .get(
+                "agent-t6",
+                "m-compact-usage",
+                tessera_core::types::UsageRecordKind::Compaction,
+            )
+            .await
+            .unwrap()
+            .expect("compaction persists durable UsageRecord");
+        assert_eq!(saved.service.as_deref(), Some("openrouter"));
+        assert_eq!(saved.model.as_deref(), Some("mock/compact"));
+        assert_eq!(saved.cost_usd, Some(0.000123));
+        assert_eq!(saved.cost_nano_usd, Some(123_000));
+        assert_eq!(saved.steps, 1);
     });
 }

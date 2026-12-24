@@ -84,11 +84,62 @@ pub(super) fn record_tool_calls(
             .position(|call| call.round_index != round_index)
             .map(|offset| index + offset)
             .unwrap_or(calls.len());
-        let round = attempt.start_tool_round();
-        for call in &calls[index..end] {
+        let batch = &calls[index..end];
+        let tool_names: Vec<&str> = batch.iter().map(|call| call.tool.as_str()).collect();
+        let start_time = batch
+            .iter()
+            .filter_map(|call| call.started_at_ms)
+            .min()
+            .map(|ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+            .unwrap_or_else(std::time::SystemTime::now);
+        let end_time = batch
+            .iter()
+            .filter_map(|call| call.ended_at_ms)
+            .max()
+            .map(|ms| std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+            .unwrap_or_else(std::time::SystemTime::now)
+            .max(start_time);
+        let round_inputs: Vec<Value> = batch
+            .iter()
+            .map(|call| {
+                let mut entry = serde_json::Map::new();
+                entry.insert("tool".into(), Value::String(call.tool.clone()));
+                if let Some(call_id) = call.call_id.as_deref() {
+                    entry.insert("callId".into(), Value::String(call_id.into()));
+                }
+                if let Some(raw) = call.input.as_deref() {
+                    let parsed = serde_json::from_str::<Value>(raw)
+                        .unwrap_or_else(|_| Value::String(raw.into()));
+                    entry.insert("arguments".into(), parsed);
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        let round_outputs: Vec<Value> = batch
+            .iter()
+            .map(|call| {
+                let mut entry = serde_json::Map::new();
+                entry.insert("tool".into(), Value::String(call.tool.clone()));
+                if let Some(call_id) = call.call_id.as_deref() {
+                    entry.insert("callId".into(), Value::String(call_id.into()));
+                }
+                entry.insert("ok".into(), Value::Bool(call.ok));
+                entry.insert("latencyMs".into(), Value::from(call.latency_ms));
+                if let Some(error) = call.error.as_deref() {
+                    entry.insert("error".into(), Value::String(error.into()));
+                }
+                entry.insert("output".into(), Value::String(call.output.clone()));
+                Value::Object(entry)
+            })
+            .collect();
+        let round_input_json = Value::Array(round_inputs).to_string();
+        let round_output_json = Value::Array(round_outputs).to_string();
+        let mut round = attempt.start_tool_round_at(round_index, start_time, &tool_names);
+        round.set_io(&round_input_json, &round_output_json);
+        for call in batch {
             attempt.record_tool_observation(call, Some(&round));
         }
-        round.end();
+        round.end_at(end_time);
         index = end;
     }
 }
