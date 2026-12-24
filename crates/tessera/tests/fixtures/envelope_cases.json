@@ -1226,23 +1226,28 @@
       }
     },
     {
-      "name": "dynamicPrompt non-empty",
-      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"dynamicPrompt\":\"\"}",
-      "detail": "dynamicPrompt: must be a non-empty prompt name"
-    },
-    {
-      "name": "dynamicPrompt pattern",
-      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"dynamicPrompt\":\"-bad\"}",
-      "detail": "dynamicPrompt: must start alphanumeric and carry only alphanumerics, dots, underscores, and hyphens"
-    },
-    {
-      "name": "dynamicPrompt length",
-      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"dynamicPrompt\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
-      "detail": "dynamicPrompt: must be at most 128 characters"
-    },
-    {
-      "name": "dynamicPrompt name",
+      "name": "removed dynamicPrompt rejected",
       "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"dynamicPrompt\":\"ok.name_1-2\"}",
+      "detail": "dynamicPrompt: was removed; Agent prompts are stored per Bot"
+    },
+    {
+      "name": "botId non-empty",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"botId\":\"\"}",
+      "detail": "botId: must be a non-empty string"
+    },
+    {
+      "name": "botId non-blank",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"botId\":\"   \"}",
+      "detail": "botId: must not be empty or whitespace-only"
+    },
+    {
+      "name": "botId length",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"botId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+      "detail": "botId: must be at most 128 characters"
+    },
+    {
+      "name": "botId and allowAgentPromptSetup",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"botId\":\"bot-1\",\"allowAgentPromptSetup\":false}",
       "normalized": {
         "v": 1,
         "agentId": "agent-1",
@@ -1252,7 +1257,8 @@
         "generationId": "msg-1",
         "retries": 0,
         "queuedAt": "2026-11-20T12:00:00.000Z",
-        "dynamicPrompt": "ok.name_1-2",
+        "botId": "bot-1",
+        "allowAgentPromptSetup": false,
         "outlet": {
           "service": "sse",
           "target": {}
@@ -1265,6 +1271,11 @@
           }
         ]
       }
+    },
+    {
+      "name": "allowAgentPromptSetup type",
+      "body": "{\"v\":1,\"agentId\":\"agent-1\",\"agentName\":\"Atlas\",\"interfaceId\":\"web\",\"prompt\":\"hello there\",\"generationId\":\"msg-1\",\"retries\":0,\"queuedAt\":\"2026-11-20T12:00:00.000Z\",\"botId\":\"bot-1\",\"allowAgentPromptSetup\":\"no\"}",
+      "detail": "allowAgentPromptSetup: Invalid input: expected boolean, received string"
     },
     {
       "name": "generation maxTurn floor",

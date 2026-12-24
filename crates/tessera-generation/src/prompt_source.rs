@@ -2,11 +2,11 @@
 //!
 //! Source parity: `generation/prompts.ts` `createPromptSource` — the core
 //! walk (envelope selection, then the environment default, then the bundled
-//! template) shares one fetch budget with the dynamic hop, while persona
-//! and identity keep their own. Serving is on only while the Langfuse key
-//! pair is set; without it the bundled bodies serve and no client exists.
-//! A miss never fails a push: the level degrades behind a WARN, and an
-//! expired budget serves bundled.
+//! template) shares one fetch budget, while persona, tools-guide, and identity
+//! keep their own. Serving is on only while the Langfuse key pair is set;
+//! without it the bundled bodies serve and no client exists. A miss never
+//! fails a push: the level degrades behind a WARN, and an expired budget
+//! serves bundled.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,8 +17,7 @@ use tokio::sync::Mutex;
 use tessera_core::envelope::PromptSelection;
 use tessera_core::types::{
     DEFAULT_CORE_PROMPT_NAME, DEFAULT_IDENTITY_PROMPT_NAME, DEFAULT_PERSONA_PROMPT_NAME,
-    DEFAULT_TOOLS_GUIDE_PROMPT_NAME, DynamicProvenance, LangfuseConfig, PromptProvenance,
-    PromptSourceKind,
+    DEFAULT_TOOLS_GUIDE_PROMPT_NAME, LangfuseConfig, PromptProvenance, PromptSourceKind,
 };
 
 use super::prompts::{
@@ -28,9 +27,6 @@ use super::prompts::{
 
 /// How long a fetched prompt stays cached, like the source 60 s TTL.
 const CACHE_TTL: Duration = Duration::from_secs(60);
-/// How long a dynamic miss stays cached, capped at 256 entries.
-const DYNAMIC_MISS_TTL: Duration = Duration::from_secs(30);
-const DYNAMIC_MISS_CAP: usize = 256;
 
 /// The operator's prompt-serving knobs, resolved from the Langfuse config.
 #[derive(Clone, Debug)]
@@ -136,30 +132,11 @@ impl ResolvedToolsGuide {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedDynamic {
-    pub body: String,
-    pub name: String,
-    pub version: u64,
-    pub empty: bool,
-}
-
-impl ResolvedDynamic {
-    pub fn provenance(&self) -> DynamicProvenance {
-        DynamicProvenance {
-            name: self.name.clone(),
-            version: self.version,
-            empty: self.empty,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedPrompts {
     pub core: ResolvedCore,
     pub persona: ResolvedPersona,
     pub tools_guide: ResolvedToolsGuide,
     pub identity: ResolvedIdentity,
-    pub dynamic: Option<ResolvedDynamic>,
 }
 
 #[derive(Clone, Debug)]
@@ -191,7 +168,6 @@ struct LiveInner {
     client: reqwest::Client,
     config: PromptServingConfig,
     cache: Mutex<HashMap<String, (FetchedPrompt, Instant)>>,
-    dynamic_misses: Mutex<HashMap<String, Instant>>,
 }
 
 /// The prompt source: bundled bodies when serving is off, the Langfuse REST
@@ -237,7 +213,6 @@ impl PromptSource {
                 client,
                 config: config.clone(),
                 cache: Mutex::new(HashMap::new()),
-                dynamic_misses: Mutex::new(HashMap::new()),
             })),
             core_name: config.core_name,
             identity_name: config.identity_name,
@@ -263,46 +238,35 @@ impl PromptSource {
         self.inner.is_some()
     }
 
-    /// Resolve one push's prompts: the core walk (envelope selection, then
-    /// the environment default, then bundled) shares one deadline with the
-    /// dynamic hop; persona and identity keep their own budgets.
+    /// Resolve one push's global prompts: the core walk (envelope selection,
+    /// then the environment default, then bundled) runs under the shared
+    /// budget; persona, tools-guide, and identity keep their own budgets.
     pub async fn resolve(
         &self,
         agent_name: Option<&str>,
         selection: Option<&PromptSelection>,
-        dynamic_name: Option<&str>,
     ) -> ResolvedPrompts {
         let Some(inner) = &self.inner else {
-            if let Some(dynamic) = dynamic_name {
-                log::warn!(
-                    promptName = dynamic,
-                    miss = "not-found";
-                    "dynamic prompt '{dynamic}' miss (not-found): prompt serving is off, omitting the level"
-                );
-            }
             return ResolvedPrompts {
                 core: bundled_core(&self.core_name),
                 persona: bundled_persona(&self.persona_name),
                 tools_guide: bundled_tools_guide(&self.tools_guide_name),
                 identity: bundled_identity(&self.identity_name, agent_name),
-                dynamic: None,
             };
         };
         let config = &inner.config;
         let walk_deadline = Instant::now() + config.budget;
-        let (core, persona, tools_guide, identity, dynamic) = tokio::join!(
+        let (core, persona, tools_guide, identity) = tokio::join!(
             walk_core(inner, selection, walk_deadline),
             resolve_persona(inner),
             resolve_tools_guide(inner),
             resolve_identity(inner, agent_name),
-            resolve_dynamic(inner, dynamic_name, walk_deadline),
         );
         ResolvedPrompts {
             core,
             persona,
             tools_guide,
             identity,
-            dynamic,
         }
     }
 
@@ -688,84 +652,5 @@ async fn resolve_tools_guide(inner: &LiveInner) -> ResolvedToolsGuide {
             );
             bundled_tools_guide(&inner.config.tools_guide_name)
         }
-    }
-}
-
-/// The inlet-selected dynamic hop: one name, the configured label, and no
-/// fallback — a miss omits the level with a WARN and the push delivers
-/// normally. Misses cache for 30 s, capped at 256 entries.
-async fn resolve_dynamic(
-    inner: &LiveInner,
-    dynamic_name: Option<&str>,
-    walk_deadline: Instant,
-) -> Option<ResolvedDynamic> {
-    let dynamic_name = dynamic_name?;
-    let omit = |miss: &str, detail: String| {
-        log::warn!(
-            promptName = dynamic_name,
-            miss = miss;
-            "dynamic prompt '{dynamic_name}' miss ({miss}): {detail}"
-        );
-    };
-    {
-        let misses = inner.dynamic_misses.lock().await;
-        if let Some(until) = misses.get(dynamic_name)
-            && *until > Instant::now()
-        {
-            omit("not-found", "cached miss".into());
-            return None;
-        }
-    }
-    match race_fetch(inner, dynamic_name, &inner.config.label, walk_deadline).await {
-        Ok(fetched) => {
-            log::info!(
-                promptName = fetched.name,
-                promptVersion = fetched.version;
-                "dynamic prompt resolved"
-            );
-            Some(ResolvedDynamic {
-                empty: fetched.body.trim().is_empty(),
-                body: fetched.body,
-                name: fetched.name,
-                version: fetched.version,
-            })
-        }
-        Err(FetchError::Timeout) => {
-            remember_dynamic_miss(inner, dynamic_name).await;
-            omit(
-                "timeout",
-                format!(
-                    "the shared prompt fetch budget ({} ms) expired",
-                    inner.config.budget.as_millis()
-                ),
-            );
-            None
-        }
-        Err(FetchError::NotFound) => {
-            remember_dynamic_miss(inner, dynamic_name).await;
-            omit("not-found", "404".into());
-            None
-        }
-        Err(FetchError::Failed(detail)) => {
-            remember_dynamic_miss(inner, dynamic_name).await;
-            let miss = if detail.to_lowercase().contains("timeout") {
-                "timeout"
-            } else {
-                "not-found"
-            };
-            omit(miss, detail);
-            None
-        }
-    }
-}
-
-async fn remember_dynamic_miss(inner: &LiveInner, name: &str) {
-    let mut misses = inner.dynamic_misses.lock().await;
-    misses.retain(|_, until| *until > Instant::now());
-    misses.insert(name.to_owned(), Instant::now() + DYNAMIC_MISS_TTL);
-    if misses.len() > DYNAMIC_MISS_CAP
-        && let Some(evict) = misses.keys().next().cloned()
-    {
-        misses.remove(&evict);
     }
 }

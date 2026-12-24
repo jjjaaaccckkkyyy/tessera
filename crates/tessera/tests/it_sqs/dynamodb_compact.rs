@@ -517,7 +517,7 @@ fn delivered(text: &str) -> AttemptSettlement {
         identity: None,
         persona: None,
         tools_guide: None,
-        dynamic: None,
+        agent_prompt: None,
         bounds: None,
         legs: vec![],
     }

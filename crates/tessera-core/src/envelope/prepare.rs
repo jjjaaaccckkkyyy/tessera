@@ -37,7 +37,8 @@ pub struct PrepareEnvelopeInput {
     pub effort: Option<String>,
     pub max_output_tokens: Option<u64>,
     pub temperature: Option<f64>,
-    pub dynamic_prompt: Option<String>,
+    pub bot_id: Option<String>,
+    pub allow_agent_prompt_setup: Option<bool>,
     pub system_message: Option<String>,
     pub generation: Option<Value>,
     pub openrouter_provider: Option<Value>,
@@ -129,8 +130,11 @@ pub fn prepare_envelope(
     if let Some(v) = input.fetch {
         map.insert("fetch".into(), v);
     }
-    if let Some(v) = input.dynamic_prompt {
-        map.insert("dynamicPrompt".into(), Value::String(v));
+    if let Some(v) = input.bot_id {
+        map.insert("botId".into(), Value::String(v));
+    }
+    if let Some(v) = input.allow_agent_prompt_setup {
+        map.insert("allowAgentPromptSetup".into(), Value::Bool(v));
     }
     if let Some(v) = input.system_message {
         map.insert("systemMessage".into(), Value::String(v));

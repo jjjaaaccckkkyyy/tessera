@@ -23,9 +23,9 @@ pub use mask::{
 };
 pub use tessera_core::log_context;
 pub use tracing::{
-    Attempt, AttemptSettlement, AttemptStart, COMPACTION_SPAN_NAME, CompactionOutcome,
-    CompactionPromptMeta, CompactionTraceContext, CompactionWrite, DynamicProvenance,
-    GenerationAttribution, GenerationSpan, INFERENCE_SPAN_NAME, InferenceLeg, LegOutcome,
-    MaskingProcessor, PromptProvenance, PromptSourceKind, SERVICE_NAME, SPAN_NAME, SettledOutcome,
-    TOOL_ROUND_SPAN_NAME, TOOL_SPAN_NAME, TRACE_TAG, ToolRound, Tracer,
+    AgentPromptOrigin, AgentPromptProvenance, Attempt, AttemptSettlement, AttemptStart,
+    COMPACTION_SPAN_NAME, CompactionOutcome, CompactionPromptMeta, CompactionTraceContext,
+    CompactionWrite, GenerationAttribution, GenerationSpan, INFERENCE_SPAN_NAME, InferenceLeg,
+    LegOutcome, MaskingProcessor, PromptProvenance, PromptSourceKind, SERVICE_NAME, SPAN_NAME,
+    SettledOutcome, TOOL_ROUND_SPAN_NAME, TOOL_SPAN_NAME, TRACE_TAG, ToolRound, Tracer,
 };

@@ -168,6 +168,7 @@ pub struct GenerationResponder {
     generator: crate::generation::Generator,
     config: crate::generation::GenerationConfig,
     prompts: crate::generation::PromptSource,
+    agent_prompts: Option<crate::agent_prompt::AgentPromptStore>,
     tracer: crate::observability::Tracer,
     mcp: Option<std::sync::Arc<crate::generation::mcp::McpHandle>>,
     steering: Option<crate::steering::SteeringDeps>,
@@ -215,6 +216,7 @@ impl GenerationResponder {
             generator,
             config,
             prompts: crate::generation::PromptSource::bundled(),
+            agent_prompts: None,
             tracer: crate::observability::Tracer::disabled(),
             mcp: None,
             steering: None,
@@ -231,6 +233,13 @@ impl GenerationResponder {
     /// serve.
     pub fn with_prompts(mut self, prompts: crate::generation::PromptSource) -> Self {
         self.prompts = prompts;
+        self
+    }
+
+    /// Hydrate per-Bot Agent prompts from `store` when an envelope carries
+    /// `botId`. Without this, per-Bot Agent prompt hydration is skipped.
+    pub fn with_agent_prompts(mut self, store: crate::agent_prompt::AgentPromptStore) -> Self {
+        self.agent_prompts = Some(store);
         self
     }
 
@@ -375,6 +384,39 @@ impl Responder for GenerationResponder {
         if resolved.routes.is_empty() {
             return Err(AttemptError::permanent("no inference routes"));
         }
+        // Hydrate the per-Bot Agent prompt when `botId` is present; store read
+        // errors abort the attempt retryably so Drain leaves the SQS message
+        // for visibility redelivery. Missing, uninitialized, or blank records
+        // are non-fatal.
+        let (agent_prompt_body, agent_prompt_provenance) =
+            match (envelope.bot_id(), self.agent_prompts.as_ref()) {
+                (Some(bot_id), Some(store)) => {
+                    let record = store.get(envelope.agent_id(), bot_id).await.map_err(|err| {
+                    log::warn!(
+                        error:% = err,
+                        agent_id = envelope.agent_id(),
+                        bot_id;
+                        "agent prompt load failed — failing attempt retryably for SQS redelivery"
+                    );
+                    AttemptError::Retryable(format!("agent prompt load failed: {err}"))
+                })?;
+                    if record.status == tessera_core::types::AgentPromptStatus::Set
+                        && !record.body.trim().is_empty()
+                    {
+                        let prov = record.origin.map(|origin| {
+                            crate::observability::AgentPromptProvenance::from_body(
+                                origin,
+                                record.revision,
+                                &record.body,
+                            )
+                        });
+                        (Some(record.body), prov)
+                    } else {
+                        (None, None)
+                    }
+                }
+                _ => (None, None),
+            };
         // Source parity: `agent.ts` `gordon` — the SQS delivery count is the
         // attempt number across redeliveries; off the queue it stays
         // `retries + 1`.
@@ -566,7 +608,6 @@ impl Responder for GenerationResponder {
             .resolve(
                 envelope.agent_name(),
                 envelope.system_prompt_template().as_ref(),
-                envelope.dynamic_prompt(),
             )
             .await;
         log::debug!(
@@ -583,13 +624,9 @@ impl Responder for GenerationResponder {
             &served.core.body,
             Some(served.persona.body.as_str()),
             Some(served.tools_guide.body.as_str()),
-            served
-                .dynamic
-                .as_ref()
-                .filter(|dynamic| !dynamic.body.trim().is_empty())
-                .map(|dynamic| dynamic.body.as_str()),
-            envelope.system_message(),
             &served.identity.body,
+            agent_prompt_body.as_deref(),
+            envelope.system_message(),
             &summary,
             &exchange_refs,
             &ambient,
@@ -707,7 +744,7 @@ impl Responder for GenerationResponder {
             }
             Value::Object(generation)
         });
-        let provenance = Provenance::from_resolved(&served);
+        let provenance = Provenance::from_resolved(&served, agent_prompt_provenance);
 
         let deadline = std::time::Instant::now() + resolved.total;
         let mut legs: Vec<InferenceLeg> = Vec::new();

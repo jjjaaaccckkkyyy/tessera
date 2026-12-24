@@ -15,8 +15,9 @@ use opentelemetry_sdk::{
 };
 use serde_json::{Value, json};
 use tessera::observability::{
-    AttemptSettlement, AttemptStart, DynamicProvenance, GenerationAttribution, InferenceLeg,
-    LegOutcome, PromptProvenance, PromptSourceKind, SettledOutcome, Tracer,
+    AgentPromptOrigin, AgentPromptProvenance, AttemptSettlement, AttemptStart,
+    GenerationAttribution, InferenceLeg, LegOutcome, PromptProvenance, PromptSourceKind,
+    SettledOutcome, Tracer,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -113,7 +114,7 @@ fn delivered(text: &str) -> AttemptSettlement {
         identity: None,
         persona: None,
         tools_guide: None,
-        dynamic: None,
+        agent_prompt: None,
         bounds: None,
         legs: vec![],
     }
@@ -228,7 +229,7 @@ fn a_failed_attempt_is_an_error_trace_with_the_status_message() {
         identity: None,
         persona: None,
         tools_guide: None,
-        dynamic: None,
+        agent_prompt: None,
         bounds: Some(json!({"totalMs": 45_000, "idleMs": 10_000})),
         legs: vec![InferenceLeg {
             requested_service: "openrouter".into(),
@@ -373,25 +374,50 @@ fn inference_legs_include_tool_count_and_bytes_only_when_present() {
 }
 
 #[test]
-fn dynamic_provenance_names_the_level_and_the_empty_marker() {
+fn agent_prompt_provenance_records_origin_revision_and_sha256_prefix() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
     let attempt = tracer.begin_attempt(&start("agent-2"));
+    let prov = AgentPromptProvenance::from_body(AgentPromptOrigin::Agent, 9, "Be direct.");
+    let expected_sha = prov.sha256.clone();
+    assert_eq!(expected_sha.len(), 16);
     attempt.settle(AttemptSettlement {
-        dynamic: Some(DynamicProvenance {
-            name: "empty-dyn".into(),
-            version: 9,
-            empty: true,
-        }),
+        agent_prompt: Some(prov),
         ..delivered("reply")
     });
     tracer.flush();
 
     let roots = exporter.roots("tessera.generation");
     assert_eq!(roots.len(), 1);
-    assert_eq!(own_meta(&roots[0], "dynamicPromptName"), json!("empty-dyn"));
-    assert_eq!(own_meta(&roots[0], "dynamicPromptVersion"), json!(9));
-    assert_eq!(own_meta(&roots[0], "dynamicPromptEmpty"), json!(true));
+    assert_eq!(own_meta(&roots[0], "agentPromptOrigin"), json!("agent"));
+    assert_eq!(own_meta(&roots[0], "agentPromptRevision"), json!(9));
+    assert_eq!(
+        own_meta(&roots[0], "agentPromptSha256"),
+        json!(expected_sha)
+    );
+}
+
+#[test]
+fn absent_agent_prompt_omits_agent_prompt_metadata() {
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let attempt = tracer.begin_attempt(&start("agent-3"));
+    attempt.settle(delivered("reply"));
+    tracer.flush();
+
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    for key in [
+        "agentPromptOrigin",
+        "agentPromptRevision",
+        "agentPromptSha256",
+    ] {
+        let name = format!("langfuse.observation.metadata.{key}");
+        assert!(
+            attr(&roots[0], &name).is_none(),
+            "{key} must be omitted when no Agent prompt was injected"
+        );
+    }
 }
 
 #[test]
@@ -737,7 +763,7 @@ fn a_failed_attempt_carries_the_generation_id_but_no_steering() {
         identity: None,
         persona: None,
         tools_guide: None,
-        dynamic: None,
+        agent_prompt: None,
         bounds: None,
         legs: vec![],
     });
