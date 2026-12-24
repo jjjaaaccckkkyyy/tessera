@@ -24,9 +24,9 @@ use tessera_core::envelope::{
 use tessera_core::workspace::{
     BotRecord, BotSkill, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, MessageUsage,
     RoutineRecord, ThreadKind, ThreadMessageMeta, ThreadRecord, ToolCallSummary,
-    clamp_handoff_hops, handoff_generation_id, normalize_bot_handle, resolve_group_mentions,
-    routine_generation_id, routine_tick_bucket, validate_group_participants,
-    validate_routine_interval,
+    clamp_handoff_hops, derive_bot_handle, handoff_generation_id, normalize_bot_handle,
+    resolve_group_mentions, routine_generation_id, routine_tick_bucket,
+    validate_group_participants, validate_routine_interval,
 };
 use tessera_store::context::{ContextKey, ContextStore};
 use tessera_store::steering::{AppendOutcome, validate_steering_body};
@@ -455,12 +455,11 @@ async fn get_me<I: Inlet>(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateBotRequest {
-    handle: String,
+    #[serde(default)]
+    handle: Option<String>,
     name: String,
     #[serde(default)]
     role: String,
-    #[serde(default)]
-    instructions: String,
     #[serde(default)]
     service: Option<String>,
     #[serde(default)]
@@ -482,8 +481,6 @@ struct UpdateBotRequest {
     name: Option<String>,
     #[serde(default)]
     role: Option<String>,
-    #[serde(default)]
-    instructions: Option<String>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     service: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
@@ -511,7 +508,6 @@ async fn create_bot<I: Inlet>(
     Json(req): Json<CreateBotRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
-    let handle = normalize_bot_handle(&req.handle).map_err(WorkspaceError::BadRequest)?;
     let name = require_non_empty(&req.name, "name must not be empty")?;
     let service = parse_optional_service(req.service.as_deref())?;
     let model = trimmed_non_empty(req.model.as_deref());
@@ -520,11 +516,18 @@ async fn create_bot<I: Inlet>(
         .map_err(WorkspaceError::BadRequest)?;
 
     let existing = ws.workspace.list_bots(&identity.agent_id).await?;
-    if existing.iter().any(|b| b.handle == handle) {
-        return Err(WorkspaceError::Conflict(format!(
-            "bot handle '@{handle}' already exists"
-        )));
-    }
+    let handle = match req.handle {
+        Some(raw) => {
+            let normalized = normalize_bot_handle(&raw).map_err(WorkspaceError::BadRequest)?;
+            if existing.iter().any(|b| b.handle == normalized) {
+                return Err(WorkspaceError::Conflict(format!(
+                    "bot handle '@{normalized}' already exists"
+                )));
+            }
+            normalized
+        }
+        None => derive_bot_handle(name, existing.iter().map(|b| b.handle.as_str())),
+    };
 
     let now = now_ms();
     let avatar_color = trimmed_non_empty(req.avatar_color.as_deref()).unwrap_or_else(|| {
@@ -535,7 +538,6 @@ async fn create_bot<I: Inlet>(
         handle,
         name: name.to_owned(),
         role: req.role.trim().to_owned(),
-        instructions: req.instructions.trim().to_owned(),
         service,
         model,
         effort,
@@ -598,9 +600,6 @@ async fn update_bot<I: Inlet>(
     }
     if let Some(role) = req.role {
         bot.role = role.trim().to_owned();
-    }
-    if let Some(instructions) = req.instructions {
-        bot.instructions = instructions.trim().to_owned();
     }
     if let Some(service_patch) = req.service {
         bot.service = parse_optional_service(service_patch.as_deref())?;
@@ -860,9 +859,6 @@ fn build_bot_system_message(
     let mut parts = vec![format!("You are {} (@{}).", bot.name, bot.handle)];
     if !bot.role.trim().is_empty() {
         parts.push(format!("Role: {}.", bot.role.trim()));
-    }
-    if !bot.instructions.trim().is_empty() {
-        parts.push(bot.instructions.trim().to_owned());
     }
     if thread.kind == ThreadKind::Group && participants.len() > 1 {
         let roster: Vec<String> = participants
@@ -2072,4 +2068,60 @@ pub(crate) fn spawn_routine_scheduler<I: Inlet>(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_bot(id: &str, handle: &str, name: &str, role: &str) -> BotRecord {
+        BotRecord {
+            bot_id: id.to_owned(),
+            handle: handle.to_owned(),
+            name: name.to_owned(),
+            role: role.to_owned(),
+            service: None,
+            model: None,
+            effort: None,
+            skills: Vec::new(),
+            avatar_color: "#f59e0b".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    fn test_thread(kind: ThreadKind, participant_bot_ids: Vec<&str>) -> ThreadRecord {
+        ThreadRecord {
+            thread_id: "t-1".to_owned(),
+            title: "Main".to_owned(),
+            kind,
+            participant_bot_ids: participant_bot_ids.into_iter().map(str::to_owned).collect(),
+            max_handoff_hops: 3,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_message_at_ms: None,
+            last_preview: None,
+        }
+    }
+
+    #[test]
+    fn build_bot_system_message_keeps_identity_role_and_group_roster() {
+        let chief = test_bot("b1", "chief", "Chief of Staff", "Coordinator");
+        let builder = test_bot("b2", "builder", "Systems Builder", "Architecture");
+        let direct = test_thread(ThreadKind::Direct, vec!["b1"]);
+        let group = test_thread(ThreadKind::Group, vec!["b1", "b2"]);
+
+        let direct_msg = build_bot_system_message(&chief, &direct, std::slice::from_ref(&chief));
+        assert_eq!(
+            direct_msg,
+            "You are Chief of Staff (@chief).\n\nRole: Coordinator."
+        );
+
+        let group_msg = build_bot_system_message(&chief, &group, &[chief.clone(), builder]);
+        assert!(group_msg.starts_with("You are Chief of Staff (@chief).\n\nRole: Coordinator."));
+        assert!(
+            group_msg
+                .contains("Group thread teammates: @builder (Systems Builder — Architecture).")
+        );
+    }
 }

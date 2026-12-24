@@ -540,6 +540,113 @@ async fn bot_crud_duplicate_handle_and_idempotent_seed() {
 }
 
 #[tokio::test]
+async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
+    let h = setup(60, false);
+
+    // Omitted handle derives normalized slug from name
+    let first = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/bots",
+        "agent-auto",
+        ALL_SCOPES,
+        Some(json!({"name": "Field Notes", "role": "Summarizer"})),
+    )
+    .await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first_json = body_json(first).await;
+    assert_eq!(first_json["bot"]["handle"], "field-notes");
+    assert_eq!(first_json["bot"]["role"], "Summarizer");
+    assert!(first_json["bot"].get("instructions").is_none());
+
+    // Duplicate name auto-disambiguates with -2, then -3
+    let second = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/bots",
+        "agent-auto",
+        ALL_SCOPES,
+        Some(json!({"name": "Field Notes", "role": "Reviewer"})),
+    )
+    .await;
+    assert_eq!(second.status(), StatusCode::CREATED);
+    assert_eq!(body_json(second).await["bot"]["handle"], "field-notes-2");
+
+    let third = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/bots",
+        "agent-auto",
+        ALL_SCOPES,
+        Some(json!({"name": "Field Notes", "role": "Archivist"})),
+    )
+    .await;
+    assert_eq!(third.status(), StatusCode::CREATED);
+    assert_eq!(body_json(third).await["bot"]["handle"], "field-notes-3");
+
+    // Non-ASCII name falls back to valid teammate handle
+    let unicode = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/bots",
+        "agent-auto",
+        ALL_SCOPES,
+        Some(json!({"name": "日本語", "role": "Translator"})),
+    )
+    .await;
+    assert_eq!(unicode.status(), StatusCode::CREATED);
+    assert_eq!(body_json(unicode).await["bot"]["handle"], "teammate");
+
+    // Explicit valid handle works and normalizes
+    let explicit = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/bots",
+        "agent-auto",
+        ALL_SCOPES,
+        Some(json!({"handle": "@Custom_Ops", "name": "Ops", "role": "On-call"})),
+    )
+    .await;
+    assert_eq!(explicit.status(), StatusCode::CREATED);
+    let explicit_json = body_json(explicit).await;
+    assert_eq!(explicit_json["bot"]["handle"], "custom_ops");
+    let explicit_id = explicit_json["bot"]["botId"].as_str().unwrap().to_owned();
+
+    // Explicit empty or invalid handle fails 400
+    for bad in ["", "   ", "bad!", "everyone"] {
+        let resp = send_authed(
+            &h.app,
+            "POST",
+            "/v1/workspace/bots",
+            "agent-auto",
+            ALL_SCOPES,
+            Some(json!({"handle": bad, "name": "Invalid"})),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for explicit handle {bad:?}"
+        );
+    }
+
+    // PATCH works without instructions and omits instructions from response
+    let patched = send_authed(
+        &h.app,
+        "PATCH",
+        &format!("/v1/workspace/bots/{explicit_id}"),
+        "agent-auto",
+        ALL_SCOPES,
+        Some(json!({"role": "Reliability"})),
+    )
+    .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+    let patched_json = body_json(patched).await;
+    assert_eq!(patched_json["bot"]["role"], "Reliability");
+    assert!(patched_json["bot"].get("instructions").is_none());
+}
+
+#[tokio::test]
 async fn direct_thread_persists_pending_prompt_and_merges_context_on_reload() {
     let h = setup(60, false);
 
@@ -550,7 +657,7 @@ async fn direct_thread_persists_pending_prompt_and_merges_context_on_reload() {
             "/v1/workspace/bots",
             "agent-d",
             ALL_SCOPES,
-            Some(json!({"handle": "helper", "name": "Helper", "instructions": "Be crisp."})),
+            Some(json!({"handle": "helper", "name": "Helper", "role": "Concise assistant"})),
         )
         .await,
     )
@@ -605,12 +712,9 @@ async fn direct_thread_persists_pending_prompt_and_merges_context_on_reload() {
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0]["sessionId"], thread_id);
     assert_eq!(captured[0]["interfaceId"], "web");
-    assert!(
-        captured[0]["systemMessage"]
-            .as_str()
-            .unwrap()
-            .contains("Be crisp.")
-    );
+    let system_message = captured[0]["systemMessage"].as_str().unwrap();
+    assert!(system_message.contains("You are Helper (@helper)."));
+    assert!(system_message.contains("Role: Concise assistant."));
 
     // Reload BEFORE reply settles -> pending prompt is present with status=running alongside ContextStore history!
     let reload = body_json(

@@ -1,11 +1,15 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import type { BotRecord, ThreadRecord } from "../types/api";
+import { deriveBotHandle } from "../utils/format";
 import { ActivityDrawer } from "./ActivityDrawer";
 import { AuthScreen } from "./AuthScreen";
 import { BotAvatar } from "./BotAvatar";
 import { ErrorBanner } from "./ErrorBanner";
 import { MessageBubble } from "./MessageBubble";
+import { BotFormModal } from "./Modals";
 import { ShortcutsModal } from "./ShortcutsModal";
+import { ThreadView } from "./ThreadView";
 
 describe("web UI components", () => {
   it("ErrorBanner renders alert message with optional retry and dismiss controls", () => {
@@ -123,5 +127,123 @@ describe("web UI components", () => {
     );
     expect(openHtml).toContain("No background tasks running.");
     expect(openHtml).toContain("Activity");
+  });
+
+  it("deriveBotHandle slugifies, falls back for non-ASCII, respects max length, and disambiguates", () => {
+    expect(deriveBotHandle("Systems Builder")).toBe("systems-builder");
+    expect(deriveBotHandle("  @My Cool!! Bot_v2  ")).toBe("my-cool-bot-v2");
+    expect(deriveBotHandle("🤖 日本語")).toBe("teammate");
+    expect(deriveBotHandle("Everyone")).toBe("everyone-2");
+    expect(deriveBotHandle("Systems Builder", ["@Systems-Builder"])).toBe("systems-builder-2");
+    expect(
+      deriveBotHandle("Systems Builder", ["systems-builder", "systems-builder-2"]),
+    ).toBe("systems-builder-3");
+
+    const long = "a".repeat(40);
+    const first = deriveBotHandle(long);
+    const second = deriveBotHandle(long, [first]);
+    expect(first).toHaveLength(32);
+    expect(second).toHaveLength(32);
+    expect(second.endsWith("-2")).toBe(true);
+  });
+
+  it("BotFormModal hides handle and instructions on create, previews auto-derived handle, and preserves Teammate copy", () => {
+    const existing: BotRecord = {
+      botId: "bot-1",
+      handle: "researcher",
+      name: "Research Analyst",
+      role: "Evidence & Synthesis",
+      service: null,
+      model: null,
+      effort: null,
+      skills: [],
+      avatarColor: "#2FB085",
+      createdAtMs: 1,
+      updatedAtMs: 1,
+    };
+
+    const createHtml = renderToStaticMarkup(
+      <BotFormModal
+        bot={null}
+        existingBots={[existing]}
+        me={null}
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(createHtml).toContain("New teammate");
+    expect(createHtml).toContain("Create teammate");
+    expect(createHtml).toContain('data-testid="derived-handle-preview"');
+    expect(createHtml).toContain("Auto-derived from name");
+    expect(createHtml).not.toContain('id="bot-handle"');
+    expect(createHtml).not.toContain('id="bot-instructions"');
+
+    const editHtml = renderToStaticMarkup(
+      <BotFormModal
+        bot={existing}
+        existingBots={[existing]}
+        me={null}
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(editHtml).toContain("Edit Research Analyst");
+    expect(editHtml).toContain('id="bot-handle"');
+    expect(editHtml).not.toContain('id="bot-instructions"');
+  });
+
+  it("ThreadView empty direct chat displays primaryBot.role beneath greeting", () => {
+    const bot: BotRecord = {
+      botId: "bot-1",
+      handle: "researcher",
+      name: "Research Analyst",
+      role: "Evidence & Synthesis",
+      service: null,
+      model: null,
+      effort: null,
+      skills: [],
+      avatarColor: "#2FB085",
+      createdAtMs: 1,
+      updatedAtMs: 1,
+    };
+    const thread: ThreadRecord = {
+      threadId: "t-1",
+      title: "Research Analyst",
+      kind: "direct",
+      participantBotIds: [bot.botId],
+      maxHandoffHops: 3,
+      createdAtMs: 1,
+      updatedAtMs: 1,
+      lastMessageAtMs: null,
+      lastPreview: null,
+    };
+
+    const html = renderToStaticMarkup(
+      <ThreadView
+        me={null}
+        thread={thread}
+        bots={[bot]}
+        bubbles={[]}
+        loading={false}
+        error={null}
+        draft=""
+        runningGenerations={[]}
+        selectedGenerationId={null}
+        activityOpen={false}
+        onDraftChange={vi.fn()}
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onSelectBubble={vi.fn()}
+        onOpenMobileSidebar={vi.fn()}
+        onToggleActivity={vi.fn()}
+        onRetryLoad={vi.fn()}
+        onDismissError={vi.fn()}
+        onSeedBots={vi.fn()}
+        onNewBot={vi.fn()}
+        hasAnyBots
+      />,
+    );
+    expect(html).toContain("Research Analyst");
+    expect(html).toContain("Evidence &amp; Synthesis");
   });
 });

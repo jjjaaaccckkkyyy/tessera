@@ -884,6 +884,7 @@ export function App() {
       {botModal.open && (
         <BotFormModal
           bot={botModal.bot}
+          existingBots={bots}
           me={me}
           onSave={handleSaveBot}
           onDelete={botModal.bot ? handleDeleteBot : undefined}
