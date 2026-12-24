@@ -11,15 +11,13 @@ use tessera::generation::prompts::{
 #[test]
 fn bundled_bodies_match_the_source_contract() {
     assert!(BUNDLED_CORE_TEMPLATE.starts_with("## Who you are\n"));
-    assert!(BUNDLED_CORE_TEMPLATE.contains("made with Minds by Animoca Brands"));
     assert!(BUNDLED_CORE_TEMPLATE.contains("## How to answer"));
     assert!(BUNDLED_CORE_TEMPLATE.contains("## Careful topics"));
-    assert!(BUNDLED_CORE_TEMPLATE.contains("## About Minds"));
     assert!(
         BUNDLED_PERSONA_TEMPLATE.starts_with("## Who you are\n"),
         "persona ships the live production body; the inert off switch is an empty resolved body"
     );
-    assert!(BUNDLED_PERSONA_TEMPLATE.contains("hellominds.ai"));
+    assert!(BUNDLED_PERSONA_TEMPLATE.contains("## Guardrails"));
     assert_eq!(
         BUNDLED_TOOLS_GUIDE_TEMPLATE,
         "use web_fetch for api calls or fetching raw content directly.\nuse extract_document with a prompt to extract information from a web page, pdf, image, or text url using an llm.\nto create html use file_* tools"
@@ -28,6 +26,32 @@ fn bundled_bodies_match_the_source_contract() {
     assert!(!BUNDLED_IDENTITY_TEMPLATE.contains("mindName"));
     assert!(!BUNDLED_IDENTITY_TEMPLATE.contains("archetype"));
     assert!(TOOL_GUIDANCE_BLOCK.contains("parallel"));
+
+    let forbidden = [
+        "mind",
+        "minds",
+        "mindprint",
+        "animoca",
+        "hellominds",
+        "cognition",
+        "circle",
+        "circles",
+    ];
+    for (name, body) in [
+        ("BUNDLED_CORE_TEMPLATE", BUNDLED_CORE_TEMPLATE),
+        ("BUNDLED_PERSONA_TEMPLATE", BUNDLED_PERSONA_TEMPLATE),
+        ("BUNDLED_TOOLS_GUIDE_TEMPLATE", BUNDLED_TOOLS_GUIDE_TEMPLATE),
+        ("BUNDLED_IDENTITY_TEMPLATE", BUNDLED_IDENTITY_TEMPLATE),
+        ("TOOL_GUIDANCE_BLOCK", TOOL_GUIDANCE_BLOCK),
+    ] {
+        let lower = body.to_ascii_lowercase();
+        for word in lower.split(|c: char| !c.is_ascii_alphabetic()) {
+            assert!(
+                !forbidden.contains(&word),
+                "{name} must not contain branding token {word:?}"
+            );
+        }
+    }
 }
 
 #[test]

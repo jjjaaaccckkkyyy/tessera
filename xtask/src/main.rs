@@ -74,11 +74,24 @@ fn run_ci_check(root: &Path, args: &[String]) -> anyhow::Result<()> {
     test_it::run_test_it(root, std::env::vars().collect(), args)
 }
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+fn resolve_workspace_root(cwd: Option<&Path>, manifest_dir: &Path) -> PathBuf {
+    if let Some(dir) = cwd {
+        for ancestor in dir.ancestors() {
+            if ancestor.join("Cargo.toml").is_file() && ancestor.join("xtask/Cargo.toml").is_file()
+            {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    manifest_dir
         .parent()
         .expect("xtask crate sits at <root>/xtask")
         .to_path_buf()
+}
+
+fn workspace_root() -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    resolve_workspace_root(cwd.as_deref(), Path::new(env!("CARGO_MANIFEST_DIR")))
 }
 
 fn main() -> ExitCode {
@@ -102,5 +115,56 @@ fn main() -> ExitCode {
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tessera-xtask-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_workspace_root_prefers_cwd_workspace_over_manifest_dir() {
+        let root = temp_dir("cwd-wins");
+        let nested = root.join("crates/tessera");
+        fs::create_dir_all(root.join("xtask")).expect("create xtask dir");
+        fs::create_dir_all(&nested).expect("create nested dir");
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("write root Cargo.toml");
+        fs::write(root.join("xtask/Cargo.toml"), "[package]\n").expect("write xtask Cargo.toml");
+        let stale_manifest = Path::new("/nonexistent/worktree/xtask");
+
+        assert_eq!(resolve_workspace_root(Some(&root), stale_manifest), root);
+        assert_eq!(resolve_workspace_root(Some(&nested), stale_manifest), root);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_workspace_root_falls_back_to_manifest_parent() {
+        let outside = temp_dir("outside");
+        let manifest_dir = Path::new("/fallback/tessera/xtask");
+        let expected = PathBuf::from("/fallback/tessera");
+
+        assert_eq!(
+            resolve_workspace_root(Some(&outside), manifest_dir),
+            expected
+        );
+        assert_eq!(resolve_workspace_root(None, manifest_dir), expected);
+
+        let _ = fs::remove_dir_all(&outside);
     }
 }
