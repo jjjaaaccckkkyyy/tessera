@@ -89,7 +89,7 @@ async fn run_agent_prompt_store_test(client: Client, table: String) {
         .set_by_user("owner-1", "bot-a", "stale", 0, 1_001)
         .await
         .unwrap_err();
-    assert!(matches!(conflict, AgentPromptStoreError::Conflict(cur) if cur == empty_save));
+    assert!(matches!(conflict, AgentPromptStoreError::Conflict(cur) if *cur == empty_save));
 
     let max_body = "x".repeat(AGENT_PROMPT_MAX_BYTES);
     let saved_max = store
@@ -119,6 +119,8 @@ async fn run_agent_prompt_store_test(client: Client, table: String) {
             origin: None,
             revision: 3,
             updated_at_ms: 1_005,
+            pending_generation: None,
+            last_generation_error: None,
         }
     );
 
@@ -137,13 +139,13 @@ async fn run_agent_prompt_store_test(client: Client, table: String) {
     assert_eq!(reset_raw.get("revision").unwrap().as_n().unwrap(), "3");
 
     let reset_conflict = store.reset("owner-1", "bot-a", 2, 1_006).await.unwrap_err();
-    assert!(matches!(reset_conflict, AgentPromptStoreError::Conflict(cur) if cur == reset));
+    assert!(matches!(reset_conflict, AgentPromptStoreError::Conflict(cur) if *cur == reset));
 
     let aba_conflict = store
         .set_by_user("owner-1", "bot-a", "aba", 0, 1_007)
         .await
         .unwrap_err();
-    assert!(matches!(aba_conflict, AgentPromptStoreError::Conflict(cur) if cur == reset));
+    assert!(matches!(aba_conflict, AgentPromptStoreError::Conflict(cur) if *cur == reset));
 
     assert!(matches!(
         store
@@ -164,6 +166,8 @@ async fn run_agent_prompt_store_test(client: Client, table: String) {
             origin: Some(AgentPromptOrigin::Agent),
             revision: 4,
             updated_at_ms: 1_009,
+            pending_generation: None,
+            last_generation_error: None,
         }
     );
 

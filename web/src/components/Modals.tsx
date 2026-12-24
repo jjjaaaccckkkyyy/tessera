@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Plus, Trash2, X } from "lucide-react";
-import { isAgentPromptConflictError, workspaceApi } from "../api/client";
+import { ApiError, isAgentPromptConflictError, workspaceApi } from "../api/client";
 import { listOAuthSessions, revokeOAuthSession } from "../auth/oauthFlow";
 import type {
   ActiveRefreshFamily,
@@ -20,8 +20,11 @@ import {
   BotPromptTab,
   DEFAULT_AGENT_PROMPT_MAX_BYTES,
   InitialPromptDisclosure,
+  MAX_PROMPT_GUIDANCE_BYTES,
   PromptResetFooter,
   canSavePrompt,
+  emptyUninitializedPrompt,
+  reconcilePromptRefresh,
   utf8ByteLength,
 } from "./BotPromptSection";
 import { ErrorBanner } from "./ErrorBanner";
@@ -108,6 +111,7 @@ export function BotFormModal({
   initialTab = "details",
   initialPromptDraft,
   initialPromptError = null,
+  promptRefreshToken = 0,
   onSave,
   onDelete,
   onClose,
@@ -118,6 +122,7 @@ export function BotFormModal({
   initialTab?: "details" | "prompt";
   initialPromptDraft?: string;
   initialPromptError?: string | null;
+  promptRefreshToken?: number;
   onSave: (
     input: BotInput,
     botId?: string,
@@ -154,8 +159,17 @@ export function BotFormModal({
   const [promptConflict, setPromptConflict] = useState<AgentPromptResponse | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [pendingAction, setPendingAction] = useState<"close" | "tab:details" | null>(null);
+  const [guidanceDraft, setGuidanceDraft] = useState("");
+  const [promptGenerating, setPromptGenerating] = useState(false);
+  const [promptSteeringBusy, setPromptSteeringBusy] = useState(false);
+  const [steeringNotice, setSteeringNotice] = useState<string | null>(null);
   const promptReqSeqRef = useRef(0);
   const preserveInitialDraftRef = useRef(initialPromptDraft !== undefined);
+  const promptRef = useRef<AgentPromptResponse | null>(null);
+  promptRef.current = prompt;
+  const promptDraftRef = useRef(promptDraft);
+  promptDraftRef.current = promptDraft;
+  const prevRefreshTokenRef = useRef(promptRefreshToken);
 
   const promptDirty = bot !== null && prompt !== null && promptDraft !== prompt.body;
   const promptMaxBytes = prompt?.maxBytes || DEFAULT_AGENT_PROMPT_MAX_BYTES;
@@ -163,7 +177,7 @@ export function BotFormModal({
   const promptCanSave = canSavePrompt({
     prompt,
     draft: promptDraft,
-    busy: promptBusy,
+    busy: promptBusy || promptGenerating,
     loading: promptLoading,
     maxBytes: promptMaxBytes,
   });
@@ -188,6 +202,18 @@ export function BotFormModal({
         }
       } catch (err) {
         if (seq !== promptReqSeqRef.current) return;
+        if (err instanceof ApiError && err.status === 404) {
+          const empty = emptyUninitializedPrompt(bot.botId);
+          setPrompt(empty);
+          if (opts?.preserveDraft || preserveInitialDraftRef.current) {
+            preserveInitialDraftRef.current = false;
+          } else {
+            setPromptDraft(empty.body);
+            setPromptConflict(null);
+          }
+          setPromptError(null);
+          return;
+        }
         setPromptError(err instanceof Error ? err.message : "Failed to load prompt.");
       } finally {
         if (seq === promptReqSeqRef.current) {
@@ -198,6 +224,51 @@ export function BotFormModal({
     [bot],
   );
 
+  const refreshPromptInBackground = useCallback(async () => {
+    if (!bot) return;
+    const seq = ++promptReqSeqRef.current;
+    try {
+      let latest: AgentPromptResponse;
+      try {
+        latest = await workspaceApi.getBotPrompt(bot.botId);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          latest = emptyUninitializedPrompt(bot.botId);
+        } else {
+          return;
+        }
+      }
+      if (seq !== promptReqSeqRef.current) return;
+      const prev = promptRef.current;
+      if (!prev) {
+        setPrompt(latest);
+        if (preserveInitialDraftRef.current) {
+          preserveInitialDraftRef.current = false;
+        } else {
+          setPromptDraft(latest.body);
+          setPromptConflict(null);
+        }
+        return;
+      }
+      const next = reconcilePromptRefresh(prev, promptDraftRef.current, latest);
+      setPrompt(next.prompt);
+      setPromptDraft(next.draft);
+      if (next.conflict) {
+        setPromptConflict(next.conflict);
+      } else if (next.draft === latest.body) {
+        setPromptConflict(null);
+      }
+      if (next.notice) {
+        setPromptNotice(next.notice);
+      }
+      if (next.clearSteeringNotice) {
+        setSteeringNotice(null);
+      }
+    } catch {
+      // silent background refresh failure
+    }
+  }, [bot]);
+
   useEffect(() => {
     if (!bot) return;
     void fetchPrompt({ preserveDraft: preserveInitialDraftRef.current });
@@ -205,6 +276,22 @@ export function BotFormModal({
       promptReqSeqRef.current += 1;
     };
   }, [bot, fetchPrompt]);
+
+  useEffect(() => {
+    if (!bot) return;
+    if (promptRefreshToken === prevRefreshTokenRef.current) return;
+    prevRefreshTokenRef.current = promptRefreshToken;
+    void refreshPromptInBackground();
+  }, [bot, promptRefreshToken, refreshPromptInBackground]);
+
+  const hasPendingGeneration = Boolean(prompt?.pendingGeneration);
+  useEffect(() => {
+    if (!bot || !hasPendingGeneration) return;
+    const id = setInterval(() => {
+      void refreshPromptInBackground();
+    }, 3000);
+    return () => clearInterval(id);
+  }, [bot, hasPendingGeneration, refreshPromptInBackground]);
 
   const requestClose = () => {
     if (promptDirty) {
@@ -314,16 +401,79 @@ export function BotFormModal({
       setPromptConflict(null);
       setConfirmReset(false);
       setPendingAction(null);
-      setPromptNotice("Prompt reset. It will regenerate on your next direct chat.");
+      setSteeringNotice(null);
+      setPromptNotice("Prompt cleared.");
     } catch (err) {
       setConfirmReset(false);
       if (isAgentPromptConflictError(err)) {
         setPromptConflict(err.current);
       } else {
-        setPromptError(err instanceof Error ? err.message : "Failed to reset prompt.");
+        setPromptError(err instanceof Error ? err.message : "Failed to clear prompt.");
       }
     } finally {
       setPromptBusy(false);
+    }
+  };
+
+  const handleGeneratePrompt = async () => {
+    if (!bot || !prompt) return;
+    if (utf8ByteLength(guidanceDraft) > MAX_PROMPT_GUIDANCE_BYTES) return;
+    setPromptError(null);
+    setPromptNotice(null);
+    setSteeringNotice(null);
+    setPromptGenerating(true);
+    try {
+      const trimmedGuidance = guidanceDraft.trim();
+      const res = await workspaceApi.generateBotPrompt(bot.botId, {
+        expectedRevision: prompt.revision,
+        ...(trimmedGuidance ? { guidance: trimmedGuidance } : {}),
+      });
+      if (res.prompt.revision !== prompt.revision && promptDraftRef.current !== prompt.body) {
+        setPromptConflict(res.prompt);
+      } else {
+        setPrompt(res.prompt);
+        setPromptConflict(null);
+      }
+      setGuidanceDraft("");
+    } catch (err) {
+      if (isAgentPromptConflictError(err)) {
+        if (err.code === "generation_in_progress" || err.current.revision === prompt.revision) {
+          setPrompt(err.current);
+          if (err.current.revision !== prompt.revision && promptDraftRef.current !== prompt.body) {
+            setPromptConflict(err.current);
+          }
+        } else {
+          setPromptConflict(err.current);
+        }
+      } else {
+        setPromptError(err instanceof Error ? err.message : "Failed to start prompt generation.");
+      }
+    } finally {
+      setPromptGenerating(false);
+    }
+  };
+
+  const handleSteerPrompt = async () => {
+    const pending = prompt?.pendingGeneration;
+    if (!pending) return;
+    const trimmed = guidanceDraft.trim();
+    if (!trimmed || utf8ByteLength(guidanceDraft) > MAX_PROMPT_GUIDANCE_BYTES) return;
+    setPromptError(null);
+    setSteeringNotice(null);
+    setPromptSteeringBusy(true);
+    try {
+      const res = await workspaceApi.steerGeneration(pending.generationId, trimmed);
+      if (res.accepted) {
+        setGuidanceDraft("");
+        setSteeringNotice("Steering sent");
+      } else {
+        setSteeringNotice("Draft already finished — refreshing…");
+        void refreshPromptInBackground();
+      }
+    } catch (err) {
+      setPromptError(err instanceof Error ? err.message : "Failed to send steering.");
+    } finally {
+      setPromptSteeringBusy(false);
     }
   };
 
@@ -425,7 +575,7 @@ export function BotFormModal({
             <PromptResetFooter
               confirming={confirmReset}
               disabled={promptLoading || !prompt || prompt.status === "uninitialized"}
-              busy={promptBusy}
+              busy={promptBusy || promptGenerating}
               onRequestReset={() => setConfirmReset(true)}
               onCancelReset={() => setConfirmReset(false)}
               onConfirmReset={() => void handleConfirmResetPrompt()}
@@ -551,12 +701,20 @@ export function BotFormModal({
               }
             >
               Prompt
-              {prompt?.status === "uninitialized" && (
+              {prompt?.pendingGeneration ? (
                 <span
-                  aria-label="Pending first-chat setup"
+                  aria-label="Drafting prompt in background"
                   className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: "var(--status-warn)" }}
+                  style={{ backgroundColor: "var(--accent)" }}
                 />
+              ) : (
+                prompt?.status === "uninitialized" && (
+                  <span
+                    aria-label="Pending first-chat setup"
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: "var(--status-warn)" }}
+                  />
+                )
               )}
             </button>
           </div>
@@ -574,10 +732,20 @@ export function BotFormModal({
           conflict={promptConflict}
           unsavedPending={pendingAction !== null}
           busy={promptBusy}
+          guidance={guidanceDraft}
+          steeringNotice={steeringNotice}
+          generating={promptGenerating}
+          steeringBusy={promptSteeringBusy}
           onDraftChange={(next) => {
             setPromptDraft(next);
             if (promptNotice) setPromptNotice(null);
           }}
+          onGuidanceChange={(next) => {
+            setGuidanceDraft(next);
+            if (steeringNotice) setSteeringNotice(null);
+          }}
+          onGenerate={() => void handleGeneratePrompt()}
+          onSteer={() => void handleSteerPrompt()}
           onRetryLoad={() => void fetchPrompt()}
           onDismissError={() => setPromptError(null)}
           onLoadLatest={handleLoadLatestPrompt}

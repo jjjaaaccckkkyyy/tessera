@@ -204,6 +204,12 @@ export interface TokenResponse {
 export type AgentPromptStatus = "uninitialized" | "set";
 export type AgentPromptOrigin = "agent" | "user" | null;
 
+export interface PromptGenerationState {
+  generationId: string;
+  startedAtMs: number;
+  guidance?: string;
+}
+
 export interface AgentPromptResponse {
   botId: string;
   status: AgentPromptStatus;
@@ -212,10 +218,20 @@ export interface AgentPromptResponse {
   revision: number;
   updatedAtMs: number;
   maxBytes: number;
+  pendingGeneration?: PromptGenerationState | null;
+  lastGenerationError?: string | null;
+}
+
+export interface GenerateBotPromptResponse {
+  prompt: AgentPromptResponse;
+  generationId: string;
+  outletId: string;
+  duplicate: boolean;
 }
 
 export interface AgentPromptConflictBody {
   error: string;
+  code?: string;
   current: AgentPromptResponse;
 }
 

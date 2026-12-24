@@ -75,12 +75,12 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     set_default(
         &mut env_map,
         "TESSERA_HTTP_URL",
-        format!("http://localhost:{http_port}"),
+        format!("http://127.0.0.1:{http_port}"),
     );
     set_default(
         &mut env_map,
         "TESSERA_MCP_URL",
-        format!("http://localhost:{mcp_port}"),
+        format!("http://127.0.0.1:{mcp_port}"),
     );
 
     let auth_config_raw = env_or(
@@ -250,22 +250,32 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
         )
     })?;
 
-    let tessera_bin = env_map
+    let tessera_bin = match env_map
         .get("TESSERA_BIN")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target/debug/tessera"));
-    if !tessera_bin.is_file() {
-        println!("[dev-stack] building tessera binary...");
-        let status = Command::new("cargo")
-            .current_dir(root)
-            .args(["build", "--bin", "tessera"])
-            .status()
-            .context("failed to build tessera")?;
-        if !status.success() {
-            bail!("cargo build --bin tessera failed: {status}");
+    {
+        Some(path) => path,
+        None => {
+            println!("[dev-stack] building tessera binary...");
+            let status = Command::new("cargo")
+                .current_dir(root)
+                .args(["build", "--bin", "tessera"])
+                .status()
+                .context("failed to build tessera")?;
+            if !status.success() {
+                bail!("cargo build --bin tessera failed: {status}");
+            }
+            root.join("target/debug/tessera")
         }
-    }
+    };
+
+    let http_port_num: u16 = http_port
+        .parse()
+        .with_context(|| format!("invalid HTTP port: {http_port}"))?;
+    let mcp_port_num: u16 = mcp_port
+        .parse()
+        .with_context(|| format!("invalid MCP port: {mcp_port}"))?;
 
     let mut guard = ChildGuard::new();
 
@@ -278,6 +288,12 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
         .spawn()
         .context("spawn tessera http")?;
     guard.push("tessera http", http_child);
+    wait_for_service_health(
+        "tessera http",
+        http_port_num,
+        &mut guard,
+        Duration::from_secs(15),
+    )?;
 
     println!("[dev-stack] starting tessera mcp on :{mcp_port}");
     let mcp_child = Command::new(&tessera_bin)
@@ -288,6 +304,12 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
         .spawn()
         .context("spawn tessera mcp")?;
     guard.push("tessera mcp", mcp_child);
+    wait_for_service_health(
+        "tessera mcp",
+        mcp_port_num,
+        &mut guard,
+        Duration::from_secs(15),
+    )?;
 
     println!("[dev-stack] starting tessera worker (health :{worker_health_port})");
     let worker_child = Command::new(&tessera_bin)
@@ -336,5 +358,99 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
             };
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_service_health(
+    name: &str,
+    port: u16,
+    guard: &mut ChildGuard,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop_requested() {
+            bail!("[dev-stack] interrupted while waiting for {name}");
+        }
+        for (child_name, child) in &mut guard.children {
+            if let Ok(Some(status)) = child.try_wait() {
+                bail!(
+                    "[dev-stack] {child_name} exited early with {status} while waiting for {name}"
+                );
+            }
+        }
+        if http_get_body("127.0.0.1", port, "/healthz", Duration::from_millis(500)).is_ok() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            bail!(
+                "[dev-stack] {name} did not become healthy on 127.0.0.1:{port}/healthz within {}s",
+                timeout.as_secs()
+            );
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(100)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn wait_for_service_health_waits_until_listener_serves_ok() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = thread::spawn(move || {
+            for response in [
+                "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+                let _ = stream.flush();
+            }
+        });
+
+        let mut guard = ChildGuard::new();
+        let result = wait_for_service_health("test-svc", port, &mut guard, Duration::from_secs(5));
+        assert!(result.is_ok(), "expected Ok, got: {result:?}");
+        server.join().expect("server thread");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_service_health_fails_fast_when_child_exits_early() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let child = Command::new("sh")
+            .args(["-c", "exit 1"])
+            .spawn()
+            .expect("spawn exiting child");
+        let mut guard = ChildGuard::new();
+        guard.push("exiting-child", child);
+
+        let started = Instant::now();
+        let err = wait_for_service_health("test-svc", port, &mut guard, Duration::from_secs(5))
+            .expect_err("expected early exit error");
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.to_string().contains("exited early"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected fast failure, took {elapsed:?}"
+        );
     }
 }

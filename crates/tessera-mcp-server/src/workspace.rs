@@ -21,7 +21,11 @@ use tessera_core::envelope::{
     AgentIdentity, InferenceSettingsDefaults, PrepareEnvelopeInput, RouteService,
     incompatible_effort_for, missing_enabled_provider, prepare_envelope, resolve_route_settings,
 };
-use tessera_core::types::{AGENT_PROMPT_MAX_BYTES, AgentPromptOrigin, AgentPromptStatus};
+use tessera_core::types::{
+    AGENT_PROMPT_MAX_BYTES, AgentPromptOrigin, AgentPromptStatus, PROMPT_GENERATION_STALE_MS,
+    PROMPT_GUIDANCE_MAX_BYTES, PromptGenerationState, SYSTEM_INTERFACE_ID, SystemTask,
+    prompt_generation_session_id,
+};
 use tessera_core::workspace::{
     BotRecord, BotSkill, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, MessageUsage,
     RoutineRecord, ThreadKind, ThreadMessageMeta, ThreadRecord, ToolCallSummary,
@@ -143,6 +147,10 @@ pub(crate) fn workspace_routes<I: Inlet>() -> Router<Arc<AppState<I>>> {
         .route(
             "/v1/workspace/bots/{bot_id}/prompt/reset",
             post(reset_bot_prompt::<I>),
+        )
+        .route(
+            "/v1/workspace/bots/{bot_id}/prompt/generate",
+            post(generate_bot_prompt::<I>),
         )
         .route(
             "/v1/workspace/threads",
@@ -399,35 +407,126 @@ fn validate_route_fields<I>(
             &admission.default_route,
             Utc::now(),
         )?;
-        let policy = env.inference_policy();
-        if let Some(missing) = missing_enabled_provider(
-            &policy,
-            admission.openrouter_enabled,
-            admission.isoquant_enabled,
-        ) {
-            return Err(format!("inference: {missing}"));
-        }
-        let asked_effort = env.effort().and_then(|word| word.parse::<Effort>().ok());
-        let defaults = InferenceSettingsDefaults {
-            effort_default: admission.effort_default,
-            effort_max: admission.effort_max,
-            max_output_tokens: admission.max_output_tokens,
-            temperature: admission.temperature,
-        };
-        if let Some(issue) = incompatible_effort_for(&policy, |route| {
-            resolve_route_settings(
-                route,
-                asked_effort,
-                env.max_output_tokens(),
-                env.temperature(),
-                defaults,
-            )
-            .effort
-        }) {
-            return Err(format!("inference: {issue}"));
-        }
+        validate_envelope_route_admission(admission, &env)?;
     }
     Ok(())
+}
+
+fn validate_envelope_route_admission(
+    admission: &crate::config::InferenceAdmission,
+    envelope: &tessera_core::envelope::Envelope,
+) -> Result<(), String> {
+    let policy = envelope.inference_policy();
+    if let Some(missing) = missing_enabled_provider(
+        &policy,
+        admission.openrouter_enabled,
+        admission.isoquant_enabled,
+    ) {
+        return Err(format!("inference: {missing}"));
+    }
+    let asked_effort = envelope
+        .effort()
+        .and_then(|word| word.parse::<Effort>().ok());
+    let defaults = InferenceSettingsDefaults {
+        effort_default: admission.effort_default,
+        effort_max: admission.effort_max,
+        max_output_tokens: admission.max_output_tokens,
+        temperature: admission.temperature,
+    };
+    if let Some(issue) = incompatible_effort_for(&policy, |route| {
+        resolve_route_settings(
+            route,
+            asked_effort,
+            envelope.max_output_tokens(),
+            envelope.temperature(),
+            defaults,
+        )
+        .effort
+    }) {
+        return Err(format!("inference: {issue}"));
+    }
+    Ok(())
+}
+
+struct ResolvedBotRoute {
+    inference: Option<Value>,
+    effort: Option<String>,
+}
+
+fn resolve_bot_inference_and_validate<I>(
+    state: &AppState<I>,
+    bot: &BotRecord,
+    override_service: Option<RouteService>,
+    override_model: Option<&str>,
+    override_effort: Option<&str>,
+) -> Result<ResolvedBotRoute, String> {
+    let admission = &state.deps.inference;
+    let default_route = admission.default_route.first();
+
+    let eff_service = override_service.or(bot.service);
+    let eff_model = override_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            bot.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let eff_effort = override_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            bot.effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned);
+
+    let inference = if eff_service.is_some() || eff_model.is_some() {
+        let svc = eff_service
+            .or_else(|| default_route.map(|r| r.service))
+            .unwrap_or(RouteService::OpenRouter);
+        let mdl = eff_model
+            .map(str::to_owned)
+            .or_else(|| {
+                default_route
+                    .filter(|r| r.service == svc)
+                    .map(|r| r.model.clone())
+            })
+            .ok_or_else(|| {
+                format!(
+                    "model is required when overriding service to '{}'",
+                    svc.as_str()
+                )
+            })?;
+        Some(json!([{ "service": svc.as_str(), "model": mdl }]))
+    } else {
+        None
+    };
+
+    let identity = AgentIdentity {
+        agent_id: "validation".to_owned(),
+        agent_name: None,
+    };
+    let env = prepare_envelope(
+        &identity,
+        PrepareEnvelopeInput {
+            prompt: "validation".to_owned(),
+            inference: inference.clone(),
+            effort: eff_effort.clone(),
+            ..PrepareEnvelopeInput::default()
+        },
+        &admission.default_route,
+        Utc::now(),
+    )?;
+    validate_envelope_route_admission(admission, &env)?;
+
+    Ok(ResolvedBotRoute {
+        inference,
+        effort: eff_effort,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -669,6 +768,10 @@ struct AgentPromptResponse {
     revision: u64,
     updated_at_ms: u64,
     max_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_generation: Option<PromptGenerationState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_generation_error: Option<String>,
 }
 
 impl AgentPromptResponse {
@@ -681,6 +784,8 @@ impl AgentPromptResponse {
             revision: record.revision,
             updated_at_ms: record.updated_at_ms,
             max_bytes: AGENT_PROMPT_MAX_BYTES,
+            pending_generation: record.pending_generation,
+            last_generation_error: record.last_generation_error,
         }
     }
 }
@@ -698,17 +803,36 @@ struct ResetBotPromptRequest {
     expected_revision: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateBotPromptRequest {
+    expected_revision: u64,
+    #[serde(default)]
+    guidance: Option<String>,
+}
+
 fn map_agent_prompt_err(bot_id: String, err: AgentPromptStoreError) -> WorkspaceError {
     match err {
-        AgentPromptStoreError::TooLarge(_) | AgentPromptStoreError::BlankBody => {
-            WorkspaceError::BadRequest(err.to_string())
-        }
+        AgentPromptStoreError::TooLarge(_)
+        | AgentPromptStoreError::GuidanceTooLarge(_)
+        | AgentPromptStoreError::BlankBody => WorkspaceError::BadRequest(err.to_string()),
         AgentPromptStoreError::Invalid(msg) => WorkspaceError::BadRequest(msg),
-        AgentPromptStoreError::AlreadyInitialized => WorkspaceError::Conflict(err.to_string()),
+        AgentPromptStoreError::AlreadyInitialized | AgentPromptStoreError::GenerationSuperseded => {
+            WorkspaceError::Conflict(err.to_string())
+        }
+        AgentPromptStoreError::GenerationInProgress(current) => {
+            let body = json!({
+                "error": "prompt generation already in progress",
+                "code": "generation_in_progress",
+                "current": AgentPromptResponse::from_record(bot_id, *current),
+            });
+            WorkspaceError::Response(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
+        }
         AgentPromptStoreError::Conflict(current) => {
             let body = json!({
                 "error": "agent prompt revision conflict",
-                "current": AgentPromptResponse::from_record(bot_id, current),
+                "code": "revision_conflict",
+                "current": AgentPromptResponse::from_record(bot_id, *current),
             });
             WorkspaceError::Response(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
         }
@@ -717,6 +841,62 @@ fn map_agent_prompt_err(bot_id: String, err: AgentPromptStoreError) -> Workspace
             WorkspaceError::Response(Box::new(service_unavailable()))
         }
     }
+}
+
+fn build_bot_prompt_generation_system_message(bot: &BotRecord) -> String {
+    let mut parts = vec![format!("Teammate profile: {} (@{}).", bot.name, bot.handle)];
+    if !bot.role.trim().is_empty() {
+        parts.push(format!("Role: {}.", bot.role.trim()));
+    }
+    if !bot.skills.is_empty() {
+        let skills: Vec<String> = bot
+            .skills
+            .iter()
+            .filter(|s| !s.name.trim().is_empty() || !s.description.trim().is_empty())
+            .map(|s| {
+                let name = s.name.trim();
+                let desc = s.description.trim();
+                if !name.is_empty() && !desc.is_empty() {
+                    format!("- {name}: {desc}")
+                } else if !name.is_empty() {
+                    format!("- {name}")
+                } else {
+                    format!("- {desc}")
+                }
+            })
+            .collect();
+        if !skills.is_empty() {
+            parts.push(format!("Skills:\n{}", skills.join("\n")));
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn build_bot_prompt_generation_user_prompt(
+    record: &AgentPromptRecord,
+    guidance: Option<&str>,
+) -> String {
+    let has_current = record.status == AgentPromptStatus::Set && !record.body.trim().is_empty();
+    let mut sections = Vec::new();
+    if has_current {
+        sections.push(
+            "Revise this teammate's durable system prompt based on its profile and the steering below, then save the updated prompt by calling `set_agent_prompt`."
+                .to_owned(),
+        );
+        sections.push(format!(
+            "<current_prompt>\n{}\n</current_prompt>",
+            record.body
+        ));
+    } else {
+        sections.push(
+            "Draft this teammate's durable system prompt from its profile and any steering below, then save it by calling `set_agent_prompt`."
+                .to_owned(),
+        );
+    }
+    if let Some(g) = guidance {
+        sections.push(format!("<user_steering>\n{g}\n</user_steering>"));
+    }
+    sections.join("\n\n")
 }
 
 async fn get_bot_prompt<I: Inlet>(
@@ -789,6 +969,173 @@ async fn reset_bot_prompt<I: Inlet>(
     Ok((
         StatusCode::OK,
         Json(AgentPromptResponse::from_record(bot_id, record)),
+    )
+        .into_response())
+}
+
+async fn generate_bot_prompt<I: Inlet>(
+    State(state): State<Arc<AppState<I>>>,
+    Path(bot_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<GenerateBotPromptRequest>,
+) -> Result<Response, WorkspaceError> {
+    let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
+    let bot = ws
+        .workspace
+        .get_bot(&identity.agent_id, &bot_id)
+        .await?
+        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+
+    let guidance = trimmed_non_empty(req.guidance.as_deref());
+    if let Some(ref g) = guidance
+        && g.len() > PROMPT_GUIDANCE_MAX_BYTES
+    {
+        return Err(WorkspaceError::BadRequest(
+            AgentPromptStoreError::GuidanceTooLarge(g.len()).to_string(),
+        ));
+    }
+
+    let route = resolve_bot_inference_and_validate(&state, &bot, None, None, None)
+        .map_err(WorkspaceError::BadRequest)?;
+
+    let generation_id = format!("pgen-{}", uuid::Uuid::new_v4().simple());
+    let record = ws
+        .agent_prompts
+        .start_generation(
+            &identity.agent_id,
+            &bot_id,
+            req.expected_revision,
+            &generation_id,
+            guidance.as_deref(),
+            now_ms(),
+            PROMPT_GENERATION_STALE_MS,
+        )
+        .await
+        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+
+    let rollback = |err_msg: String| {
+        let store = ws.agent_prompts.clone();
+        let owner_id = identity.agent_id.clone();
+        let bot_id = bot_id.clone();
+        let generation_id = generation_id.clone();
+        async move {
+            let _ = store
+                .clear_generation_failed(&owner_id, &bot_id, &generation_id, &err_msg, now_ms())
+                .await;
+        }
+    };
+
+    let admission = &state.deps.inference;
+    let agent_identity = AgentIdentity {
+        agent_id: identity.agent_id.clone(),
+        agent_name: identity.agent_name.clone(),
+    };
+    let mut envelope = match prepare_envelope(
+        &agent_identity,
+        PrepareEnvelopeInput {
+            prompt: build_bot_prompt_generation_user_prompt(&record, guidance.as_deref()),
+            generation_id: Some(generation_id.clone()),
+            session_id: Some(prompt_generation_session_id(&bot_id)),
+            interface_id: Some(SYSTEM_INTERFACE_ID.to_owned()),
+            report_plan: Some(false),
+            inference: route.inference,
+            effort: route.effort,
+            bot_id: Some(bot_id.clone()),
+            system_task: Some(SystemTask::GenerateAgentPrompt),
+            allow_agent_prompt_setup: None,
+            search: Some(json!({ "provider": [] })),
+            fetch: Some(json!({ "off": true })),
+            system_message: Some(build_bot_prompt_generation_system_message(&bot)),
+            ..PrepareEnvelopeInput::default()
+        },
+        &admission.default_route,
+        Utc::now(),
+    ) {
+        Ok(env) => env,
+        Err(detail) => {
+            rollback(detail.clone()).await;
+            return Err(WorkspaceError::BadRequest(detail));
+        }
+    };
+
+    if let Err(detail) = validate_envelope_route_admission(admission, &envelope) {
+        rollback(detail.clone()).await;
+        return Err(WorkspaceError::BadRequest(detail));
+    }
+
+    let outlet_id = match state
+        .deps
+        .streams
+        .ensure_for_agent(
+            &identity.agent_id,
+            &identity.principal.sub,
+            &identity.principal.client_id,
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(error) => {
+            log::warn!(error:%, agent_id:% = identity.agent_id; "failed to ensure canonical outlet");
+            rollback("failed to ensure canonical outlet".to_owned()).await;
+            return Err(WorkspaceError::Response(Box::new(service_unavailable())));
+        }
+    };
+
+    match state
+        .deps
+        .owners
+        .bind_generation(
+            &identity.principal.sub,
+            &identity.principal.client_id,
+            &identity.agent_id,
+            &generation_id,
+        )
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            rollback("generationId belongs to another principal".to_owned()).await;
+            return Err(WorkspaceError::Response(Box::new(forbidden_json(
+                "generationId belongs to another principal",
+            ))));
+        }
+        Err(error) => {
+            log::warn!(
+                error:%,
+                generation_id:% = generation_id,
+                agent_id:% = identity.agent_id;
+                "failed to bind generation ownership"
+            );
+            rollback("failed to bind generation ownership".to_owned()).await;
+            return Err(WorkspaceError::Response(Box::new(service_unavailable())));
+        }
+    }
+
+    envelope.set_sse_outlet_id(outlet_id.clone());
+
+    let push = Push {
+        generation_id: generation_id.clone(),
+        agent_id: identity.agent_id.clone(),
+        interface_id: SYSTEM_INTERFACE_ID.to_owned(),
+        envelope_json: envelope.to_json(),
+    };
+    let duplicate = match state.deps.inlet.push(push).await {
+        InletOutcome::Accepted { .. } => false,
+        InletOutcome::Duplicate => true,
+        _ => {
+            rollback("inlet rejected generation".to_owned()).await;
+            return Err(WorkspaceError::Response(Box::new(service_unavailable())));
+        }
+    };
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "prompt": AgentPromptResponse::from_record(bot_id, record),
+            "generationId": generation_id,
+            "outletId": outlet_id,
+            "duplicate": duplicate,
+        })),
     )
         .into_response())
 }
@@ -1064,53 +1411,14 @@ async fn dispatch_bot_turn<I: Inlet>(
     req: DispatchRequest<'_>,
 ) -> Result<DispatchSuccess, Box<Response>> {
     let admission = &state.deps.inference;
-    let default_route = admission.default_route.first();
-
-    let eff_service = req.override_service.or(req.bot.service);
-    let eff_model = req
-        .override_model
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            req.bot
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-    let eff_effort = req
-        .override_effort
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            req.bot
-                .effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-
-    let inference = if eff_service.is_some() || eff_model.is_some() {
-        let svc = eff_service
-            .or_else(|| default_route.map(|r| r.service))
-            .unwrap_or(RouteService::OpenRouter);
-        let mdl = eff_model
-            .map(str::to_owned)
-            .or_else(|| {
-                default_route
-                    .filter(|r| r.service == svc)
-                    .map(|r| r.model.clone())
-            })
-            .ok_or_else(|| {
-                Box::new(bad_request_json(&format!(
-                    "model is required when overriding service to '{}'",
-                    svc.as_str()
-                )))
-            })?;
-        Some(json!([{ "service": svc.as_str(), "model": mdl }]))
-    } else {
-        None
-    };
+    let route = resolve_bot_inference_and_validate(
+        &state,
+        req.bot,
+        req.override_service,
+        req.override_model,
+        req.override_effort,
+    )
+    .map_err(|detail| Box::new(bad_request_json(&detail)))?;
 
     let system_message = build_bot_system_message(req.bot, req.thread, req.participants);
     let agent_identity = AgentIdentity {
@@ -1125,8 +1433,8 @@ async fn dispatch_bot_turn<I: Inlet>(
             session_id: Some(req.thread.thread_id.clone()),
             interface_id: Some("web".to_owned()),
             report_plan: Some(req.report_plan),
-            inference,
-            effort: eff_effort.map(str::to_owned),
+            inference: route.inference,
+            effort: route.effort,
             bot_id: Some(req.bot.bot_id.clone()),
             allow_agent_prompt_setup: Some(req.allow_agent_prompt_setup),
             system_message: Some(system_message),
@@ -1137,35 +1445,8 @@ async fn dispatch_bot_turn<I: Inlet>(
     )
     .map_err(|detail| Box::new(bad_request_json(&detail)))?;
 
-    let policy = envelope.inference_policy();
-    if let Some(missing) = missing_enabled_provider(
-        &policy,
-        admission.openrouter_enabled,
-        admission.isoquant_enabled,
-    ) {
-        return Err(Box::new(bad_request_json(&format!("inference: {missing}"))));
-    }
-    let asked_effort = envelope
-        .effort()
-        .and_then(|word| word.parse::<Effort>().ok());
-    let defaults = InferenceSettingsDefaults {
-        effort_default: admission.effort_default,
-        effort_max: admission.effort_max,
-        max_output_tokens: admission.max_output_tokens,
-        temperature: admission.temperature,
-    };
-    if let Some(issue) = incompatible_effort_for(&policy, |route| {
-        resolve_route_settings(
-            route,
-            asked_effort,
-            envelope.max_output_tokens(),
-            envelope.temperature(),
-            defaults,
-        )
-        .effort
-    }) {
-        return Err(Box::new(bad_request_json(&format!("inference: {issue}"))));
-    }
+    validate_envelope_route_admission(admission, &envelope)
+        .map_err(|detail| Box::new(bad_request_json(&detail)))?;
 
     let outlet_id = state
         .deps

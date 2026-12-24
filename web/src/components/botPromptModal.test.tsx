@@ -1,20 +1,30 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  AgentPromptConflictError,
+  isAgentPromptConflictError,
+  workspaceApi,
+} from "../api/client";
+import { clearTokens, setTokensFromResponse } from "../auth/tokenStore";
 import type { AgentPromptResponse, BotRecord } from "../types/api";
 import {
   BotPromptTab,
   DEFAULT_AGENT_PROMPT_MAX_BYTES,
   InitialPromptDisclosure,
+  MAX_PROMPT_GUIDANCE_BYTES,
   PromptByteMeter,
   PromptConflictBanner,
+  PromptGenerationCard,
   PromptResetFooter,
   PromptStatusBanner,
   UnsavedChangesBar,
   canSavePrompt,
+  emptyUninitializedPrompt,
   formatByteCount,
   getPromptBannerDescriptor,
+  reconcilePromptRefresh,
   utf8ByteLength,
 } from "./BotPromptSection";
 import { BotFormModal } from "./Modals";
@@ -155,7 +165,7 @@ describe("BotPromptSection helpers and UI", () => {
     expect(html).toContain("Discard");
   });
 
-  it("renders two-step Reset & regenerate footer confirmation with pastel rose tokens", () => {
+  it("renders two-step Clear prompt footer confirmation with pastel rose tokens", () => {
     const idleHtml = renderToStaticMarkup(
       <PromptResetFooter
         confirming={false}
@@ -166,7 +176,8 @@ describe("BotPromptSection helpers and UI", () => {
         onConfirmReset={vi.fn()}
       />,
     );
-    expect(idleHtml).toContain("Reset &amp; regenerate");
+    expect(idleHtml).toContain("Clear prompt");
+    expect(idleHtml).not.toContain("Reset &amp; regenerate");
     expect(idleHtml).toContain("var(--pastel-rose)");
 
     const confirmHtml = renderToStaticMarkup(
@@ -179,8 +190,9 @@ describe("BotPromptSection helpers and UI", () => {
         onConfirmReset={vi.fn()}
       />,
     );
+    expect(confirmHtml).toContain("Clear prompt to empty?");
     expect(confirmHtml).toContain("Cancel");
-    expect(confirmHtml).toContain("Confirm reset");
+    expect(confirmHtml).toContain("Confirm clear");
     expect(confirmHtml).toContain("var(--pastel-rose)");
     expect(confirmHtml).toContain("var(--pastel-rose-border)");
     expect(confirmHtml).toContain("var(--pastel-rose-ink)");
@@ -353,6 +365,50 @@ describe("BotPromptSection helpers and UI", () => {
     expect(editHtml).not.toMatch(/dark:|dark mode|New agent|Edit agent/i);
   });
 
+  it("treats a missing prompt as an editable empty uninitialized prompt", () => {
+    const empty = emptyUninitializedPrompt("bot-1");
+    expect(empty).toEqual({
+      botId: "bot-1",
+      status: "uninitialized",
+      body: "",
+      origin: null,
+      revision: 0,
+      updatedAtMs: 0,
+      maxBytes: DEFAULT_AGENT_PROMPT_MAX_BYTES,
+    });
+
+    const html = renderToStaticMarkup(
+      <BotPromptTab
+        role="Research"
+        prompt={empty}
+        draft={empty.body}
+        loading={false}
+        error={null}
+        notice={null}
+        conflict={null}
+        unsavedPending={false}
+        busy={false}
+        onDraftChange={vi.fn()}
+        onRetryLoad={vi.fn()}
+        onDismissError={vi.fn()}
+        onLoadLatest={vi.fn()}
+        onKeepDraft={vi.fn()}
+        onKeepEditing={vi.fn()}
+        onDiscard={vi.fn()}
+      />,
+    );
+    expect(html).toContain("Pending first-chat setup");
+    expect(html).toContain('id="bot-prompt-textarea"');
+    expect(html).not.toContain('role="alert"');
+
+    expect(
+      canSavePrompt({ prompt: empty, draft: "", busy: false, loading: false }),
+    ).toBe(true);
+    expect(
+      canSavePrompt({ prompt: empty, draft: "Be concise.", busy: false, loading: false }),
+    ).toBe(true);
+  });
+
   it("BotPromptSection contains zero raw hex colors and zero dark mode classes", () => {
     const source = readFileSync(
       resolve(process.cwd(), "src/components/BotPromptSection.tsx"),
@@ -360,5 +416,291 @@ describe("BotPromptSection helpers and UI", () => {
     );
     expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
     expect(source).not.toMatch(/dark:/i);
+  });
+});
+
+describe("Background prompt generation and steering", () => {
+  afterEach(() => {
+    clearTokens();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("renders idle generation card with Generate/Regenerate labels, guidance limit, and dirty note", () => {
+    const uninit = makePrompt({
+      status: "uninitialized",
+      body: "",
+      origin: null,
+      revision: 0,
+      updatedAtMs: 0,
+    });
+    const uninitHtml = renderToStaticMarkup(
+      <PromptGenerationCard
+        prompt={uninit}
+        dirty={false}
+        guidance=""
+        steeringNotice={null}
+        busy={false}
+        loading={false}
+        generating={false}
+        steeringBusy={false}
+        onGuidanceChange={vi.fn()}
+        onGenerate={vi.fn()}
+        onSteer={vi.fn()}
+      />,
+    );
+    expect(uninitHtml).toContain("Update or regenerate with guidance");
+    expect(uninitHtml).toContain("Generate prompt");
+    expect(uninitHtml).toContain(
+      "Optional steering — e.g. shorter replies, focus on Rust safety, warmer tone…",
+    );
+
+    const setDirtyHtml = renderToStaticMarkup(
+      <PromptGenerationCard
+        prompt={makePrompt({ status: "set", revision: 4 })}
+        dirty
+        guidance={"x".repeat(MAX_PROMPT_GUIDANCE_BYTES + 1)}
+        steeringNotice={null}
+        busy={false}
+        loading={false}
+        generating={false}
+        steeringBusy={false}
+        onGuidanceChange={vi.fn()}
+        onGenerate={vi.fn()}
+        onSteer={vi.fn()}
+      />,
+    );
+    expect(setDirtyHtml).toContain("Regenerate prompt");
+    expect(setDirtyHtml).toContain("Uses your saved prompt (rev 4)");
+    expect(setDirtyHtml).toContain("over limit");
+    expect(setDirtyHtml).toContain("disabled=\"\"");
+  });
+
+  it("renders sky drafting banner with guidance preview and steering mode card while pendingGeneration is set", () => {
+    const pending = makePrompt({
+      pendingGeneration: {
+        generationId: "gen-sys-1",
+        startedAtMs: 1_700_000_001_000,
+        guidance: "Shorter replies, warmer tone",
+      },
+    });
+    const descriptor = getPromptBannerDescriptor(pending);
+    expect(descriptor.tone).toBe("sky");
+    expect(descriptor.label).toBe("Drafting prompt in background…");
+    expect(descriptor.detail).toContain("system session");
+    expect(descriptor.detail).toContain("Shorter replies, warmer tone");
+
+    const tabHtml = renderToStaticMarkup(
+      <BotPromptTab
+        role="Research"
+        prompt={pending}
+        draft={pending.body}
+        loading={false}
+        error={null}
+        notice={null}
+        conflict={null}
+        unsavedPending={false}
+        busy={false}
+        guidance="Keep bullets crisp"
+        steeringNotice="Steering sent"
+        onDraftChange={vi.fn()}
+        onRetryLoad={vi.fn()}
+        onDismissError={vi.fn()}
+        onLoadLatest={vi.fn()}
+        onKeepDraft={vi.fn()}
+        onKeepEditing={vi.fn()}
+        onDiscard={vi.fn()}
+      />,
+    );
+    expect(tabHtml).toContain("Drafting prompt in background…");
+    expect(tabHtml).toContain("var(--pastel-sky)");
+    expect(tabHtml).toContain("var(--pastel-sky-border)");
+    expect(tabHtml).toContain("var(--pastel-sky-ink)");
+    expect(tabHtml).toContain("Shorter replies, warmer tone");
+    expect(tabHtml).toContain("Steer this draft");
+    expect(tabHtml).toContain("Send steering");
+    expect(tabHtml).toContain("Steering sent");
+    expect(tabHtml).toContain("var(--pastel-mint)");
+  });
+
+  it("renders lastGenerationError in rose pastel when not actively generating", () => {
+    const failedPrompt = makePrompt({
+      pendingGeneration: null,
+      lastGenerationError: "Model timed out while drafting prompt.",
+    });
+    const html = renderToStaticMarkup(
+      <BotPromptTab
+        role="Research"
+        prompt={failedPrompt}
+        draft={failedPrompt.body}
+        loading={false}
+        error={null}
+        notice={null}
+        conflict={null}
+        unsavedPending={false}
+        busy={false}
+        onDraftChange={vi.fn()}
+        onRetryLoad={vi.fn()}
+        onDismissError={vi.fn()}
+        onLoadLatest={vi.fn()}
+        onKeepDraft={vi.fn()}
+        onKeepEditing={vi.fn()}
+        onDiscard={vi.fn()}
+      />,
+    );
+    expect(html).toContain('data-testid="prompt-generation-error"');
+    expect(html).toContain("Model timed out while drafting prompt.");
+    expect(html).toContain("var(--pastel-rose)");
+    expect(html).toContain("Regenerate prompt");
+
+    const stillGeneratingHtml = renderToStaticMarkup(
+      <BotPromptTab
+        role="Research"
+        prompt={{
+          ...failedPrompt,
+          pendingGeneration: { generationId: "gen-2", startedAtMs: 1_700_000_002_000 },
+        }}
+        draft={failedPrompt.body}
+        loading={false}
+        error={null}
+        notice={null}
+        conflict={null}
+        unsavedPending={false}
+        busy={false}
+        onDraftChange={vi.fn()}
+        onRetryLoad={vi.fn()}
+        onDismissError={vi.fn()}
+        onLoadLatest={vi.fn()}
+        onKeepDraft={vi.fn()}
+        onKeepEditing={vi.fn()}
+        onDiscard={vi.fn()}
+      />,
+    );
+    expect(stillGeneratingHtml).not.toContain('data-testid="prompt-generation-error"');
+  });
+
+  it("reconciles background refresh cleanly for untouched drafts and raises conflict for dirty drafts", () => {
+    const prev = makePrompt({
+      body: "Original prompt",
+      revision: 2,
+      pendingGeneration: { generationId: "gen-sys-9", startedAtMs: 100 },
+    });
+    const latest = makePrompt({
+      body: "Newly drafted prompt",
+      origin: "agent",
+      revision: 3,
+      pendingGeneration: null,
+    });
+
+    const cleanResult = reconcilePromptRefresh(prev, "Original prompt", latest);
+    expect(cleanResult.prompt).toEqual(latest);
+    expect(cleanResult.draft).toBe("Newly drafted prompt");
+    expect(cleanResult.conflict).toBeNull();
+    expect(cleanResult.notice).toBe("Prompt updated in background");
+    expect(cleanResult.clearSteeringNotice).toBe(true);
+
+    const dirtyResult = reconcilePromptRefresh(prev, "My unsaved draft", latest);
+    expect(dirtyResult.prompt).toEqual(prev);
+    expect(dirtyResult.draft).toBe("My unsaved draft");
+    expect(dirtyResult.conflict).toEqual(latest);
+    expect(dirtyResult.notice).toBeNull();
+    expect(dirtyResult.clearSteeringNotice).toBe(true);
+
+    const sameRevError = makePrompt({
+      body: "Original prompt",
+      revision: 2,
+      pendingGeneration: null,
+      lastGenerationError: "Generation failed",
+    });
+    const dirtySameRev = reconcilePromptRefresh(prev, "My unsaved draft", sameRevError);
+    expect(dirtySameRev.prompt).toEqual(sameRevError);
+    expect(dirtySameRev.draft).toBe("My unsaved draft");
+    expect(dirtySameRev.conflict).toBeNull();
+    expect(dirtySameRev.clearSteeringNotice).toBe(true);
+  });
+
+  it("sends generateBotPrompt and surfaces 409 conflict code via AgentPromptConflictError", async () => {
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+    const makeJwt = () =>
+      `e30.${btoa(JSON.stringify({ exp: futureExp }))}.sig`;
+    setTokensFromResponse({
+      access_token: makeJwt(),
+      id_token: makeJwt(),
+      refresh_token: "refresh-token",
+      expires_in: 3600,
+    });
+
+    const pending = makePrompt({
+      revision: 3,
+      pendingGeneration: {
+        generationId: "gen-bg-1",
+        startedAtMs: 1_700_000_010_000,
+        guidance: "Concise",
+      },
+    });
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          prompt: pending,
+          generationId: "gen-bg-1",
+          outletId: "system",
+          duplicate: false,
+        }),
+        { status: 202, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await workspaceApi.generateBotPrompt("bot-1", {
+      expectedRevision: 3,
+      guidance: "Concise",
+    });
+    expect(res.generationId).toBe("gen-bg-1");
+    expect(res.prompt.pendingGeneration?.generationId).toBe("gen-bg-1");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/workspace/bots/bot-1/prompt/generate",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ expectedRevision: 3, guidance: "Concise" }),
+      }),
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: "A prompt update is already running.",
+          code: "generation_in_progress",
+          current: pending,
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    await expect(
+      workspaceApi.generateBotPrompt("bot-1", { expectedRevision: 3 }),
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        isAgentPromptConflictError(err) &&
+        err instanceof AgentPromptConflictError &&
+        err.code === "generation_in_progress" &&
+        err.current.pendingGeneration?.generationId === "gen-bg-1"
+      );
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ accepted: true, generationId: "gen-bg-1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    const steerRes = await workspaceApi.steerGeneration("gen-bg-1", "Keep it brief");
+    expect(steerRes).toEqual({ accepted: true, generationId: "gen-bg-1" });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/v1/workspace/generations/gen-bg-1/steer",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ text: "Keep it brief" }),
+      }),
+    );
   });
 });

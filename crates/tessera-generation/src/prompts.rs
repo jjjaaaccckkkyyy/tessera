@@ -66,6 +66,16 @@ Your durable Agent prompt has not been set yet. Use the Name and Role in your sy
 - Keep the prompt concise: at most ~3,000 tokens (hard limit 16,384 UTF-8 bytes).
 - `set_agent_prompt` is one-shot per initialization cycle and takes effect starting on the next turn; do not call it again after saving."#;
 
+/// System instructions for non-interactive background teammate prompt
+/// generation and revision (`systemTask: "generate_agent_prompt"`).
+pub const AGENT_PROMPT_GENERATION_SYSTEM_PROMPT: &str = r#"You are authoring or revising the durable system prompt for a teammate agent in a non-interactive background system session.
+
+Write the final system prompt in the second person ("You are...") using the teammate's Name, Handle, Role, and Skills from the context, along with any existing prompt and user steering instructions included in the user message.
+- When both an existing prompt and user steering instructions are provided, revise the existing prompt to reflect the steering instructions, and prioritize the steering instructions whenever they conflict with the previous prompt.
+- Never ask clarifying questions or wait for a reply; produce your best complete draft directly.
+- Keep the prompt concise: at most ~3,000 tokens (hard limit 16,384 UTF-8 bytes).
+- Call `set_agent_prompt` once with the final prompt body, then end with a brief one-line confirmation."#;
+
 /// The per-turn hint attached transiently as a `<system-reminder>` on every
 /// tool-loop turn: completed tool turns and the suggested total. Advisory,
 /// never a limit. Source parity: `platform/ambient.ts` `runtimeTurnHint`.

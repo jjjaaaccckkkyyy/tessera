@@ -761,7 +761,7 @@ async fn attempt_inline<R: Responder>(
         Utc::now().timestamp_millis(),
     ) {
         log::warn!(bound:?; "stale envelope dropped");
-        let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
+        let body = failed_body(envelope, STALE_ENVELOPE_DROPPED);
         settle_without_generation(
             shared,
             envelope,
@@ -779,7 +779,7 @@ async fn attempt_inline<R: Responder>(
             cap = DELIVERY_CAP;
             "message past the delivery cap — settled without generating; the queue-side redrive owns the DLQ audit copy"
         );
-        let body = CallbackBody::failed(envelope, DELIVERY_CAP_EXCEEDED);
+        let body = failed_body(envelope, DELIVERY_CAP_EXCEEDED);
         settle_without_generation(
             shared,
             envelope,
@@ -837,7 +837,7 @@ async fn attempt_claimed<R: Responder>(params: ClaimedAttempt<'_, R>) {
         Utc::now().timestamp_millis(),
     ) {
         log::warn!(bound:?; "stale envelope dropped");
-        let body = CallbackBody::failed(envelope, STALE_ENVELOPE_DROPPED);
+        let body = failed_body(envelope, STALE_ENVELOPE_DROPPED);
         settle_without_generation(
             shared,
             envelope,
@@ -856,7 +856,7 @@ async fn attempt_claimed<R: Responder>(params: ClaimedAttempt<'_, R>) {
             cap = DELIVERY_CAP;
             "message past the delivery cap — settled without generating; the queue-side redrive owns the DLQ audit copy"
         );
-        let body = CallbackBody::failed(envelope, DELIVERY_CAP_EXCEEDED);
+        let body = failed_body(envelope, DELIVERY_CAP_EXCEEDED);
         settle_without_generation(
             shared,
             envelope,
@@ -1056,26 +1056,30 @@ async fn run_generation<R: Responder>(
     };
 
     let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
-    let loaded_context = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            stream.abort().await;
-            release_tail(shared, receipt, hold).await;
-            return;
-        }
-        res = shared.context_loader.load(&key) => match res {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                log::warn!(
-                    error:%,
-                    session_id = key.session_id;
-                    "post-SQS context load failed — aborting outlet stream and abandoning SQS message"
-                );
+    let loaded_context = if envelope.is_system_task() {
+        crate::context::LoadedContext::empty(key)
+    } else {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
                 stream.abort().await;
                 release_tail(shared, receipt, hold).await;
                 return;
             }
-        },
+            res = shared.context_loader.load(&key) => match res {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    log::warn!(
+                        error:%,
+                        session_id = key.session_id;
+                        "post-SQS context load failed — aborting outlet stream and abandoning SQS message"
+                    );
+                    stream.abort().await;
+                    release_tail(shared, receipt, hold).await;
+                    return;
+                }
+            },
+        }
     };
 
     let emitter = stream.emitter();
@@ -1126,7 +1130,7 @@ async fn run_generation<R: Responder>(
             span_context,
         })) => {
             log::warn!(error:%, generation_ms; "deterministic agent failure");
-            let body = CallbackBody::failed(envelope, &error);
+            let body = failed_body(envelope, &error);
             settle::settle(
                 shared,
                 settle::SettleContext {
@@ -1195,4 +1199,23 @@ async fn delivered_with_usage<R>(
         }
     }
     CallbackBody::delivered(envelope, reply.reply_text, extra)
+}
+
+fn failed_body(envelope: &Envelope, error: &str) -> CallbackBody {
+    let mut body = CallbackBody::failed(envelope, error);
+    if envelope.system_task() == Some(tessera_core::types::SystemTask::GenerateAgentPrompt) {
+        body.extra.insert(
+            "systemTask".into(),
+            Value::String(
+                tessera_core::types::SystemTask::GenerateAgentPrompt
+                    .as_str()
+                    .to_owned(),
+            ),
+        );
+        if let Some(bot_id) = envelope.bot_id() {
+            body.extra
+                .insert("botId".into(), Value::String(bot_id.to_owned()));
+        }
+    }
+    body
 }

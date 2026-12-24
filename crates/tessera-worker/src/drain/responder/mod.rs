@@ -7,8 +7,8 @@ mod tools;
 
 use settler::{Provenance, build_delivered_extra, last_error_message, map_generation_error};
 use tools::{
-    AgentPromptToolExecutor, CombinedExecutor, FetchExecutor, MidTurnSteering, SearchExecutor,
-    drain_boundary, record_tool_calls, tool_spec_from_definition, usage_frame,
+    AgentPromptToolExecutor, AgentPromptToolMode, CombinedExecutor, FetchExecutor, MidTurnSteering,
+    SearchExecutor, drain_boundary, record_tool_calls, tool_spec_from_definition, usage_frame,
 };
 
 use std::future::Future;
@@ -371,6 +371,26 @@ impl Responder for GenerationResponder {
         use crate::generation::{Turn, prompts};
         use crate::observability::{InferenceLeg, LegOutcome};
 
+        let system_task = envelope.system_task();
+        let is_prompt_gen =
+            system_task == Some(tessera_core::types::SystemTask::GenerateAgentPrompt);
+        let bg_bot_id = if is_prompt_gen {
+            Some(envelope.bot_id().ok_or_else(|| {
+                AttemptError::permanent("missing botId for generate_agent_prompt system task")
+            })?)
+        } else {
+            None
+        };
+        let bg_store = if is_prompt_gen {
+            Some(self.agent_prompts.as_ref().ok_or_else(|| {
+                AttemptError::permanent(
+                    "agent prompt store not configured for generate_agent_prompt",
+                )
+            })?)
+        } else {
+            None
+        };
+
         let resolved = crate::generation::resolve(envelope, &self.config);
         // Every selected leg needs its key up front, like the source agent
         // guard; without one every attempt on that service would 401.
@@ -379,17 +399,65 @@ impl Responder for GenerationResponder {
             self.config.has_openrouter_key.then_some("configured"),
             self.config.has_isoquant_key.then_some("configured"),
         ) {
+            if let (Some(store), Some(bot_id)) = (bg_store, bg_bot_id) {
+                let _ = clear_bg_failure(store, envelope, bot_id, &missing).await;
+            }
             return Err(AttemptError::permanent(missing));
         }
         if resolved.routes.is_empty() {
+            if let (Some(store), Some(bot_id)) = (bg_store, bg_bot_id) {
+                let _ = clear_bg_failure(store, envelope, bot_id, "no inference routes").await;
+            }
             return Err(AttemptError::permanent("no inference routes"));
         }
-        let (agent_prompt_body, agent_prompt_provenance, agent_prompt_tool) = match (
-            envelope.bot_id(),
-            self.agent_prompts.as_ref(),
-        ) {
-            (Some(bot_id), Some(store)) => {
-                let record = store.get(envelope.agent_id(), bot_id).await.map_err(|err| {
+        let mut bg_saved_revision: Option<std::sync::Arc<std::sync::Mutex<Option<u64>>>> = None;
+        let (agent_prompt_body, agent_prompt_provenance, agent_prompt_tool) = if is_prompt_gen {
+            let store = bg_store.expect("checked above");
+            let bot_id = bg_bot_id.expect("checked above");
+            let record = store
+                .get(envelope.agent_id(), bot_id)
+                .await
+                .map_err(|err| {
+                    log::warn!(
+                        error:% = err,
+                        agent_id = envelope.agent_id(),
+                        bot_id;
+                        "agent prompt load failed — failing attempt retryably for SQS redelivery"
+                    );
+                    AttemptError::Retryable(format!("agent prompt load failed: {err}"))
+                })?;
+            let matches_pending = record
+                .pending_generation
+                .as_ref()
+                .is_some_and(|p| p.generation_id == envelope.generation_id());
+            if !matches_pending {
+                let mut extra = system_task_extra(bot_id);
+                extra.insert("superseded".into(), Value::Bool(true));
+                return Ok(Reply {
+                    reply_text: "Prompt generation superseded.".into(),
+                    extra,
+                    span_context: None,
+                });
+            }
+            let saved_revision = std::sync::Arc::new(std::sync::Mutex::new(None));
+            bg_saved_revision = Some(saved_revision.clone());
+            (
+                None,
+                None,
+                Some(AgentPromptToolExecutor {
+                    store: store.clone(),
+                    owner_id: envelope.agent_id().to_owned(),
+                    bot_id: bot_id.to_owned(),
+                    mode: AgentPromptToolMode::BackgroundGeneration {
+                        generation_id: envelope.generation_id().to_owned(),
+                        saved_revision,
+                    },
+                }),
+            )
+        } else {
+            match (envelope.bot_id(), self.agent_prompts.as_ref()) {
+                (Some(bot_id), Some(store)) => {
+                    let record = store.get(envelope.agent_id(), bot_id).await.map_err(|err| {
                         log::warn!(
                             error:% = err,
                             agent_id = envelope.agent_id(),
@@ -398,39 +466,48 @@ impl Responder for GenerationResponder {
                         );
                         AttemptError::Retryable(format!("agent prompt load failed: {err}"))
                     })?;
-                match record.status {
-                    tessera_core::types::AgentPromptStatus::Set => {
-                        if record.body.trim().is_empty() {
-                            (None, None, None)
-                        } else {
-                            let prov = record.origin.map(|origin| {
-                                crate::observability::AgentPromptProvenance::from_body(
-                                    origin,
-                                    record.revision,
-                                    &record.body,
-                                )
-                            });
-                            (Some(record.body), prov, None)
+                    match record.status {
+                        tessera_core::types::AgentPromptStatus::Set => {
+                            if record.body.trim().is_empty() {
+                                (None, None, None)
+                            } else {
+                                let prov = record.origin.map(|origin| {
+                                    crate::observability::AgentPromptProvenance::from_body(
+                                        origin,
+                                        record.revision,
+                                        &record.body,
+                                    )
+                                });
+                                (Some(record.body), prov, None)
+                            }
                         }
-                    }
-                    tessera_core::types::AgentPromptStatus::Uninitialized => {
-                        if envelope.allow_agent_prompt_setup() {
-                            (
-                                Some(prompts::AGENT_PROMPT_SETUP_GUIDANCE.to_owned()),
-                                None,
-                                Some(AgentPromptToolExecutor {
-                                    store: store.clone(),
-                                    owner_id: envelope.agent_id().to_owned(),
-                                    bot_id: bot_id.to_owned(),
-                                }),
-                            )
-                        } else {
-                            (None, None, None)
+                        tessera_core::types::AgentPromptStatus::Uninitialized => {
+                            let generation_active =
+                                record.pending_generation.as_ref().is_some_and(|p| {
+                                    !p.is_stale(
+                                        tessera_core::types::now_epoch_ms(),
+                                        tessera_core::types::PROMPT_GENERATION_STALE_MS,
+                                    )
+                                });
+                            if envelope.allow_agent_prompt_setup() && !generation_active {
+                                (
+                                    Some(prompts::AGENT_PROMPT_SETUP_GUIDANCE.to_owned()),
+                                    None,
+                                    Some(AgentPromptToolExecutor {
+                                        store: store.clone(),
+                                        owner_id: envelope.agent_id().to_owned(),
+                                        bot_id: bot_id.to_owned(),
+                                        mode: AgentPromptToolMode::FirstChatSetup,
+                                    }),
+                                )
+                            } else {
+                                (None, None, None)
+                            }
                         }
                     }
                 }
+                _ => (None, None, None),
             }
-            _ => (None, None, None),
         };
         // Source parity: `agent.ts` `gordon` — the SQS delivery count is the
         // attempt number across redeliveries; off the queue it stays
@@ -481,12 +558,19 @@ impl Responder for GenerationResponder {
             .traceparent()
             .and_then(crate::envelope::parse_traceparent);
         let attachment_summaries = envelope.attachment_summaries();
+        let trace_session_id = bg_bot_id
+            .map(tessera_core::types::prompt_generation_session_id)
+            .unwrap_or_else(|| envelope.session_id().to_owned());
         let attempt = self
             .tracer
             .begin_attempt(&crate::observability::AttemptStart {
                 agent_id: envelope.agent_id(),
-                session_id: envelope.session_id(),
-                interface_id: envelope.interface_id(),
+                session_id: &trace_session_id,
+                interface_id: if is_prompt_gen {
+                    tessera_core::types::SYSTEM_INTERFACE_ID
+                } else {
+                    envelope.interface_id()
+                },
                 outlet_service: envelope.outlet_service(),
                 agent_name: envelope.agent_name(),
                 generation_id: envelope.generation_id(),
@@ -501,76 +585,92 @@ impl Responder for GenerationResponder {
                 parent: ferry.as_ref(),
             });
 
-        // The MCP binding for this push: registry refresh (catalog-backed),
-        // inline servers, and the filter chain. Unreachable or refused
-        // servers degrade to unbound tools with a WARN; the push proceeds.
-        let bound = match &self.mcp {
-            Some(handle) => handle.bind_for(envelope).await,
-            None => crate::generation::mcp::BoundTools::default(),
-        };
-        // The search binding for this push: allowlist filtering, ask
-        // resolution, the content gate, and per-entry capability checks.
-        // Soft-unbinds degrade to no search tool with a WARN; the push
-        // proceeds.
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let (bound_search, search_warnings) = match &self.search {
-            Some(state) => crate::generation::search::bind_search(&state.config, envelope, now_ms),
-            None => (None, Vec::new()),
-        };
-        crate::generation::search::log_bind_warnings(&search_warnings);
-        // The fetch binding for this push: `off` unbinds, unset fields follow
-        // the bundle default, methods narrow and over-cap limits clamp with a
-        // WARN each.
-        let (bound_fetch, fetch_warnings) = match &self.fetch {
-            Some(state) => crate::generation::fetch::bind_fetch(&state.config, envelope),
-            None => (None, Vec::new()),
-        };
-        crate::generation::search::log_bind_warnings(&fetch_warnings);
-        // The working-lines tool rides first so the model registers its
-        // first batch before any other work; without the tasks seam it is
-        // not offered at all.
-        let mut tools = bound.definitions();
-        let task = self
-            .tasks
-            .as_ref()
-            .map(|registry| crate::task::TaskToolExecutor::new(registry.clone(), envelope));
-        if task.is_some() {
-            tools.insert(0, crate::task::register_task_tool_spec());
-        }
-        if agent_prompt_tool.is_some() {
-            tools.push(tessera_core::tools::set_agent_prompt_tool_spec());
-        }
-        // The working-line tool rides beside the other built-ins when the
-        // tasks seam is wired and reporting resolves on for the push: the
-        // knob wins, and `reportPlan: false` opts the push out.
-        let report_plan_opt_out = envelope
-            .json()
-            .get("reportPlan")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false);
-        if task.is_some() && self.report_plan_enabled && !report_plan_opt_out {
-            tools.push(crate::generation::plan::report_plan_tool_spec());
-        }
-        if let Some(bound) = bound_search.as_ref() {
-            let definition = crate::generation::search::search_tool_definition(bound.with_content);
-            match tool_spec_from_definition(&definition) {
-                Some(spec) => tools.push(spec),
-                None => log::warn!(
-                    generation_id = envelope.generation_id();
-                    "search tool definition unparseable — the push proceeds without web_search"
-                ),
+        // Background prompt generation offers only `set_agent_prompt` and skips
+        // MCP, search, fetch, `register_task`, and `report_plan`.
+        let (bound, bound_search, bound_fetch, task, tools) = if is_prompt_gen {
+            (
+                crate::generation::mcp::BoundTools::default(),
+                None,
+                None,
+                None,
+                vec![tessera_core::tools::set_agent_prompt_tool_spec()],
+            )
+        } else {
+            // The MCP binding for this push: registry refresh (catalog-backed),
+            // inline servers, and the filter chain. Unreachable or refused
+            // servers degrade to unbound tools with a WARN; the push proceeds.
+            let bound = match &self.mcp {
+                Some(handle) => handle.bind_for(envelope).await,
+                None => crate::generation::mcp::BoundTools::default(),
+            };
+            // The search binding for this push: allowlist filtering, ask
+            // resolution, the content gate, and per-entry capability checks.
+            // Soft-unbinds degrade to no search tool with a WARN; the push
+            // proceeds.
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let (bound_search, search_warnings) = match &self.search {
+                Some(state) => {
+                    crate::generation::search::bind_search(&state.config, envelope, now_ms)
+                }
+                None => (None, Vec::new()),
+            };
+            crate::generation::search::log_bind_warnings(&search_warnings);
+            // The fetch binding for this push: `off` unbinds, unset fields follow
+            // the bundle default, methods narrow and over-cap limits clamp with a
+            // WARN each.
+            let (bound_fetch, fetch_warnings) = match &self.fetch {
+                Some(state) => crate::generation::fetch::bind_fetch(&state.config, envelope),
+                None => (None, Vec::new()),
+            };
+            crate::generation::search::log_bind_warnings(&fetch_warnings);
+            // The working-lines tool rides first so the model registers its
+            // first batch before any other work; without the tasks seam it is
+            // not offered at all.
+            let mut tools = bound.definitions();
+            let task = self
+                .tasks
+                .as_ref()
+                .map(|registry| crate::task::TaskToolExecutor::new(registry.clone(), envelope));
+            if task.is_some() {
+                tools.insert(0, crate::task::register_task_tool_spec());
             }
-        }
-        if bound_fetch.is_some() {
-            let definition = crate::generation::fetch::fetch_tool_definition();
-            match tool_spec_from_definition(&definition) {
-                Some(spec) => tools.push(spec),
-                None => log::warn!(
-                    generation_id = envelope.generation_id();
-                    "fetch tool definition unparseable — the push proceeds without web_fetch"
-                ),
+            if agent_prompt_tool.is_some() {
+                tools.push(tessera_core::tools::set_agent_prompt_tool_spec());
             }
-        }
+            // The working-line tool rides beside the other built-ins when the
+            // tasks seam is wired and reporting resolves on for the push: the
+            // knob wins, and `reportPlan: false` opts the push out.
+            let report_plan_opt_out = envelope
+                .json()
+                .get("reportPlan")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false);
+            if task.is_some() && self.report_plan_enabled && !report_plan_opt_out {
+                tools.push(crate::generation::plan::report_plan_tool_spec());
+            }
+            if let Some(bound) = bound_search.as_ref() {
+                let definition =
+                    crate::generation::search::search_tool_definition(bound.with_content);
+                match tool_spec_from_definition(&definition) {
+                    Some(spec) => tools.push(spec),
+                    None => log::warn!(
+                        generation_id = envelope.generation_id();
+                        "search tool definition unparseable — the push proceeds without web_search"
+                    ),
+                }
+            }
+            if bound_fetch.is_some() {
+                let definition = crate::generation::fetch::fetch_tool_definition();
+                match tool_spec_from_definition(&definition) {
+                    Some(spec) => tools.push(spec),
+                    None => log::warn!(
+                        generation_id = envelope.generation_id();
+                        "fetch tool definition unparseable — the push proceeds without web_fetch"
+                    ),
+                }
+            }
+            (bound, bound_search, bound_fetch, task, tools)
+        };
         let compaction_routes = self
             .config
             .compaction_inference_routing
@@ -608,93 +708,119 @@ impl Responder for GenerationResponder {
             compaction_timeout_ms: self.config.compaction_timeout_ms,
             compaction_routes,
         };
-        let exchanges = context
-            .context
-            .messages
-            .iter()
-            .map(|message| (message.role.as_str().to_owned(), message.text.clone()))
-            .collect::<Vec<_>>();
-        let summary = context.context.summary;
-        let exchange_refs = exchanges
-            .iter()
-            .map(|(role, text)| (role.as_str(), text.as_str()))
-            .collect::<Vec<_>>();
-        // The served stack. The header stays fixed for the attempt: ambient is
-        // unconditional and mid-array by construction.
-        let served = self
-            .prompts
-            .resolve(
-                envelope.agent_name(),
-                envelope.system_prompt_template().as_ref(),
-            )
-            .await;
-        log::debug!(
-            context_messages = exchanges.len(),
-            has_summary = !summary.is_empty(),
-            tool_count = tools.len(),
-            core_name:% = served.core.name,
-            core_version = served.core.version;
-            "responder context and prompts prepared"
-        );
-        let header = prompts::ambient_time_header(chrono::Utc::now());
-        let ambient = prompts::ambient_block(&header, envelope.ambient());
-        let assembled = prompts::assemble_with_anchors(
-            &served.core.body,
-            Some(served.persona.body.as_str()),
-            Some(served.tools_guide.body.as_str()),
-            &served.identity.body,
-            agent_prompt_body.as_deref(),
-            envelope.system_message(),
-            &summary,
-            &exchange_refs,
-            &ambient,
-            envelope.prompt(),
-            !tools.is_empty(),
-        );
+        let served = if is_prompt_gen {
+            crate::generation::PromptSource::bundled()
+                .resolve(envelope.agent_name(), None)
+                .await
+        } else {
+            self.prompts
+                .resolve(
+                    envelope.agent_name(),
+                    envelope.system_prompt_template().as_ref(),
+                )
+                .await
+        };
         let envelope_attachments = envelope.attachments();
-        let rendered_user = crate::generation::render_user_content(
+        let rendered_user = match crate::generation::render_user_content(
             envelope.prompt(),
             envelope_attachments.as_deref(),
-        )
-        .map_err(|error| AttemptError::Permanent {
-            message: error.to_string(),
-            span_context: attempt.span_context(),
-        })?;
-        let mut prompt_parts = Vec::new();
-        prompt_parts.push(crate::generation::UserContentPart::Text {
-            text: assembled.ambient_part,
-        });
-        match rendered_user {
-            crate::generation::RenderedUserContent::Text(text) => {
-                prompt_parts.push(crate::generation::UserContentPart::Text { text });
+        ) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                let message = error.to_string();
+                if let (Some(store), Some(bot_id)) = (bg_store, bg_bot_id) {
+                    let _ = clear_bg_failure(store, envelope, bot_id, &message).await;
+                }
+                return Err(AttemptError::Permanent {
+                    message,
+                    span_context: attempt.span_context(),
+                });
             }
-            crate::generation::RenderedUserContent::Parts(parts) => {
-                prompt_parts.extend(parts);
+        };
+        let (mut messages, prompt_parts, cache_anchors) = if is_prompt_gen {
+            let mut msgs = vec![Turn::system(prompts::AGENT_PROMPT_GENERATION_SYSTEM_PROMPT)];
+            if let Some(system_message) = envelope
+                .system_message()
+                .filter(|body| !body.trim().is_empty())
+            {
+                msgs.push(Turn::system(system_message.to_owned()));
             }
-        }
-        let cache_anchors = assembled.cache_anchors;
-        // Drop the trailing incoming Human message from `messages`: it rides
-        // once in `GenSpec.prompt` / `GenSpec.prompt_parts`, while `stack_json`
-        // records the complete stack including the ambient reminder and
-        // multimodal parts for tracing.
-        let mut messages: Vec<Turn> = assembled
-            .messages
-            .into_iter()
-            .map(|message| Turn {
-                role: match message.role {
-                    prompts::AssembledRole::System => crate::generation::Role::System,
-                    prompts::AssembledRole::Human => crate::generation::Role::User,
-                    prompts::AssembledRole::Ai => crate::generation::Role::Assistant,
-                },
-                text: message.text,
-            })
-            .collect::<Vec<_>>();
-        if messages
-            .last()
-            .is_some_and(|turn| turn.role == crate::generation::Role::User)
-        {
-            messages.pop();
-        }
+            let parts = match rendered_user {
+                crate::generation::RenderedUserContent::Text(text) => {
+                    vec![crate::generation::UserContentPart::Text { text }]
+                }
+                crate::generation::RenderedUserContent::Parts(parts) => parts,
+            };
+            (msgs, parts, None)
+        } else {
+            let exchanges = context
+                .context
+                .messages
+                .iter()
+                .map(|message| (message.role.as_str().to_owned(), message.text.clone()))
+                .collect::<Vec<_>>();
+            let summary = context.context.summary;
+            let exchange_refs = exchanges
+                .iter()
+                .map(|(role, text)| (role.as_str(), text.as_str()))
+                .collect::<Vec<_>>();
+            log::debug!(
+                context_messages = exchanges.len(),
+                has_summary = !summary.is_empty(),
+                tool_count = tools.len(),
+                core_name:% = served.core.name,
+                core_version = served.core.version;
+                "responder context and prompts prepared"
+            );
+            let header = prompts::ambient_time_header(chrono::Utc::now());
+            let ambient = prompts::ambient_block(&header, envelope.ambient());
+            let assembled = prompts::assemble_with_anchors(
+                &served.core.body,
+                Some(served.persona.body.as_str()),
+                Some(served.tools_guide.body.as_str()),
+                &served.identity.body,
+                agent_prompt_body.as_deref(),
+                envelope.system_message(),
+                &summary,
+                &exchange_refs,
+                &ambient,
+                envelope.prompt(),
+                !tools.is_empty(),
+            );
+            let mut parts = Vec::new();
+            parts.push(crate::generation::UserContentPart::Text {
+                text: assembled.ambient_part,
+            });
+            match rendered_user {
+                crate::generation::RenderedUserContent::Text(text) => {
+                    parts.push(crate::generation::UserContentPart::Text { text });
+                }
+                crate::generation::RenderedUserContent::Parts(extra_parts) => {
+                    parts.extend(extra_parts);
+                }
+            }
+            let mut msgs: Vec<Turn> = assembled
+                .messages
+                .into_iter()
+                .map(|message| Turn {
+                    role: match message.role {
+                        prompts::AssembledRole::System => crate::generation::Role::System,
+                        prompts::AssembledRole::Human => crate::generation::Role::User,
+                        prompts::AssembledRole::Ai => crate::generation::Role::Assistant,
+                    },
+                    text: message.text,
+                })
+                .collect::<Vec<_>>();
+            if msgs
+                .last()
+                .is_some_and(|turn| turn.role == crate::generation::Role::User)
+            {
+                msgs.pop();
+            }
+            (msgs, parts, Some(assembled.cache_anchors))
+        };
+        // Avoid unused mut warning when steering drains into session/resume.
+        let _ = &mut messages;
         let mut session = crate::steering::SteeringSession::default();
         let start_steering = self.drain_steering(envelope, &mut session).await;
         // The mid-generation boundary: after every executed tool round the
@@ -745,7 +871,7 @@ impl Responder for GenerationResponder {
             }));
         }
         let stack_json = serde_json::to_string(&trace_messages).unwrap_or_else(|_| "[]".into());
-        let session_id = format!("{}:{}", envelope.agent_id(), envelope.session_id());
+        let session_id = format!("{}:{trace_session_id}", envelope.agent_id());
         // failed trace; only an asked field set produces them.
         let bounds_json = resolved.bounds.map(|bounds| {
             let mut generation = Map::new();
@@ -787,7 +913,7 @@ impl Responder for GenerationResponder {
             }
         }
         // `attempt_id` is minted fresh per attempt so retried attempts of one push report apart.
-        let plan_reporter = self.report_plan_enabled.then(|| {
+        let plan_reporter = (!is_prompt_gen && self.report_plan_enabled).then(|| {
             crate::generation::plan::PlanReporter::new(
                 emitter.clone(),
                 envelope.agent_id(),
@@ -825,7 +951,7 @@ impl Responder for GenerationResponder {
                 routing: envelope.provider_routing(),
                 idle: resolved.idle,
                 session_id: Some(session_id.clone()),
-                cache_anchors: Some(cache_anchors),
+                cache_anchors,
             };
             log::debug!(
                 narrative = "inference-leg",
@@ -858,20 +984,23 @@ impl Responder for GenerationResponder {
                         cancel: cancel.clone(),
                     })
                 }),
-                mcp: self.mcp.as_ref().map(|handle| {
-                    handle.executor_with_summarizer(
-                        bound.clone(),
-                        crate::generation::ToolResultSummarizer::new(
-                            self.generator.clone(),
-                            crate::generation::SummaryRoute {
-                                service: route.service,
-                                model: route.model.clone(),
-                                routing: envelope.provider_routing(),
-                                temperature: route.temperature,
-                            },
-                        ),
-                    )
-                }),
+                mcp: (!is_prompt_gen)
+                    .then_some(self.mcp.as_ref())
+                    .flatten()
+                    .map(|handle| {
+                        handle.executor_with_summarizer(
+                            bound.clone(),
+                            crate::generation::ToolResultSummarizer::new(
+                                self.generator.clone(),
+                                crate::generation::SummaryRoute {
+                                    service: route.service,
+                                    model: route.model.clone(),
+                                    routing: envelope.provider_routing(),
+                                    temperature: route.temperature,
+                                },
+                            ),
+                        )
+                    }),
             };
             let outcome = tokio::select! {
                 biased;
@@ -1020,6 +1149,9 @@ impl Responder for GenerationResponder {
                 Ok(Err(error)) => {
                     let mapped = map_generation_error(*error);
                     let message = mapped.to_string();
+                    if let (Some(store), Some(bot_id)) = (bg_store, bg_bot_id) {
+                        let _ = clear_bg_failure(store, envelope, bot_id, &message).await;
+                    }
                     attempt
                         .start_generation_at(&route.model, &stack_json, leg_started_at)
                         .finish_failure(&message);
@@ -1066,7 +1198,81 @@ impl Responder for GenerationResponder {
                     } else {
                         crate::generation::Usage::sum_steps(&generated.usage_steps)
                     };
-                    let reply_text = generated.text.trim().to_owned();
+                    let bg_saved_rev = bg_saved_revision
+                        .as_ref()
+                        .and_then(|slot| *slot.lock().expect("saved_revision lock"));
+                    let mut bg_superseded = false;
+                    let mut reply_text = generated.text.trim().to_owned();
+                    if is_prompt_gen {
+                        let store = bg_store.expect("checked above");
+                        let bot_id = bg_bot_id.expect("checked above");
+                        match bg_saved_rev {
+                            Some(rev) => {
+                                if reply_text.is_empty() {
+                                    reply_text = format!("Saved teammate prompt (rev {rev}).");
+                                }
+                            }
+                            None => {
+                                let message = "model finished without calling set_agent_prompt";
+                                bg_superseded =
+                                    clear_bg_failure(store, envelope, bot_id, message).await;
+                                if bg_superseded {
+                                    reply_text = "Prompt generation superseded.".into();
+                                } else {
+                                    if !generated.inference_turns.is_empty() {
+                                        for turn in &generated.inference_turns {
+                                            let input_json = (turn.turn_index == 0)
+                                                .then_some(stack_json.as_str());
+                                            attempt.record_inference_turn(turn, input_json);
+                                        }
+                                    } else {
+                                        attempt
+                                            .start_generation_at(
+                                                &route.model,
+                                                &stack_json,
+                                                leg_started_at,
+                                            )
+                                            .finish_failure(message);
+                                    }
+                                    legs.push(InferenceLeg {
+                                        requested_service: route.service.as_str().into(),
+                                        requested_model: route.model.clone(),
+                                        served_service: Some(route.service.as_str().into()),
+                                        served_model: generated.served_model.clone(),
+                                        served_provider: generated.upstream_provider.clone(),
+                                        request_id: generated.request_id.clone(),
+                                        provider_generation_id: generated.generation_id.clone(),
+                                        fallback_reason: last_error_message(&last_error),
+                                        cost_estimated: leg_usage.cost_estimated,
+                                        outcome: LegOutcome::FailedDeterministic,
+                                        reason: Some(message.into()),
+                                        ttft_ms: leg_ttft_ms,
+                                        input_tokens: leg_usage.input_tokens,
+                                        output_tokens: leg_usage.output_tokens,
+                                        cached_input_tokens: leg_usage.cached_input_tokens,
+                                        reasoning_tokens: leg_usage.reasoning_tokens,
+                                        cost_usd: leg_usage.cost_usd,
+                                        tool_count,
+                                        tool_definition_bytes,
+                                    });
+                                    self.record_steps(
+                                        envelope.generation_id(),
+                                        &generated.usage_steps,
+                                    )
+                                    .await;
+                                    record_tool_calls(&attempt, &generated.tool_calls);
+                                    attempt.set_steering_applied(session.applied().to_vec(), 0);
+                                    attempt.set_terminal_outcome(
+                                        generated.generation_id.clone(),
+                                        None,
+                                    );
+                                    attempt.settle(provenance.failed(&bounds_json, legs, message));
+                                    return Err(AttemptError::permanent(message)
+                                        .with_span_context(attempt.span_context()));
+                                }
+                            }
+                        }
+                    }
                     if reply_text.is_empty() {
                         let message = "generation response has no usable replyText";
                         if !generated.inference_turns.is_empty() {
@@ -1196,7 +1402,7 @@ impl Responder for GenerationResponder {
                             .filter(|c| c.is_finite() && *c >= 0.0);
                         let record = tessera_core::types::UsageRecord {
                             agent_id: envelope.agent_id().to_owned(),
-                            session_id: envelope.session_id().to_owned(),
+                            session_id: trace_session_id.clone(),
                             generation_id: envelope.generation_id().to_owned(),
                             kind: tessera_core::types::UsageRecordKind::Generation,
                             service: Some(route.service.as_str().to_owned()),
@@ -1226,13 +1432,23 @@ impl Responder for GenerationResponder {
                             );
                         }
                     }
-                    let extra = build_delivered_extra(
+                    let mut extra = build_delivered_extra(
                         envelope,
                         &served,
                         &bounds_json,
                         &session,
                         &generated,
                     );
+                    if let Some(bot_id) = bg_bot_id {
+                        for (k, v) in system_task_extra(bot_id) {
+                            extra.insert(k, v);
+                        }
+                        if bg_superseded {
+                            extra.insert("superseded".into(), Value::Bool(true));
+                        } else if let Some(rev) = bg_saved_rev {
+                            extra.insert("agentPromptRevision".into(), Value::from(rev));
+                        }
+                    }
                     record_tool_calls(&attempt, &generated.tool_calls);
                     attempt.set_steering_applied(session.applied().to_vec(), 0);
                     attempt.set_terminal_outcome(
@@ -1277,6 +1493,51 @@ impl Responder for GenerationResponder {
             "generation attempt settled, retryable failure"
         );
         Err(error)
+    }
+}
+
+fn system_task_extra(bot_id: &str) -> Map<String, Value> {
+    let mut extra = Map::new();
+    extra.insert(
+        "systemTask".into(),
+        Value::String(
+            tessera_core::types::SystemTask::GenerateAgentPrompt
+                .as_str()
+                .to_owned(),
+        ),
+    );
+    extra.insert("botId".into(), Value::String(bot_id.to_owned()));
+    extra
+}
+
+async fn clear_bg_failure(
+    store: &crate::agent_prompt::AgentPromptStore,
+    envelope: &Envelope,
+    bot_id: &str,
+    err_msg: &str,
+) -> bool {
+    match store
+        .clear_generation_failed(
+            envelope.agent_id(),
+            bot_id,
+            envelope.generation_id(),
+            err_msg,
+            tessera_core::types::now_epoch_ms(),
+        )
+        .await
+    {
+        Ok(None) => true,
+        Ok(Some(_)) => false,
+        Err(store_err) => {
+            log::warn!(
+                error:% = store_err,
+                agent_id = envelope.agent_id(),
+                bot_id,
+                generation_id = envelope.generation_id();
+                "failed to clear pending prompt generation state"
+            );
+            false
+        }
     }
 }
 
