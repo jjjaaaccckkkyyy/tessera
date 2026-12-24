@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Plus, Trash2, X } from "lucide-react";
+import { isAgentPromptConflictError, workspaceApi } from "../api/client";
 import { listOAuthSessions, revokeOAuthSession } from "../auth/oauthFlow";
 import type {
   ActiveRefreshFamily,
+  AgentPromptResponse,
   BotInput,
   BotRecord,
   BotSkill,
@@ -14,6 +16,13 @@ import type {
 } from "../types/api";
 import { BOT_COLOR_SWATCHES, deriveBotHandle } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
+import {
+  BotPromptTab,
+  DEFAULT_AGENT_PROMPT_MAX_BYTES,
+  InitialPromptDisclosure,
+  PromptResetFooter,
+  utf8ByteLength,
+} from "./BotPromptSection";
 import { ErrorBanner } from "./ErrorBanner";
 
 function ModalShell({
@@ -95,6 +104,9 @@ export function BotFormModal({
   bot,
   existingBots = [],
   me,
+  initialTab = "details",
+  initialPromptDraft,
+  initialPromptError = null,
   onSave,
   onDelete,
   onClose,
@@ -102,10 +114,18 @@ export function BotFormModal({
   bot: BotRecord | null;
   existingBots?: BotRecord[];
   me: WorkspaceMe | null;
-  onSave: (input: BotInput, botId?: string) => Promise<void>;
+  initialTab?: "details" | "prompt";
+  initialPromptDraft?: string;
+  initialPromptError?: string | null;
+  onSave: (
+    input: BotInput,
+    botId?: string,
+    initialPrompt?: string,
+  ) => Promise<boolean | void>;
   onDelete?: (botId: string) => Promise<void>;
   onClose: () => void;
 }) {
+  const [activeTab, setActiveTab] = useState<"details" | "prompt">(bot ? initialTab : "details");
   const [handle, setHandle] = useState(bot?.handle ?? "");
   const [name, setName] = useState(bot?.name ?? "");
   const [role, setRole] = useState(bot?.role ?? "");
@@ -118,6 +138,188 @@ export function BotFormModal({
   const [routingOpen, setRoutingOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Create-mode optional manual initial prompt
+  const [manualPromptOpen, setManualPromptOpen] = useState(false);
+  const [initialPrompt, setInitialPrompt] = useState("");
+  const initialPromptOverLimit =
+    utf8ByteLength(initialPrompt) > DEFAULT_AGENT_PROMPT_MAX_BYTES;
+
+  // Edit-mode Prompt tab state
+  const [prompt, setPrompt] = useState<AgentPromptResponse | null>(null);
+  const [promptDraft, setPromptDraft] = useState(initialPromptDraft ?? "");
+  const [promptLoading, setPromptLoading] = useState(Boolean(bot));
+  const [promptBusy, setPromptBusy] = useState(false);
+  const [promptError, setPromptError] = useState<string | null>(initialPromptError);
+  const [promptNotice, setPromptNotice] = useState<string | null>(null);
+  const [promptConflict, setPromptConflict] = useState<AgentPromptResponse | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [pendingAction, setPendingAction] = useState<"close" | "tab:details" | null>(null);
+  const promptReqSeqRef = useRef(0);
+  const preserveInitialDraftRef = useRef(initialPromptDraft !== undefined);
+
+  const promptDirty = bot !== null && prompt !== null && promptDraft !== prompt.body;
+  const promptMaxBytes = prompt?.maxBytes || DEFAULT_AGENT_PROMPT_MAX_BYTES;
+  const promptOverLimit = utf8ByteLength(promptDraft) > promptMaxBytes;
+
+  const fetchPrompt = useCallback(
+    async (opts?: { preserveDraft?: boolean }) => {
+      if (!bot) return;
+      const seq = ++promptReqSeqRef.current;
+      setPromptLoading(true);
+      if (!preserveInitialDraftRef.current) {
+        setPromptError(null);
+      }
+      try {
+        const fetched = await workspaceApi.getBotPrompt(bot.botId);
+        if (seq !== promptReqSeqRef.current) return;
+        setPrompt(fetched);
+        if (opts?.preserveDraft || preserveInitialDraftRef.current) {
+          preserveInitialDraftRef.current = false;
+        } else {
+          setPromptDraft(fetched.body);
+          setPromptConflict(null);
+        }
+      } catch (err) {
+        if (seq !== promptReqSeqRef.current) return;
+        setPromptError(err instanceof Error ? err.message : "Failed to load prompt.");
+      } finally {
+        if (seq === promptReqSeqRef.current) {
+          setPromptLoading(false);
+        }
+      }
+    },
+    [bot],
+  );
+
+  useEffect(() => {
+    if (!bot) return;
+    void fetchPrompt({ preserveDraft: preserveInitialDraftRef.current });
+    return () => {
+      promptReqSeqRef.current += 1;
+    };
+  }, [bot, fetchPrompt]);
+
+  const requestClose = () => {
+    if (promptDirty) {
+      setActiveTab("prompt");
+      setPendingAction("close");
+      return;
+    }
+    onClose();
+  };
+
+  const selectTab = (next: "details" | "prompt") => {
+    if (next === activeTab) return;
+    if (activeTab === "prompt" && next === "details" && promptDirty) {
+      setPendingAction("tab:details");
+      return;
+    }
+    setPendingAction(null);
+    setConfirmReset(false);
+    setActiveTab(next);
+    if (next === "prompt" && !promptDirty) {
+      setPromptNotice(null);
+      void fetchPrompt();
+    }
+  };
+
+  const handleKeepEditing = () => {
+    setPendingAction(null);
+  };
+
+  const handleDiscardChanges = () => {
+    const action = pendingAction;
+    setPendingAction(null);
+    setConfirmReset(false);
+    setPromptConflict(null);
+    setPromptError(null);
+    setPromptNotice(null);
+    if (prompt) setPromptDraft(prompt.body);
+    if (action === "close") {
+      onClose();
+    } else if (action === "tab:details") {
+      setActiveTab("details");
+    }
+  };
+
+  const handleSavePrompt = async () => {
+    if (!bot || !prompt || promptOverLimit) return;
+    setPromptError(null);
+    setPromptNotice(null);
+    setConfirmReset(false);
+    setPromptBusy(true);
+    try {
+      const saved = await workspaceApi.updateBotPrompt(bot.botId, {
+        body: promptDraft,
+        expectedRevision: prompt.revision,
+      });
+      setPrompt(saved);
+      setPromptDraft(saved.body);
+      setPromptConflict(null);
+      setPendingAction(null);
+      setPromptNotice(
+        saved.body.trim().length === 0
+          ? `Saved blank prompt (rev ${saved.revision}). Auto-setup stays off.`
+          : `Saved prompt (rev ${saved.revision}).`,
+      );
+    } catch (err) {
+      if (isAgentPromptConflictError(err)) {
+        setPromptConflict(err.current);
+      } else {
+        setPromptError(err instanceof Error ? err.message : "Failed to save prompt.");
+      }
+    } finally {
+      setPromptBusy(false);
+    }
+  };
+
+  const handleLoadLatestPrompt = () => {
+    if (!promptConflict) return;
+    setPrompt(promptConflict);
+    setPromptDraft(promptConflict.body);
+    const rev = promptConflict.revision;
+    setPromptConflict(null);
+    setPromptError(null);
+    setPendingAction(null);
+    setPromptNotice(`Loaded latest prompt (rev ${rev}).`);
+  };
+
+  const handleKeepMyDraft = () => {
+    if (!promptConflict) return;
+    setPrompt(promptConflict);
+    const rev = promptConflict.revision;
+    setPromptConflict(null);
+    setPromptError(null);
+    setPromptNotice(`Keeping your draft on top of rev ${rev}. Review and click Save prompt to overwrite.`);
+  };
+
+  const handleConfirmResetPrompt = async () => {
+    if (!bot || !prompt) return;
+    setPromptError(null);
+    setPromptNotice(null);
+    setPromptBusy(true);
+    try {
+      const reset = await workspaceApi.resetBotPrompt(bot.botId, {
+        expectedRevision: prompt.revision,
+      });
+      setPrompt(reset);
+      setPromptDraft(reset.body);
+      setPromptConflict(null);
+      setConfirmReset(false);
+      setPendingAction(null);
+      setPromptNotice("Prompt reset. It will regenerate on your next direct chat.");
+    } catch (err) {
+      setConfirmReset(false);
+      if (isAgentPromptConflictError(err)) {
+        setPromptConflict(err.current);
+      } else {
+        setPromptError(err instanceof Error ? err.message : "Failed to reset prompt.");
+      }
+    } finally {
+      setPromptBusy(false);
+    }
+  };
 
   const addSkill = () => {
     setSkills((prev) => {
@@ -152,6 +354,10 @@ export function BotFormModal({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!bot && initialPromptOverLimit) {
+      setError(`Initial prompt exceeds the ${DEFAULT_AGENT_PROMPT_MAX_BYTES} byte UTF-8 limit.`);
+      return;
+    }
     setError(null);
     setBusy(true);
     try {
@@ -172,10 +378,14 @@ export function BotFormModal({
             promptTemplate: s.promptTemplate.trim(),
           })),
       };
-      await onSave(payload, bot?.botId);
-      onClose();
+      const maybeInitialPrompt =
+        !bot && initialPrompt.trim().length > 0 ? initialPrompt : undefined;
+      const shouldClose = await onSave(payload, bot?.botId, maybeInitialPrompt);
+      if (shouldClose !== false) {
+        onClose();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save bot.");
+      setError(err instanceof Error ? err.message : "Failed to save teammate.");
     } finally {
       setBusy(false);
     }
@@ -189,65 +399,191 @@ export function BotFormModal({
       await onDelete(bot.botId);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete bot.");
+      setError(err instanceof Error ? err.message : "Failed to delete teammate.");
     } finally {
       setBusy(false);
     }
   };
 
   const formId = "bot-form-modal";
+  const isPromptTab = Boolean(bot) && activeTab === "prompt";
+
   return (
     <ModalShell
       title={bot ? `Edit ${bot.name}` : "New teammate"}
-      onClose={onClose}
+      onClose={requestClose}
       maxWidth="max-w-xl"
       footer={
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            {bot && onDelete && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleDelete()}
-                className="inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-[13px] font-bold transition-colors"
-                style={{
-                  borderColor: "var(--pastel-rose-border)",
-                  backgroundColor: "var(--pastel-rose)",
-                  color: "var(--pastel-rose-ink)",
-                }}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Delete
-              </button>
+        isPromptTab ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <PromptResetFooter
+              confirming={confirmReset}
+              disabled={promptLoading || !prompt || prompt.status === "uninitialized"}
+              busy={promptBusy}
+              onRequestReset={() => setConfirmReset(true)}
+              onCancelReset={() => setConfirmReset(false)}
+              onConfirmReset={() => void handleConfirmResetPrompt()}
+            />
+            {!confirmReset && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={requestClose}
+                  className="pixar-btn rounded-full border px-4 py-2 text-[13px] font-bold"
+                  style={{
+                    borderColor: "var(--border-hairline)",
+                    backgroundColor: "var(--bg-surface)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    promptBusy || promptLoading || !prompt || promptOverLimit || !promptDirty
+                  }
+                  onClick={() => void handleSavePrompt()}
+                  className="pixar-btn pixar-primary rounded-full px-5 py-2 text-[13px] font-bold disabled:opacity-45"
+                >
+                  {promptBusy ? "Saving…" : "Save prompt"}
+                </button>
+              </div>
             )}
           </div>
-          <div className="flex items-center gap-2">
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              {bot && onDelete && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDelete()}
+                  className="inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-[13px] font-bold transition-colors"
+                  style={{
+                    borderColor: "var(--pastel-rose-border)",
+                    backgroundColor: "var(--pastel-rose)",
+                    color: "var(--pastel-rose-ink)",
+                  }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={requestClose}
+                className="pixar-btn rounded-full border px-4 py-2 text-[13px] font-bold"
+                style={{
+                  borderColor: "var(--border-hairline)",
+                  backgroundColor: "var(--bg-surface)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                form={formId}
+                disabled={
+                  busy ||
+                  !name.trim() ||
+                  (bot ? !handle.trim() : initialPromptOverLimit)
+                }
+                className="pixar-btn pixar-primary rounded-full px-5 py-2 text-[13px] font-bold disabled:opacity-45"
+              >
+                {busy ? "Saving…" : bot ? "Save changes" : "Create teammate"}
+              </button>
+            </div>
+          </div>
+        )
+      }
+    >
+      {bot && (
+        <div className="mb-4">
+          <div
+            role="tablist"
+            aria-label="Teammate settings sections"
+            className="inline-flex rounded-full border p-1"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              borderColor: "var(--border-hairline)",
+            }}
+          >
             <button
               type="button"
-              onClick={onClose}
-              className="pixar-btn rounded-full border px-4 py-2 text-[13px] font-bold"
-              style={{
-                borderColor: "var(--border-hairline)",
-                backgroundColor: "var(--bg-surface)",
-                color: "var(--text-secondary)",
-              }}
+              role="tab"
+              aria-selected={activeTab === "details"}
+              onClick={() => selectTab("details")}
+              className="rounded-full px-4 py-1 text-[12.5px] font-bold transition-colors"
+              style={
+                activeTab === "details"
+                  ? {
+                      backgroundColor: "var(--bg-elevated)",
+                      color: "var(--text-primary)",
+                      boxShadow: "var(--shadow-card)",
+                    }
+                  : { color: "var(--text-secondary)" }
+              }
             >
-              Cancel
+              Role &amp; details
             </button>
             <button
-              type="submit"
-              form={formId}
-              disabled={busy || !name.trim() || (bot ? !handle.trim() : false)}
-              className="pixar-btn pixar-primary rounded-full px-5 py-2 text-[13px] font-bold disabled:opacity-45"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "prompt"}
+              onClick={() => selectTab("prompt")}
+              className="inline-flex items-center gap-2 rounded-full px-4 py-1 text-[12.5px] font-bold transition-colors"
+              style={
+                activeTab === "prompt"
+                  ? {
+                      backgroundColor: "var(--bg-elevated)",
+                      color: "var(--text-primary)",
+                      boxShadow: "var(--shadow-card)",
+                    }
+                  : { color: "var(--text-secondary)" }
+              }
             >
-              {busy ? "Saving…" : bot ? "Save changes" : "Create teammate"}
+              Prompt
+              {prompt?.status === "uninitialized" && (
+                <span
+                  aria-label="Pending first-chat setup"
+                  className="h-2 w-2 rounded-full"
+                  style={{ backgroundColor: "var(--status-warn)" }}
+                />
+              )}
             </button>
           </div>
         </div>
-      }
-    >
-      <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
-        {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+      )}
+
+      {isPromptTab ? (
+        <BotPromptTab
+          role={role}
+          prompt={prompt}
+          draft={promptDraft}
+          loading={promptLoading}
+          error={promptError}
+          notice={promptNotice}
+          conflict={promptConflict}
+          unsavedPending={pendingAction !== null}
+          busy={promptBusy}
+          onDraftChange={(next) => {
+            setPromptDraft(next);
+            if (promptNotice) setPromptNotice(null);
+          }}
+          onRetryLoad={() => void fetchPrompt()}
+          onDismissError={() => setPromptError(null)}
+          onLoadLatest={handleLoadLatestPrompt}
+          onKeepDraft={handleKeepMyDraft}
+          onKeepEditing={handleKeepEditing}
+          onDiscard={handleDiscardChanges}
+        />
+      ) : (
+        <form id={formId} onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
+          {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
 
         <div className="flex items-center gap-3.5">
           <BotAvatar name={name || handle || "B"} color={avatarColor} size="lg" />
@@ -338,6 +674,17 @@ export function BotFormModal({
             style={inputStyle}
           />
         </div>
+
+        {!bot && (
+          <InitialPromptDisclosure
+            open={manualPromptOpen}
+            value={initialPrompt}
+            maxBytes={DEFAULT_AGENT_PROMPT_MAX_BYTES}
+            role={role}
+            onToggle={() => setManualPromptOpen((v) => !v)}
+            onChange={setInitialPrompt}
+          />
+        )}
 
         <div className="space-y-2">
           <div className="flex items-center justify-between">
@@ -528,6 +875,7 @@ export function BotFormModal({
           )}
         </div>
       </form>
+      )}
     </ModalShell>
   );
 }
