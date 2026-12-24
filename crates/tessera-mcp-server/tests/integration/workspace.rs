@@ -717,6 +717,8 @@ async fn direct_thread_persists_pending_prompt_and_merges_context_on_reload() {
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0]["sessionId"], thread_id);
     assert_eq!(captured[0]["interfaceId"], "web");
+    assert_eq!(captured[0]["botId"], bot_id);
+    assert_eq!(captured[0]["allowAgentPromptSetup"], true);
     let system_message = captured[0]["systemMessage"].as_str().unwrap();
     assert!(system_message.contains("You are Helper (@helper)."));
     assert!(system_message.contains("Role: Concise assistant."));
@@ -904,6 +906,12 @@ async fn group_thread_ping_pong_terminates_strictly_at_max_handoff_hops() {
     assert_eq!(hops, vec![0, 1, 2, 3]);
     assert!(metas.iter().all(|m| m.root_generation_id == "root-pp"));
     assert!(metas.iter().all(|m| m.status.is_terminal()));
+    let group_captured = h.inlet.captured();
+    assert_eq!(group_captured.len(), 4);
+    for env in &group_captured {
+        assert!(env.get("botId").and_then(Value::as_str).is_some());
+        assert_eq!(env["allowAgentPromptSetup"], false);
+    }
 }
 
 #[tokio::test]
@@ -1010,7 +1018,10 @@ async fn routine_crud_min_interval_manual_dedup_and_scheduler_tick() {
     .await;
     assert_eq!(run2["duplicate"], true);
     assert_eq!(run1["generationId"], run2["generationId"]);
-    assert_eq!(h.inlet.captured().len(), 1);
+    let routine_captured = h.inlet.captured();
+    assert_eq!(routine_captured.len(), 1);
+    assert_eq!(routine_captured[0]["botId"], bot_id);
+    assert_eq!(routine_captured[0]["allowAgentPromptSetup"], false);
 
     // Move next_run_at_ms into the past so the background scheduler fires it once via CAS.
     let mut rt = h
@@ -1040,6 +1051,12 @@ async fn routine_crud_min_interval_manual_dedup_and_scheduler_tick() {
         advanced,
         "background routine scheduler did not advance tick"
     );
+    let all_routine_captured = h.inlet.captured();
+    assert!(!all_routine_captured.is_empty());
+    for env in &all_routine_captured {
+        assert_eq!(env["botId"], bot_id);
+        assert_eq!(env["allowAgentPromptSetup"], false);
+    }
 
     let del = send_authed(
         &h.app,

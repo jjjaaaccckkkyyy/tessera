@@ -89,7 +89,7 @@ fn apply_prompt_cache_breakpoints_marks_global_mind_history_end_and_last_tool() 
         "anthropic/claude-sonnet-4.5",
         Some(PromptCacheAnchors {
             global_system_idx: Some(1),
-            mind_system_idx: Some(3),
+            agent_system_idx: Some(3),
             current_turn_idx: Some(6),
         }),
     );

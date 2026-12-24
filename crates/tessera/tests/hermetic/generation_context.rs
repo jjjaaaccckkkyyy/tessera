@@ -338,7 +338,7 @@ fn a_skipped_compaction_writes_its_outcome_span() {
             identity: None,
             persona: None,
             tools_guide: None,
-            dynamic: None,
+            agent_prompt: None,
             bounds: None,
             legs: vec![],
         });
@@ -454,7 +454,7 @@ fn under_cap_compaction_records_message_count_and_skip_reason() {
             identity: None,
             persona: None,
             tools_guide: None,
-            dynamic: None,
+            agent_prompt: None,
             bounds: None,
             legs: vec![],
         });

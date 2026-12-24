@@ -107,7 +107,9 @@ fn build_usage_details(
     (!details.is_empty()).then(|| Value::Object(details).to_string())
 }
 
-pub use tessera_core::types::{DynamicProvenance, PromptProvenance, PromptSourceKind};
+pub use tessera_core::types::{
+    AgentPromptOrigin, AgentPromptProvenance, PromptProvenance, PromptSourceKind,
+};
 
 /// How one inference leg ended, for the settled trace metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +170,7 @@ pub struct AttemptSettlement {
     pub identity: Option<PromptProvenance>,
     pub persona: Option<PromptProvenance>,
     pub tools_guide: Option<PromptProvenance>,
-    pub dynamic: Option<DynamicProvenance>,
+    pub agent_prompt: Option<AgentPromptProvenance>,
     /// The effective generation bounds, when the envelope asked any.
     pub bounds: Option<Value>,
     pub legs: Vec<InferenceLeg>,
@@ -1262,21 +1264,19 @@ impl Attempt {
         if let Some(tools_guide) = &settlement.tools_guide {
             provenance("toolsGuidePrompt", tools_guide);
         }
-        if let Some(dynamic) = &settlement.dynamic {
+        if let Some(agent_prompt) = &settlement.agent_prompt {
             metadata.push(json_attr(
-                "langfuse.observation.metadata.dynamicPromptName",
-                &Value::String(dynamic.name.clone()),
+                "langfuse.observation.metadata.agentPromptOrigin",
+                &Value::String(agent_prompt.origin.as_str().into()),
             ));
             metadata.push(json_attr(
-                "langfuse.observation.metadata.dynamicPromptVersion",
-                &Value::from(dynamic.version),
+                "langfuse.observation.metadata.agentPromptRevision",
+                &Value::from(agent_prompt.revision),
             ));
-            if dynamic.empty {
-                metadata.push(json_attr(
-                    "langfuse.observation.metadata.dynamicPromptEmpty",
-                    &Value::Bool(true),
-                ));
-            }
+            metadata.push(json_attr(
+                "langfuse.observation.metadata.agentPromptSha256",
+                &Value::String(agent_prompt.sha256.clone()),
+            ));
         }
         if !settlement.legs.is_empty() {
             metadata.push(json_attr(

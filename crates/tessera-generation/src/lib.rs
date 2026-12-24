@@ -46,8 +46,8 @@ pub use inflight::{
     compaction_instructions, compaction_target_words, valid_summary, valid_summary_for_budget,
 };
 pub use prompt_source::{
-    PromptServingConfig, PromptSource, ResolvedCore, ResolvedDynamic, ResolvedIdentity,
-    ResolvedPersona, ResolvedPrompts, ResolvedToolsGuide,
+    PromptServingConfig, PromptSource, ResolvedCore, ResolvedIdentity, ResolvedPersona,
+    ResolvedPrompts, ResolvedToolsGuide,
 };
 pub use resolve::{
     EffectiveBounds, GenerationConfig, RECURSION_FLOOR, Resolved, ResolvedRoute, resolve,

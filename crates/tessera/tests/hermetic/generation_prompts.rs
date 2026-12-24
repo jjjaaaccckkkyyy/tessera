@@ -5,7 +5,7 @@ use serde_json::json;
 use tessera::generation::prompts::{
     AMBIENT_PLACE_PREFIX, AMBIENT_TIME_PREFIX, BUNDLED_CORE_TEMPLATE, BUNDLED_IDENTITY_TEMPLATE,
     BUNDLED_PERSONA_TEMPLATE, BUNDLED_TOOLS_GUIDE_TEMPLATE, TOOL_GUIDANCE_BLOCK, ambient_block,
-    ambient_time_header, assemble, render_identity,
+    ambient_time_header, assemble, assemble_with_anchors, render_identity,
 };
 
 #[test]
@@ -123,63 +123,85 @@ fn ambient_matches_the_source_header_place_and_facts() {
 }
 
 #[test]
-fn assembly_keeps_the_source_order_and_omits_blank_levels() {
-    // Identity rides right after the dynamic level, ahead of the summary
-    // and exchanges — never at the tail.
-    let messages = assemble(
+fn assembly_orders_broadest_to_narrowest_and_anchors_agent_system() {
+    // Identity rides right after global levels; agent_prompt follows identity
+    // and precedes caller systemMessage, summary, exchanges, and incoming.
+    let assembled = assemble_with_anchors(
         "CORE",
         None,
         None,
-        None,
-        None,
         "IDENTITY",
+        None,
+        None,
         "",
         &[],
         "AMBIENT",
         "hi",
         false,
     );
-    let texts: Vec<(&str, &str)> = messages
+    let texts: Vec<(&str, &str)> = assembled
+        .messages
         .iter()
         .map(|m| (m.role.as_str(), m.text.as_str()))
         .collect();
     assert_eq!(
         texts,
-        vec![("system", "CORE"), ("system", "IDENTITY"), ("human", "hi"),]
+        vec![("system", "CORE"), ("system", "IDENTITY"), ("human", "hi")]
     );
+    assert_eq!(assembled.cache_anchors.global_system_idx, Some(0));
+    assert_eq!(assembled.cache_anchors.agent_system_idx, Some(1));
+    assert_eq!(assembled.cache_anchors.current_turn_idx, Some(2));
 
-    // Blank persona, tools guide, and dynamic omit; a whitespace summary
+    // Blank persona, tools guide, and agent_prompt omit; a whitespace summary
     // omits; identity never omits.
-    let messages = assemble(
+    let blank_levels = assemble_with_anchors(
         "CORE",
         Some(""),
         Some("  "),
+        "IDENTITY",
         Some("   "),
         None,
-        "IDENTITY",
         "  \n ",
         &[],
         "AMBIENT",
         "hi",
         false,
     );
-    assert_eq!(messages.len(), 3);
+    assert_eq!(blank_levels.messages.len(), 3);
+    assert_eq!(blank_levels.cache_anchors.agent_system_idx, Some(1));
 
-    // Full stack with replayed exchanges in order.
-    let messages = assemble(
+    // Blank identity with omitted agent_prompt leaves agent_system_idx None.
+    let both_empty = assemble_with_anchors(
+        "CORE",
+        None,
+        None,
+        "   ",
+        None,
+        None,
+        "",
+        &[],
+        "AMBIENT",
+        "hi",
+        false,
+    );
+    assert_eq!(both_empty.cache_anchors.agent_system_idx, None);
+
+    // Full stack: global -> identity -> agent_prompt -> systemMessage -> summary -> exchanges -> incoming.
+    let full = assemble_with_anchors(
         "CORE",
         Some("PERSONA"),
         Some("GUIDE"),
-        Some("DYNAMIC"),
-        Some("  CALLER SYSTEM  "),
         "IDENTITY",
+        Some("AGENT PROMPT"),
+        Some("  CALLER SYSTEM  "),
         "  SUMMARY  ",
         &[("human", "first"), ("ai", "second")],
         "AMBIENT",
         "third",
         false,
     );
-    let texts: Vec<(&str, &str)> = messages
+    let texts: Vec<(&str, &str)> = full
+        .messages
         .iter()
         .map(|m| (m.role.as_str(), m.text.as_str()))
         .collect();
@@ -189,15 +211,18 @@ fn assembly_keeps_the_source_order_and_omits_blank_levels() {
             ("system", "CORE"),
             ("system", "PERSONA"),
             ("system", "GUIDE"),
-            ("system", "DYNAMIC"),
-            ("system", "  CALLER SYSTEM  "),
             ("system", "IDENTITY"),
+            ("system", "AGENT PROMPT"),
+            ("system", "  CALLER SYSTEM  "),
             ("system", "SUMMARY"),
             ("human", "first"),
             ("ai", "second"),
             ("human", "third"),
         ]
     );
+    assert_eq!(full.cache_anchors.global_system_idx, Some(2));
+    assert_eq!(full.cache_anchors.agent_system_idx, Some(4));
+    assert_eq!(full.cache_anchors.current_turn_idx, Some(9));
 }
 
 #[test]
@@ -206,9 +231,9 @@ fn tool_guidance_appends_to_the_core_only_when_tools_are_bound() {
         "CORE",
         None,
         None,
-        None,
-        None,
         "ID",
+        None,
+        None,
         "",
         &[],
         "AMB",
@@ -220,9 +245,9 @@ fn tool_guidance_appends_to_the_core_only_when_tools_are_bound() {
         "CORE",
         None,
         None,
-        None,
-        None,
         "ID",
+        None,
+        None,
         "",
         &[],
         "AMB",

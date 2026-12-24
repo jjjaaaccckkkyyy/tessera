@@ -31,6 +31,7 @@ pub use prepare::{
     AgentIdentity, DEFAULT_MCP_INTERFACE_ID, PrepareEnvelopeInput, prepare_envelope,
 };
 pub const AGENT_ID_MAX: usize = 256;
+pub const BOT_ID_MAX: usize = 128;
 pub const DEFAULT_SESSION_ID: &str = "default";
 pub const SESSION_ID_MAX: usize = AGENT_ID_MAX;
 pub const OUTLET_ID_MAX: usize = 256;
@@ -47,12 +48,16 @@ pub const MCP_PROTOCOL_VERSIONS: &[&str] = &[
     "2024-11-05",
 ];
 
-const REMOVED_ROOT_KEYS: [(&str, &str); 12] = [
+const REMOVED_ROOT_KEYS: [(&str, &str); 13] = [
     ("messageId", "was removed; use generationId"),
     ("messageText", "was removed; use prompt"),
     ("bundle", "was removed; use fetch.off to opt out of fetch"),
     ("provider", "was removed; use openrouter_provider"),
     ("persona", "was removed; use systemPromptTemplate"),
+    (
+        "dynamicPrompt",
+        "was removed; Agent prompts are stored per Bot",
+    ),
     (
         "context",
         "was removed; Tessera loads Agent context from its store by agentId + sessionId",
@@ -685,13 +690,22 @@ impl Envelope {
         self.deserialized("systemPromptTemplate")
     }
 
-    /// The inlet-selected dynamic prompt level, when the producer chose one.
-    pub fn dynamic_prompt(&self) -> Option<&str> {
-        self.json.get("dynamicPrompt").and_then(Value::as_str)
+    /// Optional workspace Bot id whose durable Agent prompt Drain hydrates.
+    pub fn bot_id(&self) -> Option<&str> {
+        self.json.get("botId").and_then(Value::as_str)
     }
 
-    /// Caller-authored inline system message, served verbatim as the seventh
-    /// system-message level (after dynamic, before identity and summary).
+    /// Whether a turn on an uninitialized Bot may auto-setup its Agent prompt.
+    /// Defaults to `true` when omitted; inert when `botId` is absent.
+    pub fn allow_agent_prompt_setup(&self) -> bool {
+        self.json
+            .get("allowAgentPromptSetup")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// Caller-authored inline system message, served verbatim after the
+    /// per-Bot Agent prompt and before summary.
     pub fn system_message(&self) -> Option<&str> {
         self.json.get("systemMessage").and_then(Value::as_str)
     }
@@ -1065,12 +1079,6 @@ fn js_trim(value: &str) -> &str {
 
 fn not_blank(value: &str) -> bool {
     !js_trim(value).is_empty()
-}
-
-pub fn dynamic_prompt_name(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn object_keys(value: Option<&Value>) -> Option<&Map<String, Value>> {
@@ -1508,14 +1516,10 @@ fn envelope_schema() -> Schema {
         ]),
     );
     let prompt_template = || strict(vec![req("name", non_empty()), opt("label", non_empty())]);
-    let dynamic_prompt = s(vec![
-        StrCheck::Min(1, Some("must be a non-empty prompt name")),
-        StrCheck::Max(128, Some("must be at most 128 characters")),
-        StrCheck::Custom(
-            dynamic_prompt_name,
-            "must start alphanumeric and carry only alphanumerics, dots, underscores, and hyphens"
-                .into(),
-        ),
+    let bot_id = s(vec![
+        StrCheck::Min(1, Some("must be a non-empty string")),
+        StrCheck::Max(BOT_ID_MAX, Some("must be at most 128 characters")),
+        StrCheck::Custom(not_blank, "must not be empty or whitespace-only".into()),
     ]);
     let actor = strict(vec![req(
         "assertion",
@@ -1552,7 +1556,8 @@ fn envelope_schema() -> Schema {
         opt("search", search()),
         opt("fetch", fetch()),
         opt("systemPromptTemplate", prompt_template()),
-        opt("dynamicPrompt", dynamic_prompt),
+        opt("botId", bot_id),
+        opt("allowAgentPromptSetup", Schema::Bool),
         opt(
             "systemMessage",
             s(vec![StrCheck::Custom(

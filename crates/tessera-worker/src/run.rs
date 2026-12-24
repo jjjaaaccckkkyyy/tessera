@@ -11,6 +11,7 @@ use tessera_mcp::McpHandle;
 use tessera_observability::Tracer;
 use tessera_queue::claim_check::ClaimCheckStore;
 use tessera_queue::sqs::SqsFabric;
+use tessera_store::agent_prompt::AgentPromptStore;
 use tessera_store::context::{ContextLoader, ContextStore};
 use tessera_store::redis_client;
 use tessera_store::steering::SteeringDeps;
@@ -118,6 +119,7 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
     );
     let durable_usage =
         DurableUsageStore::dynamodb(db.clone(), &config.context_table, keys.clone());
+    let agent_prompts = AgentPromptStore::dynamodb(db.clone(), &config.context_table, keys.clone());
     let context_store = ContextStore::dynamodb(
         db,
         &config.context_table,
@@ -154,6 +156,7 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
     let responder = GenerationResponder::new(generator, generation_config)
         .with_mcp(mcp)
         .with_prompts(prompts)
+        .with_agent_prompts(agent_prompts)
         .with_tracer(tracer.clone())
         .with_steering(steering)
         .with_tasks(tasks)
