@@ -50,7 +50,7 @@ fn with(wire: Value, key: &str, value: Value) -> Value {
 #[tokio::test]
 async fn serving_off_serves_the_bundled_levels() {
     let source = PromptSource::bundled();
-    let resolved = source.resolve(Some("Atlas"), None, None).await;
+    let resolved = source.resolve(Some("Atlas"), None).await;
     assert_eq!(
         resolved.core.body,
         tessera::generation::prompts::BUNDLED_CORE_TEMPLATE
@@ -75,16 +75,6 @@ async fn serving_off_serves_the_bundled_levels() {
 }
 
 #[tokio::test]
-async fn serving_off_omits_a_dynamic_level_behind_a_warn() {
-    let source = PromptSource::bundled();
-    let resolved = source.resolve(Some("Atlas"), None, Some("ghost-dyn")).await;
-    assert!(
-        resolved.dynamic.is_none(),
-        "a miss omits the level, never an error"
-    );
-}
-
-#[tokio::test]
 async fn envelope_selection_serves_at_its_label_verbatim() {
     let langfuse = mock_langfuse::start().await;
     langfuse
@@ -98,7 +88,7 @@ async fn envelope_selection_serves_at_its_label_verbatim() {
         name: "materialized-x".into(),
         label: Some("v2".into()),
     };
-    let resolved = source.resolve(Some("Atlas"), Some(&selection), None).await;
+    let resolved = source.resolve(Some("Atlas"), Some(&selection)).await;
     assert_eq!(resolved.core.body, "Served core five.");
     assert_eq!(resolved.core.name, "materialized-x");
     assert_eq!(resolved.core.version, 5);
@@ -140,7 +130,7 @@ async fn a_missed_envelope_hop_falls_to_the_env_default() {
         name: "materialized-mind".into(),
         label: Some("v2".into()),
     };
-    let resolved = source.resolve(Some("Atlas"), Some(&selection), None).await;
+    let resolved = source.resolve(Some("Atlas"), Some(&selection)).await;
     assert_eq!(resolved.core.body, "Served core body.");
     assert_eq!(resolved.core.name, "tessera-core");
     assert_eq!(resolved.core.version, 3);
@@ -158,7 +148,7 @@ async fn both_hops_missing_serves_the_bundled_template() {
         name: "materialized-mind".into(),
         label: None,
     };
-    let resolved = source.resolve(Some("Atlas"), Some(&selection), None).await;
+    let resolved = source.resolve(Some("Atlas"), Some(&selection)).await;
     assert_eq!(
         resolved.core.body,
         tessera::generation::prompts::BUNDLED_CORE_TEMPLATE
@@ -186,7 +176,7 @@ async fn identity_renders_the_served_body_and_persona_serves_verbatim() {
         )
         .await;
     let source = PromptSource::new(serving_config(langfuse.base_url.clone()));
-    let resolved = source.resolve(Some("Atlas"), None, None).await;
+    let resolved = source.resolve(Some("Atlas"), None).await;
     assert_eq!(resolved.identity.body, "Identity keeps Atlas.");
     assert_eq!(resolved.identity.version, 2);
     assert_eq!(
@@ -206,7 +196,7 @@ async fn tools_guide_serves_verbatim_and_an_empty_body_stays_inert() {
         )
         .await;
     let source = PromptSource::new(serving_config(langfuse.base_url.clone()));
-    let resolved = source.resolve(Some("Atlas"), None, None).await;
+    let resolved = source.resolve(Some("Atlas"), None).await;
     assert_eq!(
         resolved.tools_guide.body,
         "Guide body with {{placeholders}} literal."
@@ -225,7 +215,7 @@ async fn tools_guide_serves_verbatim_and_an_empty_body_stays_inert() {
         )
         .await;
     let source = PromptSource::new(serving_config(langfuse.base_url.clone()));
-    let resolved = source.resolve(Some("Atlas"), None, None).await;
+    let resolved = source.resolve(Some("Atlas"), None).await;
     assert!(resolved.tools_guide.body.trim().is_empty());
 }
 

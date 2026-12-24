@@ -27,6 +27,43 @@ pub const DEFAULT_OPENROUTER_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017";
 
 /// The Langfuse cloud default base URL.
 pub const DEFAULT_LANGFUSE_BASE_URL: &str = "https://cloud.langfuse.com";
+
+/// Maximum UTF-8 byte length for a per-Bot Agent prompt body (16 KiB).
+pub const AGENT_PROMPT_MAX_BYTES: usize = 16 * 1024;
+
+/// Lifecycle state of a durable per-Bot Agent prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPromptStatus {
+    Uninitialized,
+    Set,
+}
+
+impl AgentPromptStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Uninitialized => "uninitialized",
+            Self::Set => "set",
+        }
+    }
+}
+
+/// Who wrote the active per-Bot Agent prompt body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPromptOrigin {
+    Agent,
+    User,
+}
+
+impl AgentPromptOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::User => "user",
+        }
+    }
+}
 /// Default Langfuse prompt names owned by Tessera.
 pub const DEFAULT_CORE_PROMPT_NAME: &str = "tessera-core";
 pub const DEFAULT_IDENTITY_PROMPT_NAME: &str = "tessera-identity";
@@ -134,13 +171,25 @@ pub struct PromptProvenance {
     pub source: PromptSourceKind,
 }
 
-/// The dynamic level's provenance, plus whether the served body was
-/// trimmed-empty (in which case the message never emitted).
+/// Provenance for an injected per-Bot durable Agent prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DynamicProvenance {
-    pub name: String,
-    pub version: u64,
-    pub empty: bool,
+pub struct AgentPromptProvenance {
+    pub origin: AgentPromptOrigin,
+    pub revision: u64,
+    /// First 16 lowercase hex characters of the SHA-256 digest of the UTF-8 body.
+    pub sha256: String,
+}
+
+impl AgentPromptProvenance {
+    pub fn from_body(origin: AgentPromptOrigin, revision: u64, body: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(body.as_bytes()));
+        Self {
+            origin,
+            revision,
+            sha256: digest[..16].to_owned(),
+        }
+    }
 }
 
 /// The priced cost breakdown behind `Usage::cost_usd`.
@@ -400,5 +449,18 @@ mod tests {
         assert_eq!(mixed.input, None);
         assert_eq!(mixed.output, None);
         assert_eq!(mixed.input_cache_read, None);
+    }
+
+    #[test]
+    fn agent_prompt_provenance_takes_16_char_lowercase_sha256_prefix() {
+        use sha2::{Digest, Sha256};
+        let body = "Be crisp and direct.";
+        let expected = hex::encode(Sha256::digest(body.as_bytes()))[..16].to_owned();
+        let prov = AgentPromptProvenance::from_body(AgentPromptOrigin::User, 7, body);
+        assert_eq!(prov.origin, AgentPromptOrigin::User);
+        assert_eq!(prov.revision, 7);
+        assert_eq!(prov.sha256.len(), 16);
+        assert_eq!(prov.sha256, expected);
+        assert_eq!(prov.sha256, prov.sha256.to_ascii_lowercase());
     }
 }

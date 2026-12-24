@@ -7,6 +7,7 @@ use tessera_auth::JwtVerifier;
 use tessera_core::keys::Keys;
 use tessera_queue::claim_check::ClaimCheckStore;
 use tessera_queue::sqs::SqsFabric;
+use tessera_store::agent_prompt::AgentPromptStore;
 use tessera_store::context::ContextStore;
 use tessera_store::redis_client;
 use tessera_store::steering::SteeringDeps;
@@ -75,10 +76,12 @@ pub async fn run(args: McpServerArgs) -> anyhow::Result<()> {
         keys.clone(),
         WORKSPACE_CONTEXT_IDLE_TTL_SECS,
     );
-    let workspace_store = WorkspaceStore::dynamodb(db, &config.context_table, keys.clone());
+    let workspace_store = WorkspaceStore::dynamodb(db.clone(), &config.context_table, keys.clone());
+    let agent_prompt_store = AgentPromptStore::dynamodb(db, &config.context_table, keys.clone());
     let workspace_deps = WorkspaceDeps::new(
         workspace_store,
         context_store,
+        agent_prompt_store,
         config.routine_min_interval_secs,
         config.routine_poll_interval_ms,
     );

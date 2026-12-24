@@ -388,3 +388,303 @@ async fn fallback_leg_preserves_monotonic_turn_indices_and_durable_usage() {
     );
     assert_eq!(saved.cost_nano_usd, Some(246_000));
 }
+
+fn failing_agent_prompt_store(
+    keys: tessera::keys::Keys,
+) -> tessera::agent_prompt::AgentPromptStore {
+    let creds = aws_sdk_dynamodb::config::Credentials::new("test", "test", None, None, "test");
+    let ddb_cfg = aws_sdk_dynamodb::Config::builder()
+        .behavior_version_latest()
+        .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+        .credentials_provider(creds)
+        .endpoint_url("http://127.0.0.1:1")
+        .retry_config(aws_sdk_dynamodb::config::retry::RetryConfig::disabled())
+        .build();
+    tessera::agent_prompt::AgentPromptStore::dynamodb(
+        aws_sdk_dynamodb::Client::from_conf(ddb_cfg),
+        "unused-table",
+        keys,
+    )
+}
+
+#[tokio::test]
+async fn agent_prompt_hydrates_in_order_anchors_breakpoint_2_and_emits_provenance() {
+    use sha2::{Digest, Sha256};
+
+    let server = mock_openai::start().await;
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+    let keys = tessera::keys::Keys::with_prefix("t85-hydrate:");
+    let store = tessera::agent_prompt::AgentPromptStore::memory(keys);
+    let body = "Always answer with crisp bullet points.";
+    let saved = store
+        .set_by_user("agent-bot", "bot-alpha", body, 0, 1_000)
+        .await
+        .unwrap();
+    let expected_sha = hex::encode(Sha256::digest(body.as_bytes()))[..16].to_owned();
+
+    let wire = json!({
+        "v": 1,
+        "agentId": "agent-bot",
+        "agentName": "Atlas",
+        "interfaceId": "web",
+        "botId": "bot-alpha",
+        "systemMessage": "CALLER SYSTEM",
+        "prompt": "Summarize status",
+        "generationId": "m-t85-hydrated",
+        "queuedAt": "2026-12-20T00:00:00.000Z",
+        "inference": [{"service": "openrouter", "model": "anthropic/claude-sonnet-4.5"}],
+    });
+    let envelope =
+        validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap();
+    let ctx = tessera::context::LoadedContext {
+        context: tessera::context::AgentContext {
+            summary: "PRIOR SUMMARY".into(),
+            messages: vec![],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    GenerationResponder::new(
+        tessera::generation::Generator::openrouter(
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(server.base_url.clone()),
+        ),
+        config(),
+    )
+    .with_tracer(tracer)
+    .with_agent_prompts(store)
+    .respond(
+        &envelope,
+        ctx,
+        support::test_stream(false).await.emitter(),
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("hydrated agent prompt delivers");
+
+    let (_, req_body) = server.recorded.last().await;
+    let messages = req_body["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "system");
+    assert_eq!(messages[2]["role"], "system");
+    assert_eq!(messages[3]["role"], "system");
+    assert_eq!(messages[4]["role"], "system");
+    assert_eq!(messages[5]["role"], "system");
+    assert_eq!(messages[6]["role"], "system");
+    fn text_of(msg: &Value) -> &str {
+        if let Some(s) = msg["content"].as_str() {
+            s
+        } else {
+            msg["content"].as_array().unwrap()[0]["text"]
+                .as_str()
+                .unwrap()
+        }
+    }
+    assert_eq!(
+        text_of(&messages[3]),
+        "You are Atlas, an agent working for the person messaging you."
+    );
+    assert!(
+        messages[3]["content"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .get("cache_control")
+            .is_none(),
+        "breakpoint 2 must move from identity to agent_prompt when set"
+    );
+    assert_eq!(text_of(&messages[5]), "CALLER SYSTEM");
+    assert_eq!(text_of(&messages[6]), "PRIOR SUMMARY");
+
+    let tools_guide_parts = messages[2]["content"]
+        .as_array()
+        .expect("global breakpoint converts tools_guide to array");
+    assert_eq!(
+        tools_guide_parts.last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    let agent_parts = messages[4]["content"]
+        .as_array()
+        .expect("agent breakpoint 2 converts agent_prompt to array");
+    assert_eq!(agent_parts[0]["text"], body);
+    assert_eq!(
+        agent_parts.last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(own_meta(&roots[0], "agentPromptOrigin"), json!("user"));
+    assert_eq!(
+        own_meta(&roots[0], "agentPromptRevision"),
+        json!(saved.revision)
+    );
+    assert_eq!(
+        own_meta(&roots[0], "agentPromptSha256"),
+        json!(expected_sha)
+    );
+}
+
+#[tokio::test]
+async fn missing_uninitialized_and_blank_agent_prompts_are_non_fatal_and_omit_provenance() {
+    let server = mock_openai::start().await;
+    let keys = tessera::keys::Keys::with_prefix("t85-empty:");
+    let store = tessera::agent_prompt::AgentPromptStore::memory(keys);
+    let s1 = store
+        .set_by_user("agent-empty", "bot-uninit", "old", 0, 10)
+        .await
+        .unwrap();
+    store
+        .reset("agent-empty", "bot-uninit", s1.revision, 11)
+        .await
+        .unwrap();
+    store
+        .set_by_user("agent-empty", "bot-blank", "   \n  ", 0, 12)
+        .await
+        .unwrap();
+
+    for bot_id in ["bot-missing", "bot-uninit", "bot-blank"] {
+        let exporter = MemoryExporter::default();
+        let tracer = Tracer::with_exporter(exporter.clone(), true, None);
+        let wire = json!({
+            "v": 1,
+            "agentId": "agent-empty",
+            "agentName": "Atlas",
+            "interfaceId": "web",
+            "botId": bot_id,
+            "allowAgentPromptSetup": false,
+            "systemMessage": "CALLER SYSTEM",
+            "prompt": "hi",
+            "generationId": format!("m-t85-{bot_id}"),
+            "queuedAt": "2026-12-20T00:00:00.000Z",
+            "inference": [{"service": "openrouter", "model": "anthropic/claude-sonnet-4.5"}],
+        });
+        let envelope =
+            validate_envelope(&wire, &[InferenceRoute::openrouter("operator/default")]).unwrap();
+
+        GenerationResponder::new(
+            tessera::generation::Generator::openrouter(
+                tessera::generation::OpenRouterConfig::new("sk-or-test")
+                    .with_base_url(server.base_url.clone()),
+            ),
+            config(),
+        )
+        .with_tracer(tracer)
+        .with_agent_prompts(store.clone())
+        .respond(
+            &envelope,
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{bot_id} should be non-fatal, got {e:?}"));
+
+        let (_, req_body) = server.recorded.last().await;
+        let messages = req_body["messages"].as_array().unwrap();
+        // 0: core, 1: persona, 2: tools_guide, 3: identity (breakpoint 2 fallback), 4: systemMessage (history end), 5: user
+        let msg4_text = messages[4]["content"].as_array().unwrap()[0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(msg4_text, "CALLER SYSTEM");
+        let id_parts = messages[3]["content"]
+            .as_array()
+            .expect("breakpoint 2 falls back to identity when agent_prompt is omitted");
+        assert_eq!(
+            id_parts[0]["text"],
+            "You are Atlas, an agent working for the person messaging you."
+        );
+        assert_eq!(
+            id_parts.last().unwrap()["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        let roots = exporter.roots("tessera.generation");
+        assert_eq!(roots.len(), 1);
+        for key in [
+            "agentPromptOrigin",
+            "agentPromptRevision",
+            "agentPromptSha256",
+        ] {
+            let name = format!("langfuse.observation.metadata.{key}");
+            assert!(
+                attr(&roots[0], &name).is_none(),
+                "{bot_id}: {key} must be omitted"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_prompt_store_error_fails_retryably_and_absent_bot_id_skips_store() {
+    let server = mock_openai::start().await;
+    let keys = tessera::keys::Keys::with_prefix("t85-err:");
+    let failing_store = failing_agent_prompt_store(keys);
+
+    let responder = GenerationResponder::new(
+        tessera::generation::Generator::openrouter(
+            tessera::generation::OpenRouterConfig::new("sk-or-test")
+                .with_base_url(server.base_url.clone()),
+        ),
+        config(),
+    )
+    .with_agent_prompts(failing_store);
+
+    let with_bot = validate_envelope(
+        &json!({
+            "v": 1,
+            "agentId": "agent-err",
+            "interfaceId": "web",
+            "botId": "bot-1",
+            "prompt": "hi",
+            "generationId": "m-t85-err",
+            "queuedAt": "2026-12-20T00:00:00.000Z",
+            "inference": [{"service": "openrouter", "model": "mock/ok"}],
+        }),
+        &[InferenceRoute::openrouter("operator/default")],
+    )
+    .unwrap();
+    let err = responder
+        .respond(
+            &with_bot,
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("store error must fail retryably");
+    assert!(
+        matches!(err, tessera::drain::AttemptError::Retryable(_)),
+        "expected Retryable, got {err:?}"
+    );
+
+    let without_bot = validate_envelope(
+        &json!({
+            "v": 1,
+            "agentId": "agent-err",
+            "interfaceId": "web",
+            "prompt": "hi",
+            "generationId": "m-t85-no-bot",
+            "queuedAt": "2026-12-20T00:00:00.000Z",
+            "inference": [{"service": "openrouter", "model": "mock/ok"}],
+        }),
+        &[InferenceRoute::openrouter("operator/default")],
+    )
+    .unwrap();
+    responder
+        .respond(
+            &without_bot,
+            tessera::context::LoadedContext::default(),
+            support::test_stream(false).await.emitter(),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("absent botId skips agent prompt store");
+}

@@ -55,6 +55,17 @@ pub const BUNDLED_TOOLS_GUIDE_TEMPLATE: &str = "use web_fetch for api calls or f
 /// the identity names them; without one it renders bare.
 pub const BUNDLED_IDENTITY_TEMPLATE: &str = "{{#agentName}}You are {{agentName}}, an{{/agentName}}{{^agentName}}You are an{{/agentName}} agent working for the person messaging you.";
 
+/// Bundled-only transient bootstrap guidance injected into the empty
+/// `agent_prompt` slot when a workspace Bot is `uninitialized` and
+/// `allowAgentPromptSetup` is `true` (never served from Langfuse). Reuses the
+/// Name and Role already placed in `systemMessage`.
+pub const AGENT_PROMPT_SETUP_GUIDANCE: &str = r#"## First-time setup
+Your durable Agent prompt has not been set yet. Use the Name and Role in your system message below to author it once with `set_agent_prompt`.
+- On a bare greeting, ask 1 to 2 brief clarifying questions about how they want you to work before saving the prompt with `set_agent_prompt`.
+- On a concrete task, draft and save a concise starter prompt from your Role (and any preferences they shared) immediately via `set_agent_prompt`, and still answer the task in this turn.
+- Keep the prompt concise: at most ~3,000 tokens (hard limit 16,384 UTF-8 bytes).
+- `set_agent_prompt` is one-shot per initialization cycle and takes effect starting on the next turn; do not call it again after saving."#;
+
 /// The per-turn hint attached transiently as a `<system-reminder>` on every
 /// tool-loop turn: completed tool turns and the suggested total. Advisory,
 /// never a limit. Source parity: `platform/ambient.ts` `runtimeTurnHint`.
@@ -231,19 +242,20 @@ pub struct AssembledPrompt {
 /// Assemble the ordered message stack along with prefix-caching anchors and
 /// the wrapped ambient `<system-reminder>` part for the incoming Human turn.
 ///
-/// Order: core (plus tool guidance when tools are bound), persona, tools guide,
-/// dynamic, caller-authored envelope `systemMessage`, identity, summary,
-/// replayed exchanges, and the incoming human message last. Ambient rides as
-/// the first `<system-reminder type="ambient">` part on the Human message,
-/// never as a separate mid-array system message.
+/// Order (broadest to narrowest): core (plus tool guidance when tools are
+/// bound), persona, tools guide, identity, per-Bot `agent_prompt`,
+/// caller-authored envelope `systemMessage`, summary, replayed exchanges, and
+/// the incoming human message last. Ambient rides as the first
+/// `<system-reminder type="ambient">` part on the Human message, never as a
+/// separate mid-array system message.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_with_anchors(
     core: &str,
     persona: Option<&str>,
     tools_guide: Option<&str>,
-    dynamic: Option<&str>,
-    system_message: Option<&str>,
     identity: &str,
+    agent_prompt: Option<&str>,
+    system_message: Option<&str>,
     summary: &str,
     exchanges: &[(&str, &str)],
     ambient: &str,
@@ -269,14 +281,19 @@ pub fn assemble_with_anchors(
         global_system_idx = messages.len();
         messages.push(system(tools_guide.to_owned()));
     }
-    if let Some(dynamic) = dynamic.filter(|body| !body.trim().is_empty()) {
-        messages.push(system(dynamic.to_owned()));
+    let mut agent_system_idx = if identity.trim().is_empty() {
+        None
+    } else {
+        Some(messages.len())
+    };
+    messages.push(system(identity.to_owned()));
+    if let Some(agent_prompt) = agent_prompt.filter(|body| !body.trim().is_empty()) {
+        agent_system_idx = Some(messages.len());
+        messages.push(system(agent_prompt.to_owned()));
     }
     if let Some(system_message) = system_message {
         messages.push(system(system_message.to_owned()));
     }
-    let mind_system_idx = messages.len();
-    messages.push(system(identity.to_owned()));
     let summary = summary.trim();
     if !summary.is_empty() {
         messages.push(system(summary.to_owned()));
@@ -302,7 +319,7 @@ pub fn assemble_with_anchors(
         ambient_part: wrap_ambient_block(ambient),
         cache_anchors: super::PromptCacheAnchors {
             global_system_idx: Some(global_system_idx),
-            mind_system_idx: Some(mind_system_idx),
+            agent_system_idx,
             current_turn_idx: Some(current_turn_idx),
         },
     }
@@ -314,9 +331,9 @@ pub fn assemble(
     core: &str,
     persona: Option<&str>,
     tools_guide: Option<&str>,
-    dynamic: Option<&str>,
-    system_message: Option<&str>,
     identity: &str,
+    agent_prompt: Option<&str>,
+    system_message: Option<&str>,
     summary: &str,
     exchanges: &[(&str, &str)],
     ambient: &str,
@@ -327,9 +344,9 @@ pub fn assemble(
         core,
         persona,
         tools_guide,
-        dynamic,
-        system_message,
         identity,
+        agent_prompt,
+        system_message,
         summary,
         exchanges,
         ambient,
@@ -349,9 +366,9 @@ mod tests {
             "core",
             None,
             None,
-            None,
-            None,
             "identity",
+            None,
+            None,
             "",
             &[("human", "hi"), ("ai", "hello"), ("system", "???")],
             "ambient",

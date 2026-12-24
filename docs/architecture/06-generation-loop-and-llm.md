@@ -61,9 +61,9 @@ flowchart TD
 
 ### Prompt resolution and assembly
 
-Before the first model request, `GenerationResponder` calls `PromptSource::resolve` (`crates/tessera-generation/src/prompt_source.rs`). It resolves `core`, `persona`, `tools_guide`, `identity`, and optional `dynamic` prompts against Langfuse with a `CACHE_TTL` of `60s`. Dynamic misses cache for `DYNAMIC_MISS_TTL` (`30s`) up to `DYNAMIC_MISS_CAP` (`256`) entries.
+Before the first model request, `GenerationResponder` loads the per-Bot prompt via `AgentPromptStore` (`crates/tessera-store/src/agent_prompt.rs`) when `botId` is present (injecting bundled setup guidance and arming one-shot `set_agent_prompt` when uninitialized and `allowAgentPromptSetup` is `true`) and calls `PromptSource::resolve` (`crates/tessera-generation/src/prompt_source.rs`) to resolve `core`, `persona`, `tools_guide`, and `identity` prompts against Langfuse with a `CACHE_TTL` of `60s`.
 
-`assemble_with_anchors` (`crates/tessera-generation/src/prompts.rs`) orders messages as core (plus `TOOL_GUIDANCE_BLOCK` when tools are bound), persona, tools guide, dynamic, caller `systemMessage`, identity, summary, replayed exchanges, and incoming human turn. It emits the ambient reminder as the first `<system-reminder type="ambient">` part on the incoming human message and returns `PromptCacheAnchors` pointing at `global_system_idx`, `mind_system_idx`, and `current_turn_idx`.
+`assemble_with_anchors` (`crates/tessera-generation/src/prompts.rs`) orders messages as core (plus `TOOL_GUIDANCE_BLOCK` when tools are bound), persona, tools guide, identity, per-Bot `agent_prompt`, caller `systemMessage`, summary, replayed exchanges, and incoming human turn. It emits the ambient reminder as the first `<system-reminder type="ambient">` part on the incoming human message and returns `PromptCacheAnchors` pointing at `global_system_idx`, `agent_system_idx`, and `current_turn_idx`.
 
 ### Effort, bound clamping, and step ceilings
 
@@ -112,7 +112,7 @@ Key wire-layer behaviors:
 
 - `inject_turn_hint` (`crates/tessera-llm/src/providers.rs`) attaches transient `<system-reminder>` turn hints onto the typed `CompletionRequest` without storing them in `RunSession`.
 - `patch_prompt_parts` (`crates/tessera-llm/src/wire.rs`) replaces `PROMPT_PARTS_SENTINEL` right before HTTP transmission so PDFs retain exact filenames and image URLs omit extra detail fields.
-- `apply_prompt_cache_breakpoints` (`crates/tessera-llm/src/prompt_cache.rs`) attaches `cache_control: { "type": "ephemeral" }` to up to 4 anchors (`global_system_idx`, `mind_system_idx`, `current_turn_idx - 1`, and the latest `tool` message after `current_turn_idx`). Only OpenRouter routes matching `anthropic/`, `EXPLICIT_QWEN_MODELS`, or `openai/gpt-5.6+` receive explicit markers.
+- `apply_prompt_cache_breakpoints` (`crates/tessera-llm/src/prompt_cache.rs`) attaches `cache_control: { "type": "ephemeral" }` to up to 4 anchors (`global_system_idx`, `agent_system_idx`, `current_turn_idx - 1`, and the latest `tool` message after `current_turn_idx`). Only OpenRouter routes matching `anthropic/`, `EXPLICIT_QWEN_MODELS`, or `openai/gpt-5.6+` receive explicit markers.
 - `ISOQUANT` (`crates/tessera-llm/src/isoquant.rs`) sets `Quirks::reasoning_field = Some("reasoning_content")` and `request_id_header = Some("x-request-id")`. When Isoquant omits response cost, `turn_usage` computes fallback pricing via `estimate_cost_details`.
 - `watchdog::drain` resets its deadline only on `StreamEvent::Text`, `StreamEvent::Reasoning`, or non-empty `StreamEvent::Arguments`. SSE keepalive pings never reset the idle timer.
 
@@ -129,8 +129,6 @@ Key wire-layer behaviors:
 | `MAX_OUTPUT_TOKENS` | `384` | Output token cap for `ToolResultSummarizer` | `crates/tessera-generation/src/summarize.rs` |
 | `TIMEOUT` | `2s` | Inference timeout for `ToolResultSummarizer` | `crates/tessera-generation/src/summarize.rs` |
 | `CACHE_TTL` | `60s` | Langfuse prompt cache TTL | `crates/tessera-generation/src/prompt_source.rs` |
-| `DYNAMIC_MISS_TTL` | `30s` | Cached TTL for dynamic prompt misses | `crates/tessera-generation/src/prompt_source.rs` |
-| `DYNAMIC_MISS_CAP` | `256` | Max cached dynamic prompt misses | `crates/tessera-generation/src/prompt_source.rs` |
 | `STEERING_CAP` | `64` | Max pending steers per push | `crates/tessera-store/src/steering.rs` |
 | `DEFAULT_STEERING_MAX_TEXT_BYTES` | `8192` | Max UTF-8 bytes per steering text | `crates/tessera-store/src/steering.rs` |
 | `DEFAULT_STEERING_SETTLED_WINDOW_SECONDS` | `300` | Post-settle window rejecting late steers (`409`) | `crates/tessera-store/src/steering.rs` |
@@ -148,7 +146,7 @@ Key wire-layer behaviors:
 | Sans-IO loop driver | `crates/tessera-llm/src/runner.rs`, `crates/tessera-llm/src/session.rs` | `TurnPolicy`, `PendingCall`, `BeforeModelCtx`, `ToolBatchCtx`, `ToolBatchDecision`, `run_agent_loop`, `RunSession`, `TranscriptSnapshot` |
 | Turn policies & budget | `crates/tessera-generation/src/lib.rs`, `crates/tessera-generation/src/policies.rs` | `Generator`, `LoopLimits`, `BetweenTurns`, `TesseraTurnPolicy`, `TaskGatePolicy`, `PlanPolicy`, `SteeringPolicy`, `InlineCompactPolicy`, `TOOL_CONTEXT_MAX_BYTES`, `clamp_tool_budget` |
 | Resolution & ceilings | `crates/tessera-generation/src/resolve.rs` | `GenerationConfig`, `EffectiveBounds`, `ResolvedRoute`, `Resolved`, `RECURSION_FLOOR`, `resolve`, `resolve_effort` |
-| Prompt serving & assembly | `crates/tessera-generation/src/prompt_source.rs`, `crates/tessera-generation/src/prompts.rs` | `PromptSource`, `PromptServingConfig`, `ResolvedPrompts`, `CACHE_TTL`, `DYNAMIC_MISS_TTL`, `DYNAMIC_MISS_CAP`, `assemble_with_anchors`, `TOOL_GUIDANCE_BLOCK`, `runtime_turn_hint` |
+| Prompt serving & assembly | `crates/tessera-generation/src/prompt_source.rs`, `crates/tessera-generation/src/prompts.rs`, `crates/tessera-store/src/agent_prompt.rs` | `PromptSource`, `PromptServingConfig`, `ResolvedPrompts`, `CACHE_TTL`, `AgentPromptStore`, `assemble_with_anchors`, `AGENT_PROMPT_SETUP_GUIDANCE`, `TOOL_GUIDANCE_BLOCK`, `runtime_turn_hint` |
 | Plan hooks | `crates/tessera-generation/src/plan.rs` | `PlanHook`, `PlanReporter`, `PlanToolExecutor`, `ToolRound`, `REPORT_PLAN_TOOL_NAME`, `round_line`, `emit_tool_round` |
 | Tool-result summarizer | `crates/tessera-generation/src/summarize.rs` | `ToolResultSummarizer`, `SummaryRoute`, `MAX_CONCURRENT`, `MAX_INPUT_BYTES`, `MAX_OUTPUT_BYTES`, `MAX_OUTPUT_TOKENS`, `TIMEOUT` |
 | Providers, dialects & wire | `crates/tessera-llm/src/providers.rs`, `crates/tessera-llm/src/isoquant.rs`, `crates/tessera-llm/src/wire.rs`, `crates/tessera-llm/src/prompt_cache.rs`, `crates/tessera-llm/src/watchdog.rs` | `LlmClient`, `OpenRouterConfig`, `DEFAULT_STALL_BACKSTOP`, `inject_turn_hint`, `Isoquant`, `ISOQUANT`, `PROVIDER_NAME`, `DEFAULT_ISOQUANT_BASE_URL`, `estimate_cost_details`, `TesseraWire`, `PROMPT_PARTS_SENTINEL`, `PromptCacheAnchors`, `supports_explicit_cache_control`, `apply_prompt_cache_breakpoints`, `drain` |

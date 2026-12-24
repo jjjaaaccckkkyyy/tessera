@@ -255,9 +255,9 @@ export function ThreadView({
                 <h2 className="font-display m-0 text-[26px] font-semibold">
                   Hi, I&apos;m {primaryBot.name}
                 </h2>
-                {primaryBot.instructions && (
+                {primaryBot.role && (
                   <p className="mt-2.5 mb-7 max-w-md text-[15px]" style={{ color: "var(--text-secondary)" }}>
-                    {primaryBot.instructions}
+                    {primaryBot.role}
                   </p>
                 )}
               </>

@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::types::AGENT_PROMPT_MAX_BYTES;
+
+const _: () = assert!(AGENT_PROMPT_MAX_BYTES == 16_384);
+
 /// Format a tool failure the way the model expects to see it: a JSON object
 /// with a single `error` string. Serializing cannot fail; the message is
 /// embedded verbatim.
@@ -272,6 +276,55 @@ pub fn parse_register_task_arguments(args: &serde_json::Value) -> Result<TaskReg
     })
 }
 
+pub const SET_AGENT_PROMPT_TOOL_NAME: &str = "set_agent_prompt";
+pub const SET_AGENT_PROMPT_VALIDATION_ERROR: &str =
+    "prompt must be non-empty and at most 16384 UTF-8 bytes (~3000 tokens)";
+pub const SET_AGENT_PROMPT_ALREADY_INITIALIZED_ERROR: &str =
+    "agent prompt is already set; do not call set_agent_prompt again";
+pub const SET_AGENT_PROMPT_UNAVAILABLE_ERROR: &str =
+    "temporary store error saving agent prompt; answer the user normally";
+pub const SET_AGENT_PROMPT_SAVED_NOTE: &str =
+    "Prompt saved and will apply starting on the next turn.";
+
+/// The model-facing definition for the one-shot `set_agent_prompt` setup tool.
+pub fn set_agent_prompt_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: SET_AGENT_PROMPT_TOOL_NAME.into(),
+        description: "One-shot setup tool that saves your durable system prompt from your Role and any user preferences. Takes effect starting on the next turn. Keep it concise: at most ~3,000 tokens (hard limit 16384 UTF-8 bytes).".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "Non-empty durable system prompt authored from your Role and any user preferences. Aim for at most ~3,000 tokens (hard limit 16384 UTF-8 bytes).",
+                },
+            },
+            "required": ["prompt"],
+            "additionalProperties": false,
+        }),
+    }
+}
+
+/// Validates one `set_agent_prompt` call's arguments against the strict schema
+/// and byte cap.
+pub fn parse_set_agent_prompt_arguments(arguments: &serde_json::Value) -> Result<String, String> {
+    let Some(obj) = arguments.as_object() else {
+        return Err(SET_AGENT_PROMPT_VALIDATION_ERROR.to_owned());
+    };
+    if let Some(extra) = obj.keys().find(|key| key.as_str() != "prompt") {
+        return Err(format!(
+            "unexpected argument `{extra}`; {SET_AGENT_PROMPT_VALIDATION_ERROR}"
+        ));
+    }
+    let Some(prompt) = obj.get("prompt").and_then(serde_json::Value::as_str) else {
+        return Err(SET_AGENT_PROMPT_VALIDATION_ERROR.to_owned());
+    };
+    if prompt.trim().is_empty() || prompt.len() > AGENT_PROMPT_MAX_BYTES {
+        return Err(SET_AGENT_PROMPT_VALIDATION_ERROR.to_owned());
+    }
+    Ok(prompt.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +345,52 @@ mod tests {
             parsed,
             serde_json::json!({ "error": "invalid arguments: missing required field `query`" })
         );
+    }
+
+    #[test]
+    fn set_agent_prompt_spec_matches_strict_schema() {
+        let spec = set_agent_prompt_tool_spec();
+        assert_eq!(spec.name, "set_agent_prompt");
+        assert!(spec.description.contains("3,000 tokens"));
+        assert!(spec.description.contains("16384 UTF-8 bytes"));
+        assert_eq!(spec.parameters["type"], "object");
+        assert_eq!(spec.parameters["required"], serde_json::json!(["prompt"]));
+        assert_eq!(spec.parameters["additionalProperties"], false);
+        assert_eq!(spec.parameters["properties"]["prompt"]["type"], "string");
+    }
+
+    #[test]
+    fn parse_set_agent_prompt_arguments_validates_strictly() {
+        let ok = parse_set_agent_prompt_arguments(&serde_json::json!({
+            "prompt": "Be crisp and evidence-based."
+        }))
+        .unwrap();
+        assert_eq!(ok, "Be crisp and evidence-based.");
+
+        let exact_cap = "a".repeat(AGENT_PROMPT_MAX_BYTES);
+        assert_eq!(
+            parse_set_agent_prompt_arguments(&serde_json::json!({ "prompt": exact_cap })).unwrap(),
+            exact_cap
+        );
+
+        let too_large = "a".repeat(AGENT_PROMPT_MAX_BYTES + 1);
+        for invalid in [
+            serde_json::json!({ "prompt": "" }),
+            serde_json::json!({ "prompt": "   \n\t " }),
+            serde_json::json!({ "prompt": too_large }),
+            serde_json::json!({ "prompt": "ok", "extra": true }),
+            serde_json::json!({}),
+            serde_json::json!({ "prompt": 123 }),
+            serde_json::json!("not an object"),
+        ] {
+            let err = parse_set_agent_prompt_arguments(&invalid)
+                .expect_err(&format!("expected error for {invalid}"));
+            assert!(
+                err.contains("non-empty")
+                    && err.contains("16384 UTF-8 bytes")
+                    && err.contains("~3000 tokens"),
+                "error message must match contract, got: {err}"
+            );
+        }
     }
 }
