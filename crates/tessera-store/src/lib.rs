@@ -1,6 +1,7 @@
 //! DynamoDB stores server-owned Agent context. Redis holds generation records,
 //! steering, tasks and usage.
 
+pub mod agent_prompt;
 pub mod context;
 mod ddb;
 pub mod record;

@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, patch, post};
 use chrono::Utc;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tessera_auth::VerifiedIdentity;
 use tessera_core::effort::Effort;
@@ -21,6 +21,7 @@ use tessera_core::envelope::{
     AgentIdentity, InferenceSettingsDefaults, PrepareEnvelopeInput, RouteService,
     incompatible_effort_for, missing_enabled_provider, prepare_envelope, resolve_route_settings,
 };
+use tessera_core::types::{AGENT_PROMPT_MAX_BYTES, AgentPromptOrigin, AgentPromptStatus};
 use tessera_core::workspace::{
     BotRecord, BotSkill, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, MessageUsage,
     RoutineRecord, ThreadKind, ThreadMessageMeta, ThreadRecord, ToolCallSummary,
@@ -28,6 +29,7 @@ use tessera_core::workspace::{
     resolve_group_mentions, routine_generation_id, routine_tick_bucket,
     validate_group_participants, validate_routine_interval,
 };
+use tessera_store::agent_prompt::{AgentPromptRecord, AgentPromptStore, AgentPromptStoreError};
 use tessera_store::context::{ContextKey, ContextStore};
 use tessera_store::steering::{AppendOutcome, validate_steering_body};
 use tessera_store::workspace::{WorkspaceStore, WorkspaceStoreError};
@@ -68,6 +70,7 @@ pub struct RoutineDispatchTarget {
 pub struct WorkspaceDeps {
     pub workspace: WorkspaceStore,
     pub context: ContextStore,
+    pub agent_prompts: AgentPromptStore,
     pub routine_min_interval_secs: u64,
     pub routine_poll_interval_ms: u64,
     pub routine_targets: Arc<Mutex<HashMap<String, RoutineDispatchTarget>>>,
@@ -80,13 +83,20 @@ impl WorkspaceDeps {
         routine_min_interval_secs: u64,
         routine_poll_interval_ms: u64,
     ) -> Self {
+        let agent_prompts = AgentPromptStore::memory(workspace.keys().clone());
         Self {
             workspace,
             context,
+            agent_prompts,
             routine_min_interval_secs: routine_min_interval_secs.max(1),
             routine_poll_interval_ms: routine_poll_interval_ms.max(100),
             routine_targets: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_agent_prompts(mut self, agent_prompts: AgentPromptStore) -> Self {
+        self.agent_prompts = agent_prompts;
+        self
     }
 
     fn record_routine_target(&self, agent_id: &str, routine_id: &str, identity: &VerifiedIdentity) {
@@ -130,6 +140,14 @@ pub(crate) fn workspace_routes<I: Inlet>() -> Router<Arc<AppState<I>>> {
         .route(
             "/v1/workspace/bots/{bot_id}",
             patch(update_bot::<I>).delete(delete_bot::<I>),
+        )
+        .route(
+            "/v1/workspace/bots/{bot_id}/prompt",
+            get(get_bot_prompt::<I>).put(put_bot_prompt::<I>),
+        )
+        .route(
+            "/v1/workspace/bots/{bot_id}/prompt/reset",
+            post(reset_bot_prompt::<I>),
         )
         .route(
             "/v1/workspace/threads",
@@ -638,8 +656,151 @@ async fn delete_bot<I: Inlet>(
         .get_bot(&identity.agent_id, &bot_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+    // Delete the TTL-less prompt row first so a failed delete remains retryable via DELETE.
+    ws.agent_prompts
+        .delete(&identity.agent_id, &bot_id)
+        .await
+        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
     ws.workspace.delete_bot(&identity.agent_id, &bot_id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Per-Bot Agent Prompts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentPromptResponse {
+    bot_id: String,
+    status: AgentPromptStatus,
+    body: String,
+    origin: Option<AgentPromptOrigin>,
+    revision: u64,
+    updated_at_ms: u64,
+    max_bytes: usize,
+}
+
+impl AgentPromptResponse {
+    fn from_record(bot_id: String, record: AgentPromptRecord) -> Self {
+        Self {
+            bot_id,
+            status: record.status,
+            body: record.body,
+            origin: record.origin,
+            revision: record.revision,
+            updated_at_ms: record.updated_at_ms,
+            max_bytes: AGENT_PROMPT_MAX_BYTES,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutBotPromptRequest {
+    body: String,
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetBotPromptRequest {
+    expected_revision: u64,
+}
+
+fn map_agent_prompt_err(bot_id: String, err: AgentPromptStoreError) -> WorkspaceError {
+    match err {
+        AgentPromptStoreError::TooLarge(_) | AgentPromptStoreError::BlankBody => {
+            WorkspaceError::BadRequest(err.to_string())
+        }
+        AgentPromptStoreError::Invalid(msg) => WorkspaceError::BadRequest(msg),
+        AgentPromptStoreError::AlreadyInitialized => WorkspaceError::Conflict(err.to_string()),
+        AgentPromptStoreError::Conflict(current) => {
+            let body = json!({
+                "error": "agent prompt revision conflict",
+                "current": AgentPromptResponse::from_record(bot_id, current),
+            });
+            WorkspaceError::Response(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
+        }
+        AgentPromptStoreError::Unavailable(msg) => {
+            log::warn!(error:% = msg; "agent prompt store unavailable");
+            WorkspaceError::Response(Box::new(service_unavailable()))
+        }
+    }
+}
+
+async fn get_bot_prompt<I: Inlet>(
+    State(state): State<Arc<AppState<I>>>,
+    Path(bot_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, WorkspaceError> {
+    let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Read).await?;
+    ws.workspace
+        .get_bot(&identity.agent_id, &bot_id)
+        .await?
+        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+    let record = ws
+        .agent_prompts
+        .get(&identity.agent_id, &bot_id)
+        .await
+        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+    Ok((
+        StatusCode::OK,
+        Json(AgentPromptResponse::from_record(bot_id, record)),
+    )
+        .into_response())
+}
+
+async fn put_bot_prompt<I: Inlet>(
+    State(state): State<Arc<AppState<I>>>,
+    Path(bot_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<PutBotPromptRequest>,
+) -> Result<Response, WorkspaceError> {
+    let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
+    ws.workspace
+        .get_bot(&identity.agent_id, &bot_id)
+        .await?
+        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+    let record = ws
+        .agent_prompts
+        .set_by_user(
+            &identity.agent_id,
+            &bot_id,
+            &req.body,
+            req.expected_revision,
+            now_ms(),
+        )
+        .await
+        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+    Ok((
+        StatusCode::OK,
+        Json(AgentPromptResponse::from_record(bot_id, record)),
+    )
+        .into_response())
+}
+
+async fn reset_bot_prompt<I: Inlet>(
+    State(state): State<Arc<AppState<I>>>,
+    Path(bot_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ResetBotPromptRequest>,
+) -> Result<Response, WorkspaceError> {
+    let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
+    ws.workspace
+        .get_bot(&identity.agent_id, &bot_id)
+        .await?
+        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+    let record = ws
+        .agent_prompts
+        .reset(&identity.agent_id, &bot_id, req.expected_revision, now_ms())
+        .await
+        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+    Ok((
+        StatusCode::OK,
+        Json(AgentPromptResponse::from_record(bot_id, record)),
+    )
+        .into_response())
 }
 
 // ---------------------------------------------------------------------------

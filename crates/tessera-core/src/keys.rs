@@ -50,6 +50,12 @@ impl Keys {
     pub fn context(&self, agent_id: &str, session_id: &str) -> String {
         format!("{}context:{agent_id}:{session_id}", self.prefix)
     }
+
+    /// Durable per-Bot Agent prompt partition key in the shared context table
+    /// (no TTL; sort key is `"BOT#{bot_id}"`).
+    pub fn agent_prompt(&self, owner_id: &str) -> String {
+        format!("{}agent-prompt:{owner_id}", self.prefix)
+    }
 }
 
 #[cfg(test)]
@@ -84,6 +90,11 @@ mod tests {
         assert_eq!(
             keys.task_entry("agent-1", "gen-1"),
             "run:task:agent-1:gen-1"
+        );
+        assert_eq!(keys.agent_prompt("owner-1"), "run:agent-prompt:owner-1");
+        assert_eq!(
+            Keys::default().agent_prompt("owner-1"),
+            "tessera:agent-prompt:owner-1"
         );
     }
 }

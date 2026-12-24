@@ -16,6 +16,7 @@ use tessera_mcp_server::server::{
     McpServerDeps, build_router_with_workspace, build_router_with_workspace_and_scheduler,
 };
 use tessera_mcp_server::workspace::WorkspaceDeps;
+use tessera_store::agent_prompt::AgentPromptStore;
 use tessera_store::context::{ContextKey, ContextStore};
 use tessera_store::workspace::WorkspaceStore;
 use tessera_transport::Streams;
@@ -64,6 +65,7 @@ struct TestHarness {
     streams: Streams,
     workspace: WorkspaceStore,
     context: ContextStore,
+    agent_prompts: AgentPromptStore,
     inlet: RecordingInlet,
     shutdown: CancellationToken,
 }
@@ -81,7 +83,8 @@ fn setup(routine_min_interval_secs: u64, start_scheduler: bool) -> TestHarness {
     let owners = Owners::memory();
     let inlet = RecordingInlet::default();
     let workspace = WorkspaceStore::memory(keys.clone());
-    let context = ContextStore::memory(keys, 3600);
+    let context = ContextStore::memory(keys.clone(), 3600);
+    let agent_prompts = AgentPromptStore::memory(keys);
     let shutdown = CancellationToken::new();
 
     let deps = McpServerDeps {
@@ -103,7 +106,8 @@ fn setup(routine_min_interval_secs: u64, start_scheduler: bool) -> TestHarness {
         context.clone(),
         routine_min_interval_secs,
         100,
-    );
+    )
+    .with_agent_prompts(agent_prompts.clone());
     let app = if start_scheduler {
         build_router_with_workspace_and_scheduler(deps, ws_deps)
     } else {
@@ -114,6 +118,7 @@ fn setup(routine_min_interval_secs: u64, start_scheduler: bool) -> TestHarness {
         streams,
         workspace,
         context,
+        agent_prompts,
         inlet,
         shutdown,
     }
@@ -175,7 +180,7 @@ async fn cors_preflight_allows_configured_and_loopback_and_rejects_unknown() {
             resp.headers()
                 .get(header::ACCESS_CONTROL_ALLOW_METHODS)
                 .and_then(|v| v.to_str().ok()),
-            Some("GET, POST, PATCH, DELETE, OPTIONS")
+            Some("GET, POST, PUT, PATCH, DELETE, OPTIONS")
         );
         assert_eq!(
             resp.headers()
@@ -1087,4 +1092,223 @@ fn config_parses_generation_inference_routing_and_workspace_flags() {
         "not-json",
     ]);
     assert!(McpServerConfig::from_args(&bad_cli.args).is_err());
+}
+
+#[tokio::test]
+async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
+    use tessera_core::types::{AGENT_PROMPT_MAX_BYTES, AgentPromptStatus};
+
+    let h = setup(60, false);
+
+    // CORS preflight allows PUT specifically on the prompt route.
+    let preflight = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/workspace/bots/bot-missing/prompt")
+                .header(header::ORIGIN, WEB_ORIGIN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok()),
+        Some("GET, POST, PUT, PATCH, DELETE, OPTIONS")
+    );
+
+    let created = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/bots",
+        "agent-p",
+        ALL_SCOPES,
+        Some(json!({"handle": "analyst", "name": "Analyst", "role": "Research"})),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let bot_id = body_json(created).await["bot"]["botId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let prompt_uri = format!("/v1/workspace/bots/{bot_id}/prompt");
+    let reset_uri = format!("/v1/workspace/bots/{bot_id}/prompt/reset");
+
+    // Unknown bot -> 404 on GET, PUT, and reset; cross-owner bot -> 404.
+    for (method, uri, body) in [
+        ("GET", "/v1/workspace/bots/no-such-bot/prompt", None),
+        (
+            "PUT",
+            "/v1/workspace/bots/no-such-bot/prompt",
+            Some(json!({"body": "x", "expectedRevision": 0})),
+        ),
+        (
+            "POST",
+            "/v1/workspace/bots/no-such-bot/prompt/reset",
+            Some(json!({"expectedRevision": 0})),
+        ),
+        ("GET", prompt_uri.as_str(), None),
+    ] {
+        let sub = if uri == prompt_uri {
+            "agent-other"
+        } else {
+            "agent-p"
+        };
+        let resp = send_authed(&h.app, method, uri, sub, ALL_SCOPES, body).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri} {sub}");
+    }
+
+    // Scope enforcement: Read can GET, cannot PUT or reset.
+    let get_read = send_authed(&h.app, "GET", &prompt_uri, "agent-p", "tasks:read", None).await;
+    assert_eq!(get_read.status(), StatusCode::OK);
+    let initial = body_json(get_read).await;
+    assert_eq!(initial["botId"], bot_id);
+    assert_eq!(initial["status"], "uninitialized");
+    assert_eq!(initial["body"], "");
+    assert!(initial["origin"].is_null());
+    assert_eq!(initial["revision"], 0);
+    assert_eq!(initial["updatedAtMs"], 0);
+    assert_eq!(initial["maxBytes"], AGENT_PROMPT_MAX_BYTES);
+
+    let put_denied = send_authed(
+        &h.app,
+        "PUT",
+        &prompt_uri,
+        "agent-p",
+        "tasks:read",
+        Some(json!({"body": "nope", "expectedRevision": 0})),
+    )
+    .await;
+    assert_eq!(put_denied.status(), StatusCode::FORBIDDEN);
+
+    let reset_denied = send_authed(
+        &h.app,
+        "POST",
+        &reset_uri,
+        "agent-p",
+        "tasks:read",
+        Some(json!({"expectedRevision": 0})),
+    )
+    .await;
+    assert_eq!(reset_denied.status(), StatusCode::FORBIDDEN);
+
+    // Oversized body -> 400.
+    let too_big = "z".repeat(AGENT_PROMPT_MAX_BYTES + 1);
+    let bad = send_authed(
+        &h.app,
+        "PUT",
+        &prompt_uri,
+        "agent-p",
+        "prompts:write",
+        Some(json!({"body": too_big, "expectedRevision": 0})),
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Deliberate empty save from rev 0 -> 200, status=set, origin=user, rev=1.
+    let empty_save = send_authed(
+        &h.app,
+        "PUT",
+        &prompt_uri,
+        "agent-p",
+        "prompts:write",
+        Some(json!({"body": "", "expectedRevision": 0})),
+    )
+    .await;
+    assert_eq!(empty_save.status(), StatusCode::OK);
+    let empty_json = body_json(empty_save).await;
+    assert_eq!(empty_json["status"], "set");
+    assert_eq!(empty_json["origin"], "user");
+    assert_eq!(empty_json["body"], "");
+    assert_eq!(empty_json["revision"], 1);
+    assert_eq!(empty_json["maxBytes"], AGENT_PROMPT_MAX_BYTES);
+
+    // Lawful max-byte save from rev 1 -> rev 2.
+    let exact = "b".repeat(AGENT_PROMPT_MAX_BYTES);
+    let saved = send_authed(
+        &h.app,
+        "PUT",
+        &prompt_uri,
+        "agent-p",
+        "prompts:write",
+        Some(json!({"body": exact, "expectedRevision": 1})),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved_json = body_json(saved).await;
+    assert_eq!(saved_json["revision"], 2);
+    assert_eq!(
+        saved_json["body"].as_str().unwrap().len(),
+        AGENT_PROMPT_MAX_BYTES
+    );
+
+    // Stale PUT -> 409 Conflict with fresh `current`.
+    let conflict = send_authed(
+        &h.app,
+        "PUT",
+        &prompt_uri,
+        "agent-p",
+        "prompts:write",
+        Some(json!({"body": "stale", "expectedRevision": 1})),
+    )
+    .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict_json = body_json(conflict).await;
+    assert!(conflict_json["error"].is_string());
+    assert_eq!(conflict_json["current"], saved_json);
+
+    // Update-in-place reset from rev 2 -> rev 3, status=uninitialized, origin=null, body="".
+    let reset = send_authed(
+        &h.app,
+        "POST",
+        &reset_uri,
+        "agent-p",
+        "prompts:write",
+        Some(json!({"expectedRevision": 2})),
+    )
+    .await;
+    assert_eq!(reset.status(), StatusCode::OK);
+    let reset_json = body_json(reset).await;
+    assert_eq!(reset_json["botId"], bot_id);
+    assert_eq!(reset_json["status"], "uninitialized");
+    assert_eq!(reset_json["body"], "");
+    assert!(reset_json["origin"].is_null());
+    assert_eq!(reset_json["revision"], 3);
+
+    // Stale reset -> 409 Conflict with fresh `current`.
+    let reset_conflict = send_authed(
+        &h.app,
+        "POST",
+        &reset_uri,
+        "agent-p",
+        "prompts:write",
+        Some(json!({"expectedRevision": 2})),
+    )
+    .await;
+    assert_eq!(reset_conflict.status(), StatusCode::CONFLICT);
+    let reset_conflict_json = body_json(reset_conflict).await;
+    assert_eq!(reset_conflict_json["current"], reset_json);
+
+    // Deleting the Bot also deletes its stored Agent prompt row.
+    let del = send_authed(
+        &h.app,
+        "DELETE",
+        &format!("/v1/workspace/bots/{bot_id}"),
+        "agent-p",
+        ALL_SCOPES,
+        None,
+    )
+    .await;
+    assert_eq!(del.status(), StatusCode::NO_CONTENT);
+
+    let after_del = h.agent_prompts.get("agent-p", &bot_id).await.unwrap();
+    assert_eq!(after_del.status, AgentPromptStatus::Uninitialized);
+    assert_eq!(after_del.revision, 0);
+    assert_eq!(after_del.updated_at_ms, 0);
 }
