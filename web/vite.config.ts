@@ -2,8 +2,8 @@ import { defineConfig, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
-const httpTarget = process.env.TESSERA_HTTP_URL ?? "http://localhost:18090";
-const mcpTarget = process.env.TESSERA_MCP_URL ?? "http://localhost:18091";
+const httpTarget = process.env.TESSERA_HTTP_URL ?? "http://127.0.0.1:18090";
+const mcpTarget = process.env.TESSERA_MCP_URL ?? "http://127.0.0.1:18091";
 
 function sameOriginProxy(target: string): ProxyOptions {
   // Keep changeOrigin: false so the browser's original Origin/Host headers
