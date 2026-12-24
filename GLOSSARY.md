@@ -32,7 +32,7 @@ The process rewriting stored Agent context into a fresh summary. It trims messag
 _Avoid_: Summarizer, memory consolidation
 
 **Envelope**:
-The internal-only v1 SQS payload built by `prepare_envelope` from a verified **Agent** identity (`AgentIdentity`) and minimal caller/internal input (`PrepareEnvelopeInput`). It carries `generationId`, string `prompt`, optional `systemPromptTemplate`, `sessionId`, `interfaceId`, an **Outlet** descriptor, retry metadata, and optional selections. It is never submitted directly over HTTP and never carries context; tessera hydrates that from its store.
+The internal-only v1 queue payload built from a verified **Owner** and **Agent** identity and minimal caller or internal input, carrying `generationId`, user prompt text, optional `systemPromptTemplate`, `sessionId`, `interfaceId`, optional workspace **Bot** identity and prompt-setup eligibility, an **Outlet** descriptor, retry metadata, and optional selections. It never carries conversation context or a per-push dynamic prompt. Tessera hydrates both from its store.
 _Avoid_: Message, job, task
 
 **Generation id**:
@@ -145,7 +145,7 @@ An operator-owned setting with an environment key, optional CLI flag, and defaul
 _Avoid_: Per-server config
 
 **Prompt serving**:
-The per-push prompt lookup: envelope selection, then environment default, then bundled template — resolved at the `production` label. Persona and identity prompts resolve separately and serve verbatim; an empty body omits that message entirely.
+The per-push lookup of static global templates (core, persona, tools guide, and identity) resolved by selection, environment default, and bundled fallback, with empty bodies omitted. Per-**Bot** customization comes from the stored **Agent prompt** rather than a per-push dynamic prompt.
 _Avoid_: Template render
 
 **Ambient block**:
@@ -160,8 +160,12 @@ _Avoid_: Keepalive, stream timeout
 Token counts and cost reported for a push, including billed steps from earlier failed attempts. Missing accounting omits the field rather than reporting a partial total.
 _Avoid_: Estimate, partial spend
 
+**Agent prompt**:
+The durable, per-**Bot** system prompt stored by Tessera and injected ahead of turn-level instructions for that **Bot**. It is distinct from the **Owner** and core protocol **Agent** identity. It starts uninitialized and is authored either by the **Bot** on its first direct turn through one-shot setup, or edited and reset by the **Owner**.
+_Avoid_: Dynamic prompt, bot instructions, system prompt template
+
 **Bot**:
-A user-scoped workspace teammate (`BotRecord` in `crates/tessera-core/src/workspace.rs`) with a unique `@handle`, display name, role, instructions, reusable `BotSkill` templates, and optional route override. New users are seeded with `@chief`, `@researcher`, and `@builder` via `starter_bots`. Distinct from the authenticated **Agent** (`sub`), which owns all bots in the workspace.
+A workspace teammate owned by one **Owner**, presented as a **Teammate** in the web UI, with a display name, an auto-derived `@handle`, a role, reusable skill templates, and an optional route override. Its durable system behavior lives in its **Agent prompt** rather than inline instructions, and it is distinct from the core protocol **Agent** identity (`sub`) that owns all **Bots** and **Sessions** in the workspace.
 
 **Thread (Direct / Group)**:
 A workspace conversation (`ThreadRecord`) bound 1:1 to a **Session** (`session_id = thread_id` in `ContextStore`). Direct threads address one **Bot**; group threads contain 2 to 6 unique **Bots** and route `@mention` **Handoffs** with a bounded hop budget and per-root dispatch cap.
