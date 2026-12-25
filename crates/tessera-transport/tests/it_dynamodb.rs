@@ -583,9 +583,10 @@ async fn perf_200_streams_5000_deltas_per_sec_over_h2c() {
         streams_n * ticks,
         "expected zero dropped deltas"
     );
+    let max_p99_ms = if cfg!(debug_assertions) { 500.0 } else { 35.0 };
     assert!(
-        p99 < 35.0,
-        "expected p99 < 35ms for 200 streams / 5000 deltas/sec, got {p99:.2}ms"
+        p99 < max_p99_ms,
+        "expected p99 < {max_p99_ms}ms for 200 streams / 5000 deltas/sec, got {p99:.2}ms"
     );
 
     gw_bus.shutdown();
