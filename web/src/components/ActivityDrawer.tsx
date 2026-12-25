@@ -191,37 +191,6 @@ export function ActivityDrawer({
             </div>
           ) : (
             <div className="space-y-3">
-              {focusedBubble.planSteps.length > 0 && (
-                <div>
-                  <div className="mb-1.5 text-[12.5px] font-bold" style={{ color: "var(--text-secondary)" }}>
-                    Plan steps
-                  </div>
-                  <ol className="m-0 list-none space-y-1.5 p-0">
-                    {focusedBubble.planSteps.map((step) => (
-                      <li
-                        key={step.stepKey}
-                        className="flex items-start gap-2.5 rounded-2xl border px-3 py-2 text-[13px]"
-                        style={{
-                          borderColor: "var(--border-hairline)",
-                          backgroundColor: "var(--bg-elevated)",
-                        }}
-                      >
-                        <span
-                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[12px] font-bold"
-                          style={{
-                            backgroundColor: "var(--pastel-butter)",
-                            color: "var(--pastel-butter-ink)",
-                          }}
-                        >
-                          {step.iteration}
-                        </span>
-                        <span className="min-w-0 flex-1">{step.text}</span>
-                      </li>
-                    ))}
-                  </ol>
-                </div>
-              )}
-
               {focusedBubble.tools.length > 0 && (
                 <div>
                   <div

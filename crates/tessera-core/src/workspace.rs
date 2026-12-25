@@ -163,7 +163,6 @@ pub struct ThreadMessageMeta {
     pub hop: u8,
     pub parent_generation_id: Option<String>,
     pub tool_calls: Vec<ToolCallSummary>,
-    pub plan_steps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<MessageUsage>,
     pub created_at_ms: u64,

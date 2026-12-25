@@ -1050,6 +1050,9 @@ impl Responder for GenerationResponder {
                                 attempt.mark_first_chunk();
                                 match delta {
                                     crate::generation::Delta::Text(s) if !s.is_empty() => {
+                                        if let Some(task) = task.as_ref() {
+                                            task.on_output_started();
+                                        }
                                         emitter.emit(OutletEvent::Delta(s.to_owned()));
                                     }
                                     crate::generation::Delta::Reasoning(s) if !s.is_empty() => {
@@ -1066,6 +1069,9 @@ impl Responder for GenerationResponder {
                 u64::try_from(at.saturating_duration_since(leg_start).as_millis())
                     .unwrap_or(u64::MAX)
             });
+            if let Some(task) = task.as_ref() {
+                task.flush_retire().await;
+            }
             match outcome {
                 Err(_) => {
                     let message = "generation total deadline exceeded";

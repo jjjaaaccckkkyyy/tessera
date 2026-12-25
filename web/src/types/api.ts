@@ -49,7 +49,6 @@ export interface ThreadMessageMeta {
   hop: number;
   parentGenerationId: string | null;
   toolCalls: ToolCallSummary[];
-  planSteps: string[];
   createdAtMs: number;
   settledAtMs: number | null;
 }
@@ -251,21 +250,6 @@ export interface RoutineInput {
   prompt: string;
   intervalSecs: number;
   enabled?: boolean;
-}
-
-export interface SsePlanPayload {
-  v?: number;
-  event?: string;
-  generationId: string;
-  attemptId?: string;
-  iteration?: number;
-  nextIteration?: number;
-  emittedAt?: string;
-  text: string;
-  threadId?: string;
-  agentId?: string;
-  agentHandle?: string;
-  agentName?: string;
 }
 
 export interface SseReplyPayload {

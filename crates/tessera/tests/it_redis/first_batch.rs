@@ -230,11 +230,10 @@ async fn a_long_generation_registers_its_first_batch() {
         .query_async(&mut redis().await)
         .await
         .unwrap();
-    assert_eq!(
-        hash.get("description").map(String::as_str),
-        Some("triage the inbox, then report back")
+    assert!(
+        hash.is_empty(),
+        "registered task retires once output text starts streaming: {hash:?}"
     );
-    assert_eq!(hash.get("estimatedTurns").map(String::as_str), Some("6"));
 
     let bodies = mock.recorded.bodies().await;
     assert!(!bodies.is_empty());
@@ -436,10 +435,70 @@ async fn registration_is_sent_before_same_batch_work() {
         .query_async(&mut redis().await)
         .await
         .unwrap();
+    assert!(
+        hash.is_empty(),
+        "registered task retires once output text starts streaming: {hash:?}"
+    );
+    teardown(&keys).await;
+}
+
+#[tokio::test]
+async fn the_executor_retires_on_output_started_and_prevents_resurrection() {
+    let keys = keys();
+    let registry = TaskRegistry::new(redis().await, keys.clone(), knobs());
+    let executor = TaskToolExecutor::new(registry.clone(), &task_envelope("msg-retire"));
+    let outcome = executor
+        .execute(&ToolCall {
+            id: "call-1".into(),
+            name: "register_task".into(),
+            arguments: serde_json::json!({
+                "description": "working before output",
+                "estimatedTurns": 6,
+            }),
+        })
+        .await;
+    assert!(!outcome.is_error);
+
+    let before: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
+        .arg(keys.task_entry("agent-task", "msg-retire"))
+        .query_async(&mut redis().await)
+        .await
+        .unwrap();
     assert_eq!(
-        hash.get("estimatedTurns").map(String::as_str),
-        Some("6"),
-        "the first batch registered: {hash:?}"
+        before.get("description").map(String::as_str),
+        Some("working before output")
+    );
+
+    executor.on_output_started();
+    executor.flush_retire().await;
+
+    let after: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
+        .arg(keys.task_entry("agent-task", "msg-retire"))
+        .query_async(&mut redis().await)
+        .await
+        .unwrap();
+    assert!(
+        after.is_empty(),
+        "output start retires task entry: {after:?}"
+    );
+    assert!(
+        registry
+            .list_by_agent("agent-task")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Steering after output started must not resurrect the retired Redis entry.
+    executor.steer_update("should not resurrect".into()).await;
+    let after_steer: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
+        .arg(keys.task_entry("agent-task", "msg-retire"))
+        .query_async(&mut redis().await)
+        .await
+        .unwrap();
+    assert!(
+        after_steer.is_empty(),
+        "steer_update after output start must not resurrect task entry: {after_steer:?}"
     );
     teardown(&keys).await;
 }

@@ -1409,28 +1409,7 @@ async fn handle_send_prompt<I: Inlet>(
                             for event in batch {
                                 after = event.id.clone();
                                 let matches_gen = event_generation_id(&event.payload) == Some(generation_id.as_str());
-                                if event.kind == "plan" && matches_gen {
-                                    progress += 1;
-                                    let notif = json!({
-                                        "jsonrpc": "2.0",
-                                        "method": "notifications/progress",
-                                        "params": {
-                                            "progressToken": generation_id,
-                                            "progress": progress,
-                                            "message": event.payload.get("text").and_then(Value::as_str).unwrap_or(""),
-                                            "kind": "plan"
-                                        }
-                                    });
-                                    let ev = Event::default()
-                                        .event("message")
-                                        .data(notif.to_string());
-                                    let ev = if era.is_modern() {
-                                        ev
-                                    } else {
-                                        ev.id(&after)
-                                    };
-                                    yield Ok::<_, Infallible>(ev);
-                                } else if event.kind == "reply" && matches_gen {
+                                if event.kind == "reply" && matches_gen {
                                     let final_body = json!({
                                         "userId": user_id,
                                         "generationId": generation_id,

@@ -1,6 +1,11 @@
-//! The per-agent task registry: live generations whose model-supplied work
-//! estimate exceeds the operator's admission threshold, plus the intake
+//! The per-agent task registry: pre-output generations whose model-supplied
+//! work estimate exceeds the operator's admission threshold, plus the intake
 //! task-list route's read seam.
+//!
+//! Entries serve strictly as a hint for selecting which in-flight generation
+//! id to steer before output text begins streaming from inference. Once output
+//! starts, the entry is retired immediately; settlement also clears it as a
+//! backstop for generations that fail or abort before producing output.
 //!
 //! Storage mirrors the source daemon with Tessera's renames: the index is a
 //! set of generation ids per agent, each entry a hash. `mindName` becomes the
@@ -421,6 +426,30 @@ impl TaskRegistry {
         Ok(())
     }
 
+    /// Retires the push's task entry and index membership atomically.
+    pub async fn retire(&self, env: &Envelope) -> Result<(), TaskError> {
+        let mut con = self.redis.clone();
+        let index = self.keys.task_index(env.user_id());
+        let hash = self.keys.task_entry(env.user_id(), env.generation_id());
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .cmd("DEL")
+            .arg(&hash)
+            .ignore()
+            .cmd("SREM")
+            .arg(&index)
+            .arg(env.generation_id())
+            .ignore();
+        pipe.query_async::<()>(&mut con).await?;
+        log::debug!(
+            generation_id = env.generation_id(),
+            user_id = env.user_id(),
+            outcome = "retired";
+            "task retire"
+        );
+        Ok(())
+    }
+
     pub async fn list(&self, env: &Envelope) -> Result<Vec<TaskEntry>, TaskError> {
         self.list_by_agent(env.user_id()).await
     }
@@ -514,6 +543,8 @@ pub use tessera_core::tools::{
 };
 
 /// Executes `register_task` calls against the registry inside the tool loop.
+/// Entries persist in Redis only while output text has not started streaming,
+/// acting strictly as a hint for selecting which generation id to steer.
 /// The first valid call of the attempt writes (registering a long generation
 /// or confirming a short one stays unregistered) and opens the responder's
 /// first-batch gate; replays are rejected without touching the registry, so
@@ -527,7 +558,9 @@ pub struct TaskToolExecutor {
     envelope: Envelope,
     registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
     accepted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    output_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     estimate: std::sync::Arc<std::sync::Mutex<Option<(u64, EstimateSource)>>>,
+    retire_handle: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl TaskToolExecutor {
@@ -537,7 +570,49 @@ impl TaskToolExecutor {
             envelope: envelope.clone(),
             registered: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             accepted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            output_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             estimate: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            retire_handle: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Marks that output text streaming has begun and retires any registered
+    /// Redis task entry asynchronously without blocking the delta stream.
+    pub fn on_output_started(&self) {
+        use std::sync::atomic::Ordering;
+
+        if self.output_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if !self.registered.load(Ordering::SeqCst) {
+            return;
+        }
+        let registry = self.registry.clone();
+        let envelope = self.envelope.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(error) = registry.retire(&envelope).await {
+                log::warn!(
+                    error:%,
+                    generation_id = envelope.generation_id();
+                    "task retire on output start failed; settlement will clear it"
+                );
+            }
+        });
+        *self
+            .retire_handle
+            .lock()
+            .expect("the task retire handle lock holds") = Some(handle);
+    }
+
+    /// Waits for any spawned output-start retirement task to finish.
+    pub async fn flush_retire(&self) {
+        let handle = self
+            .retire_handle
+            .lock()
+            .expect("the task retire handle lock holds")
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
         }
     }
 
@@ -564,9 +639,16 @@ impl TaskToolExecutor {
         *self.estimate.lock().expect("the task estimate lock holds")
     }
 
-    /// Revises the registered description from mid-turn steering, like the
-    /// source steer node: a failed commit only warns, generation continues.
+    /// Revises the registered description from mid-turn steering while output
+    /// has not started streaming: a failed commit only warns, generation
+    /// continues. Once output has started, updates are skipped so the retired
+    /// Redis entry is never resurrected.
     pub async fn steer_update(&self, description: String) {
+        use std::sync::atomic::Ordering;
+
+        if self.output_started.load(Ordering::SeqCst) {
+            return;
+        }
         let Some((estimated_turns, estimate_source)) = self.accepted_estimate() else {
             return;
         };
@@ -619,6 +701,13 @@ impl tessera_core::tools::ToolExecutor for TaskToolExecutor {
         if self.registered.swap(true, Ordering::SeqCst) {
             return tessera_core::tools::ToolOutcome::error(
                 "task already registered; do not call register_task again. The original full-task estimate is unchanged.",
+            );
+        }
+        if self.output_started.load(Ordering::SeqCst) {
+            self.accepted.store(true, Ordering::SeqCst);
+            self.retain(&registration);
+            return tessera_core::tools::ToolOutcome::ok(
+                r#"{"registered":false,"reason":"output already started"}"#,
             );
         }
         match self.registry.write(&self.envelope, &registration).await {

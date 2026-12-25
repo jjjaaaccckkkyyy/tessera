@@ -1326,10 +1326,8 @@ async fn mid_generation_steer_revises_the_registered_description() {
         .await
         .expect("the task list reads");
     assert!(
-        entries
-            .iter()
-            .any(|entry| entry.description == "follow the revised scope"),
-        "the mid-generation steer revised the registered description: {entries:?}"
+        entries.is_empty(),
+        "once output text streams, the task entry is retired from Redis: {entries:?}"
     );
     harness.teardown().await;
 }

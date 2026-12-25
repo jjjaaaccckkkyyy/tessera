@@ -49,7 +49,6 @@ use crate::server::{
 const DEFAULT_SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PREVIEW_CHARS: usize = 120;
 const MAX_TOOL_SUMMARIES: usize = 50;
-const MAX_PLAN_STEPS: usize = 64;
 const DEFAULT_ROUTINE_CLIENT_ID: &str = "tessera-web";
 const DEFAULT_AVATAR_COLORS: &[&str] = &[
     "#f59e0b", "#10b981", "#6366f1", "#ec4899", "#0ea5e9", "#f97316",
@@ -1488,7 +1487,6 @@ async fn dispatch_bot_turn<I: Inlet>(
             hop: req.hop,
             parent_generation_id: req.parent_generation_id.clone(),
             tool_calls: Vec::new(),
-            plan_steps: Vec::new(),
             usage: None,
             created_at_ms: now,
             settled_at_ms: None,
@@ -1529,7 +1527,6 @@ async fn dispatch_bot_turn<I: Inlet>(
                         GenerationStatus::Failed,
                         None,
                         Some("inlet rejected generation".to_owned()),
-                        Vec::new(),
                         Vec::new(),
                         None,
                         now_ms(),
@@ -1595,27 +1592,6 @@ fn spawn_settlement_watcher<I: Inlet>(
     tessera_core::log_context::spawn_with_context(fut);
 }
 
-fn extract_plan_text(payload: &Value) -> Option<String> {
-    if let Some(text) = payload.get("text").and_then(Value::as_str) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-    if let Some(lines) = payload.get("lines").and_then(Value::as_array) {
-        let joined: Vec<&str> = lines
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !joined.is_empty() {
-            return Some(joined.join(" · "));
-        }
-    }
-    None
-}
-
 async fn watch_generation_settlement<I: Inlet>(
     state: Arc<AppState<I>>,
     ws: WorkspaceDeps,
@@ -1626,7 +1602,6 @@ async fn watch_generation_settlement<I: Inlet>(
     let shutdown = state.deps.shutdown.clone();
     let deadline = tokio::time::Instant::now() + DEFAULT_SETTLE_TIMEOUT;
     let mut after = "0-0".to_owned();
-    let mut plan_steps: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ToolCallSummary> = Vec::new();
 
     loop {
@@ -1639,14 +1614,7 @@ async fn watch_generation_settlement<I: Inlet>(
                 if event_generation_id(&event.payload) != Some(ctx.generation_id.as_str()) {
                     continue;
                 }
-                if event.kind == "plan" {
-                    if let Some(step) = extract_plan_text(&event.payload)
-                        && plan_steps.len() < MAX_PLAN_STEPS
-                        && plan_steps.last().map(String::as_str) != Some(step.as_str())
-                    {
-                        plan_steps.push(step);
-                    }
-                } else if event.kind == "reply" {
+                if event.kind == "reply" {
                     let outcome = event
                         .payload
                         .get("outcome")
@@ -1683,7 +1651,6 @@ async fn watch_generation_settlement<I: Inlet>(
                             reply_text.clone(),
                             error.clone(),
                             tool_calls,
-                            plan_steps,
                             usage,
                             settled_at,
                         )

@@ -338,21 +338,18 @@ impl MemoryBackend {
 
         if let Some((existing_id, exp)) = stream.replies.get(generation_id).cloned() {
             if exp > now {
-                if kind == EventKind::Reply {
-                    let new_reply_exp = now.saturating_add(config.reply_ttl_ms());
-                    stream.replies.insert(
-                        generation_id.to_owned(),
-                        (existing_id.clone(), new_reply_exp),
-                    );
-                    if !stream.events.is_empty() {
-                        stream.expires_at_ms = now.saturating_add(config.event_retention_ms);
-                    }
-                    if let Some(reg) = state.registrations.get_mut(id) {
-                        reg.expires_at_ms = now.saturating_add(config.registration_ttl_ms);
-                    }
-                    return Ok(existing_id);
+                let new_reply_exp = now.saturating_add(config.reply_ttl_ms());
+                stream.replies.insert(
+                    generation_id.to_owned(),
+                    (existing_id.clone(), new_reply_exp),
+                );
+                if !stream.events.is_empty() {
+                    stream.expires_at_ms = now.saturating_add(config.event_retention_ms);
                 }
-                return Err(TransportError::ReplyAlreadyPublished.into());
+                if let Some(reg) = state.registrations.get_mut(id) {
+                    reg.expires_at_ms = now.saturating_add(config.registration_ttl_ms);
+                }
+                return Ok(existing_id);
             }
             stream.replies.remove(generation_id);
         }
@@ -389,12 +386,10 @@ impl MemoryBackend {
             payload: payload.clone(),
         });
 
-        if kind == EventKind::Reply {
-            stream.replies.insert(
-                generation_id.to_owned(),
-                (event_id.clone(), now.saturating_add(config.reply_ttl_ms())),
-            );
-        }
+        stream.replies.insert(
+            generation_id.to_owned(),
+            (event_id.clone(), now.saturating_add(config.reply_ttl_ms())),
+        );
         stream.expires_at_ms = now.saturating_add(config.event_retention_ms);
         if let Some(reg) = state.registrations.get_mut(id) {
             reg.expires_at_ms = now.saturating_add(config.registration_ttl_ms);

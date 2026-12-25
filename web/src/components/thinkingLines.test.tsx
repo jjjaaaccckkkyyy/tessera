@@ -2,7 +2,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ThreadBubble } from "../stream/reducer";
 import { MessageBubble } from "./MessageBubble";
-import { clampTickerIndex, deriveThinkingLines, nextTickerIndex } from "./thinkingLines";
+import {
+  clampTickerIndex,
+  deriveTickerLines,
+  deriveToolLines,
+  nextTickerIndex,
+} from "./thinkingLines";
 
 function makeBubble(overrides: Partial<ThreadBubble> = {}): ThreadBubble {
   return {
@@ -18,7 +23,7 @@ function makeBubble(overrides: Partial<ThreadBubble> = {}): ThreadBubble {
     text: "",
     status: "running",
     hop: 0,
-    planSteps: [],
+    planLines: [],
     reasoning: "",
     tools: [],
     toolReport: [],
@@ -31,47 +36,29 @@ function makeBubble(overrides: Partial<ThreadBubble> = {}): ThreadBubble {
   };
 }
 
-describe("deriveThinkingLines", () => {
-  it("deduplicates round-1 register_task with planSteps and keeps web_search query", () => {
+describe("deriveTickerLines", () => {
+  it("projects ephemeral planLines and marks web search lines with search kind", () => {
     const bubble = makeBubble({
-      tools: [
-        {
-          seq: 1,
-          name: "register_task",
-          status: "started",
-          text: "register_task(Compare rust HTTP clients)",
-          detail: "Compare rust HTTP clients",
-        },
-        {
-          seq: 2,
-          name: "web_search",
-          status: "started",
-          text: "web_search(reqwest vs hyper benchmarks)",
-          detail: "reqwest vs hyper benchmarks",
-        },
-      ],
-      planSteps: [
-        {
-          stepKey: "a1:1",
-          iteration: 1,
-          text: "Compare   rust HTTP clients",
-          eventId: "1-0",
-          emittedAt: "2026-12-25T00:00:00.000Z",
-        },
+      planLines: [
+        "Compare rust HTTP clients",
+        "Compare   rust HTTP clients",
+        "Searching the web: reqwest vs hyper benchmarks",
       ],
     });
 
-    expect(deriveThinkingLines(bubble)).toEqual([
-      { id: "ai:gen-1-tool-1", kind: "plan", label: "Compare rust HTTP clients" },
+    expect(deriveTickerLines(bubble)).toEqual([
+      { id: "ai:gen-1-plan-0", kind: "plan", label: "Compare rust HTTP clients" },
       {
-        id: "ai:gen-1-tool-2",
+        id: "ai:gen-1-plan-2",
         kind: "search",
         label: "Searching the web: reqwest vs hyper benchmarks",
       },
     ]);
   });
+});
 
-  it("maps report_plan detail, drops blocked calls, and skips empty bookkeeping tools", () => {
+describe("deriveToolLines", () => {
+  it("maps substantive tool calls and drops blocked calls", () => {
     const bubble = makeBubble({
       tools: [
         {
@@ -83,77 +70,36 @@ describe("deriveThinkingLines", () => {
         },
         {
           seq: 2,
-          name: "register_task",
+          name: "web_search",
           status: "started",
-          text: "register_task",
-          detail: null,
+          text: "web_search(reqwest vs hyper benchmarks)",
+          detail: "reqwest vs hyper benchmarks",
         },
         {
           seq: 3,
-          name: "report_plan",
-          status: "started",
-          text: "report_plan",
-          detail: "   ",
-        },
-        {
-          seq: 4,
-          name: "report_plan",
-          status: "started",
-          text: "report_plan(Drafting recommendation)",
-          detail: "Drafting recommendation",
-        },
-        {
-          seq: 5,
           name: "web_fetch",
           status: "started",
           text: "web_fetch(Reading benchmarks page)",
           detail: "Reading benchmarks page",
         },
-      ],
-      planSteps: [
         {
-          stepKey: "a1:2",
-          iteration: 2,
-          text: "Drafting recommendation",
-          eventId: "2-0",
-          emittedAt: "2026-12-25T00:00:01.000Z",
+          seq: 4,
+          name: "mcp_notes_search",
+          status: "started",
+          text: "mcp_notes_search",
+          detail: null,
         },
       ],
     });
 
-    expect(deriveThinkingLines(bubble)).toEqual([
-      { id: "ai:gen-1-tool-4", kind: "plan", label: "Drafting recommendation" },
-      { id: "ai:gen-1-tool-5", kind: "fetch", label: "Reading benchmarks page" },
-    ]);
-  });
-
-  it("falls back to durable planSteps after reconnect or reload", () => {
-    const bubble = makeBubble({
-      planSteps: [
-        {
-          stepKey: "meta:gen-1:1",
-          iteration: 1,
-          text: "Check release timeline",
-          eventId: null,
-          emittedAt: null,
-        },
-        {
-          stepKey: "meta:gen-1:2",
-          iteration: 2,
-          text: "Searching the web: tessera release timeline",
-          eventId: null,
-          emittedAt: null,
-        },
-      ],
-    });
-
-    expect(deriveThinkingLines(bubble)).toEqual([
-      { id: "ai:gen-1-plan-meta:gen-1:1", kind: "plan", label: "Check release timeline" },
+    expect(deriveToolLines(bubble)).toEqual([
       {
-        id: "ai:gen-1-plan-meta:gen-1:2",
+        id: "ai:gen-1-tool-2",
         kind: "search",
-        label: "Searching the web: tessera release timeline",
+        label: "Searching the web: reqwest vs hyper benchmarks",
       },
+      { id: "ai:gen-1-tool-3", kind: "fetch", label: "Reading benchmarks page" },
+      { id: "ai:gen-1-tool-4", kind: "tool", label: "Mcp notes search" },
     ]);
   });
 });
@@ -179,16 +125,13 @@ describe("ticker index helpers", () => {
 });
 
 describe("MessageBubble plan ticker", () => {
+  const planLines = [
+    "Check weather forecast",
+    "Searching the web: Tokyo weather tomorrow",
+  ];
   const tools = [
     {
       seq: 1,
-      name: "register_task",
-      status: "started",
-      text: "register_task(Check weather forecast)",
-      detail: "Check weather forecast",
-    },
-    {
-      seq: 2,
       name: "web_search",
       status: "started",
       text: "web_search(Tokyo weather tomorrow)",
@@ -196,43 +139,50 @@ describe("MessageBubble plan ticker", () => {
     },
   ];
 
-  it("renders the plan ticker outside the reply card before text streams", () => {
-    const html = renderToStaticMarkup(<MessageBubble bubble={makeBubble({ tools })} />);
+  it("renders the plan ticker solely from ephemeral planLines outside the reply card before text streams", () => {
+    const html = renderToStaticMarkup(<MessageBubble bubble={makeBubble({ planLines, tools })} />);
     expect(html).toContain('data-testid="plan-ticker"');
     expect(html).toContain("Searching the web: Tokyo weather tomorrow");
     expect(html).toContain("2/2");
-    expect(html).toContain("2 steps");
-    expect(html).not.toContain('data-testid="live-thinking-lines"');
+    expect(html).toContain("1 tool");
     expect(html).not.toContain("rounded-[22px]");
     expect(html).not.toContain(">Thinking<");
   });
 
+  it("does not render the plan ticker when only tool events exist without planLines", () => {
+    const html = renderToStaticMarkup(<MessageBubble bubble={makeBubble({ tools })} />);
+    expect(html).not.toContain('data-testid="plan-ticker"');
+    expect(html).toContain("1 tool");
+    expect(html).toContain("rounded-[22px]");
+    expect(html).toContain("Thinking");
+  });
+
   it("clears the plan ticker once text streams, settles, or fails", () => {
     const streamingHtml = renderToStaticMarkup(
-      <MessageBubble bubble={makeBubble({ tools, text: "Tomorrow looks sunny." })} />,
+      <MessageBubble bubble={makeBubble({ planLines, tools, text: "Tomorrow looks sunny." })} />,
     );
     expect(streamingHtml).not.toContain('data-testid="plan-ticker"');
-    expect(streamingHtml).toContain("2 steps");
+    expect(streamingHtml).toContain("1 tool");
     expect(streamingHtml).toContain("Tomorrow looks sunny.");
 
     const doneHtml = renderToStaticMarkup(
       <MessageBubble
-        bubble={makeBubble({ tools, status: "delivered", text: "Tomorrow looks sunny." })}
+        bubble={makeBubble({ planLines, tools, status: "delivered", text: "Tomorrow looks sunny." })}
       />,
     );
     expect(doneHtml).not.toContain('data-testid="plan-ticker"');
-    expect(doneHtml).toContain("2 steps");
+    expect(doneHtml).toContain("1 tool");
 
     const failedHtml = renderToStaticMarkup(
       <MessageBubble
-        bubble={makeBubble({ tools, status: "failed", error: "Upstream timeout" })}
+        bubble={makeBubble({ planLines, tools, status: "failed", error: "Upstream timeout" })}
       />,
     );
     expect(failedHtml).not.toContain('data-testid="plan-ticker"');
     expect(failedHtml).toContain("Upstream timeout");
   });
 
-  it("falls back to the Thinking bubble when running with no thinking lines", () => {
+  it("falls back to the Thinking bubble when running with no plan lines", () => {
     const html = renderToStaticMarkup(<MessageBubble bubble={makeBubble()} />);
     expect(html).not.toContain('data-testid="plan-ticker"');
     expect(html).toContain("rounded-[22px]");

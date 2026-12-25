@@ -33,11 +33,38 @@ function normalizeKey(label: string): string {
 }
 
 /**
- * Projects a bubble's tool progress and durable plan steps into one ordered,
- * deduplicated list of user-facing thinking lines.
+ * Projects a bubble's ephemeral pre-output plan lines into ticker items.
  */
-export function deriveThinkingLines(
-  bubble: Pick<ThreadBubble, "key" | "planSteps" | "tools">,
+export function deriveTickerLines(
+  bubble: Pick<ThreadBubble, "key" | "planLines">,
+): ThinkingLine[] {
+  const lines: ThinkingLine[] = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < bubble.planLines.length; i += 1) {
+    const trimmed = bubble.planLines[i].trim();
+    if (!trimmed) continue;
+    const key = normalizeKey(trimmed);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const kind: ThinkingLineKind = trimmed.toLowerCase().startsWith("searching the web:")
+      ? "search"
+      : "plan";
+    lines.push({
+      id: `${bubble.key}-plan-${i}`,
+      kind,
+      label: trimmed,
+    });
+  }
+
+  return lines;
+}
+
+/**
+ * Projects a bubble's substantive tool progress into collapsible detail rows.
+ */
+export function deriveToolLines(
+  bubble: Pick<ThreadBubble, "key" | "tools">,
 ): ThinkingLine[] {
   const lines: ThinkingLine[] = [];
   const seen = new Set<string>();
@@ -55,13 +82,6 @@ export function deriveThinkingLines(
     if (tool.status === "blocked") continue;
     const detail = tool.detail?.trim() || "";
     const id = `${bubble.key}-tool-${tool.seq}`;
-
-    if (tool.name === "register_task" || tool.name === "report_plan") {
-      if (detail) {
-        pushUnique({ id, kind: "plan", label: detail });
-      }
-      continue;
-    }
 
     if (tool.name === "web_search") {
       pushUnique({
@@ -85,19 +105,6 @@ export function deriveThinkingLines(
       id,
       kind: "tool",
       label: detail ? `${humanizeToolName(tool.name)}: ${detail}` : humanizeToolName(tool.name),
-    });
-  }
-
-  for (const step of bubble.planSteps) {
-    const text = step.text.trim();
-    if (!text) continue;
-    const kind: ThinkingLineKind = text.toLowerCase().startsWith("searching the web:")
-      ? "search"
-      : "plan";
-    pushUnique({
-      id: `${bubble.key}-plan-${step.stepKey}`,
-      kind,
-      label: text,
     });
   }
 
