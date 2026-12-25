@@ -10,12 +10,14 @@ provider "aws" {
   s3_use_path_style           = var.localstack_endpoint != null
 
   endpoints {
-    dynamodb = var.localstack_endpoint
-    iam      = var.localstack_endpoint
-    kms      = var.localstack_endpoint
-    s3       = var.localstack_endpoint
-    sqs      = var.localstack_endpoint
-    sts      = var.localstack_endpoint
+    dynamodb       = var.localstack_endpoint
+    iam            = var.localstack_endpoint
+    kms            = var.localstack_endpoint
+    s3             = var.localstack_endpoint
+    secretsmanager = var.localstack_endpoint
+    sqs            = var.localstack_endpoint
+    ssm            = var.localstack_endpoint
+    sts            = var.localstack_endpoint
   }
 
   default_tags {

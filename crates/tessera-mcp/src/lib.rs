@@ -63,6 +63,9 @@ pub struct McpServerAuth {
     pub secret_env: Option<String>,
     pub expected_issuer: String,
     pub scope: Option<String>,
+    /// When true, exchange the client assertion for a short-lived user-bound
+    /// token scoped to the server URL via RFC 8693 `token-exchange`.
+    pub delegate_subject: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -737,6 +740,7 @@ fn parse_auth(
         "secretEnv",
         "expectedIssuer",
         "scope",
+        "delegateSubject",
     ];
     let mut unknown: Vec<&str> = record
         .keys()
@@ -819,6 +823,18 @@ fn parse_auth(
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let delegate_subject = match record.get("delegateSubject") {
+        None => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(invalid(format!("{path}.delegateSubject must be a boolean")));
+        }
+    };
+    if delegate_subject && method != AuthMethod::PrivateKeyJwt {
+        return Err(invalid(format!(
+            "{path}.delegateSubject requires method 'private-key-jwt'"
+        )));
+    }
     // Unset credential env vars degrade per server at runtime; set-but-broken
     // credentials fail boot without logging secret values.
     if let Some(name) = &key_env
@@ -841,6 +857,7 @@ fn parse_auth(
         secret_env,
         expected_issuer: expected_issuer.to_owned(),
         scope,
+        delegate_subject,
     })
 }
 
@@ -862,93 +879,25 @@ impl KeyAlgorithm {
 }
 
 fn key_algorithm(path: &str, env_name: &str, pem: &str) -> Result<KeyAlgorithm, McpConfigError> {
-    let der = pem_to_der(pem).ok_or_else(|| {
-        invalid(format!(
-            "{path}.keyEnv ('{env_name}') does not hold a parseable PKCS#8 private key"
-        ))
-    })?;
-    let oid = pkcs8_algorithm_oid(&der).ok_or_else(|| {
-        invalid(format!(
-            "{path}.keyEnv ('{env_name}') does not hold a parseable PKCS#8 private key"
-        ))
-    })?;
-    // rsaEncryption 1.2.840.113549.1.1.1, Ed25519 1.3.101.112.
-    if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01] {
-        Ok(KeyAlgorithm::Rsa)
-    } else if oid == [0x2B, 0x65, 0x70] {
-        Ok(KeyAlgorithm::Ed25519)
-    } else {
-        Err(invalid(format!(
+    if let Ok(key) = oauth::parse_assertion_key(pem) {
+        return Ok(key.algorithm());
+    }
+    use ed25519_dalek::pkcs8::{ObjectIdentifier, PrivateKeyInfo, SecretDocument};
+    const RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+    const ED25519_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+    if let Ok((label, doc)) = SecretDocument::from_pem(pem.trim())
+        && label == "PRIVATE KEY"
+        && let Ok(info) = PrivateKeyInfo::try_from(doc.as_bytes())
+        && info.algorithm.oid != RSA_OID
+        && info.algorithm.oid != ED25519_OID
+    {
+        return Err(invalid(format!(
             "{path}.keyEnv ('{env_name}') holds an unsupported key type — Ed25519 (EdDSA) and RSA (RS256) are the supported shapes"
-        )))
+        )));
     }
-}
-
-fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
-    let pem = pem.trim();
-    let mut lines = pem.lines();
-    let first = lines.next()?.trim();
-    if !first.starts_with("-----BEGIN ") || !first.ends_with("-----") {
-        return None;
-    }
-    let mut body = String::new();
-    for line in lines {
-        let line = line.trim();
-        if line.starts_with("-----END ") {
-            break;
-        }
-        body.push_str(line);
-    }
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.decode(&body).ok()
-}
-
-/// Read the `AlgorithmIdentifier` OID out of a PKCS#8 `OneAsymmetricKey`
-/// with just enough DER to name the key type: outer SEQUENCE, INTEGER
-/// version, inner SEQUENCE, OID tag + length + bytes.
-fn pkcs8_algorithm_oid(der: &[u8]) -> Option<Vec<u8>> {
-    let mut cursor = der;
-    let (tag, _) = read_tlv(&mut cursor)?;
-    if tag != 0x30 {
-        return None;
-    }
-    let (tag, _) = read_tlv(&mut cursor)?;
-    if tag != 0x02 {
-        return None;
-    }
-    let (tag, _) = read_tlv(&mut cursor)?;
-    if tag != 0x30 {
-        return None;
-    }
-    let (tag, oid) = read_tlv(&mut cursor)?;
-    if tag != 0x06 {
-        return None;
-    }
-    Some(oid.to_vec())
-}
-
-fn read_tlv<'a>(cursor: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
-    let &[tag, len0, ref rest @ ..] = *cursor else {
-        return None;
-    };
-    let (len, rest) = if len0 & 0x80 == 0 {
-        (usize::from(len0), rest)
-    } else {
-        let count = usize::from(len0 & 0x7F);
-        if count == 0 || count > 4 || rest.len() < count {
-            return None;
-        }
-        let mut len = 0usize;
-        for byte in &rest[..count] {
-            len = len.checked_shl(8)?.checked_add(usize::from(*byte))?;
-        }
-        (len, &rest[count..])
-    };
-    if rest.len() < len {
-        return None;
-    }
-    *cursor = &rest[len..];
-    Some((tag, &rest[..len]))
+    Err(invalid(format!(
+        "{path}.keyEnv ('{env_name}') does not hold a parseable PKCS#8 private key"
+    )))
 }
 
 #[cfg(test)]
@@ -996,5 +945,76 @@ mod tests {
                 "{name} must stay reserved"
             );
         }
+    }
+
+    const P256_PKCS8: &str = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgusCxP0Jp8BR/Xx5V\n",
+        "ou7a/OCyCgPw7L2ZU3CIjxsoz6uhRANCAASTQ3YIC1BDtyzoH3ZUib8UCDqza5R8\n",
+        "ZN1Hy4/rbLjLlXlou4N+RpVDpYAnw+NVszsv2w2WyK2cjO54wucWF/E7\n",
+        "-----END PRIVATE KEY-----\n",
+    );
+
+    const PRIVATE_KEY_JWT_REGISTRY: &str = r#"[{"id":"internal","url":"http://127.0.0.1:18093/mcp","protocolVersion":"2026-07-28","auth":{"method":"private-key-jwt","clientId":"tessera-worker","keyEnv":"INTERNAL_MCP_CLIENT_KEY_PEM","expectedIssuer":"http://localhost:18080","scope":"internal:tools","delegateSubject":true}}]"#;
+
+    fn env_with_key(pem: &str) -> impl Fn(&str) -> Option<String> + '_ {
+        move |name| (name == "INTERNAL_MCP_CLIENT_KEY_PEM").then(|| pem.to_owned())
+    }
+
+    #[test]
+    fn key_env_accepts_valid_ed25519_pkcs8() {
+        let config = McpConfig::from_env(
+            Some(PRIVATE_KEY_JWT_REGISTRY),
+            &env_with_key(oauth::tests::ED25519_PKCS8),
+        )
+        .expect("valid PKCS#8 Ed25519 key should pass boot config");
+        assert_eq!(config.servers.len(), 1);
+    }
+
+    #[test]
+    fn key_env_accepts_valid_rsa_pkcs8_and_pkcs1() {
+        for pem in [oauth::tests::RSA_PKCS8, oauth::tests::RSA_PKCS1] {
+            let config = McpConfig::from_env(Some(PRIVATE_KEY_JWT_REGISTRY), &env_with_key(pem))
+                .expect("valid RSA key should pass boot config");
+            assert_eq!(config.servers.len(), 1);
+        }
+    }
+
+    #[test]
+    fn key_env_rejects_p256_pkcs8_as_unsupported() {
+        let err = McpConfig::from_env(Some(PRIVATE_KEY_JWT_REGISTRY), &env_with_key(P256_PKCS8))
+            .unwrap_err();
+        assert!(
+            err.0.contains("unsupported key type"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn key_env_rejects_garbage_as_unparseable() {
+        let err = McpConfig::from_env(Some(PRIVATE_KEY_JWT_REGISTRY), &env_with_key("not-a-pem"))
+            .unwrap_err();
+        assert!(
+            err.0
+                .contains("does not hold a parseable PKCS#8 private key"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn key_env_rejects_corrupt_ed25519_pkcs8_as_unparseable() {
+        // Valid PKCS#8 outer SEQUENCE, version, Ed25519 OID, truncated key body.
+        let corrupt = concat!(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "MC4CAQAwBQYDK2VwBCIEAAAA\n",
+            "-----END PRIVATE KEY-----\n",
+        );
+        let err = McpConfig::from_env(Some(PRIVATE_KEY_JWT_REGISTRY), &env_with_key(corrupt))
+            .unwrap_err();
+        assert!(
+            err.0
+                .contains("does not hold a parseable PKCS#8 private key"),
+            "unexpected error: {err}"
+        );
     }
 }

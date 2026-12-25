@@ -182,3 +182,202 @@ async fn a_pin_mismatch_fails_the_streamable_handshake() {
         .expect_err("pin must hold");
     assert!(error.wording().contains("but the registry pins"), "{error}");
 }
+
+#[tokio::test]
+async fn modern_2026_07_28_client_sends_headers_filters_invalid_tools_and_refuses_mrtr() {
+    use axum::http::HeaderMap;
+    use std::sync::{Arc, Mutex};
+    let seen = Arc::new(Mutex::new(Vec::<(
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )>::new()));
+    let seen_srv = seen.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        post(
+            move |headers: HeaderMap, body: axum::Json<serde_json::Value>| {
+                let seen_srv = seen_srv.clone();
+                async move {
+                    let method = body
+                        .get("method")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    let h = |k: &str| {
+                        headers
+                            .get(k)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned)
+                    };
+                    seen_srv.lock().unwrap().push((
+                        method.clone(),
+                        h("mcp-method"),
+                        h("mcp-name"),
+                        h("mcp-param-region"),
+                    ));
+                    let result = match method.as_str() {
+                        "server/discover" => serde_json::json!({
+                            "resultType": "complete",
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": { "tools": {} },
+                            "ttlMs": 0,
+                            "cacheScope": "private"
+                        }),
+                        "tools/list" => serde_json::json!({
+                            "resultType": "complete",
+                            "ttlMs": 0,
+                            "cacheScope": "private",
+                            "tools": [
+                                {
+                                    "name": "query",
+                                    "description": "ok",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "region": { "type": "string", "x-mcp-header": "Region" }
+                                        }
+                                    }
+                                },
+                                {
+                                    "name": "bad_tool",
+                                    "description": "invalid float x-mcp-header",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "ratio": { "type": "number", "x-mcp-header": "Ratio" }
+                                        }
+                                    }
+                                }
+                            ]
+                        }),
+                        "tools/call" => {
+                            let name = body["params"]["name"].as_str().unwrap_or("");
+                            if name == "needs_input" {
+                                serde_json::json!({
+                                    "resultType": "input_required",
+                                    "inputRequests": []
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "resultType": "complete",
+                                    "content": [{ "type": "text", "text": "ok" }],
+                                    "isError": false
+                                })
+                            }
+                        }
+                        _ => serde_json::json!({ "resultType": "complete" }),
+                    };
+                    axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/mcp",
+        listener.local_addr().unwrap().port()
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let c = client(url, None);
+    let session = c.open_session("tessera").await.expect("modern open");
+    assert_eq!(session.revision, "2026-07-28");
+    assert!(session.era.is_modern());
+
+    let (tools, hint) = c.list_tools(&session).await.expect("list_tools");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "query");
+    assert!(!hint.is_cacheable());
+    assert_eq!(hint.ttl_ms, Some(0));
+    assert_eq!(
+        hint.cache_scope,
+        Some(tessera_core::mcp_protocol::CacheScope::Private)
+    );
+
+    let res = c
+        .call_tool_with_schema(
+            &session,
+            "query",
+            &serde_json::json!({ "region": "us-west1" }),
+            Some(&tools[0].input_schema),
+        )
+        .await
+        .expect("call_tool_with_schema");
+    assert_eq!(res.content[0]["text"], "ok");
+
+    let mrtr_err = c
+        .call_tool(&session, "needs_input", &serde_json::json!({}))
+        .await
+        .expect_err("input_required must fail");
+    assert!(mrtr_err.wording().contains("input_required"), "{mrtr_err}");
+
+    let log = seen.lock().unwrap().clone();
+    assert_eq!(log[0].0, "server/discover");
+    assert_eq!(log[0].1.as_deref(), Some("server/discover"));
+    assert_eq!(log[1].0, "tools/list");
+    assert_eq!(log[1].1.as_deref(), Some("tools/list"));
+    assert_eq!(log[2].0, "tools/call");
+    assert_eq!(log[2].1.as_deref(), Some("tools/call"));
+    assert_eq!(log[2].2.as_deref(), Some("query"));
+    assert_eq!(log[2].3.as_deref(), Some("us-west1"));
+}
+
+#[tokio::test]
+async fn unsupported_protocol_version_32022_negotiates_down_to_legacy() {
+    let app = axum::Router::new().route(
+        "/mcp",
+        post(|body: axum::Json<serde_json::Value>| async move {
+            let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
+            let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            if method == "server/discover" {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32022,
+                            "message": "Unsupported protocol version",
+                            "data": {
+                                "supported": ["2025-11-25"],
+                                "requested": "2026-07-28"
+                            }
+                        }
+                    })),
+                );
+            }
+            if method == "initialize" {
+                return (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": "2025-11-25", "capabilities": {} }
+                    })),
+                );
+            }
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/mcp",
+        listener.local_addr().unwrap().port()
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let c = client(url, None);
+    let session = c.open_session("tessera").await.expect("negotiates down");
+    assert_eq!(session.revision, "2025-11-25");
+    assert!(!session.era.is_modern());
+}

@@ -30,6 +30,11 @@ kms_deletion_window_in_days = 30
 # Provision least-privilege IAM policies for http, mcp, and worker service roles.
 create_iam_policies = true
 
+# Provision empty Secrets Manager / SSM containers for the internal MCP Ed25519 keypair.
+# Populate values out of band so private key material never enters OpenTofu state.
+enable_internal_mcp_client_secret                  = true
+internal_mcp_client_secret_recovery_window_in_days = 30
+
 tags = {
   Project     = "tessera"
   Environment = "prod"

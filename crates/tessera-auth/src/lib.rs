@@ -36,6 +36,8 @@ pub struct Principal {
     pub client_id: String,
     pub exp: u64,
     pub scopes: Vec<String>,
+    pub act_sub: Option<String>,
+    pub agent_id: Option<String>,
 }
 
 impl Principal {
@@ -116,6 +118,7 @@ impl Auth {
             identity_store: id.store(),
             keyring: RwLock::new(keyring),
             kms_client,
+            jti_replay: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
 
         let core_for_session = Arc::clone(&core);
@@ -397,6 +400,9 @@ mod test_support {
                     redirect_uris: vec!["https://tessera.test/callback".to_owned()],
                     allowed_grants: vec![GrantType::AuthorizationCode, GrantType::RefreshToken],
                     allowed_scopes: DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+                    client_auth_public_key_pem: None,
+                    allowed_resources: Vec::new(),
+                    delegated_token_ttl_secs: None,
                 },
                 OAuthClientConfig {
                     client_id: "tessera-cli".to_owned(),
@@ -408,6 +414,9 @@ mod test_support {
                         GrantType::RefreshToken,
                     ],
                     allowed_scopes: PUBLIC_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+                    client_auth_public_key_pem: None,
+                    allowed_resources: Vec::new(),
+                    delegated_token_ttl_secs: None,
                 },
             ],
         }
@@ -435,8 +444,42 @@ mod test_support {
                 scopes: &scopes,
                 ttl_secs: 900,
                 now,
+                act_sub: None,
+                agent_id: None,
             })
             .expect("sign test token")
+    }
+
+    pub fn test_token_with_claims(
+        sub: &str,
+        client_id: &str,
+        audience: &str,
+        scope: &str,
+        act_sub: Option<&str>,
+        agent_id: Option<&str>,
+        ttl_secs: u64,
+    ) -> String {
+        let cfg = test_auth_config();
+        let keyring = KeyRing::from_config(&cfg.signing_keys).expect("test keyring");
+        let scopes: Vec<String> = scope
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let now = now_epoch_secs();
+        keyring
+            .mint_access_token_local(TokenSpec {
+                issuer: TEST_ORIGIN,
+                audience,
+                sub,
+                client_id,
+                scopes: &scopes,
+                ttl_secs,
+                now,
+                act_sub,
+                agent_id,
+            })
+            .expect("sign test token with claims")
     }
 
     pub fn test_id_token(
@@ -482,4 +525,5 @@ mod test_support {
 #[cfg(feature = "test-support")]
 pub use test_support::{
     test_auth, test_auth_config, test_expired_id_token, test_id_token, test_token,
+    test_token_with_claims,
 };

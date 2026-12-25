@@ -17,7 +17,7 @@ fn help_lists_role_subcommands_and_not_run() {
     let out = tessera(&["--help"]);
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
-    for sub in ["http", "mcp", "worker"] {
+    for sub in ["http", "mcp", "internal-mcp", "worker"] {
         assert!(help.contains(sub), "help lacks `{sub}`:\n{help}");
     }
     assert!(
@@ -54,6 +54,16 @@ fn role_subcommands_parse_with_required_flags() {
     .unwrap();
     assert!(matches!(mcp.command, Sub::Mcp(_)));
     assert_eq!(mcp.command.name(), "mcp");
+
+    let internal_mcp = Cli::try_parse_from([
+        "tessera",
+        "internal-mcp",
+        "--oauth-issuer-url",
+        "http://localhost:18090",
+    ])
+    .unwrap();
+    assert!(matches!(internal_mcp.command, Sub::InternalMcp(_)));
+    assert_eq!(internal_mcp.command.name(), "internal-mcp");
 
     let worker = Cli::try_parse_from([
         "tessera",

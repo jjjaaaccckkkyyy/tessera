@@ -7,6 +7,7 @@ pub mod effort;
 pub mod envelope;
 pub mod keys;
 pub mod log_context;
+pub mod mcp_protocol;
 pub mod outlet;
 pub mod tools;
 pub mod types;

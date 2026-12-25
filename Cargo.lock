@@ -4198,6 +4198,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "ed25519-dalek",
  "futures",
  "hex",
  "log",
@@ -4215,6 +4216,7 @@ dependencies = [
  "tessera-core",
  "tessera-generation",
  "tessera-http",
+ "tessera-internal-mcp",
  "tessera-mcp",
  "tessera-mcp-server",
  "tessera-observability",
@@ -4243,10 +4245,12 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ciborium",
+ "ed25519-dalek",
  "getrandom 0.3.4",
  "hex",
  "log",
  "p256 0.13.2",
+ "pkcs8 0.10.2",
  "reqwest",
  "serde",
  "serde_json",
@@ -4315,6 +4319,7 @@ dependencies = [
  "aws-sdk-kms",
  "axum",
  "clap",
+ "ed25519-dalek",
  "log",
  "serde_json",
  "tessera-auth",
@@ -4324,6 +4329,29 @@ dependencies = [
  "tokio-util",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "tessera-internal-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "log",
+ "p256 0.13.2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tessera-auth",
+ "tessera-core",
+ "tessera-mcp",
+ "tessera-observability",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "url",
 ]
 
 [[package]]
@@ -5418,6 +5446,8 @@ dependencies = [
  "anyhow",
  "clap",
  "dotenvy",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
  "serde",
  "serde_json",
 ]

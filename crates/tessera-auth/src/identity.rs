@@ -187,6 +187,8 @@ mod tests {
                     client_id: "test-client".to_owned(),
                     exp: now_unix_secs() + 300,
                     scopes: Vec::new(),
+                    act_sub: None,
+                    agent_id: None,
                 })
             })
         })

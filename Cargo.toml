@@ -14,6 +14,7 @@ members = [
     "crates/tessera-http",
     "crates/tessera-worker",
     "crates/tessera-mcp-server",
+    "crates/tessera-internal-mcp",
     "crates/tessera",
     "xtask",
 ]
@@ -38,6 +39,7 @@ tessera-generation = { path = "crates/tessera-generation" }
 tessera-http = { path = "crates/tessera-http" }
 tessera-worker = { path = "crates/tessera-worker" }
 tessera-mcp-server = { path = "crates/tessera-mcp-server" }
+tessera-internal-mcp = { path = "crates/tessera-internal-mcp" }
 # rig is pre-1.0 and churns between minors: pin exactly, and move every rig
 # crate (rig-core, rig-agent, rig-rmcp) together. Only `tessera-llm`
 # may depend on or import it; `crates/tessera/tests/rig_isolation.rs` enforces that.

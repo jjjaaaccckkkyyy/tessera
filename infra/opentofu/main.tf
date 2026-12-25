@@ -1,3 +1,8 @@
+locals {
+  internal_mcp_client_secret_name               = coalesce(var.internal_mcp_client_secret_name, "${var.name_prefix}/internal-mcp/client-private-key-pem")
+  internal_mcp_client_public_key_parameter_name = coalesce(var.internal_mcp_client_public_key_parameter_name, "/${var.name_prefix}/internal-mcp/client-public-key-pem")
+}
+
 # -----------------------------------------------------------------------------
 # SQS Envelope Queue + Dead-Letter Queue
 # -----------------------------------------------------------------------------
@@ -122,6 +127,31 @@ resource "aws_kms_alias" "auth_signing" {
 }
 
 # -----------------------------------------------------------------------------
+# Optional Internal MCP Ed25519 Client Keypair Containers (out-of-band values)
+# -----------------------------------------------------------------------------
+
+resource "aws_secretsmanager_secret" "internal_mcp_client_private_key" {
+  count = var.enable_internal_mcp_client_secret ? 1 : 0
+
+  name                    = local.internal_mcp_client_secret_name
+  description             = "Ed25519 PKCS#8 private key PEM for tessera-worker RFC 7523 client assertions (populated out of band; never stored in OpenTofu state)."
+  recovery_window_in_days = var.internal_mcp_client_secret_recovery_window_in_days
+}
+
+resource "aws_ssm_parameter" "internal_mcp_client_public_key" {
+  count = var.enable_internal_mcp_client_secret ? 1 : 0
+
+  name        = local.internal_mcp_client_public_key_parameter_name
+  description = "Ed25519 SPKI public key PEM for tessera-http verification of tessera-worker client assertions (populated out of band)."
+  type        = "String"
+  value       = "UNSET"
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}
+
+# -----------------------------------------------------------------------------
 # Least-Privilege IAM Policies (ADR-0013 service separation)
 # -----------------------------------------------------------------------------
 
@@ -160,13 +190,26 @@ data "aws_iam_policy_document" "tessera_http" {
       ]
     }
   }
+
+  dynamic "statement" {
+    for_each = var.enable_internal_mcp_client_secret ? [1] : []
+    content {
+      sid = "InternalMcpClientPublicKeyRead"
+      actions = [
+        "ssm:GetParameter",
+      ]
+      resources = [
+        aws_ssm_parameter.internal_mcp_client_public_key[0].arn,
+      ]
+    }
+  }
 }
 
 resource "aws_iam_policy" "tessera_http" {
   count = var.create_iam_policies ? 1 : 0
 
   name        = "${var.name_prefix}-http"
-  description = "Least-privilege policy for tessera http (auth table and optional KMS signing)."
+  description = "Least-privilege policy for tessera http (auth table, optional KMS signing, and optional internal MCP public key read)."
   policy      = data.aws_iam_policy_document.tessera_http[0].json
 }
 
@@ -262,12 +305,26 @@ data "aws_iam_policy_document" "tessera_worker" {
       aws_dynamodb_table.context.arn,
     ]
   }
+
+  dynamic "statement" {
+    for_each = var.enable_internal_mcp_client_secret ? [1] : []
+    content {
+      sid = "InternalMcpClientPrivateKeyRead"
+      actions = [
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DescribeSecret",
+      ]
+      resources = [
+        aws_secretsmanager_secret.internal_mcp_client_private_key[0].arn,
+      ]
+    }
+  }
 }
 
 resource "aws_iam_policy" "tessera_worker" {
   count = var.create_iam_policies ? 1 : 0
 
   name        = "${var.name_prefix}-worker"
-  description = "Least-privilege policy for tessera worker (SQS consume, S3 claim checks, context table)."
+  description = "Least-privilege policy for tessera worker (SQS consume, S3 claim checks, context table, and optional internal MCP private key read)."
   policy      = data.aws_iam_policy_document.tessera_worker[0].json
 }

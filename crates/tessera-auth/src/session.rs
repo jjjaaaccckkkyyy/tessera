@@ -221,6 +221,8 @@ pub(crate) async fn authenticate_bff_with_csrf(
             client_id: BFF_CLIENT_ID.to_owned(),
             exp: session.expires_at,
             scopes: default_user_scopes(),
+            act_sub: None,
+            agent_id: None,
         },
         session_hash,
     ))

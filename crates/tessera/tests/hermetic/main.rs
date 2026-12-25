@@ -29,6 +29,7 @@ mod generation_summarize;
 mod generation_tool_report;
 mod generation_usage;
 mod intake_door;
+mod internal_mcp_oauth;
 mod mcp_allowlist_timeouts;
 mod mcp_config;
 mod mcp_transport;

@@ -48,6 +48,11 @@ pub enum GrantType {
     )]
     DeviceCode,
     RefreshToken,
+    #[serde(
+        rename = "urn:ietf:params:oauth:grant-type:token-exchange",
+        alias = "token_exchange"
+    )]
+    TokenExchange,
 }
 
 #[derive(Clone, Deserialize)]
@@ -92,6 +97,12 @@ pub struct OAuthClientConfig {
     pub allowed_grants: Vec<GrantType>,
     #[serde(default = "default_client_scopes", alias = "allowed_scopes")]
     pub allowed_scopes: Vec<String>,
+    #[serde(default, alias = "client_auth_public_key_pem")]
+    pub client_auth_public_key_pem: Option<String>,
+    #[serde(default, alias = "allowed_resources")]
+    pub allowed_resources: Vec<String>,
+    #[serde(default, alias = "delegated_token_ttl_secs")]
+    pub delegated_token_ttl_secs: Option<u64>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -320,8 +331,62 @@ impl ValidatedConfig {
             if clients.contains_key(&client.client_id) {
                 bail!("duplicate OAuth client_id: {}", client.client_id);
             }
+            let is_token_exchange = client.allowed_grants.contains(&GrantType::TokenExchange);
+            if is_token_exchange {
+                let pem = client
+                    .client_auth_public_key_pem
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .with_context(|| {
+                        format!(
+                            "client {} allows token_exchange without clientAuthPublicKeyPem",
+                            client.client_id
+                        )
+                    })?;
+                use ed25519_dalek::pkcs8::DecodePublicKey as _;
+                ed25519_dalek::VerifyingKey::from_public_key_pem(pem).with_context(|| {
+                    format!(
+                        "client {} has invalid Ed25519 clientAuthPublicKeyPem",
+                        client.client_id
+                    )
+                })?;
+                if client.allowed_resources.is_empty() {
+                    bail!(
+                        "client {} allows token_exchange without allowedResources",
+                        client.client_id
+                    );
+                }
+                for resource in &client.allowed_resources {
+                    let parsed = Url::parse(resource.trim()).with_context(|| {
+                        format!(
+                            "client {} has invalid allowedResources URL {resource:?}",
+                            client.client_id
+                        )
+                    })?;
+                    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                        bail!(
+                            "client {} allowedResources URL {resource:?} must be http/https with host",
+                            client.client_id
+                        );
+                    }
+                }
+                if let Some(ttl) = client.delegated_token_ttl_secs
+                    && !(30..=300).contains(&ttl)
+                {
+                    bail!(
+                        "client {} delegatedTokenTtlSecs ({ttl}) must be in 30..=300",
+                        client.client_id
+                    );
+                }
+            }
             for scope in &client.allowed_scopes {
-                if !is_public_scope(scope) {
+                let valid = if is_token_exchange {
+                    !scope.is_empty() && scope.bytes().all(|b| b.is_ascii_graphic())
+                } else {
+                    is_public_scope(scope)
+                };
+                if !valid {
                     bail!(
                         "client {} declares unknown scope {scope:?}",
                         client.client_id

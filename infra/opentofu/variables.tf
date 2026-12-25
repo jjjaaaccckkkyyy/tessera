@@ -82,6 +82,32 @@ variable "create_iam_policies" {
   default     = true
 }
 
+variable "enable_internal_mcp_client_secret" {
+  description = "Create the Secrets Manager secret container and SSM public key parameter for the internal MCP Ed25519 client keypair (populated out of band so private key material never enters OpenTofu state)."
+  type        = bool
+  default     = true
+}
+
+variable "internal_mcp_client_secret_name" {
+  description = "Secrets Manager secret name for the internal MCP Ed25519 PKCS#8 private key PEM. Defaults to <name_prefix>/internal-mcp/client-private-key-pem."
+  type        = string
+  nullable    = true
+  default     = null
+}
+
+variable "internal_mcp_client_public_key_parameter_name" {
+  description = "SSM Parameter Store name for the internal MCP Ed25519 SPKI public key PEM. Defaults to /<name_prefix>/internal-mcp/client-public-key-pem."
+  type        = string
+  nullable    = true
+  default     = null
+}
+
+variable "internal_mcp_client_secret_recovery_window_in_days" {
+  description = "Secrets Manager recovery window in days before permanent deletion (use 0 for ephemeral/non-prod environments)."
+  type        = number
+  default     = 30
+}
+
 variable "localstack_endpoint" {
   description = "LocalStack gateway URL (e.g. http://127.0.0.1:14566). Leave null for real AWS."
   type        = string
