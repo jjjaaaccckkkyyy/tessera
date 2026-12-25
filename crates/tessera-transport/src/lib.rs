@@ -32,8 +32,18 @@
 //!   Redis stream ID). Callers drain multiple pages by passing the last
 //!   returned [`Event::id`] as the next `after`.
 
+mod dynamodb;
+mod http2_bus;
+mod live_bus;
 mod memory;
 mod redis;
+
+pub use http2_bus::{
+    Http2BusConfig, Http2LiveBus, PushBatchEvent, PushBatchRequest, PushPartialGoneResponse,
+};
+pub use live_bus::{AllowedPushHosts, OutletId, PushUrl, ReplicaId, SubscriberRoute};
+
+use live_bus::LiveBus as _;
 
 use std::fmt;
 use std::sync::Arc;
@@ -114,6 +124,10 @@ enum LiveSubscriptionInner {
         rx: tokio::sync::broadcast::Receiver<LiveSignal>,
         _guard: redis::MuxGuard,
     },
+    Http2 {
+        rx: tokio::sync::broadcast::Receiver<LiveSignal>,
+        _guard: http2_bus::Http2SubGuard,
+    },
     None,
 }
 
@@ -133,6 +147,15 @@ impl LiveSubscription {
         }
     }
 
+    pub(crate) fn http2(
+        rx: tokio::sync::broadcast::Receiver<LiveSignal>,
+        guard: http2_bus::Http2SubGuard,
+    ) -> Self {
+        Self {
+            inner: LiveSubscriptionInner::Http2 { rx, _guard: guard },
+        }
+    }
+
     /// Creates a non-live subscription for callers falling back to bounded polling.
     pub fn none() -> Self {
         Self {
@@ -140,7 +163,7 @@ impl LiveSubscription {
         }
     }
 
-    /// True when backed by a push channel (Redis Pub/Sub or in-memory broadcast).
+    /// True when backed by a push channel (Redis Pub/Sub, HTTP/2 push, or in-memory broadcast).
     pub fn is_live(&self) -> bool {
         !matches!(self.inner, LiveSubscriptionInner::None)
     }
@@ -149,9 +172,9 @@ impl LiveSubscription {
     /// or the underlying channel closed.
     pub async fn recv(&mut self) -> Option<LiveSignal> {
         let result = match &mut self.inner {
-            LiveSubscriptionInner::Memory(rx) | LiveSubscriptionInner::Mux { rx, .. } => {
-                rx.recv().await
-            }
+            LiveSubscriptionInner::Memory(rx)
+            | LiveSubscriptionInner::Mux { rx, .. }
+            | LiveSubscriptionInner::Http2 { rx, .. } => rx.recv().await,
             LiveSubscriptionInner::None => return None,
         };
         match result {
@@ -322,6 +345,10 @@ pub struct DeltaPublisher {
 #[derive(Clone)]
 enum DeltaPublisherBackend {
     Redis(redis::RedisDeltaPublisher),
+    Http2 {
+        bus: Http2LiveBus,
+        outlet_id: String,
+    },
     Memory(memory::MemoryDeltaPublisher),
 }
 
@@ -329,6 +356,7 @@ impl fmt::Debug for DeltaPublisher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match &self.backend {
             DeltaPublisherBackend::Redis(_) => "redis",
+            DeltaPublisherBackend::Http2 { .. } => "http2",
             DeltaPublisherBackend::Memory(_) => "memory",
         };
         f.debug_struct("DeltaPublisher")
@@ -365,6 +393,9 @@ impl DeltaPublisher {
         };
         match &self.backend {
             DeltaPublisherBackend::Redis(r) => r.publish_delta(&signal).await,
+            DeltaPublisherBackend::Http2 { bus, outlet_id } => {
+                bus.publish_delta(outlet_id, signal).await
+            }
             DeltaPublisherBackend::Memory(m) => m.publish_delta(signal),
         }
     }
@@ -373,13 +404,16 @@ impl DeltaPublisher {
 #[derive(Clone)]
 enum Backend {
     Redis(redis::RedisBackend),
+    DynamoHttp2 {
+        store: Arc<dynamodb::DynamoBackend>,
+        bus: Http2LiveBus,
+    },
     Memory(memory::MemoryBackend),
 }
 
 /// Registered SSE outlet stream store and replay reader.
 ///
-/// Cloning `Streams` shares the underlying Redis `ConnectionManager` or
-/// in-memory store.
+/// Cloning `Streams` shares the underlying backend handles.
 #[derive(Clone)]
 pub struct Streams {
     backend: Backend,
@@ -390,6 +424,7 @@ impl fmt::Debug for Streams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match &self.backend {
             Backend::Redis(_) => "redis",
+            Backend::DynamoHttp2 { .. } => "dynamodb-http2",
             Backend::Memory(_) => "memory",
         };
         f.debug_struct("Streams")
@@ -423,6 +458,37 @@ impl Streams {
             backend: Backend::Redis(redis::RedisBackend::new(redis, Some(client), prefix)),
             config: Config::default(),
         }
+    }
+
+    /// Creates a DynamoDB-backed 24-hour replay store paired with a Direct Rust
+    /// HTTP/2 live push bus (`h2c` for `http://`, ALPN `h2` for `https://`).
+    ///
+    /// Returns both the [`Streams`] facade and the [`Http2LiveBus`] handle so
+    /// receiving services (`tessera sse`, `tessera mcp`) can mount
+    /// [`Http2LiveBus::push_router`] on an internal listener and shut it down
+    /// cleanly.
+    pub fn dynamodb_with_http2(
+        db: aws_sdk_dynamodb::Client,
+        table: impl Into<String>,
+        prefix: impl Into<String>,
+        bus_config: Http2BusConfig,
+    ) -> anyhow::Result<(Self, Http2LiveBus)> {
+        let store = Arc::new(dynamodb::DynamoBackend::new(db, table, prefix));
+        let now_s = {
+            let store = Arc::clone(&store);
+            Arc::new(move || store.now_ms() / 1000)
+        };
+        let bus = Http2LiveBus::new(bus_config, store.clone(), now_s)?;
+        Ok((
+            Self {
+                backend: Backend::DynamoHttp2 {
+                    store,
+                    bus: bus.clone(),
+                },
+                config: Config::default(),
+            },
+            bus,
+        ))
     }
 
     /// Creates a hermetic in-memory stream store with the same semantics and
@@ -494,6 +560,9 @@ impl Streams {
         validate_registration_owner(user_id, sub, client_id)?;
         let id = match &self.backend {
             Backend::Redis(r) => r.register(user_id, sub, client_id, self.config).await?,
+            Backend::DynamoHttp2 { store, .. } => {
+                store.register(user_id, sub, client_id, self.config).await?
+            }
             Backend::Memory(m) => m.register(user_id, sub, client_id, self.config)?,
         };
         log::debug!(outlet_id:% = id, user_id, subject = sub, client_id; "outlet registered");
@@ -518,6 +587,11 @@ impl Streams {
         let id = match &self.backend {
             Backend::Redis(r) => {
                 r.ensure_for_user(&binding_hash, user_id, sub, client_id, self.config)
+                    .await?
+            }
+            Backend::DynamoHttp2 { store, .. } => {
+                store
+                    .ensure_for_user(&binding_hash, user_id, sub, client_id, self.config)
                     .await?
             }
             Backend::Memory(m) => {
@@ -552,6 +626,11 @@ impl Streams {
                 r.ensure_for_generation(&binding_hash, user_id, sub, client_id, self.config)
                     .await?
             }
+            Backend::DynamoHttp2 { store, .. } => {
+                store
+                    .ensure_for_generation(&binding_hash, user_id, sub, client_id, self.config)
+                    .await?
+            }
             Backend::Memory(m) => {
                 m.ensure_for_generation(&binding_hash, user_id, sub, client_id, self.config)?
             }
@@ -576,6 +655,13 @@ impl Streams {
         }
         let backend = match &self.backend {
             Backend::Redis(r) => DeltaPublisherBackend::Redis(r.delta_publisher(id)),
+            Backend::DynamoHttp2 { bus, .. } => {
+                bus.warm_routes(id).await;
+                DeltaPublisherBackend::Http2 {
+                    bus: bus.clone(),
+                    outlet_id: id.to_owned(),
+                }
+            }
             Backend::Memory(m) => DeltaPublisherBackend::Memory(m.delta_publisher(id)),
         };
         log::debug!(outlet_id = id, user_id; "outlet delta publisher opened");
@@ -604,6 +690,11 @@ impl Streams {
         };
         let res = match &self.backend {
             Backend::Redis(r) => r.publish_delta(id, user_id, &signal, self.config).await,
+            Backend::DynamoHttp2 { store, bus } => match store.registered_agent(id).await? {
+                Some(owner) if owner == user_id => bus.publish_delta(id, signal).await,
+                Some(_) => Err(TransportError::AgentMismatch.into()),
+                None => Err(TransportError::StreamNotFound.into()),
+            },
             Backend::Memory(m) => m.publish_delta(id, user_id, signal, self.config),
         };
         log::trace!(
@@ -626,6 +717,7 @@ impl Streams {
         }
         let sub = match &self.backend {
             Backend::Redis(r) => r.subscribe(id).await?,
+            Backend::DynamoHttp2 { bus, .. } => bus.subscribe(id).await?,
             Backend::Memory(m) => m.subscribe(id),
         };
         log::debug!(outlet_id = id, live = sub.is_live(); "outlet subscribed");
@@ -648,6 +740,11 @@ impl Streams {
         let allowed = match &self.backend {
             Backend::Redis(r) => {
                 r.authorized(id, user_id, sub, client_id, self.config)
+                    .await?
+            }
+            Backend::DynamoHttp2 { store, .. } => {
+                store
+                    .authorized(id, user_id, sub, client_id, self.config)
                     .await?
             }
             Backend::Memory(m) => m.authorized(id, user_id, sub, client_id, self.config)?,
@@ -677,6 +774,9 @@ impl Streams {
         }
         let agent = match &self.backend {
             Backend::Redis(r) => r.agent(id, sub, client_id, self.config).await?,
+            Backend::DynamoHttp2 { store, .. } => {
+                store.agent(id, sub, client_id, self.config).await?
+            }
             Backend::Memory(m) => m.agent(id, sub, client_id, self.config)?,
         };
         log::debug!(
@@ -698,6 +798,7 @@ impl Streams {
         }
         match &self.backend {
             Backend::Redis(r) => r.registered_agent(id).await,
+            Backend::DynamoHttp2 { store, .. } => store.registered_agent(id).await,
             Backend::Memory(m) => m.registered_agent(id),
         }
     }
@@ -740,6 +841,33 @@ impl Streams {
                 )
                 .await
             }
+            Backend::DynamoHttp2 { store, bus } => {
+                let res = store
+                    .publish(
+                        id,
+                        user_id,
+                        generation_id,
+                        parsed_kind,
+                        payload,
+                        self.config,
+                    )
+                    .await;
+                if let Ok(event_id) = &res {
+                    let wake = LiveSignal::DurableWake {
+                        id: event_id.clone(),
+                        kind: parsed_kind.as_str().to_owned(),
+                    };
+                    if let Err(err) = bus.publish_durable_wake(id, wake).await {
+                        log::warn!(
+                            outlet_id = id,
+                            generation_id,
+                            error:% = err;
+                            "durable reply committed but http2 wake failed"
+                        );
+                    }
+                }
+                res
+            }
             Backend::Memory(m) => m.publish(
                 id,
                 user_id,
@@ -773,6 +901,7 @@ impl Streams {
         }
         let events = match &self.backend {
             Backend::Redis(r) => r.read(id, after_id, self.config).await?,
+            Backend::DynamoHttp2 { store, .. } => store.read(id, after_id, self.config).await?,
             Backend::Memory(m) => m.read(id, after_id, self.config)?,
         };
         log::trace!(

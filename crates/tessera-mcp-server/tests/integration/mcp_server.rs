@@ -1848,29 +1848,31 @@ async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
         .unwrap();
     assert_eq!(sse_resp.status(), StatusCode::OK);
     let mut sse_body = sse_resp.into_body().into_data_stream();
-    let mut sse_next = std::pin::pin!(sse_body.next());
-    // Let the stream perform its initial read and park on sub.recv().
-    tokio::task::yield_now().await;
-    tokio::select! {
-        _ = &mut sse_next => panic!("send_prompt SSE emitted unexpectedly before publish"),
-        _ = tokio::time::sleep(Duration::from_millis(1)) => {}
-    }
-    let reads_before = outlet_read_count(logger, &sse_outlet);
-    assert!(
-        reads_before >= 1,
-        "send_prompt SSE: expected at least one initial Streams::read before idle (log format guard)"
-    );
-    tokio::select! {
-        _ = &mut sse_next => panic!("send_prompt SSE emitted unexpectedly while idle"),
-        _ = tokio::time::sleep(Duration::from_secs(6)) => {}
-    }
-    assert_eq!(
-        outlet_read_count(logger, &sse_outlet),
-        reads_before,
-        "send_prompt SSE must not execute periodic idle Streams::read polls while live"
-    );
+    let reads_before = {
+        let mut sse_next = std::pin::pin!(sse_body.next());
+        // Let the stream perform its initial read and park on sub.recv().
+        tokio::task::yield_now().await;
+        tokio::select! {
+            _ = &mut sse_next => panic!("send_prompt SSE emitted unexpectedly before publish"),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+        let reads_before = outlet_read_count(logger, &sse_outlet);
+        assert!(
+            reads_before >= 1,
+            "send_prompt SSE: expected at least one initial Streams::read before idle (log format guard)"
+        );
+        tokio::select! {
+            _ = &mut sse_next => panic!("send_prompt SSE emitted unexpectedly while idle"),
+            _ = tokio::time::sleep(Duration::from_secs(6)) => {}
+        }
+        assert_eq!(
+            outlet_read_count(logger, &sse_outlet),
+            reads_before,
+            "send_prompt SSE must not execute periodic idle Streams::read polls while live"
+        );
+        reads_before
+    };
     // 50 consecutive ephemeral deltas must trigger zero additional Streams::read calls.
-    drop(sse_next);
     for i in 0..50 {
         streams
             .publish_delta(
