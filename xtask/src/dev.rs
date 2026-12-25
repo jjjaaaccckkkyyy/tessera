@@ -219,6 +219,7 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
         "MCP_TRUSTED_HOSTS",
         "127.0.0.1,localhost".to_string(),
     );
+    set_default(&mut env_map, "MCP_TOOL_CATALOG_TTL_MS", "5000".to_string());
     set_default(
         &mut env_map,
         "MCP_SERVER_REGISTRY_JSON",

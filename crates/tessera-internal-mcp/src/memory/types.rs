@@ -594,7 +594,7 @@ pub fn memory_tool_schemas() -> Vec<Value> {
     vec![
         json!({
             "name": "memory_store",
-            "description": "Atomically upsert subject (and optional object) entities and record a bi-temporal fact edge scoped to the verified caller. When object is omitted, stores a self-edge note on subject with predicate defaulting to 'note'.",
+            "description": "Atomically upsert subject (and optional object) entities and record a bi-temporal fact edge scoped to the verified caller. For facts about the user (such as name, preferences, location, or work), always use the stable canonical subject {\"name\": \"user\", \"kind\": \"person\"} so single-valued updates (for example user -> has-name -> NewName with supersedes_predicate=true) replace prior values in one call without creating duplicate person entities. When object is omitted, stores a self-edge note on subject with predicate defaulting to 'note'.",
             "inputSchema": {
                 "type": "object",
                 "required": ["subject", "statement"],
@@ -634,7 +634,7 @@ pub fn memory_tool_schemas() -> Vec<Value> {
                     "supersedes_predicate": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, soft-invalidates existing active facts with the same subject, predicate, scope, and tier. Use supersedes_fact_ids when replacing facts whose subject or predicate changed."
+                        "description": "When true, soft-invalidates existing active facts with the same subject, predicate, scope, and tier. Prefer this for single-valued updates on a stable subject (such as user -> has-name -> NewName). Use supersedes_fact_ids when replacing legacy facts whose subject or predicate changed."
                     },
                     "supersedes_fact_ids": {
                         "type": "array",
@@ -671,7 +671,7 @@ pub fn memory_tool_schemas() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_ENTITY_SLUG_BYTES,
-                        "description": "Entity name or slug to seed graph traversal."
+                        "description": "Entity name or slug to seed graph traversal (use 'user' for facts about the human)."
                     },
                     "hops": {
                         "type": "integer",
@@ -1489,8 +1489,20 @@ mod tests {
             store_props["supersedes_fact_ids"]["maxItems"],
             MAX_SUPERSEDES_FACT_IDS
         );
+        assert!(
+            schemas[0]["description"]
+                .as_str()
+                .unwrap()
+                .contains(r#""name": "user""#)
+        );
 
         let recall_props = &schemas[1]["inputSchema"]["properties"];
+        assert!(
+            recall_props["entity"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("'user'")
+        );
         assert_eq!(recall_props["hops"]["maximum"], MAX_HOPS);
         assert_eq!(recall_props["limit"]["minimum"], MIN_LIMIT);
         assert_eq!(recall_props["limit"]["maximum"], MAX_LIMIT);

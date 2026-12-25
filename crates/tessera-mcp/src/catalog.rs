@@ -97,12 +97,18 @@ pub struct CatalogEntry {
     pub expires_at_ms: u64,
 }
 
+/// Operator maximum lifetime for a cached discovery. A server `ttlMs` hint
+/// may shorten this lifetime, never extend it.
+pub(crate) fn effective_ttl_ms(fixed_ttl_ms: u64, hint_ttl_ms: Option<u64>) -> u64 {
+    hint_ttl_ms.map_or(fixed_ttl_ms, |hint| hint.min(fixed_ttl_ms))
+}
+
 /// The Redis-backed catalog. Cloned handles share the connection manager.
 #[derive(Clone, Debug)]
 pub struct Catalog {
     redis: redis::aio::ConnectionManager,
     prefix: String,
-    /// Fixed operator lifetime, always applied; server hints never apply.
+    /// Operator maximum lifetime; server `ttlMs` hints may shorten but never extend it.
     fixed_ttl_ms: u64,
 }
 
@@ -124,8 +130,7 @@ impl Catalog {
         decode(&raw?, now_ms)
     }
 
-    /// Publish one discovery. Returns `false` (without writing) when the
-    /// record exceeds the byte cap or carries any server secret.
+    /// Publish one discovery using the operator maximum lifetime.
     pub async fn put(
         &self,
         ctx: &CatalogKeyContext<'_>,
@@ -133,7 +138,26 @@ impl Catalog {
         now_ms: u64,
         secrets: &[String],
     ) -> bool {
-        let expires_at_ms = now_ms.saturating_add(self.fixed_ttl_ms);
+        self.put_with_ttl(ctx, tools, now_ms, secrets, None).await
+    }
+
+    /// Publish one discovery, honoring a server `ttlMs` hint when shorter than
+    /// the operator maximum. Returns `false` (without writing) when the
+    /// effective TTL is zero, the record exceeds the byte cap, or it carries
+    /// any server secret.
+    pub async fn put_with_ttl(
+        &self,
+        ctx: &CatalogKeyContext<'_>,
+        tools: &[ListedTool],
+        now_ms: u64,
+        secrets: &[String],
+        hint_ttl_ms: Option<u64>,
+    ) -> bool {
+        let ttl_ms = effective_ttl_ms(self.fixed_ttl_ms, hint_ttl_ms);
+        if ttl_ms == 0 {
+            return false;
+        }
+        let expires_at_ms = now_ms.saturating_add(ttl_ms);
         // Reserved names never reach the record: a discovery containing one
         // still caches its bindable tools instead of poisoning the entry
         // into a permanent strict-decode miss.
@@ -398,5 +422,13 @@ mod tests {
             serde_json::json!({"tools": [{"name": "t", "description": "bearer abc123 here"}]});
         assert!(contains_secret(&record, &["abc123".to_owned()]));
         assert!(!contains_secret(&record, &["zzz".to_owned()]));
+    }
+
+    #[test]
+    fn effective_ttl_honors_shorter_hint_and_clamps_to_operator_ceiling() {
+        assert_eq!(effective_ttl_ms(21_600_000, None), 21_600_000);
+        assert_eq!(effective_ttl_ms(21_600_000, Some(300_000)), 300_000);
+        assert_eq!(effective_ttl_ms(21_600_000, Some(86_400_000)), 21_600_000);
+        assert_eq!(effective_ttl_ms(21_600_000, Some(0)), 0);
     }
 }

@@ -462,7 +462,7 @@ impl McpHandle {
         if cache_hint.is_cacheable() {
             let secrets = server.secrets();
             self.catalog
-                .put(ctx, &tools, Self::now_ms(), &secrets)
+                .put_with_ttl(ctx, &tools, Self::now_ms(), &secrets, cache_hint.ttl_ms)
                 .await;
         }
         Ok(tools)
