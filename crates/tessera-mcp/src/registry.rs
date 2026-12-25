@@ -14,9 +14,9 @@ use redis::aio::ConnectionManager;
 use sha2::{Digest, Sha256};
 
 use super::catalog::{Catalog, CatalogKeyContext, key_digest};
-use super::client::{ListedTool, McpClient, McpError, scrub};
+use super::client::{ListToolsCacheHint, ListedTool, McpClient, McpError, scrub};
 use super::egress::{EgressPolicy, check_url};
-use super::oauth::{AuthServer, ResolvedAuth, TokenCache, bearer_for};
+use super::oauth::{AuthServer, ResolvedAuth, TokenCache, TokenCacheKey, bearer_for};
 use super::{
     AuthMethod, McpConfig, McpServerEntry, McpToolTimeoutPolicy, McpToolTimeoutSource,
     RESERVED_TOOL_NAMES, resolve_mcp_tool_timeout_policy,
@@ -109,6 +109,9 @@ pub struct BoundTool {
     /// The envelope's actor assertion, when this actor-enabled server
     /// carries the push on behalf of the caller.
     pub actor_assertion: Option<String>,
+    /// The verified `agent_id` (`sub`) used when minting a delegated OAuth
+    /// token for this tool's server.
+    pub delegated_subject: Option<String>,
 }
 
 /// The per-push binding the generation loop executes through.
@@ -320,6 +323,14 @@ impl McpHandle {
     /// WARN when the push carries no assertion. Failures WARN and skip the
     /// server — the push proceeds without its tools.
     pub async fn refresh(&self, assertion: Option<&str>) -> Vec<ResolvedServer> {
+        self.refresh_with_subject(assertion, None).await
+    }
+
+    pub async fn refresh_with_subject(
+        &self,
+        assertion: Option<&str>,
+        subject: Option<&str>,
+    ) -> Vec<ResolvedServer> {
         let mut out = Vec::new();
         for entry in &self.config.servers {
             let server = self.resolve_static(entry);
@@ -331,7 +342,7 @@ impl McpHandle {
                 );
                 continue;
             }
-            match self.discover(&server, assertion).await {
+            match self.discover(&server, assertion, subject).await {
                 Ok(tools) => out.push(server.with_tools(tools)),
                 Err(err) => {
                     warn_server_unreachable(&server, &err);
@@ -345,6 +356,7 @@ impl McpHandle {
         &self,
         server: &StaticServer,
         assertion: Option<&str>,
+        subject: Option<&str>,
     ) -> Result<Vec<ListedTool>, Arc<McpError>> {
         let now_ms = Self::now_ms();
         let ctx = self.catalog_context(server);
@@ -365,7 +377,7 @@ impl McpHandle {
         let shared = flight
             .get_or_init(|| async {
                 Arc::new(
-                    self.discover_live(&ctx, server, assertion)
+                    self.discover_live(&ctx, server, assertion, subject)
                         .await
                         .map_err(Arc::new),
                 )
@@ -395,9 +407,10 @@ impl McpHandle {
         ctx: &CatalogKeyContext<'_>,
         server: &StaticServer,
         assertion: Option<&str>,
+        subject: Option<&str>,
     ) -> Result<Vec<ListedTool>, McpError> {
         let live_assertion = if server.actor { assertion } else { None };
-        let (tools, _) = self.list_live(server, live_assertion).await?;
+        let (tools, cache_hint) = self.list_live(server, live_assertion, subject).await?;
         let (tools, dropped) = cap_server_tools(
             tools,
             self.config.tools_max_per_server,
@@ -417,10 +430,12 @@ impl McpHandle {
                 "mcp per-server tool cap trims the server to {order}"
             );
         }
-        let secrets = server.secrets();
-        self.catalog
-            .put(ctx, &tools, Self::now_ms(), &secrets)
-            .await;
+        if cache_hint.is_cacheable() {
+            let secrets = server.secrets();
+            self.catalog
+                .put(ctx, &tools, Self::now_ms(), &secrets)
+                .await;
+        }
         Ok(tools)
     }
 
@@ -458,7 +473,8 @@ impl McpHandle {
         &self,
         server: &StaticServer,
         actor_assertion: Option<&str>,
-    ) -> Result<(Vec<ListedTool>, Option<u64>), McpError> {
+        subject: Option<&str>,
+    ) -> Result<(Vec<ListedTool>, ListToolsCacheHint), McpError> {
         let discovery_timeout = resolve_mcp_tool_timeout_policy(
             self.config.tool_timeout_ms,
             &server.tool_timeouts_ms,
@@ -466,7 +482,7 @@ impl McpHandle {
             None,
         );
         let client = self
-            .client_for(server, actor_assertion, discovery_timeout)
+            .client_for(server, actor_assertion, subject, discovery_timeout)
             .await?;
         let session = client.open_session("tessera").await?;
         let result = client.list_tools(&session).await;
@@ -492,7 +508,7 @@ impl McpHandle {
             tool_timeouts_ms: Vec::new(),
             timeout_default_ms: None,
         };
-        match self.list_live(&server, None).await {
+        match self.list_live(&server, None, None).await {
             Ok((tools, _)) => Some(server.with_tools(tools)),
             Err(err) => {
                 warn_server_unreachable(&server, &err);
@@ -507,6 +523,7 @@ impl McpHandle {
         &self,
         server: &StaticServer,
         actor_assertion: Option<&str>,
+        subject: Option<&str>,
         timeout_policy: McpToolTimeoutPolicy,
     ) -> Result<McpClient, McpError> {
         let timeout = std::time::Duration::from_millis(timeout_policy.timeout_ms);
@@ -537,6 +554,8 @@ impl McpHandle {
                     id: &server.id,
                     url: &server.url,
                     auth,
+                    subject,
+                    actor_server: server.actor,
                 },
                 &self.tokens,
                 timeout,
@@ -638,7 +657,7 @@ impl McpHandle {
         );
         let outcome = async {
             let client = self
-                .client_for(server, assertion, discovery_timeout)
+                .client_for(server, assertion, None, discovery_timeout)
                 .await?;
             let session = client.open_session("tessera-probe").await?;
             let result = client.list_tools(&session).await;
@@ -738,7 +757,9 @@ impl McpHandle {
                 "mcp push — the on-behalf actor rode the envelope (unverified display decode: sub + mind, never verified here)"
             );
         }
-        let mut registry = self.refresh(actor_assertion.as_deref()).await;
+        let mut registry = self
+            .refresh_with_subject(actor_assertion.as_deref(), Some(envelope.agent_id()))
+            .await;
         registry.sort_by(|a, b| a.id.cmp(&b.id));
         let configured: HashSet<&str> = self.config.servers.iter().map(|s| s.id.as_str()).collect();
 
@@ -902,6 +923,15 @@ impl McpHandle {
                         &tool.name,
                     ),
                     actor_assertion: assertion,
+                    delegated_subject: if server
+                        .auth
+                        .as_ref()
+                        .is_some_and(|auth| auth.delegate_subject)
+                    {
+                        Some(envelope.agent_id().to_owned())
+                    } else {
+                        None
+                    },
                 });
             }
         }
@@ -957,13 +987,31 @@ impl McpHandle {
             tool_timeouts_ms: Vec::new(),
             timeout_default_ms: None,
         };
-        let outcome = self.call_live(&server, bound, arguments).await;
+        let mut secrets = bound.secrets.clone();
+        let mut minted_bearer = None;
+        let outcome = self
+            .call_live(&server, bound, arguments, &mut minted_bearer)
+            .await;
+        if let Some(token) = minted_bearer.take() {
+            secrets.push(token);
+        }
         // Refresh the cached bearer once after a call-stage auth failure,
         // then retry the call a single time.
         let retry = matches!(&outcome, Err(McpError::Auth { .. })) && bound.auth.is_some();
         let outcome = if retry {
-            self.tokens.evict(&bound.server_id).await;
-            self.call_live(&server, bound, arguments).await
+            self.tokens
+                .evict(&TokenCacheKey {
+                    server_id: bound.server_id.clone(),
+                    subject: bound.delegated_subject.clone(),
+                })
+                .await;
+            let retried = self
+                .call_live(&server, bound, arguments, &mut minted_bearer)
+                .await;
+            if let Some(token) = minted_bearer.take() {
+                secrets.push(token);
+            }
+            retried
         } else {
             outcome
         };
@@ -974,11 +1022,11 @@ impl McpHandle {
                 let policy = bound.shrink;
                 if bytes > policy.max_bytes {
                     return self
-                        .shrunk_outcome(bound, policy, &result, &text, bytes)
+                        .shrunk_outcome(bound, policy, &result, &text, bytes, &secrets)
                         .await;
                 }
                 if result.is_error {
-                    let wording = scrub(&error_wording(&result.content), &bound.secrets);
+                    let wording = scrub(&error_wording(&result.content), &secrets);
                     let mut outcome = ToolOutcome::error(wording);
                     outcome.result_count = result.content.len();
                     outcome.provider = Some(bound.server_id.clone());
@@ -990,7 +1038,7 @@ impl McpHandle {
                 outcome
             }
             Err(err) => {
-                let failure = scrub(&err.wording(), &bound.secrets);
+                let failure = scrub(&err.wording(), &secrets);
                 ToolOutcome::error(failure)
             }
         }
@@ -1009,10 +1057,10 @@ impl McpHandle {
         result: &super::client::CallResult,
         text: &str,
         bytes: u64,
+        secrets: &[String],
     ) -> ToolOutcome {
         use super::{ShrinkDecision, ShrinkOutcome};
         let started_at = std::time::Instant::now();
-        let secrets = &bound.secrets;
         let decision = super::shrink_oversized_result(
             policy,
             result.is_error,
@@ -1143,6 +1191,7 @@ impl McpHandle {
         server: &StaticServer,
         bound: &BoundTool,
         arguments: &serde_json::Value,
+        minted_bearer: &mut Option<String>,
     ) -> Result<super::client::CallResult, McpError> {
         let policy = McpToolTimeoutPolicy {
             timeout_ms: u64::try_from(bound.timeout.as_millis()).unwrap_or(u64::MAX),
@@ -1151,11 +1200,22 @@ impl McpHandle {
         let deadline = tokio::time::Instant::now() + bound.timeout;
         let outcome = tokio::time::timeout_at(deadline, async {
             let client = self
-                .client_for(server, bound.actor_assertion.as_deref(), policy)
+                .client_for(
+                    server,
+                    bound.actor_assertion.as_deref(),
+                    bound.delegated_subject.as_deref(),
+                    policy,
+                )
                 .await?;
+            *minted_bearer = client.bearer.clone();
             let session = client.open_session("tessera").await?;
             let result = client
-                .call_tool(&session, &bound.tool_name, arguments)
+                .call_tool_with_schema(
+                    &session,
+                    &bound.tool_name,
+                    arguments,
+                    Some(&bound.definition.parameters),
+                )
                 .await;
             client.close_session(&session).await;
             result

@@ -1,0 +1,29 @@
+[package]
+name = "tessera-internal-mcp"
+description = "OAuth-protected internal MCP Streamable HTTP resource server for Tessera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tessera-auth.workspace = true
+tessera-core.workspace = true
+tessera-observability.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
+reqwest.workspace = true
+tessera-auth = { workspace = true, features = ["test-support"] }
+tessera-mcp.workspace = true
+tower.workspace = true

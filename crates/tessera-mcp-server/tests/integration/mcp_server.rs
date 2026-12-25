@@ -1941,3 +1941,274 @@ async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
         "json-ok"
     );
 }
+
+#[tokio::test]
+async fn mcp_2026_07_28_stateless_discover_headers_cache_hints_and_cors() {
+    use tessera_core::mcp_protocol::build_request_meta;
+    let (app, _streams, _owners, _captured, _auth) = setup();
+    let access = test_token("alice-modern", "mcp-client", SCOPES);
+    let id_tok = test_id_token("alice-modern", "mcp-client", Some("Alice"), None);
+    let meta = build_request_meta("2026-07-28", "test-client", "1.0.0");
+
+    // CORS preflight allows Mcp-Method and Mcp-Name.
+    let preflight = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::OPTIONS)
+                .uri("/mcp")
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    let allow_headers = preflight
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(allow_headers.contains("mcp-method"), "{allow_headers}");
+    assert!(allow_headers.contains("mcp-name"), "{allow_headers}");
+
+    // server/discover returns supportedVersions, capabilities, resultType, cache hints, serverInfo.
+    let discover = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "server/discover")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "d1",
+                        "method": "server/discover",
+                        "params": { "_meta": meta }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(discover.status(), StatusCode::OK);
+    assert_eq!(
+        discover
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2026-07-28")
+    );
+    let disc_json = body_json(discover).await;
+    assert_eq!(disc_json["result"]["resultType"], "complete");
+    assert_eq!(disc_json["result"]["cacheScope"], "public");
+    assert_eq!(disc_json["result"]["ttlMs"], 300_000);
+    assert!(
+        disc_json["result"]["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("2026-07-28"))
+    );
+    assert_eq!(
+        disc_json["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "tessera-mcp-server"
+    );
+
+    // tools/list returns public cacheable resultType.
+    let list_tools = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/list")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "t1",
+                        "method": "tools/list",
+                        "params": { "_meta": meta }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_tools.status(), StatusCode::OK);
+    let tools_json = body_json(list_tools).await;
+    assert_eq!(tools_json["result"]["resultType"], "complete");
+    assert_eq!(tools_json["result"]["cacheScope"], "public");
+    assert_eq!(tools_json["result"]["ttlMs"], 300_000);
+
+    // resources/list and resources/read return private, ttlMs: 0.
+    let res_list = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "resources/list")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "r1",
+                        "method": "resources/list",
+                        "params": { "_meta": meta }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_list.status(), StatusCode::OK);
+    let res_list_json = body_json(res_list).await;
+    assert_eq!(res_list_json["result"]["resultType"], "complete");
+    assert_eq!(res_list_json["result"]["cacheScope"], "private");
+    assert_eq!(res_list_json["result"]["ttlMs"], 0);
+    let uri = res_list_json["result"]["resources"][0]["uri"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let res_read = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "resources/read")
+                .header("mcp-name", &uri)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "r2",
+                        "method": "resources/read",
+                        "params": { "uri": uri, "_meta": meta }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_read.status(), StatusCode::OK);
+    let res_read_json = body_json(res_read).await;
+    assert_eq!(res_read_json["result"]["resultType"], "complete");
+    assert_eq!(res_read_json["result"]["cacheScope"], "private");
+    assert_eq!(res_read_json["result"]["ttlMs"], 0);
+
+    // tools/call with valid Mcp-Method + Mcp-Name returns resultType: "complete".
+    let call = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "list_tasks")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "c1",
+                        "method": "tools/call",
+                        "params": { "name": "list_tasks", "arguments": {}, "_meta": meta }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(call.status(), StatusCode::OK);
+    let call_json = body_json(call).await;
+    assert_eq!(call_json["result"]["resultType"], "complete");
+
+    // Header mismatch returns 400 + -32020.
+    let mismatch = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "other")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "m1",
+                        "method": "tools/call",
+                        "params": { "name": "list_tasks", "arguments": {}, "_meta": meta }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    let mismatch_json = body_json(mismatch).await;
+    assert_eq!(mismatch_json["error"]["code"], -32020);
+
+    // Unsupported version returns 400 + -32022.
+    let bad_ver = app
+        .clone()
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .header("mcp-protocol-version", "1999-01-01")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "id": "v1", "method": "server/discover", "params": {} })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ver.status(), StatusCode::BAD_REQUEST);
+    let bad_ver_json = body_json(bad_ver).await;
+    assert_eq!(bad_ver_json["error"]["code"], -32022);
+
+    // initialize under 2026-07-28 returns 404 + -32601 naming supported versions.
+    let init_modern = app
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {access}"))
+                .header("x-id-token", &id_tok)
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "initialize")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "i1",
+                        "method": "initialize",
+                        "params": { "protocolVersion": "2026-07-28", "_meta": meta }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_modern.status(), StatusCode::NOT_FOUND);
+    let init_modern_json = body_json(init_modern).await;
+    assert_eq!(init_modern_json["error"]["code"], -32601);
+    assert!(
+        init_modern_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2026-07-28")
+    );
+}

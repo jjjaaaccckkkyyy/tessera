@@ -27,6 +27,7 @@ tessera-generation.workspace = true
 tessera-observability.workspace = true
 tessera-http.workspace = true
 tessera-mcp-server.workspace = true
+tessera-internal-mcp.workspace = true
 tessera-worker.workspace = true
 anyhow.workspace = true
 aws-config.workspace = true
@@ -53,6 +54,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 p256.workspace = true
 tempfile = "3"
 tessera-auth = { workspace = true, features = ["test-support"] }

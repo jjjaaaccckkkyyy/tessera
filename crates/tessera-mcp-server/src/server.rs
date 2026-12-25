@@ -26,6 +26,10 @@ use tessera_core::envelope::{
     AgentIdentity, InferenceSettingsDefaults, PrepareEnvelopeInput, incompatible_effort_for,
     missing_enabled_provider, prepare_envelope, resolve_route_settings,
 };
+use tessera_core::mcp_protocol::{
+    CacheScope, HEADER_MISMATCH, LEGACY_SERVER_VERSIONS, ProtocolEra, SERVER_SUPPORTED_VERSIONS,
+    finalize_cacheable_result, finalize_result, validate_incoming_request,
+};
 use tessera_store::steering::{AppendOutcome, SteeringDeps, validate_steering_body};
 use tessera_store::task::TaskLister;
 use tessera_transport::{LiveSignal, Streams};
@@ -33,11 +37,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::workspace::{WorkspaceDeps, spawn_routine_scheduler, workspace_routes};
 
-pub const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+pub const SUPPORTED_MCP_VERSIONS: &[&str] = SERVER_SUPPORTED_VERSIONS;
+const SERVER_NAME: &str = "tessera-mcp-server";
+const CATALOG_TTL_MS: u64 = 300_000;
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
-const CORS_ALLOW_HEADERS: &str =
-    "authorization, x-id-token, content-type, last-event-id, mcp-protocol-version, x-request-id";
+const CORS_ALLOW_HEADERS: &str = "authorization, x-id-token, content-type, last-event-id, mcp-protocol-version, mcp-method, mcp-name, x-request-id";
 const CORS_EXPOSE_HEADERS: &str = "x-outlet-id";
 
 pub struct McpServerDeps<I> {
@@ -290,23 +295,33 @@ pub(crate) fn check_origin<I>(
     Err(Box::new(forbidden_json("origin not allowed")))
 }
 
-fn check_protocol_version(headers: &HeaderMap) -> Result<&'static str, Box<Response>> {
-    let Some(raw) = headers.get("mcp-protocol-version") else {
-        return Ok(SUPPORTED_MCP_VERSIONS[0]);
+fn header_utf8<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, Box<Response>> {
+    let Some(raw) = headers.get(name) else {
+        return Ok(None);
     };
-    let Ok(val) = raw.to_str() else {
-        return Err(Box::new(bad_request_json(
-            "invalid MCP-Protocol-Version header",
-        )));
-    };
-    SUPPORTED_MCP_VERSIONS
-        .iter()
-        .copied()
-        .find(|v| *v == val.trim())
-        .ok_or_else(|| {
-            log::debug!(version = val.trim(); "mcp protocol version rejected");
-            Box::new(bad_request_json("unsupported MCP-Protocol-Version"))
-        })
+    raw.to_str().map(Some).map_err(|_| {
+        Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(rpc_error(
+                    Value::Null,
+                    HEADER_MISMATCH,
+                    &format!("Header mismatch: invalid {name} header"),
+                )),
+            )
+                .into_response(),
+        )
+    })
+}
+
+fn with_protocol_header(mut resp: Response, era: ProtocolEra) -> Response {
+    if era.is_modern() {
+        resp.headers_mut().insert(
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderValue::from_static(era.version()),
+        );
+    }
+    resp
 }
 
 pub(crate) async fn authenticate<I>(
@@ -412,7 +427,15 @@ async fn mcp_post<I: Inlet>(
         Ok(id) => id,
         Err(resp) => return *resp,
     };
-    let negotiated_header_version = match check_protocol_version(&headers) {
+    let header_version = match header_utf8(&headers, "mcp-protocol-version") {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let header_method = match header_utf8(&headers, "mcp-method") {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let header_name = match header_utf8(&headers, "mcp-name") {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -430,22 +453,124 @@ async fn mcp_post<I: Inlet>(
                 .into_response();
         }
     };
+    let id = req.id.clone().unwrap_or(Value::Null);
+    let era = match validate_incoming_request(
+        header_version,
+        header_method,
+        header_name,
+        &req.method,
+        &req.params,
+        SUPPORTED_MCP_VERSIONS,
+    ) {
+        Ok(era) => era,
+        Err(rej) => {
+            log::debug!(code = rej.code, message:% = rej.message; "mcp request rejected");
+            let status = StatusCode::from_u16(rej.status).unwrap_or(StatusCode::BAD_REQUEST);
+            let mut err_obj = json!({
+                "code": rej.code,
+                "message": rej.message,
+            });
+            if let Some(data) = rej.data {
+                err_obj["data"] = data;
+            }
+            return (
+                status,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": err_obj,
+                })),
+            )
+                .into_response();
+        }
+    };
 
     log::debug!(
         subject:% = identity.principal.sub,
         client_id:% = identity.principal.client_id,
         agent_id:% = identity.agent_id,
-        method:% = req.method;
+        method:% = req.method,
+        version:% = era.version();
         "mcp json-rpc dispatch"
     );
+    if era.is_modern() {
+        let resp = match req.method.as_str() {
+            "server/discover" => (
+                StatusCode::OK,
+                Json(rpc_result(
+                    id,
+                    finalize_cacheable_result(
+                        era,
+                        json!({
+                            "supportedVersions": SUPPORTED_MCP_VERSIONS,
+                            "capabilities": {
+                                "tools": { "listChanged": false },
+                                "resources": { "listChanged": false }
+                            }
+                        }),
+                        CATALOG_TTL_MS,
+                        CacheScope::Public,
+                        SERVER_NAME,
+                        env!("CARGO_PKG_VERSION"),
+                    ),
+                )),
+            )
+                .into_response(),
+            "tools/list" => (
+                StatusCode::OK,
+                Json(rpc_result(
+                    id,
+                    finalize_cacheable_result(
+                        era,
+                        tools_list_payload(),
+                        CATALOG_TTL_MS,
+                        CacheScope::Public,
+                        SERVER_NAME,
+                        env!("CARGO_PKG_VERSION"),
+                    ),
+                )),
+            )
+                .into_response(),
+            "resources/list" => handle_resource_list(&state, &identity, era, id).await,
+            "resources/read" => handle_resource_read(&state, &identity, era, id, &req.params).await,
+            "tools/call" => {
+                let wants_sse = accepts_sse(&headers);
+                handle_tool_call(&state, &identity, era, id, &req.params, wants_sse).await
+            }
+            "initialize" => (
+                StatusCode::NOT_FOUND,
+                Json(rpc_error(
+                    id,
+                    -32601,
+                    &format!(
+                        "Method not found: initialize is removed in 2026-07-28; supported versions: {}",
+                        SUPPORTED_MCP_VERSIONS.join(", ")
+                    ),
+                )),
+            )
+                .into_response(),
+            _ => (
+                StatusCode::NOT_FOUND,
+                Json(rpc_error(id, -32601, "Method not found")),
+            )
+                .into_response(),
+        };
+        return with_protocol_header(resp, era);
+    }
+
     if req.method == "initialize" {
         let asked = req
             .params
             .get("protocolVersion")
             .and_then(Value::as_str)
-            .and_then(|v| SUPPORTED_MCP_VERSIONS.iter().copied().find(|s| *s == v))
-            .unwrap_or(negotiated_header_version);
-        let id = req.id.unwrap_or(Value::Null);
+            .and_then(|v| LEGACY_SERVER_VERSIONS.iter().copied().find(|s| *s == v))
+            .unwrap_or_else(|| {
+                if LEGACY_SERVER_VERSIONS.contains(&era.version()) {
+                    era.version()
+                } else {
+                    LEGACY_SERVER_VERSIONS[0]
+                }
+            });
         let body = rpc_result(
             id,
             json!({
@@ -456,7 +581,7 @@ async fn mcp_post<I: Inlet>(
                     "logging": {}
                 },
                 "serverInfo": {
-                    "name": "tessera-mcp-server",
+                    "name": SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }),
@@ -473,17 +598,16 @@ async fn mcp_post<I: Inlet>(
         return StatusCode::ACCEPTED.into_response();
     }
 
-    let id = req.id.unwrap_or(Value::Null);
     match req.method.as_str() {
         "ping" => (StatusCode::OK, Json(rpc_result(id, json!({})))).into_response(),
         "tools/list" => {
             (StatusCode::OK, Json(rpc_result(id, tools_list_payload()))).into_response()
         }
-        "resources/list" => handle_resource_list(&state, &identity, id).await,
-        "resources/read" => handle_resource_read(&state, &identity, id, &req.params).await,
+        "resources/list" => handle_resource_list(&state, &identity, era, id).await,
+        "resources/read" => handle_resource_read(&state, &identity, era, id, &req.params).await,
         "tools/call" => {
             let wants_sse = accepts_sse(&headers);
-            handle_tool_call(&state, &identity, id, &req.params, wants_sse).await
+            handle_tool_call(&state, &identity, era, id, &req.params, wants_sse).await
         }
         _ => (
             StatusCode::OK,
@@ -708,6 +832,7 @@ fn stream_outlet_sse_with_sub(
 async fn handle_resource_list<I: Inlet>(
     state: &AppState<I>,
     identity: &VerifiedIdentity,
+    era: ProtocolEra,
     id: Value,
 ) -> Response {
     if !identity.principal.has_scope("outlets:read") {
@@ -729,11 +854,15 @@ async fn handle_resource_list<I: Inlet>(
                 "name": format!("Agent {} SSE stream", identity.agent_id),
                 "mimeType": "application/json",
             })];
-            (
-                StatusCode::OK,
-                Json(rpc_result(id, json!({ "resources": resources }))),
-            )
-                .into_response()
+            let body = finalize_cacheable_result(
+                era,
+                json!({ "resources": resources }),
+                0,
+                CacheScope::Private,
+                SERVER_NAME,
+                env!("CARGO_PKG_VERSION"),
+            );
+            (StatusCode::OK, Json(rpc_result(id, body))).into_response()
         }
         Err(error) => {
             log::warn!(
@@ -749,6 +878,7 @@ async fn handle_resource_list<I: Inlet>(
 async fn handle_resource_read<I: Inlet>(
     state: &AppState<I>,
     identity: &VerifiedIdentity,
+    era: ProtocolEra,
     id: Value,
     params: &Value,
 ) -> Response {
@@ -799,23 +929,33 @@ async fn handle_resource_read<I: Inlet>(
             return service_unavailable();
         }
     };
-    let body = json!({
-        "contents": [{
-            "uri": uri,
-            "mimeType": "application/json",
-            "text": serde_json::to_string(&events).unwrap_or_else(|_| "[]".into()),
-        }]
-    });
+    let body = finalize_cacheable_result(
+        era,
+        json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": serde_json::to_string(&events).unwrap_or_else(|_| "[]".into()),
+            }]
+        }),
+        0,
+        CacheScope::Private,
+        SERVER_NAME,
+        env!("CARGO_PKG_VERSION"),
+    );
     (StatusCode::OK, Json(rpc_result(id, body))).into_response()
 }
 
 async fn handle_tool_call<I: Inlet>(
     state: &Arc<AppState<I>>,
     identity: &VerifiedIdentity,
+    era: ProtocolEra,
     id: Value,
     params: &Value,
     wants_sse: bool,
 ) -> Response {
+    let tool_json_ok = |id, payload| tool_json_ok(era, id, payload);
+    let tool_error = |id, msg: &str| tool_error(era, id, msg);
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return (
             StatusCode::OK,
@@ -955,7 +1095,7 @@ async fn handle_tool_call<I: Inlet>(
                 }
             }
         }
-        "send_prompt" => handle_send_prompt(state, identity, id, &args, wants_sse).await,
+        "send_prompt" => handle_send_prompt(state, identity, era, id, &args, wants_sse).await,
         _ => (
             StatusCode::OK,
             Json(rpc_error(id, -32602, &format!("unknown tool: {name}"))),
@@ -983,10 +1123,13 @@ fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
 async fn handle_send_prompt<I: Inlet>(
     state: &Arc<AppState<I>>,
     identity: &VerifiedIdentity,
+    era: ProtocolEra,
     id: Value,
     args: &Value,
     wants_sse: bool,
 ) -> Response {
+    let tool_json_ok = |id, payload| tool_json_ok(era, id, payload);
+    let tool_error = |id, msg: &str| tool_error(era, id, msg);
     if !identity.principal.has_scope("prompts:write") {
         return forbidden_json("missing scope prompts:write");
     }
@@ -1278,7 +1421,15 @@ async fn handle_send_prompt<I: Inlet>(
                                             "kind": "plan"
                                         }
                                     });
-                                    yield Ok::<_, Infallible>(Event::default().id(&after).event("message").data(notif.to_string()));
+                                    let ev = Event::default()
+                                        .event("message")
+                                        .data(notif.to_string());
+                                    let ev = if era.is_modern() {
+                                        ev
+                                    } else {
+                                        ev.id(&after)
+                                    };
+                                    yield Ok::<_, Infallible>(ev);
                                 } else if event.kind == "reply" && matches_gen {
                                     let final_body = json!({
                                         "agentId": agent_id,
@@ -1292,13 +1443,26 @@ async fn handle_send_prompt<I: Inlet>(
                                     });
                                     let result_rpc = rpc_result(
                                         id.clone(),
-                                        json!({
-                                            "content": [{ "type": "text", "text": final_body.to_string() }],
-                                            "structuredContent": final_body,
-                                            "isError": false
-                                        }),
+                                        finalize_result(
+                                            era,
+                                            json!({
+                                                "content": [{ "type": "text", "text": final_body.to_string() }],
+                                                "structuredContent": final_body,
+                                                "isError": false
+                                            }),
+                                            SERVER_NAME,
+                                            env!("CARGO_PKG_VERSION"),
+                                        ),
                                     );
-                                    yield Ok::<_, Infallible>(Event::default().id(&after).event("message").data(result_rpc.to_string()));
+                                    let ev = Event::default()
+                                        .event("message")
+                                        .data(result_rpc.to_string());
+                                    let ev = if era.is_modern() {
+                                        ev
+                                    } else {
+                                        ev.id(&after)
+                                    };
+                                    yield Ok::<_, Infallible>(ev);
                                     break 'outer;
                                 }
                             }
@@ -1443,33 +1607,31 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn tool_json_ok(id: Value, payload: Value) -> Response {
-    (
-        StatusCode::OK,
-        Json(rpc_result(
-            id,
-            json!({
-                "content": [{ "type": "text", "text": payload.to_string() }],
-                "structuredContent": payload,
-                "isError": false
-            }),
-        )),
-    )
-        .into_response()
+fn tool_json_ok(era: ProtocolEra, id: Value, payload: Value) -> Response {
+    let result = finalize_result(
+        era,
+        json!({
+            "content": [{ "type": "text", "text": payload.to_string() }],
+            "structuredContent": payload,
+            "isError": false
+        }),
+        SERVER_NAME,
+        env!("CARGO_PKG_VERSION"),
+    );
+    (StatusCode::OK, Json(rpc_result(id, result))).into_response()
 }
 
-fn tool_error(id: Value, message: &str) -> Response {
-    (
-        StatusCode::OK,
-        Json(rpc_result(
-            id,
-            json!({
-                "content": [{ "type": "text", "text": message }],
-                "isError": true
-            }),
-        )),
-    )
-        .into_response()
+fn tool_error(era: ProtocolEra, id: Value, message: &str) -> Response {
+    let result = finalize_result(
+        era,
+        json!({
+            "content": [{ "type": "text", "text": message }],
+            "isError": true
+        }),
+        SERVER_NAME,
+        env!("CARGO_PKG_VERSION"),
+    );
+    (StatusCode::OK, Json(rpc_result(id, result))).into_response()
 }
 
 pub(crate) fn bad_request_json(message: &str) -> Response {

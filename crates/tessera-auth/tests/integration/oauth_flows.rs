@@ -196,6 +196,7 @@ async fn discovery_and_jwks_advertise_oauth21_surface() {
     assert!(!grants.contains(&json!("password")));
     assert!(!grants.contains(&json!("client_credentials")));
     assert_eq!(meta["scopes_supported"], json!(PUBLIC_SCOPES));
+    assert_eq!(meta["authorization_response_iss_parameter_supported"], true);
 
     let (status, _, bytes) = send(
         &app,
@@ -364,6 +365,7 @@ async fn pkce_authorization_code_flow_and_abuse_cases() {
     let loc = resp_h.get(header::LOCATION).unwrap().to_str().unwrap();
     assert!(loc.contains("error=invalid_request"));
     assert!(loc.contains("state=s1"));
+    assert!(loc.contains("iss=https%3A%2F%2Ftessera.test"));
 
     // 4. Reject actor scope for client without actor allowance.
     let actor_web_path = format!(
@@ -402,6 +404,10 @@ async fn pkce_authorization_code_flow_and_abuse_cases() {
     let parsed = url::Url::parse(loc).unwrap();
     let qp: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
     assert_eq!(qp.get("state").map(String::as_str), Some("xyz"));
+    assert_eq!(
+        qp.get("iss").map(String::as_str),
+        Some("https://tessera.test")
+    );
     let code = qp.get("code").unwrap().clone();
 
     // 6. Exchange with wrong redirect_uri port fails and consumes/invalidates the code.
@@ -1901,4 +1907,325 @@ async fn live_dynamodb_pkce_device_refresh_replay_and_session() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let _ = client.delete_table().table_name(&table).send().await;
+}
+
+fn sign_ed25519_assertion(
+    seed: [u8; 32],
+    client_id: &str,
+    aud: &str,
+    jti: &str,
+    exp: u64,
+) -> String {
+    use ed25519_dalek::Signer as _;
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let header_b64 = URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&json!({ "alg": "EdDSA", "typ": "JWT" })).unwrap());
+    let claims_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "iss": client_id,
+            "sub": client_id,
+            "aud": aud,
+            "jti": jti,
+            "iat": exp.saturating_sub(60),
+            "exp": exp,
+        }))
+        .unwrap(),
+    );
+    let input = format!("{header_b64}.{claims_b64}");
+    let sig = sk.sign(input.as_bytes());
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+}
+
+fn ed25519_public_pem(seed: [u8; 32]) -> String {
+    use ed25519_dalek::pkcs8::EncodePublicKey as _;
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    sk.verifying_key()
+        .to_public_key_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violations() {
+    const WORKER_SEED: [u8; 32] = [0x11; 32];
+    const WRONG_SEED: [u8; 32] = [0x22; 32];
+    const RESOURCE: &str = "http://127.0.0.1:18093/mcp";
+
+    let mut cfg = test_auth_config();
+    cfg.clients.push(tessera_auth::OAuthClientConfig {
+        client_id: "tessera-worker".to_owned(),
+        name: "Tessera Worker".to_owned(),
+        redirect_uris: Vec::new(),
+        allowed_grants: vec![tessera_auth::GrantType::TokenExchange],
+        allowed_scopes: vec!["internal:tools".to_owned()],
+        client_auth_public_key_pem: Some(ed25519_public_pem(WORKER_SEED)),
+        allowed_resources: vec![RESOURCE.to_owned()],
+        delegated_token_ttl_secs: Some(90),
+    });
+
+    let auth = Auth::memory(cfg).unwrap();
+    let issuer = auth.issuer().to_owned();
+    let token_endpoint = format!("{issuer}/oauth/token");
+    let app = auth.router();
+    let jwks = auth.jwks_json();
+    let verifier = tessera_auth::JwtVerifier::from_jwks_value(
+        issuer.clone(),
+        vec![RESOURCE.to_owned()],
+        &jwks,
+    )
+    .unwrap();
+
+    // Valid token exchange.
+    let assertion = sign_ed25519_assertion(
+        WORKER_SEED,
+        "tessera-worker",
+        &token_endpoint,
+        "jti-valid-1",
+        now_secs() + 120,
+    );
+    let (h, b) = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", "tessera-worker"),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", &assertion),
+        ("resource", RESOURCE),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", "user-alice"),
+        ("scope", "internal:tools"),
+    ]);
+    let (status, resp_headers, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        resp_headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store, max-age=0")
+    );
+    let payload = json_body(&bytes).await;
+    assert_eq!(payload["token_type"], "Bearer");
+    assert_eq!(payload["expires_in"], 90);
+    assert_eq!(payload["scope"], "internal:tools");
+    let delegated = payload["access_token"].as_str().unwrap();
+
+    let mut authz = HeaderMap::new();
+    authz.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {delegated}")).unwrap(),
+    );
+    let principal = verifier
+        .authenticate(&authz)
+        .await
+        .expect("valid delegated jwt");
+    assert_eq!(principal.sub, "user-alice");
+    assert_eq!(principal.client_id, "tessera-worker");
+    assert_eq!(principal.act_sub.as_deref(), Some("tessera-worker"));
+    assert_eq!(principal.scopes, vec!["internal:tools"]);
+
+    // Replay same jti -> rejected.
+    let (h, b) = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", "tessera-worker"),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", &assertion),
+        ("resource", RESOURCE),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", "user-alice"),
+    ]);
+    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&bytes).await["error"], "invalid_client");
+
+    // Unlisted resource -> invalid_target.
+    let a2 = sign_ed25519_assertion(
+        WORKER_SEED,
+        "tessera-worker",
+        &token_endpoint,
+        "jti-bad-resource",
+        now_secs() + 120,
+    );
+    let (h, b) = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", "tessera-worker"),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", &a2),
+        ("resource", "http://evil.example/mcp"),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", "user-alice"),
+    ]);
+    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&bytes).await["error"], "invalid_target");
+
+    // Unlisted scope -> invalid_scope.
+    let a3 = sign_ed25519_assertion(
+        WORKER_SEED,
+        "tessera-worker",
+        &token_endpoint,
+        "jti-bad-scope",
+        now_secs() + 120,
+    );
+    let (h, b) = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", "tessera-worker"),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", &a3),
+        ("resource", RESOURCE),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", "user-alice"),
+        ("scope", "admin:all"),
+    ]);
+    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&bytes).await["error"], "invalid_scope");
+
+    // Wrong Ed25519 signing key -> invalid_client.
+    let a4 = sign_ed25519_assertion(
+        WRONG_SEED,
+        "tessera-worker",
+        &token_endpoint,
+        "jti-wrong-key",
+        now_secs() + 120,
+    );
+    let (h, b) = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", "tessera-worker"),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", &a4),
+        ("resource", RESOURCE),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", "user-alice"),
+    ]);
+    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&bytes).await["error"], "invalid_client");
+
+    // Wrong assertion aud -> invalid_client.
+    let a5 = sign_ed25519_assertion(
+        WORKER_SEED,
+        "tessera-worker",
+        "https://wrong-aud.test/oauth/token",
+        "jti-wrong-aud",
+        now_secs() + 120,
+    );
+    let (h, b) = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", "tessera-worker"),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", &a5),
+        ("resource", RESOURCE),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", "user-alice"),
+    ]);
+    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&bytes).await["error"], "invalid_client");
+
+    // Expired assertion -> invalid_client.
+    let a6 = sign_ed25519_assertion(
+        WORKER_SEED,
+        "tessera-worker",
+        &token_endpoint,
+        "jti-expired",
+        now_secs().saturating_sub(10),
+    );
+    let (h, b) = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", "tessera-worker"),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", &a6),
+        ("resource", RESOURCE),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", "user-alice"),
+    ]);
+    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&bytes).await["error"], "invalid_client");
+
+    // Discovery lists token-exchange and private_key_jwt.
+    let (status, _, bytes) = send(
+        &app,
+        Method::GET,
+        "/.well-known/oauth-authorization-server",
+        HeaderMap::new(),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let meta = json_body(&bytes).await;
+    assert!(
+        meta["grant_types_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "urn:ietf:params:oauth:grant-type:token-exchange")
+    );
+    assert!(
+        meta["token_endpoint_auth_methods_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "private_key_jwt")
+    );
 }

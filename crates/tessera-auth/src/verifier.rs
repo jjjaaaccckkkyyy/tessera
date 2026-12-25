@@ -88,6 +88,11 @@ struct IdTokenClaims {
 }
 
 #[derive(Debug, Deserialize)]
+struct ActClaim {
+    sub: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct JwtClaims {
     iss: String,
     aud: AudClaim,
@@ -98,6 +103,8 @@ struct JwtClaims {
     nbf: Option<u64>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    act: Option<ActClaim>,
 }
 
 struct CachedKeys {
@@ -273,6 +280,10 @@ impl JwtVerifier {
             client_id: claims.client_id,
             exp: claims.exp,
             scopes,
+            act_sub: claims
+                .act
+                .map(|a| a.sub.trim().to_owned())
+                .filter(|s| !s.is_empty()),
         })
     }
 

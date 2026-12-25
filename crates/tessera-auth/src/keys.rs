@@ -121,6 +121,7 @@ pub(crate) struct TokenSpec<'a> {
     pub scopes: &'a [String],
     pub ttl_secs: u64,
     pub now: u64,
+    pub act_sub: Option<&'a str>,
 }
 
 pub(crate) struct IdTokenSpec<'a> {
@@ -158,6 +159,11 @@ impl AudClaim {
 }
 
 #[derive(Debug, Deserialize)]
+struct ActClaim {
+    sub: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct JwtClaims {
     iss: String,
     aud: AudClaim,
@@ -168,6 +174,8 @@ struct JwtClaims {
     nbf: Option<u64>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    act: Option<ActClaim>,
 }
 
 enum PendingKey {
@@ -332,7 +340,7 @@ pub(crate) fn build_access_token_input(kid: &str, spec: TokenSpec<'_>) -> anyhow
     };
     let exp = spec.now.saturating_add(spec.ttl_secs);
     let scope_str = spec.scopes.join(" ");
-    let claims = json!({
+    let mut claims = json!({
         "iss": spec.issuer,
         "aud": spec.audience,
         "sub": spec.sub,
@@ -342,6 +350,9 @@ pub(crate) fn build_access_token_input(kid: &str, spec: TokenSpec<'_>) -> anyhow
         "exp": exp,
         "jti": uuid::Uuid::new_v4().to_string(),
     });
+    if let Some(act_sub) = spec.act_sub.map(str::trim).filter(|s| !s.is_empty()) {
+        claims["act"] = json!({ "sub": act_sub });
+    }
     encode_signing_input(&header, &claims)
 }
 
@@ -610,6 +621,10 @@ impl KeyRing {
             client_id: claims.client_id,
             exp: claims.exp,
             scopes,
+            act_sub: claims
+                .act
+                .map(|a| a.sub.trim().to_owned())
+                .filter(|s| !s.is_empty()),
         })
     }
 

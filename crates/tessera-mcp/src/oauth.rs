@@ -31,27 +31,19 @@ pub struct ResolvedAuth {
     pub assertion_key: Option<AssertionKey>,
     pub expected_issuer: String,
     pub scope: Option<String>,
+    pub delegate_subject: bool,
 }
 
 /// A parsed `private-key-jwt` key with the JWT `alg` it mints.
 #[derive(Clone, Debug)]
 pub struct AssertionKey {
-    algorithm: JwtAlgorithm,
+    algorithm: super::KeyAlgorithm,
     key: PrivateKey,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JwtAlgorithm {
-    EdDsa,
-    Rs256,
-}
-
-impl JwtAlgorithm {
-    fn name(self) -> &'static str {
-        match self {
-            Self::EdDsa => "EdDSA",
-            Self::Rs256 => "RS256",
-        }
+impl AssertionKey {
+    pub(crate) fn algorithm(&self) -> super::KeyAlgorithm {
+        self.algorithm
     }
 }
 
@@ -103,6 +95,7 @@ impl ResolvedAuth {
             assertion_key,
             expected_issuer: auth.expected_issuer.clone(),
             scope: auth.scope.clone(),
+            delegate_subject: auth.delegate_subject,
         })
     }
 }
@@ -112,9 +105,15 @@ struct CachedToken {
     expires_at: Instant,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TokenCacheKey {
+    pub server_id: String,
+    pub subject: Option<String>,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct TokenCache {
-    inner: Arc<Mutex<HashMap<String, CachedToken>>>,
+    inner: Arc<Mutex<HashMap<TokenCacheKey, CachedToken>>>,
 }
 
 impl TokenCache {
@@ -122,9 +121,9 @@ impl TokenCache {
         Self::default()
     }
 
-    pub async fn get(&self, server_id: &str) -> Option<String> {
+    pub async fn get(&self, key: &TokenCacheKey) -> Option<String> {
         let guard = self.inner.lock().await;
-        let cached = guard.get(server_id)?;
+        let cached = guard.get(key)?;
         if cached.expires_at > Instant::now() + Duration::from_secs(30) {
             Some(cached.token.clone())
         } else {
@@ -132,13 +131,13 @@ impl TokenCache {
         }
     }
 
-    pub async fn put(&self, server_id: &str, token: String, expires_in: u64) {
+    pub async fn put(&self, key: TokenCacheKey, token: String, expires_in: u64) {
         let mut guard = self.inner.lock().await;
         // Clamp absurd lifetimes to a day so one bad `expires_in` cannot
         // pin a token forever.
         let ttl = Duration::from_secs(expires_in.clamp(60, 86_400));
         guard.insert(
-            server_id.to_owned(),
+            key,
             CachedToken {
                 token,
                 expires_at: Instant::now() + ttl,
@@ -146,8 +145,8 @@ impl TokenCache {
         );
     }
 
-    pub async fn evict(&self, server_id: &str) {
-        self.inner.lock().await.remove(server_id);
+    pub async fn evict(&self, key: &TokenCacheKey) {
+        self.inner.lock().await.remove(key);
     }
 }
 
@@ -156,6 +155,8 @@ pub struct AuthServer<'a> {
     pub id: &'a str,
     pub url: &'a str,
     pub auth: &'a ResolvedAuth,
+    pub subject: Option<&'a str>,
+    pub actor_server: bool,
 }
 
 /// Mint (or reuse) a bearer token for one server. `Ok(None)` means the
@@ -168,22 +169,42 @@ pub async fn bearer_for(
     timeout: Duration,
     authenticate: &(impl Fn() -> reqwest::RequestBuilder + Send + Sync),
 ) -> Result<Option<String>, McpError> {
-    if let Some(token) = cache.get(server.id).await {
+    let cache_key = TokenCacheKey {
+        server_id: server.id.to_owned(),
+        subject: if server.auth.delegate_subject {
+            let subject = server
+                .subject
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    McpError::auth(AuthStage::Token, "delegated mcp server requires a subject")
+                })?;
+            Some(subject.to_owned())
+        } else {
+            None
+        },
+    };
+    if let Some(token) = cache.get(&cache_key).await {
         return Ok(Some(token));
     }
     // Probe the endpoint so the challenge carries the resource metadata.
     let challenge = probe_challenge(authenticate, timeout).await?;
-    let token_url =
-        match discover_token_endpoint(http, policy, server.url, challenge, timeout).await {
-            Ok(url) => url,
-            Err(McpError::Auth { .. }) => {
-                return Err(McpError::auth(
-                    AuthStage::Discover,
-                    "the mcp auth discovery found no token endpoint",
-                ));
-            }
-            Err(other) => return Err(other),
-        };
+    let token_url = match discover_token_endpoint(
+        http,
+        policy,
+        server.url,
+        &server.auth.expected_issuer,
+        server.actor_server,
+        challenge,
+        timeout,
+    )
+    .await
+    {
+        Ok(url) => url,
+        Err(McpError::Auth { stage, message }) => {
+            return Err(McpError::auth(stage, message));
+        }
+        Err(other) => return Err(other),
+    };
     let token = match server.auth.method {
         AuthMethod::PrivateKeyJwt => {
             let key = server.auth.assertion_key.as_ref().ok_or_else(|| {
@@ -193,16 +214,36 @@ pub async fn bearer_for(
                 )
             })?;
             let assertion = mint_assertion(key, &server.auth.client_id, &token_url)?;
-            assertion_credentials(
-                http,
-                policy,
-                &token_url,
-                &server.auth.client_id,
-                &assertion,
-                server.auth.scope.as_deref(),
-                timeout,
-            )
-            .await?
+            if server.auth.delegate_subject {
+                let subject = cache_key.subject.as_deref().ok_or_else(|| {
+                    McpError::auth(AuthStage::Token, "delegated mcp server requires a subject")
+                })?;
+                token_exchange_credentials(
+                    http,
+                    policy,
+                    server.actor_server,
+                    &token_url,
+                    &server.auth.client_id,
+                    &assertion,
+                    server.url,
+                    subject,
+                    server.auth.scope.as_deref(),
+                    timeout,
+                )
+                .await?
+            } else {
+                assertion_credentials(
+                    http,
+                    policy,
+                    server.actor_server,
+                    &token_url,
+                    &server.auth.client_id,
+                    &assertion,
+                    server.auth.scope.as_deref(),
+                    timeout,
+                )
+                .await?
+            }
         }
         AuthMethod::ClientSecretBasic => {
             let secret = server.auth.secret.clone().ok_or_else(|| {
@@ -214,6 +255,7 @@ pub async fn bearer_for(
             client_credentials(
                 http,
                 policy,
+                server.actor_server,
                 &token_url,
                 &server.auth.client_id,
                 &secret,
@@ -224,7 +266,7 @@ pub async fn bearer_for(
         }
     };
     cache
-        .put(server.id, token.token.clone(), token.expires_in)
+        .put(cache_key, token.token.clone(), token.expires_in)
         .await;
     Ok(Some(token.token))
 }
@@ -262,6 +304,8 @@ async fn discover_token_endpoint(
     http: &reqwest::Client,
     policy: &EgressPolicy,
     server_url: &str,
+    expected_issuer: &str,
+    actor_server: bool,
     challenge: Option<String>,
     timeout: Duration,
 ) -> Result<String, McpError> {
@@ -273,16 +317,16 @@ async fn discover_token_endpoint(
     }
     // RFC 9728 fallback: the well-known resource endpoint for this URL.
     if let Ok(parsed) = url::Url::parse(server_url) {
+        let origin = parsed.origin().ascii_serialization();
         resource_urls.push(format!(
-            "{}://{}/.well-known/oauth-protected-resource{}",
-            parsed.scheme(),
-            parsed.host_str().unwrap_or_default(),
+            "{origin}/.well-known/oauth-protected-resource{}",
             parsed.path()
         ));
+        resource_urls.push(format!("{origin}/.well-known/oauth-protected-resource"));
     }
     let mut issuers = Vec::new();
     for url in resource_urls {
-        check_url(&url, policy, false)
+        check_url(&url, policy, actor_server)
             .await
             .map_err(McpError::Egress)?;
         if let Ok(metadata) = fetch_json(http, &url, timeout).await
@@ -303,26 +347,32 @@ async fn discover_token_endpoint(
     })?;
     // The server metadata lives at the well-known endpoint under the issuer.
     let metadata_url = if let Ok(parsed) = url::Url::parse(&issuer) {
+        let origin = parsed.origin().ascii_serialization();
         let path = parsed.path().trim_end_matches('/');
-        format!(
-            "{}://{}/.well-known/oauth-authorization-server{path}",
-            parsed.scheme(),
-            parsed.host_str().unwrap_or_default()
-        )
+        format!("{origin}/.well-known/oauth-authorization-server{path}")
     } else {
         return Err(McpError::auth(
             AuthStage::Discover,
             "the mcp authorization server is not a URL",
         ));
     };
-    check_url(&metadata_url, policy, false)
+    check_url(&metadata_url, policy, actor_server)
         .await
         .map_err(McpError::Egress)?;
     let metadata = fetch_json(http, &metadata_url, timeout).await?;
-    if let Some(issuer_name) = metadata.get("issuer").and_then(serde_json::Value::as_str) {
-        // The expected issuer pins the token source; anything else is a
-        // discovery-stage auth failure, never a dial.
-        let _ = issuer_name;
+    let expected = expected_issuer.trim_end_matches('/');
+    let actual = metadata
+        .get("issuer")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim_end_matches('/'));
+    if actual != Some(expected) {
+        return Err(McpError::auth(
+            AuthStage::Discover,
+            format!(
+                "the mcp authorization server issuer '{}' did not match expected issuer '{expected}'",
+                actual.unwrap_or("(missing)")
+            ),
+        ));
     }
     metadata
         .get("token_endpoint")
@@ -341,16 +391,18 @@ struct Token {
     expires_in: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn client_credentials(
     http: &reqwest::Client,
     policy: &EgressPolicy,
+    actor_server: bool,
     token_url: &str,
     client_id: &str,
     secret: &str,
     scope: Option<&str>,
     timeout: Duration,
 ) -> Result<Token, McpError> {
-    check_url(token_url, policy, false)
+    check_url(token_url, policy, actor_server)
         .await
         .map_err(McpError::Egress)?;
     let body = [
@@ -383,16 +435,18 @@ async fn client_credentials(
 /// Exchange a signed client assertion for a token (RFC 7523): the same
 /// client-credentials grant, authenticated by `client_assertion` instead of
 /// a secret.
+#[allow(clippy::too_many_arguments)]
 async fn assertion_credentials(
     http: &reqwest::Client,
     policy: &EgressPolicy,
+    actor_server: bool,
     token_url: &str,
     client_id: &str,
     assertion: &str,
     scope: Option<&str>,
     timeout: Duration,
 ) -> Result<Token, McpError> {
-    check_url(token_url, policy, false)
+    check_url(token_url, policy, actor_server)
         .await
         .map_err(McpError::Egress)?;
     let body = [
@@ -403,6 +457,64 @@ async fn assertion_credentials(
             "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
         ),
         ("client_assertion", assertion),
+    ]
+    .into_iter()
+    .chain(scope.map(|scope| ("scope", scope)))
+    .map(|(key, value)| format!("{key}={}", percent_encode(value)))
+    .collect::<Vec<_>>()
+    .join("&");
+    let response = tokio::time::timeout(
+        timeout,
+        http.post(token_url)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body)
+            .send(),
+    )
+    .await
+    .map_err(|_| McpError::timeout(timeout))?
+    .map_err(|e| McpError::unreachable(e.to_string()))?;
+    parse_token_payload(payload_response(response, timeout).await?)
+        .map_err(|message| McpError::auth(AuthStage::Token, message))
+}
+
+/// Exchange a signed client assertion for a user-bound, resource-scoped
+/// delegated token (RFC 8693 + RFC 8707).
+#[allow(clippy::too_many_arguments)]
+async fn token_exchange_credentials(
+    http: &reqwest::Client,
+    policy: &EgressPolicy,
+    actor_server: bool,
+    token_url: &str,
+    client_id: &str,
+    assertion: &str,
+    resource: &str,
+    subject: &str,
+    scope: Option<&str>,
+    timeout: Duration,
+) -> Result<Token, McpError> {
+    check_url(token_url, policy, actor_server)
+        .await
+        .map_err(McpError::Egress)?;
+    let body = [
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", client_id),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", assertion),
+        ("resource", resource),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", subject),
     ]
     .into_iter()
     .chain(scope.map(|scope| ("scope", scope)))
@@ -470,13 +582,13 @@ fn parse_token_payload(payload: serde_json::Value) -> Result<Token, String> {
 /// Parse a `private-key-jwt` PEM: PKCS#8 Ed25519 (EdDSA) or PKCS#8 /
 /// PKCS#1 RSA (RS256), the two shapes the reference accepts. Anything else
 /// (P-256, secp256k1, encrypted) is refused with the key type named.
-fn parse_assertion_key(pem: &str) -> Result<AssertionKey, String> {
+pub(crate) fn parse_assertion_key(pem: &str) -> Result<AssertionKey, String> {
     use pkcs8::DecodePrivateKey as _;
     use rsa::pkcs1::DecodeRsaPrivateKey as _;
     let trimmed = pem.trim();
     if let Ok(key) = ed25519_dalek::SigningKey::from_pkcs8_pem(trimmed) {
         return Ok(AssertionKey {
-            algorithm: JwtAlgorithm::EdDsa,
+            algorithm: super::KeyAlgorithm::Ed25519,
             key: PrivateKey::Ed25519(key),
         });
     }
@@ -484,7 +596,7 @@ fn parse_assertion_key(pem: &str) -> Result<AssertionKey, String> {
         .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(trimmed))
     {
         return Ok(AssertionKey {
-            algorithm: JwtAlgorithm::Rs256,
+            algorithm: super::KeyAlgorithm::Rsa,
             key: PrivateKey::Rsa(key),
         });
     }
@@ -508,7 +620,7 @@ fn mint_assertion(key: &AssertionKey, client_id: &str, audience: &str) -> Result
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let header = URL_SAFE_NO_PAD
-        .encode(serde_json::json!({"alg": key.algorithm.name(), "typ": "JWT"}).to_string());
+        .encode(serde_json::json!({"alg": key.algorithm.as_str(), "typ": "JWT"}).to_string());
     let claims = URL_SAFE_NO_PAD.encode(
         serde_json::json!({
             "iss": client_id,
@@ -584,10 +696,10 @@ async fn fetch_json(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const ED25519_PKCS8: &str = concat!(
+    pub(crate) const ED25519_PKCS8: &str = concat!(
         "-----BEGIN PRIVATE KEY-----
 ",
         "MC4CAQAwBQYDK2VwBCIEIGqGbjGw/L4ClpYteMGNcLO7Y3yxw5doIbD3IxWrNvtO
@@ -596,7 +708,7 @@ mod tests {
 ",
     );
 
-    const RSA_PKCS8: &str = concat!(
+    pub(crate) const RSA_PKCS8: &str = concat!(
         "-----BEGIN PRIVATE KEY-----
 ",
         "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC47WbRLzyOvXTT
@@ -655,7 +767,7 @@ mod tests {
 ",
     );
 
-    const RSA_PKCS1: &str = concat!(
+    pub(crate) const RSA_PKCS1: &str = concat!(
         "-----BEGIN RSA PRIVATE KEY-----
 ",
         "MIIEpAIBAAKCAQEAuO1m0S88jr1002Y0yLIH2RW6MTttiCrGgDXhG3RLkAR1643m
@@ -725,17 +837,18 @@ mod tests {
             secret_env: None,
             expected_issuer: "https://issuer.example".into(),
             scope: Some("mcp".into()),
+            delegate_subject: false,
         };
         let resolved = ResolvedAuth::resolve(&auth, &getenv(ED25519_PKCS8)).expect("resolves");
         let key = resolved.assertion_key.expect("holds the key");
-        assert_eq!(key.algorithm, JwtAlgorithm::EdDsa);
+        assert_eq!(key.algorithm, super::super::KeyAlgorithm::Ed25519);
     }
 
     #[test]
     fn rsa_parses_as_rs256_in_both_pem_shapes() {
         for pem in [RSA_PKCS8, RSA_PKCS1] {
             let key = parse_assertion_key(pem).expect("rsa parses");
-            assert_eq!(key.algorithm, JwtAlgorithm::Rs256);
+            assert_eq!(key.algorithm, super::super::KeyAlgorithm::Rsa);
         }
     }
 
@@ -759,6 +872,7 @@ mod tests {
             secret_env: None,
             expected_issuer: "https://issuer.example".into(),
             scope: None,
+            delegate_subject: false,
         };
         let resolved = ResolvedAuth::resolve(&auth, &getenv(ED25519_PKCS8)).expect("resolves");
         let key = resolved.assertion_key.expect("holds the key");
@@ -832,5 +946,30 @@ mod tests {
                 .unwrap(),
             )
             .expect("the assertion verifies");
+    }
+
+    #[tokio::test]
+    async fn token_cache_isolates_subjects_per_server() {
+        let cache = TokenCache::new();
+        let alice = TokenCacheKey {
+            server_id: "internal".into(),
+            subject: Some("user-alice".into()),
+        };
+        let bob = TokenCacheKey {
+            server_id: "internal".into(),
+            subject: Some("user-bob".into()),
+        };
+        let machine = TokenCacheKey {
+            server_id: "internal".into(),
+            subject: None,
+        };
+        cache.put(alice.clone(), "tok-alice".into(), 120).await;
+        cache.put(bob.clone(), "tok-bob".into(), 120).await;
+        assert_eq!(cache.get(&alice).await.as_deref(), Some("tok-alice"));
+        assert_eq!(cache.get(&bob).await.as_deref(), Some("tok-bob"));
+        assert_eq!(cache.get(&machine).await, None);
+        cache.evict(&alice).await;
+        assert_eq!(cache.get(&alice).await, None);
+        assert_eq!(cache.get(&bob).await.as_deref(), Some("tok-bob"));
     }
 }

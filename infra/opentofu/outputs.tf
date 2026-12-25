@@ -66,3 +66,23 @@ output "iam_policy_arns" {
     worker = aws_iam_policy.tessera_worker[0].arn
   } : {}
 }
+
+output "internal_mcp_client_private_key_secret_arn" {
+  description = "ARN of the Secrets Manager secret holding the internal MCP Ed25519 private key PEM, or null when disabled."
+  value       = var.enable_internal_mcp_client_secret ? aws_secretsmanager_secret.internal_mcp_client_private_key[0].arn : null
+}
+
+output "internal_mcp_client_private_key_secret_name" {
+  description = "Name of the Secrets Manager secret holding the internal MCP Ed25519 private key PEM, or null when disabled."
+  value       = var.enable_internal_mcp_client_secret ? aws_secretsmanager_secret.internal_mcp_client_private_key[0].name : null
+}
+
+output "internal_mcp_client_public_key_parameter_arn" {
+  description = "ARN of the SSM Parameter Store entry holding the internal MCP Ed25519 public key PEM, or null when disabled."
+  value       = var.enable_internal_mcp_client_secret ? aws_ssm_parameter.internal_mcp_client_public_key[0].arn : null
+}
+
+output "internal_mcp_client_public_key_parameter_name" {
+  description = "Name of the SSM Parameter Store entry holding the internal MCP Ed25519 public key PEM, or null when disabled."
+  value       = var.enable_internal_mcp_client_secret ? aws_ssm_parameter.internal_mcp_client_public_key[0].name : null
+}

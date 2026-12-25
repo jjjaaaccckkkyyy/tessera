@@ -64,6 +64,11 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     let skip_web = no_web || env_map.get("DEV_SKIP_WEB").map(String::as_str) == Some("1");
     let http_port = env_first_or(&env_map, &["DEV_HTTP_PORT", "INTAKE_PORT"], "18090");
     let mcp_port = env_first_or(&env_map, &["DEV_MCP_PORT", "MCP_SERVER_PORT"], "18091");
+    let internal_mcp_port = env_first_or(
+        &env_map,
+        &["DEV_INTERNAL_MCP_PORT", "INTERNAL_MCP_PORT"],
+        "18093",
+    );
     let worker_health_port = env_first_or(
         &env_map,
         &["DEV_WORKER_HEALTH_PORT", "WORKER_HEALTH_PORT"],
@@ -176,6 +181,30 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     );
     set_default(
         &mut env_map,
+        "INTERNAL_MCP_PUBLIC_URL",
+        format!("http://127.0.0.1:{internal_mcp_port}"),
+    );
+    let oauth_issuer_url = env_map["OAUTH_ISSUER_URL"].clone();
+    let internal_mcp_public_url = env_map["INTERNAL_MCP_PUBLIC_URL"]
+        .trim_end_matches('/')
+        .to_owned();
+    let internal_mcp_resource_url = format!("{internal_mcp_public_url}/mcp");
+    let worker_private_key_pem =
+        resolve_dev_delegation_keys(&mut env_map, &internal_mcp_resource_url)?;
+    set_default(
+        &mut env_map,
+        "MCP_TRUSTED_HOSTS",
+        "127.0.0.1,localhost".to_string(),
+    );
+    set_default(
+        &mut env_map,
+        "MCP_SERVER_REGISTRY_JSON",
+        format!(
+            r#"[{{"id":"internal","url":"{internal_mcp_resource_url}","protocolVersion":"2026-07-28","auth":{{"method":"private-key-jwt","clientId":"tessera-worker","keyEnv":"INTERNAL_MCP_CLIENT_KEY_PEM","expectedIssuer":"{oauth_issuer_url}","scope":"internal:tools","delegateSubject":true}}}}]"#
+        ),
+    );
+    set_default(
+        &mut env_map,
         "MCP_ALLOWED_ORIGINS",
         format!(
             "http://localhost:{http_port},http://localhost:{mcp_port},http://127.0.0.1:{http_port},http://127.0.0.1:{mcp_port},{web_origin},http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173"
@@ -276,6 +305,9 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     let mcp_port_num: u16 = mcp_port
         .parse()
         .with_context(|| format!("invalid MCP port: {mcp_port}"))?;
+    let internal_mcp_port_num: u16 = internal_mcp_port
+        .parse()
+        .with_context(|| format!("invalid internal MCP port: {internal_mcp_port}"))?;
 
     let mut guard = ChildGuard::new();
 
@@ -311,14 +343,33 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
         Duration::from_secs(15),
     )?;
 
+    println!("[dev-stack] starting tessera internal-mcp on :{internal_mcp_port}");
+    let internal_mcp_child = Command::new(&tessera_bin)
+        .current_dir(root)
+        .arg("internal-mcp")
+        .envs(&env_map)
+        .env("INTERNAL_MCP_PORT", &internal_mcp_port)
+        .spawn()
+        .context("spawn tessera internal-mcp")?;
+    guard.push("tessera internal-mcp", internal_mcp_child);
+    wait_for_service_health(
+        "tessera internal-mcp",
+        internal_mcp_port_num,
+        &mut guard,
+        Duration::from_secs(15),
+    )?;
+
     println!("[dev-stack] starting tessera worker (health :{worker_health_port})");
-    let worker_child = Command::new(&tessera_bin)
+    let mut worker_cmd = Command::new(&tessera_bin);
+    worker_cmd
         .current_dir(root)
         .arg("worker")
         .envs(&env_map)
-        .env("WORKER_HEALTH_PORT", &worker_health_port)
-        .spawn()
-        .context("spawn tessera worker")?;
+        .env("WORKER_HEALTH_PORT", &worker_health_port);
+    if let Some(priv_pem) = &worker_private_key_pem {
+        worker_cmd.env("INTERNAL_MCP_CLIENT_KEY_PEM", priv_pem);
+    }
+    let worker_child = worker_cmd.spawn().context("spawn tessera worker")?;
     guard.push("tessera worker", worker_child);
 
     if !skip_web && root.join("web/package.json").is_file() {
@@ -333,7 +384,7 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     }
 
     println!(
-        "[dev-stack] stack running (http=:{http_port}, mcp=:{mcp_port}, worker-health=:{worker_health_port}); press Ctrl-C to stop"
+        "[dev-stack] stack running (http=:{http_port}, mcp=:{mcp_port}, internal-mcp=:{internal_mcp_port}, worker-health=:{worker_health_port}); press Ctrl-C to stop"
     );
 
     loop {
@@ -359,6 +410,68 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn resolve_dev_delegation_keys(
+    env_map: &mut BTreeMap<String, String>,
+    resource_url: &str,
+) -> Result<Option<String>> {
+    use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
+    use ed25519_dalek::pkcs8::{
+        DecodePrivateKey as _, EncodePrivateKey as _, EncodePublicKey as _,
+    };
+
+    let existing_priv = env_map
+        .remove("INTERNAL_MCP_CLIENT_KEY_PEM")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let has_pub = env_map
+        .get("INTERNAL_MCP_CLIENT_PUBLIC_KEY_PEM")
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let worker_priv = match (existing_priv, has_pub) {
+        (Some(priv_pem), true) => Some(priv_pem),
+        (Some(priv_pem), false) => {
+            let sk = ed25519_dalek::SigningKey::from_pkcs8_pem(&priv_pem)
+                .context("parse INTERNAL_MCP_CLIENT_KEY_PEM as PKCS#8 Ed25519 private key")?;
+            let pub_pem = sk
+                .verifying_key()
+                .to_public_key_pem(LineEnding::LF)
+                .context("encode INTERNAL_MCP_CLIENT_PUBLIC_KEY_PEM")?;
+            env_map.insert("INTERNAL_MCP_CLIENT_PUBLIC_KEY_PEM".to_string(), pub_pem);
+            Some(priv_pem)
+        }
+        (None, true) => None,
+        (None, false) => {
+            let mut seed = [0u8; 32];
+            getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("csprng failure: {e}"))?;
+            let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+            let priv_pem = sk
+                .to_pkcs8_pem(LineEnding::LF)
+                .context("encode ephemeral Ed25519 private key")?
+                .to_string();
+            let pub_pem = sk
+                .verifying_key()
+                .to_public_key_pem(LineEnding::LF)
+                .context("encode ephemeral Ed25519 public key")?;
+            env_map.insert("INTERNAL_MCP_CLIENT_PUBLIC_KEY_PEM".to_string(), pub_pem);
+            println!("[dev-stack] generated ephemeral Ed25519 keypair for tessera-worker");
+            Some(priv_pem)
+        }
+    };
+
+    if env_map
+        .get("INTERNAL_MCP_CLIENT_PUBLIC_KEY_PEM")
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        set_default(
+            env_map,
+            "INTERNAL_MCP_ALLOWED_RESOURCES",
+            resource_url.to_string(),
+        );
+    }
+
+    Ok(worker_priv)
 }
 
 fn wait_for_service_health(

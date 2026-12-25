@@ -19,6 +19,24 @@ use std::time::Duration;
 
 use super::egress::{EgressPolicy, check_url};
 use super::{McpToolTimeoutSource, SUPPORTED_REVISIONS, latest_revision};
+use tessera_core::mcp_protocol::{
+    CacheScope, HEADER_MISMATCH, LATEST_MCP_VERSION, MISSING_REQUIRED_CLIENT_CAPABILITY,
+    ProtocolEra, UNSUPPORTED_PROTOCOL_VERSION, build_request_meta, encode_header_value,
+    extract_param_headers, extract_x_mcp_headers, is_modern_version,
+};
+
+/// Server-advertised freshness and visibility hints from `tools/list`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListToolsCacheHint {
+    pub ttl_ms: Option<u64>,
+    pub cache_scope: Option<CacheScope>,
+}
+
+impl ListToolsCacheHint {
+    pub fn is_cacheable(self) -> bool {
+        self.cache_scope != Some(CacheScope::Private) && self.ttl_ms != Some(0)
+    }
+}
 
 /// A tool as `tools/list` named it: the definition the model sees.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +217,7 @@ impl McpClient {
         &self,
         body: &serde_json::Value,
         session: Option<&Session>,
+        extra_headers: &[(String, String)],
     ) -> reqwest::RequestBuilder {
         let mut builder = self
             .http
@@ -218,6 +237,9 @@ impl McpClient {
             }
         } else if let Some(pin) = &self.pin {
             builder = builder.header("mcp-protocol-version", pin);
+        }
+        for (name, value) in extra_headers {
+            builder = builder.header(name, value);
         }
         builder = self.apply_auth(builder);
         builder.json(body)
@@ -249,24 +271,71 @@ impl McpClient {
         body: &serde_json::Value,
         session: Option<&Session>,
     ) -> Result<(Option<String>, serde_json::Value), McpError> {
+        self.round_trip_with_headers(body, session, &[]).await
+    }
+
+    async fn round_trip_with_headers(
+        &self,
+        body: &serde_json::Value,
+        session: Option<&Session>,
+        extra_headers: &[(String, String)],
+    ) -> Result<(Option<String>, serde_json::Value), McpError> {
+        match self.round_trip_raw(body, session, extra_headers).await {
+            Ok(ok) => Ok(ok),
+            Err(RoundTripErr::Fatal(err)) => Err(err),
+            Err(RoundTripErr::Modern(ModernRejection::UnsupportedProtocolVersion {
+                requested,
+                ..
+            })) => Err(McpError::protocol(format!(
+                "the mcp server rejected unsupported protocolVersion '{requested}'"
+            ))),
+            Err(RoundTripErr::Modern(ModernRejection::MethodNotFound(message))) => Err(
+                McpError::protocol(format!("the mcp call failed ({message})")),
+            ),
+            Err(RoundTripErr::Modern(ModernRejection::ModernProtocolError(message))) => Err(
+                McpError::protocol(format!("the mcp request failed ({message})")),
+            ),
+            Err(RoundTripErr::Modern(ModernRejection::LegacyFallback(message))) => {
+                Err(McpError::protocol(message))
+            }
+        }
+    }
+
+    async fn round_trip_raw(
+        &self,
+        body: &serde_json::Value,
+        session: Option<&Session>,
+        extra_headers: &[(String, String)],
+    ) -> Result<(Option<String>, serde_json::Value), RoundTripErr> {
         if self.legacy.lock().await.is_some() {
-            return self.round_trip_legacy(body).await;
+            return self
+                .round_trip_legacy(body)
+                .await
+                .map_err(RoundTripErr::Fatal);
         }
         check_url(&self.url, &self.policy, self.actor_server)
             .await
-            .map_err(McpError::Egress)?;
-        let response = tokio::time::timeout(self.timeout, self.request(body, session).send())
-            .await
-            .map_err(|_| McpError::timeout_with_source(self.timeout, self.timeout_source))?
-            .map_err(|e| {
-                if e.is_builder() || e.is_body() {
-                    McpError::protocol(format!("building the mcp request ({e})"))
-                } else if e.is_connect() {
-                    McpError::unreachable(format!("connecting to the mcp server ({e})"))
-                } else {
-                    McpError::unreachable(e.to_string())
-                }
-            })?;
+            .map_err(|e| RoundTripErr::Fatal(McpError::Egress(e)))?;
+        let response = tokio::time::timeout(
+            self.timeout,
+            self.request(body, session, extra_headers).send(),
+        )
+        .await
+        .map_err(|_| {
+            RoundTripErr::Fatal(McpError::timeout_with_source(
+                self.timeout,
+                self.timeout_source,
+            ))
+        })?
+        .map_err(|e| {
+            RoundTripErr::Fatal(if e.is_builder() || e.is_body() {
+                McpError::protocol(format!("building the mcp request ({e})"))
+            } else if e.is_connect() {
+                McpError::unreachable(format!("connecting to the mcp server ({e})"))
+            } else {
+                McpError::unreachable(e.to_string())
+            })
+        })?;
         let status = response.status().as_u16();
         if (300..400).contains(&status) {
             let location = response
@@ -274,28 +343,25 @@ impl McpClient {
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("(no location)");
-            return Err(McpError::Egress(super::egress::EgressRefusal {
-                rule: "redirect",
-                message: format!(
-                    "mcp egress gate refused {}: redirects are never followed on mcp connections — the endpoint answered {status} pointing at {location}",
-                    self.url
-                ),
-            }));
-        }
-        if status == 401 || status == 403 || status == 407 {
-            return Err(McpError::auth(
-                AuthStage::Discover,
-                format!("the mcp endpoint answered {status}"),
-            ));
-        }
-        if status == 404 || status == 405 {
-            return Err(McpError::StreamableUnavailable(format!(
-                "the mcp endpoint answered {status} — it does not speak Streamable HTTP"
+            return Err(RoundTripErr::Fatal(McpError::Egress(
+                super::egress::EgressRefusal {
+                    rule: "redirect",
+                    message: format!(
+                        "mcp egress gate refused {}: redirects are never followed on mcp connections — the endpoint answered {status} pointing at {location}",
+                        self.url
+                    ),
+                },
             )));
         }
-        if !(200..300).contains(&status) {
-            return Err(McpError::unreachable(format!(
-                "the mcp endpoint answered {status}"
+        if status == 401 || status == 403 || status == 407 {
+            return Err(RoundTripErr::Fatal(McpError::auth(
+                AuthStage::Discover,
+                format!("the mcp endpoint answered {status}"),
+            )));
+        }
+        if status == 405 {
+            return Err(RoundTripErr::Fatal(McpError::StreamableUnavailable(
+                format!("the mcp endpoint answered {status} — it does not speak Streamable HTTP"),
             )));
         }
         let session_id = response
@@ -311,28 +377,241 @@ impl McpClient {
             .to_owned();
         let text = tokio::time::timeout(self.timeout, response.text())
             .await
-            .map_err(|_| McpError::timeout_with_source(self.timeout, self.timeout_source))?
-            .map_err(|e| McpError::unreachable(e.to_string()))?;
+            .map_err(|_| {
+                RoundTripErr::Fatal(McpError::timeout_with_source(
+                    self.timeout,
+                    self.timeout_source,
+                ))
+            })?
+            .map_err(|e| RoundTripErr::Fatal(McpError::unreachable(e.to_string())))?;
+        if status == 404 {
+            if let Some(rejection) = parse_modern_rejection(status, &text) {
+                return Err(RoundTripErr::Modern(rejection));
+            }
+            return Err(RoundTripErr::Fatal(McpError::StreamableUnavailable(
+                format!("the mcp endpoint answered {status} — it does not speak Streamable HTTP"),
+            )));
+        }
+        if status == 400 {
+            if let Some(rejection) = parse_modern_rejection(status, &text) {
+                return Err(RoundTripErr::Modern(rejection));
+            }
+            return Err(RoundTripErr::Modern(ModernRejection::LegacyFallback(
+                format!("the mcp endpoint answered {status}"),
+            )));
+        }
+        if !(200..300).contains(&status) {
+            return Err(RoundTripErr::Fatal(McpError::unreachable(format!(
+                "the mcp endpoint answered {status}"
+            ))));
+        }
+        if status == 202 || (body.get("id").is_none() && text.trim().is_empty()) {
+            return Ok((session_id, serde_json::Value::Null));
+        }
         let value = if content_type.contains("text/event-stream") || looks_like_sse(&text) {
             sse_payload(&text).ok_or_else(|| {
-                McpError::protocol("the mcp endpoint answered an unreadable event stream")
+                RoundTripErr::Fatal(McpError::protocol(
+                    "the mcp endpoint answered an unreadable event stream",
+                ))
             })?
         } else {
-            serde_json::from_str(&text)
-                .map_err(|_| McpError::protocol("the mcp endpoint answered off-schema JSON"))?
+            serde_json::from_str(&text).map_err(|_| {
+                RoundTripErr::Fatal(McpError::protocol(
+                    "the mcp endpoint answered off-schema JSON",
+                ))
+            })?
         };
         Ok((session_id, value))
     }
 
-    /// Open a session: `initialize` with the pin (or the newest supported
-    /// revision), then `notifications/initialized`. The pin must match what
-    /// the server answers, else the attempt fails. A server answering the
-    /// Streamable POST with 404/405 falls back to the legacy SSE transport.
+    /// Open a dual-era session: modern (`2026-07-28+`) servers negotiate via
+    /// stateless `server/discover`; legacy Streamable HTTP servers fall back
+    /// to `initialize` + `notifications/initialized`; `2024-11-05` servers fall
+    /// back to the deprecated HTTP+SSE transport.
     pub async fn open_session(&self, client_name: &str) -> Result<Session, McpError> {
-        let offer = self
-            .pin
-            .clone()
-            .unwrap_or_else(|| latest_revision().to_owned());
+        if let Some(pin) = &self.pin
+            && !is_modern_version(pin)
+        {
+            return self.open_legacy_streamable(client_name, pin).await;
+        }
+        let offer = self.pin.as_deref().unwrap_or_else(|| latest_revision());
+        match self.try_modern_discover(client_name, offer).await? {
+            DiscoverOutcome::Modern(session) => Ok(session),
+            DiscoverOutcome::NegotiateLegacy(version) => {
+                self.open_legacy_streamable(client_name, &version).await
+            }
+            DiscoverOutcome::RetryModern(version) => {
+                match self.try_modern_discover(client_name, &version).await? {
+                    DiscoverOutcome::Modern(session) => Ok(session),
+                    DiscoverOutcome::NegotiateLegacy(v) => {
+                        self.open_legacy_streamable(client_name, &v).await
+                    }
+                    DiscoverOutcome::RetryModern(v) => Err(McpError::protocol(format!(
+                        "the mcp server rejected negotiated protocolVersion '{v}'"
+                    ))),
+                    DiscoverOutcome::LegacyStreamable => {
+                        let fallback = self.pin.as_deref().unwrap_or("2025-11-25");
+                        self.open_legacy_streamable(client_name, fallback).await
+                    }
+                    DiscoverOutcome::LegacySse => self.open_legacy(client_name).await,
+                }
+            }
+            DiscoverOutcome::LegacyStreamable => {
+                let fallback = self.pin.as_deref().unwrap_or("2025-11-25");
+                self.open_legacy_streamable(client_name, fallback).await
+            }
+            DiscoverOutcome::LegacySse => self.open_legacy(client_name).await,
+        }
+    }
+
+    async fn try_modern_discover(
+        &self,
+        client_name: &str,
+        offer: &str,
+    ) -> Result<DiscoverOutcome, McpError> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "tessera-discover",
+            "method": "server/discover",
+            "params": {
+                "_meta": build_request_meta(offer, client_name, "0.1.0")
+            }
+        });
+        let headers = vec![
+            ("mcp-protocol-version".to_owned(), offer.to_owned()),
+            ("mcp-method".to_owned(), "server/discover".to_owned()),
+        ];
+        match self.round_trip_raw(&body, None, &headers).await {
+            Ok((_, value)) => {
+                if let Some(error) = value.get("error") {
+                    let code = error.get("code").and_then(serde_json::Value::as_i64);
+                    let message = error
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown error");
+                    if code == Some(-32001) || message.to_lowercase().contains("unauthorized") {
+                        return Err(McpError::auth(
+                            AuthStage::Discover,
+                            format!("the mcp server/discover call was refused ({message})"),
+                        ));
+                    }
+                    if code == Some(-32601) {
+                        return Ok(DiscoverOutcome::LegacyStreamable);
+                    }
+                    if code == Some(UNSUPPORTED_PROTOCOL_VERSION) {
+                        let supported = extract_supported_versions(error);
+                        return self.select_negotiated_version(&supported, client_name, false);
+                    }
+                    if code == Some(HEADER_MISMATCH)
+                        || code == Some(MISSING_REQUIRED_CLIENT_CAPABILITY)
+                    {
+                        return Err(McpError::protocol(format!(
+                            "the mcp server/discover call failed ({message})"
+                        )));
+                    }
+                    return Ok(DiscoverOutcome::LegacyStreamable);
+                }
+                let Some(supported) = value
+                    .get("result")
+                    .and_then(|r| r.get("supportedVersions"))
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|arr| !arr.is_empty())
+                else {
+                    return Ok(DiscoverOutcome::LegacyStreamable);
+                };
+                if let Some(result_type) = value
+                    .get("result")
+                    .and_then(|r| r.get("resultType"))
+                    .and_then(serde_json::Value::as_str)
+                    && result_type != "complete"
+                {
+                    return Err(McpError::protocol(format!(
+                        "the mcp server/discover returned unsupported resultType '{result_type}'"
+                    )));
+                }
+                self.select_negotiated_version(&supported, client_name, true)
+            }
+            Err(RoundTripErr::Fatal(McpError::StreamableUnavailable(_))) => {
+                Ok(DiscoverOutcome::LegacySse)
+            }
+            Err(RoundTripErr::Fatal(other)) => Err(other),
+            Err(RoundTripErr::Modern(ModernRejection::UnsupportedProtocolVersion {
+                supported,
+                ..
+            })) => self.select_negotiated_version(&supported, client_name, false),
+            Err(RoundTripErr::Modern(ModernRejection::ModernProtocolError(message))) => Err(
+                McpError::protocol(format!("the mcp server/discover call failed ({message})")),
+            ),
+            Err(RoundTripErr::Modern(
+                ModernRejection::MethodNotFound(_) | ModernRejection::LegacyFallback(_),
+            )) => Ok(DiscoverOutcome::LegacyStreamable),
+        }
+    }
+
+    fn select_negotiated_version(
+        &self,
+        supported: &[String],
+        client_name: &str,
+        from_ok_discover: bool,
+    ) -> Result<DiscoverOutcome, McpError> {
+        if let Some(pin) = &self.pin {
+            if supported.iter().any(|v| v == pin) {
+                return Ok(if is_modern_version(pin) {
+                    if from_ok_discover {
+                        DiscoverOutcome::Modern(Session {
+                            id: None,
+                            revision: pin.clone(),
+                            era: ProtocolEra::Modern(LATEST_MCP_VERSION),
+                            client_name: client_name.to_owned(),
+                        })
+                    } else {
+                        DiscoverOutcome::RetryModern(pin.clone())
+                    }
+                } else {
+                    DiscoverOutcome::NegotiateLegacy(pin.clone())
+                });
+            }
+            let advertised = supported.first().map(String::as_str).unwrap_or("(none)");
+            return Err(McpError::protocol(format!(
+                "the mcp server answered protocolVersion '{advertised}' but the registry pins '{pin}'"
+            )));
+        }
+        let Some(&chosen) = SUPPORTED_REVISIONS
+            .iter()
+            .find(|&&rev| supported.iter().any(|s| s == rev))
+        else {
+            let advertised = supported.first().map(String::as_str).unwrap_or("(none)");
+            return Err(McpError::protocol(format!(
+                "the mcp server answered unsupported protocolVersion '{advertised}'"
+            )));
+        };
+        if is_modern_version(chosen) {
+            if from_ok_discover {
+                Ok(DiscoverOutcome::Modern(Session {
+                    id: None,
+                    revision: chosen.to_owned(),
+                    era: ProtocolEra::Modern(chosen),
+                    client_name: client_name.to_owned(),
+                }))
+            } else {
+                Ok(DiscoverOutcome::RetryModern(chosen.to_owned()))
+            }
+        } else {
+            Ok(DiscoverOutcome::NegotiateLegacy(chosen.to_owned()))
+        }
+    }
+
+    async fn open_legacy_streamable(
+        &self,
+        client_name: &str,
+        offer: &str,
+    ) -> Result<Session, McpError> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": "tessera-init",
@@ -367,9 +646,16 @@ impl McpClient {
                 "the mcp server answered unsupported protocolVersion '{revision}'"
             )));
         }
+        let static_rev = SUPPORTED_REVISIONS
+            .iter()
+            .copied()
+            .find(|&r| r == revision)
+            .unwrap_or("2025-11-25");
         let session = Session {
             id: session_id,
             revision,
+            era: ProtocolEra::Legacy(static_rev),
+            client_name: client_name.to_owned(),
         };
         // Fire-and-forget is wrong here: a server that never sees
         // `notifications/initialized` may refuse the next request.
@@ -387,14 +673,15 @@ impl McpClient {
             // is the close.
             return;
         }
+        if session.era.is_modern() {
+            return;
+        }
         let Some(id) = &session.id else { return };
         check_url(&self.url, &self.policy, self.actor_server)
             .await
             .ok();
         let _ = self
-            .http
-            .delete(&self.url)
-            .header("mcp-session-id", id)
+            .apply_auth(self.http.delete(&self.url).header("mcp-session-id", id))
             .send()
             .await;
     }
@@ -487,7 +774,17 @@ impl McpClient {
             "method": "notifications/initialized"
         });
         self.round_trip(&initialized, None).await?;
-        Ok(Session { id: None, revision })
+        let static_rev = SUPPORTED_REVISIONS
+            .iter()
+            .copied()
+            .find(|&r| r == revision)
+            .unwrap_or("2025-03-26");
+        Ok(Session {
+            id: None,
+            revision,
+            era: ProtocolEra::Legacy(static_rev),
+            client_name: client_name.to_owned(),
+        })
     }
 
     /// One JSON-RPC exchange over the legacy endpoint: POST the body, then
@@ -550,15 +847,30 @@ impl McpClient {
     pub async fn list_tools(
         &self,
         session: &Session,
-    ) -> Result<(Vec<ListedTool>, Option<u64>), McpError> {
+    ) -> Result<(Vec<ListedTool>, ListToolsCacheHint), McpError> {
+        let mut params = serde_json::json!({});
+        let mut headers = Vec::new();
+        if session.era.is_modern() {
+            params["_meta"] = build_request_meta(&session.revision, &session.client_name, "0.1.0");
+            headers.push(("mcp-method".to_owned(), "tools/list".to_owned()));
+        }
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": "tessera-list",
             "method": "tools/list",
-            "params": {}
+            "params": params
         });
-        let (_, value) = self.round_trip(&body, Some(session)).await?;
+        let (_, value) = self
+            .round_trip_with_headers(&body, Some(session), &headers)
+            .await?;
         let result = rpc_result(&value, "tools/list")?;
+        if let Some(result_type) = result.get("resultType").and_then(serde_json::Value::as_str)
+            && result_type != "complete"
+        {
+            return Err(McpError::protocol(format!(
+                "the mcp tools/list answer returned unsupported resultType '{result_type}'"
+            )));
+        }
         let raw_tools = result
             .get("tools")
             .and_then(serde_json::Value::as_array)
@@ -574,6 +886,19 @@ impl McpClient {
                 .ok_or_else(|| {
                     McpError::protocol("the mcp tools/list answer names a tool without a name")
                 })?;
+            let input_schema = tool
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type": "object"}));
+            if let Err(reason) = extract_x_mcp_headers(&input_schema) {
+                log::warn!(
+                    warning = "mcp-tool-invalid-x-mcp-header",
+                    tool = name,
+                    reason = reason.as_str();
+                    "excluding mcp tool definition with invalid x-mcp-header annotation"
+                );
+                continue;
+            }
             tools.push(ListedTool {
                 name: name.to_owned(),
                 description: tool
@@ -581,19 +906,31 @@ impl McpClient {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
-                input_schema: tool
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                input_schema,
             });
         }
-        // Servers may hint a catalog lifetime; the operator override wins
-        // at the registry layer.
-        let ttl_hint = result
-            .get("_meta")
-            .and_then(|meta| meta.get("cacheTtlMs"))
-            .and_then(serde_json::Value::as_u64);
-        Ok((tools, ttl_hint))
+        // Servers may hint a catalog lifetime and cache scope; the operator
+        // override and private/0 rules apply at the registry layer.
+        let ttl_ms = result
+            .get("ttlMs")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                result
+                    .get("_meta")
+                    .and_then(|meta| meta.get("cacheTtlMs"))
+                    .and_then(serde_json::Value::as_u64)
+            });
+        let cache_scope = result
+            .get("cacheScope")
+            .and_then(serde_json::Value::as_str)
+            .and_then(CacheScope::from_str_opt);
+        Ok((
+            tools,
+            ListToolsCacheHint {
+                ttl_ms,
+                cache_scope,
+            },
+        ))
     }
 
     pub async fn call_tool(
@@ -602,14 +939,51 @@ impl McpClient {
         name: &str,
         arguments: &serde_json::Value,
     ) -> Result<CallResult, McpError> {
+        self.call_tool_with_schema(session, name, arguments, None)
+            .await
+    }
+
+    pub async fn call_tool_with_schema(
+        &self,
+        session: &Session,
+        name: &str,
+        arguments: &serde_json::Value,
+        input_schema: Option<&serde_json::Value>,
+    ) -> Result<CallResult, McpError> {
+        let mut params = serde_json::json!({"name": name, "arguments": arguments});
+        let mut headers = Vec::new();
+        if session.era.is_modern() {
+            params["_meta"] = build_request_meta(&session.revision, &session.client_name, "0.1.0");
+            headers.push(("mcp-method".to_owned(), "tools/call".to_owned()));
+            headers.push(("mcp-name".to_owned(), encode_header_value(name)));
+            if let Some(schema) = input_schema
+                && let Ok(rules) = extract_x_mcp_headers(schema)
+            {
+                headers.extend(extract_param_headers(&rules, arguments));
+            }
+        }
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": "tessera-call",
             "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
+            "params": params
         });
-        let (_, value) = self.round_trip(&body, Some(session)).await?;
+        let (_, value) = self
+            .round_trip_with_headers(&body, Some(session), &headers)
+            .await?;
         let result = rpc_result(&value, "tools/call")?;
+        if let Some(result_type) = result.get("resultType").and_then(serde_json::Value::as_str) {
+            if result_type == "input_required" {
+                return Err(McpError::protocol(
+                    "the mcp server returned resultType 'input_required' (multi round-trip input is not supported)",
+                ));
+            }
+            if result_type != "complete" {
+                return Err(McpError::protocol(format!(
+                    "the mcp tools/call answer returned unsupported resultType '{result_type}'"
+                )));
+            }
+        }
         let content = result
             .get("content")
             .and_then(serde_json::Value::as_array)
@@ -623,11 +997,86 @@ impl McpClient {
     }
 }
 
-/// One open session: the server's session id plus the negotiated revision.
+/// One open session: optional session id (legacy), negotiated revision, and era.
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: Option<String>,
     pub revision: String,
+    pub era: ProtocolEra,
+    client_name: String,
+}
+
+enum DiscoverOutcome {
+    Modern(Session),
+    RetryModern(String),
+    NegotiateLegacy(String),
+    LegacyStreamable,
+    LegacySse,
+}
+
+enum RoundTripErr {
+    Fatal(McpError),
+    Modern(ModernRejection),
+}
+
+enum ModernRejection {
+    UnsupportedProtocolVersion {
+        supported: Vec<String>,
+        requested: String,
+    },
+    MethodNotFound(String),
+    ModernProtocolError(String),
+    LegacyFallback(String),
+}
+
+fn extract_supported_versions(error: &serde_json::Value) -> Vec<String> {
+    error
+        .get("data")
+        .and_then(|d| d.get("supported"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_modern_rejection(status: u16, text: &str) -> Option<ModernRejection> {
+    let parsed = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let error = parsed.get("error")?;
+    let code = error.get("code").and_then(serde_json::Value::as_i64)?;
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown error")
+        .to_owned();
+    if status == 404 && code == -32601 {
+        return Some(ModernRejection::MethodNotFound(message));
+    }
+    if status == 400 {
+        return match code {
+            UNSUPPORTED_PROTOCOL_VERSION => {
+                let supported = extract_supported_versions(error);
+                let requested = error
+                    .get("data")
+                    .and_then(|d| d.get("requested"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Some(ModernRejection::UnsupportedProtocolVersion {
+                    supported,
+                    requested,
+                })
+            }
+            HEADER_MISMATCH | MISSING_REQUIRED_CLIENT_CAPABILITY => {
+                Some(ModernRejection::ModernProtocolError(message))
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 fn rpc_result<'a>(

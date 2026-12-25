@@ -37,6 +37,7 @@ pub(crate) struct AuthCore {
     pub identity_store: IdentityStore,
     pub keyring: RwLock<KeyRing>,
     pub kms_client: Option<aws_sdk_kms::Client>,
+    pub jti_replay: std::sync::Mutex<HashMap<String, u64>>,
 }
 
 pub(crate) fn oauth_router(core: Arc<AuthCore>) -> Router {
@@ -159,11 +160,13 @@ async fn discovery_metadata(State(core): State<Arc<AuthCore>>) -> Response {
         "grant_types_supported": [
             "authorization_code",
             "refresh_token",
-            "urn:ietf:params:oauth:grant-type:device_code"
+            "urn:ietf:params:oauth:grant-type:device_code",
+            "urn:ietf:params:oauth:grant-type:token-exchange"
         ],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
+        "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
         "revocation_endpoint_auth_methods_supported": ["none"],
+        "authorization_response_iss_parameter_supported": true,
         "scopes_supported": PUBLIC_SCOPES,
     });
     (StatusCode::OK, Json(body)).into_response()
@@ -182,13 +185,15 @@ async fn openid_configuration(State(core): State<Arc<AuthCore>>) -> Response {
         "grant_types_supported": [
             "authorization_code",
             "refresh_token",
-            "urn:ietf:params:oauth:grant-type:device_code"
+            "urn:ietf:params:oauth:grant-type:device_code",
+            "urn:ietf:params:oauth:grant-type:token-exchange"
         ],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["ES256"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
+        "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
         "revocation_endpoint_auth_methods_supported": ["none"],
+        "authorization_response_iss_parameter_supported": true,
         "scopes_supported": PUBLIC_SCOPES,
         "claims_supported": [
             "iss",
@@ -382,7 +387,11 @@ async fn handle_authorize(
 
     let state_param = params.state.as_deref();
     let error_redirect = |err: &str, desc: &str| -> Response {
-        let mut pairs = vec![("error", err), ("error_description", desc)];
+        let mut pairs = vec![
+            ("error", err),
+            ("error_description", desc),
+            ("iss", core.config.issuer.as_str()),
+        ];
         if let Some(st) = state_param {
             pairs.push(("state", st));
         }
@@ -470,7 +479,10 @@ async fn handle_authorize(
         "authorization code issued"
     );
 
-    let mut pairs = vec![("code", code.as_str())];
+    let mut pairs = vec![
+        ("code", code.as_str()),
+        ("iss", core.config.issuer.as_str()),
+    ];
     if let Some(st) = state_param {
         pairs.push(("state", st));
     }
@@ -496,6 +508,7 @@ async fn token(State(core): State<Arc<AuthCore>>, headers: HeaderMap, body: Byte
         "authorization_code" => token_authorization_code(&core, &form).await,
         "urn:ietf:params:oauth:grant-type:device_code" => token_device_code(&core, &form).await,
         "refresh_token" => token_refresh(&core, &form).await,
+        "urn:ietf:params:oauth:grant-type:token-exchange" => token_exchange(&core, &form).await,
         // `password` and `client_credentials` are intentionally excluded in OAuth 2.1.
         _ => {
             log::debug!(grant_type; "oauth unsupported grant_type rejected");
@@ -506,6 +519,319 @@ async fn token(State(core): State<Arc<AuthCore>>, headers: HeaderMap, body: Byte
             )
         }
     }
+}
+
+const CLIENT_ASSERTION_TYPE_JWT_BEARER: &str =
+    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+const TOKEN_TYPE_SUBJECT_ID: &str = "urn:tessera:params:oauth:token-type:subject-id";
+const TOKEN_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
+
+#[derive(Deserialize)]
+struct ClientAssertionHeader {
+    alg: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AssertionAud {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl AssertionAud {
+    fn matches_exact(&self, expected: &str) -> bool {
+        match self {
+            Self::One(s) => s == expected,
+            Self::Many(list) => list.len() == 1 && list[0] == expected,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ClientAssertionClaims {
+    iss: String,
+    sub: String,
+    aud: AssertionAud,
+    jti: String,
+    exp: u64,
+    #[serde(default)]
+    nbf: Option<u64>,
+}
+
+fn verify_client_assertion(
+    public_key_pem: &str,
+    assertion: &str,
+    expected_client_id: &str,
+    expected_token_endpoint: &str,
+    now: u64,
+) -> Result<(String, u64), &'static str> {
+    use ed25519_dalek::Verifier as _;
+    use ed25519_dalek::pkcs8::DecodePublicKey as _;
+
+    let mut parts = assertion.split('.');
+    let Some(header_b64) = parts.next() else {
+        return Err("malformed client_assertion");
+    };
+    let Some(claims_b64) = parts.next() else {
+        return Err("malformed client_assertion");
+    };
+    let Some(sig_b64) = parts.next() else {
+        return Err("malformed client_assertion");
+    };
+    if parts.next().is_some()
+        || header_b64.is_empty()
+        || claims_b64.is_empty()
+        || sig_b64.is_empty()
+    {
+        return Err("malformed client_assertion");
+    }
+
+    let header_bytes = URL_SAFE_NO_PAD
+        .decode(header_b64)
+        .map_err(|_| "invalid client_assertion header encoding")?;
+    let header: ClientAssertionHeader = serde_json::from_slice(&header_bytes)
+        .map_err(|_| "invalid client_assertion header JSON")?;
+    if header.alg != "EdDSA" {
+        return Err("client_assertion alg must be EdDSA");
+    }
+
+    let vk = ed25519_dalek::VerifyingKey::from_public_key_pem(public_key_pem.trim())
+        .map_err(|_| "invalid registered client public key")?;
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "invalid client_assertion signature encoding")?;
+    let sig_array: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "invalid client_assertion signature length")?;
+    let sig = ed25519_dalek::Signature::from_bytes(&sig_array);
+    let signing_input_len = header_b64.len() + 1 + claims_b64.len();
+    let signing_input = assertion
+        .get(..signing_input_len)
+        .ok_or("malformed client_assertion")?;
+    vk.verify(signing_input.as_bytes(), &sig)
+        .map_err(|_| "invalid client_assertion signature")?;
+
+    let claims_bytes = URL_SAFE_NO_PAD
+        .decode(claims_b64)
+        .map_err(|_| "invalid client_assertion claims encoding")?;
+    let claims: ClientAssertionClaims = serde_json::from_slice(&claims_bytes)
+        .map_err(|_| "invalid client_assertion claims JSON")?;
+    if claims.iss != expected_client_id || claims.sub != expected_client_id {
+        return Err("client_assertion iss/sub mismatch");
+    }
+    if !claims.aud.matches_exact(expected_token_endpoint) {
+        return Err("client_assertion aud mismatch");
+    }
+    let jti = claims.jti.trim();
+    if jti.is_empty() {
+        return Err("client_assertion missing jti");
+    }
+    if now >= claims.exp {
+        return Err("client_assertion expired");
+    }
+    if claims.exp > now.saturating_add(600) {
+        return Err("client_assertion lifetime exceeds maximum");
+    }
+    if let Some(nbf) = claims.nbf
+        && nbf > now.saturating_add(5)
+    {
+        return Err("client_assertion not yet valid");
+    }
+    Ok((jti.to_owned(), claims.exp))
+}
+
+async fn token_exchange(core: &AuthCore, form: &HashMap<String, String>) -> Response {
+    let Some(client_id) = form.get("client_id").filter(|s| !s.is_empty()) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing client_id",
+        );
+    };
+    let Some(assertion_type) = form.get("client_assertion_type").map(String::as_str) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing client_assertion_type",
+        );
+    };
+    if assertion_type != CLIENT_ASSERTION_TYPE_JWT_BEARER {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "unsupported client_assertion_type",
+        );
+    }
+    let Some(assertion) = form.get("client_assertion").filter(|s| !s.is_empty()) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "missing client_assertion",
+        );
+    };
+    let Some(resource) = form
+        .get("resource")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing resource",
+        );
+    };
+    let Some(subject_token_type) = form.get("subject_token_type").map(String::as_str) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing subject_token_type",
+        );
+    };
+    if subject_token_type != TOKEN_TYPE_SUBJECT_ID {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "unsupported subject_token_type",
+        );
+    }
+    let Some(subject_token) = form
+        .get("subject_token")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing subject_token",
+        );
+    };
+
+    let Some(client) = core.config.clients.get(client_id) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "unknown client_id",
+        );
+    };
+    if !client.allowed_grants.contains(&GrantType::TokenExchange) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unauthorized_client",
+            "client is not authorized for token-exchange grant",
+        );
+    }
+    let Some(public_key_pem) = client.client_auth_public_key_pem.as_deref() else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "client has no registered public key",
+        );
+    };
+
+    let now = now_epoch_secs();
+    let token_endpoint = format!("{}/oauth/token", core.config.issuer);
+    let (jti, exp) =
+        match verify_client_assertion(public_key_pem, assertion, client_id, &token_endpoint, now) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                log::debug!(client_id:% = client_id, reason; "token-exchange assertion rejected");
+                return oauth_error(StatusCode::BAD_REQUEST, "invalid_client", reason);
+            }
+        };
+
+    {
+        let mut seen = core.jti_replay.lock().expect("jti replay lock");
+        seen.retain(|_, entry_exp| *entry_exp > now);
+        if seen.contains_key(&jti) {
+            log::debug!(client_id:% = client_id, reason = "replayed_jti"; "token-exchange assertion rejected");
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_client",
+                "replayed client_assertion jti",
+            );
+        }
+        seen.insert(jti, exp);
+    }
+
+    if !client.allowed_resources.iter().any(|r| r == resource) {
+        log::debug!(client_id:% = client_id, resource; "token-exchange resource rejected");
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_target",
+            "resource is not allowed for this client",
+        );
+    }
+
+    let granted: Vec<String> = match form
+        .get("scope")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        None => client.allowed_scopes.clone(),
+        Some(raw) => {
+            let mut out = Vec::new();
+            for item in raw.split_whitespace() {
+                if !client.allowed_scopes.iter().any(|s| s == item) {
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_scope",
+                        "requested scope is not allowed for this client",
+                    );
+                }
+                if !out.iter().any(|s| s == item) {
+                    out.push(item.to_owned());
+                }
+            }
+            out
+        }
+    };
+
+    let ttl_secs = client
+        .delegated_token_ttl_secs
+        .unwrap_or(120)
+        .clamp(30, 300);
+    let active = core.keyring.read().expect("keyring read lock").active_key();
+    let access_token = match active
+        .mint_access_token(TokenSpec {
+            issuer: &core.config.issuer,
+            audience: resource,
+            sub: subject_token,
+            client_id,
+            scopes: &granted,
+            ttl_secs,
+            now,
+            act_sub: Some(client_id),
+        })
+        .await
+    {
+        Ok(tok) => tok,
+        Err(err) => {
+            log::warn!(error:% = err; "failed to sign delegated access token");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "failed to sign access token",
+            );
+        }
+    };
+
+    log::debug!(
+        client_id:% = client_id,
+        subject:% = subject_token,
+        resource,
+        scope_count = granted.len();
+        "token-exchange delegated token issued"
+    );
+    no_store_json(
+        StatusCode::OK,
+        json!({
+            "access_token": access_token,
+            "issued_token_type": TOKEN_TYPE_ACCESS_TOKEN,
+            "token_type": "Bearer",
+            "expires_in": ttl_secs,
+            "scope": granted.join(" "),
+        }),
+    )
 }
 
 async fn token_authorization_code(core: &AuthCore, form: &HashMap<String, String>) -> Response {
@@ -1005,6 +1331,7 @@ async fn token_refresh(core: &AuthCore, form: &HashMap<String, String>) -> Respo
                     scopes: &effective_scopes,
                     ttl_secs: core.config.access_token_ttl_secs,
                     now,
+                    act_sub: None,
                 })
                 .await
             {
@@ -1156,6 +1483,7 @@ async fn issue_token_pair(
             scopes,
             ttl_secs: core.config.access_token_ttl_secs,
             now,
+            act_sub: None,
         })
         .await
     {
