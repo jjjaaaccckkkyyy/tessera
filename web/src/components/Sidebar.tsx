@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import type {
-  BotRecord,
+  AgentRecord,
   RoutineRecord,
   SseConnectionState,
   ThreadRecord,
@@ -27,7 +27,7 @@ import { SidebarSkeleton } from "./Skeletons";
 interface SidebarProps {
   me: WorkspaceMe | null;
   displayNameOverride: string | null;
-  bots: BotRecord[];
+  bots: AgentRecord[];
   threads: ThreadRecord[];
   routines: RoutineRecord[];
   activeThreadId: string | null;
@@ -39,8 +39,8 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   onCloseMobile: () => void;
   onOpenPalette: () => void;
-  onSelectBot: (bot: BotRecord) => void;
-  onEditBot: (bot: BotRecord) => void;
+  onSelectBot: (bot: AgentRecord) => void;
+  onEditBot: (bot: AgentRecord) => void;
   onNewBot: () => void;
   onSeedBots: () => void;
   onSelectThread: (threadId: string) => void;
@@ -92,14 +92,14 @@ export function Sidebar({
   onEditProfile,
   onLogout,
 }: SidebarProps) {
-  const botMap = new Map(bots.map((b) => [b.botId, b]));
+  const botMap = new Map(bots.map((b) => [b.agentId, b]));
   const groupThreads = threads.filter((t) => t.kind === "group");
   const activeThread = threads.find((t) => t.threadId === activeThreadId) ?? null;
   const activeDirectBotId =
-    activeThread?.kind === "direct" ? activeThread.participantBotIds[0] ?? null : null;
+    activeThread?.kind === "direct" ? activeThread.participantAgentIds[0] ?? null : null;
 
   const statusInfo = SSE_META[sseState];
-  const userLabel = displayNameOverride || me?.agentName || shortId(me?.sub, 12);
+  const userLabel = displayNameOverride || me?.userName || shortId(me?.sub, 12);
 
   const innerContent = (isCompact: boolean) => (
     <div
@@ -204,20 +204,20 @@ export function Sidebar({
           <div className="flex flex-col items-center gap-2.5 py-2">
             {bots.map((bot) => (
               <button
-                key={bot.botId}
+                key={bot.agentId}
                 type="button"
                 onClick={() => onSelectBot(bot)}
                 title={`${bot.name} (@${bot.handle})`}
                 className="rounded-2xl p-1 transition-colors"
                 style={{
-                  backgroundColor: activeDirectBotId === bot.botId ? "var(--bg-active)" : "transparent",
+                  backgroundColor: activeDirectBotId === bot.agentId ? "var(--bg-active)" : "transparent",
                 }}
               >
                 <BotAvatar
                   name={bot.name}
                   color={bot.avatarColor}
                   size="sm"
-                  running={runningBotIds.has(bot.botId)}
+                  running={runningBotIds.has(bot.agentId)}
                 />
               </button>
             ))}
@@ -260,10 +260,10 @@ export function Sidebar({
               ) : (
                 <ul className="m-0 list-none space-y-1 p-0">
                   {bots.map((bot) => {
-                    const isActive = activeDirectBotId === bot.botId;
-                    const isRunning = runningBotIds.has(bot.botId);
+                    const isActive = activeDirectBotId === bot.agentId;
+                    const isRunning = runningBotIds.has(bot.agentId);
                     return (
-                      <li key={bot.botId} className="group relative">
+                      <li key={bot.agentId} className="group relative">
                         <button
                           type="button"
                           onClick={() => {
@@ -344,10 +344,10 @@ export function Sidebar({
                 <ul className="m-0 list-none space-y-1 p-0">
                   {groupThreads.map((thread) => {
                     const isActive = activeThreadId === thread.threadId;
-                    const participants = thread.participantBotIds
+                    const participants = thread.participantAgentIds
                       .slice(0, 3)
                       .map((id) => botMap.get(id))
-                      .filter((b): b is BotRecord => Boolean(b));
+                      .filter((b): b is AgentRecord => Boolean(b));
                     return (
                       <li key={thread.threadId} className="group relative">
                         <button
@@ -367,7 +367,7 @@ export function Sidebar({
                             {participants.length > 0 ? (
                               participants.map((p) => (
                                 <span
-                                  key={p.botId}
+                                  key={p.agentId}
                                   className="inline-flex rounded-[9px] border-2"
                                   style={{
                                     borderColor: isActive ? "var(--pastel-coral)" : "var(--bg-surface)",
@@ -399,7 +399,7 @@ export function Sidebar({
                               className="truncate text-[12px] leading-tight font-medium"
                               style={{ color: isActive ? "var(--pastel-coral-ink)" : "var(--text-muted)" }}
                             >
-                              {thread.participantBotIds.length} teammates
+                              {thread.participantAgentIds.length} teammates
                             </div>
                           </div>
                         </button>
@@ -448,7 +448,7 @@ export function Sidebar({
               ) : (
                 <ul className="m-0 list-none space-y-1 p-0">
                   {routines.map((routine) => {
-                    const bot = botMap.get(routine.botId);
+                    const bot = botMap.get(routine.agentId);
                     return (
                       <li
                         key={routine.routineId}

@@ -49,7 +49,7 @@ pub enum Outcome {
 #[serde(rename_all = "camelCase")]
 pub struct CallbackBody {
     pub v: u8,
-    pub agent_id: String,
+    pub user_id: String,
     pub interface_id: String,
     pub generation_id: String,
     pub outcome: Outcome,
@@ -65,7 +65,7 @@ impl CallbackBody {
     pub fn delivered(envelope: &Envelope, reply_text: String, extra: Map<String, Value>) -> Self {
         Self {
             v: 1,
-            agent_id: envelope.agent_id().to_owned(),
+            user_id: envelope.user_id().to_owned(),
             interface_id: envelope.interface_id().to_owned(),
             generation_id: envelope.generation_id().to_owned(),
             outcome: Outcome::Delivered,
@@ -78,7 +78,7 @@ impl CallbackBody {
     pub fn failed(envelope: &Envelope, error: impl Into<String>) -> Self {
         Self {
             v: 1,
-            agent_id: envelope.agent_id().to_owned(),
+            user_id: envelope.user_id().to_owned(),
             interface_id: envelope.interface_id().to_owned(),
             generation_id: envelope.generation_id().to_owned(),
             outcome: Outcome::FailedDeterministic,
@@ -208,7 +208,7 @@ impl OutletTarget {
 /// attempt while terminal delivery uses `CallbackBody.generation_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamOpen {
-    pub agent_id: String,
+    pub user_id: String,
     pub session_id: String,
     pub interface_id: String,
     pub attempt_id: String,

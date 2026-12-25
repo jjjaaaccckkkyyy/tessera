@@ -8,7 +8,7 @@ import {
   workspaceApi,
 } from "../api/client";
 import { clearTokens, setTokensFromResponse } from "../auth/tokenStore";
-import type { AgentPromptResponse, BotRecord } from "../types/api";
+import type { AgentPromptResponse, AgentRecord } from "../types/api";
 import {
   BotPromptTab,
   DEFAULT_AGENT_PROMPT_MAX_BYTES,
@@ -26,11 +26,11 @@ import {
   getPromptBannerDescriptor,
   reconcilePromptRefresh,
   utf8ByteLength,
-} from "./BotPromptSection";
+} from "./AgentPromptSection";
 import { BotFormModal } from "./Modals";
 
-const sampleBot: BotRecord = {
-  botId: "bot-1",
+const sampleBot: AgentRecord = {
+  agentId: "bot-1",
   handle: "researcher",
   name: "Research Analyst",
   role: "Evidence & Synthesis",
@@ -44,7 +44,7 @@ const sampleBot: BotRecord = {
 
 function makePrompt(overrides: Partial<AgentPromptResponse> = {}): AgentPromptResponse {
   return {
-    botId: "bot-1",
+    agentId: "bot-1",
     status: "set",
     body: "Verify claims against primary sources.",
     origin: "user",
@@ -55,7 +55,7 @@ function makePrompt(overrides: Partial<AgentPromptResponse> = {}): AgentPromptRe
   };
 }
 
-describe("BotPromptSection helpers and UI", () => {
+describe("AgentPromptSection helpers and UI", () => {
   it("counts UTF-8 bytes accurately including multi-byte characters", () => {
     expect(utf8ByteLength("abc")).toBe(3);
     expect(utf8ByteLength("é")).toBe(2);
@@ -367,7 +367,7 @@ describe("BotPromptSection helpers and UI", () => {
   it("treats a missing prompt as an editable empty uninitialized prompt", () => {
     const empty = emptyUninitializedPrompt("bot-1");
     expect(empty).toEqual({
-      botId: "bot-1",
+      agentId: "bot-1",
       status: "uninitialized",
       body: "",
       origin: null,
@@ -408,9 +408,9 @@ describe("BotPromptSection helpers and UI", () => {
     ).toBe(true);
   });
 
-  it("BotPromptSection contains zero raw hex colors and zero dark mode classes", () => {
+  it("AgentPromptSection contains zero raw hex colors and zero dark mode classes", () => {
     const source = readFileSync(
-      resolve(process.cwd(), "src/components/BotPromptSection.tsx"),
+      resolve(process.cwd(), "src/components/AgentPromptSection.tsx"),
       "utf8",
     );
     expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
@@ -618,7 +618,7 @@ describe("Background prompt generation and steering", () => {
     expect(dirtySameRev.clearSteeringNotice).toBe(true);
   });
 
-  it("sends generateBotPrompt and surfaces 409 conflict code via AgentPromptConflictError", async () => {
+  it("sends generateAgentPrompt and surfaces 409 conflict code via AgentPromptConflictError", async () => {
     const futureExp = Math.floor(Date.now() / 1000) + 3600;
     const makeJwt = () =>
       `e30.${btoa(JSON.stringify({ exp: futureExp }))}.sig`;
@@ -650,14 +650,14 @@ describe("Background prompt generation and steering", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    const res = await workspaceApi.generateBotPrompt("bot-1", {
+    const res = await workspaceApi.generateAgentPrompt("bot-1", {
       expectedRevision: 3,
       guidance: "Concise",
     });
     expect(res.generationId).toBe("gen-bg-1");
     expect(res.prompt.pendingGeneration?.generationId).toBe("gen-bg-1");
     expect(fetchMock).toHaveBeenCalledWith(
-      "/v1/workspace/bots/bot-1/prompt/generate",
+      "/v1/workspace/agents/bot-1/prompt/generate",
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({ expectedRevision: 3, guidance: "Concise" }),
@@ -676,7 +676,7 @@ describe("Background prompt generation and steering", () => {
     );
 
     await expect(
-      workspaceApi.generateBotPrompt("bot-1", { expectedRevision: 3 }),
+      workspaceApi.generateAgentPrompt("bot-1", { expectedRevision: 3 }),
     ).rejects.toSatisfy((err: unknown) => {
       return (
         isAgentPromptConflictError(err) &&

@@ -1,7 +1,7 @@
 //! Bundled prompts, identity rendering, ambient text, and assembly order (T4).
 //!
 //! Source parity: `generation/prompts.ts` bodies, `agent.ts:30-81` ambient and
-//! assembly, rendered per ADR-0006 (optional `agentName`, no `archetype`).
+//! assembly, rendered per ADR-0006 (optional `userName`, no `archetype`).
 //! Langfuse serving arrives with T10; until then the bundled bodies serve.
 
 use serde_json::Value;
@@ -51,9 +51,9 @@ DO NOT
 /// like the persona. An empty resolved body leaves the level inert.
 pub const BUNDLED_TOOLS_GUIDE_TEMPLATE: &str = "use web_fetch for api calls or fetching raw content directly.\nuse extract_document with a prompt to extract information from a web page, pdf, image, or text url using an llm.\nto create html use file_* tools";
 
-/// ADR-0006: `archetype` is dropped and `agentName` is optional. With a name
+/// ADR-0006: `archetype` is dropped and `userName` is optional. With a name
 /// the identity names them; without one it renders bare.
-pub const BUNDLED_IDENTITY_TEMPLATE: &str = "{{#agentName}}You are {{agentName}}, an{{/agentName}}{{^agentName}}You are an{{/agentName}} agent working for the person messaging you.";
+pub const BUNDLED_IDENTITY_TEMPLATE: &str = "{{#userName}}You are {{userName}}, an{{/userName}}{{^userName}}You are an{{/userName}} agent working for the person messaging you.";
 
 /// Bundled-only transient bootstrap guidance injected into the empty
 /// `agent_prompt` slot when a workspace Bot is `uninitialized` and
@@ -88,19 +88,19 @@ pub fn runtime_turn_hint(completed: u64, suggested: u64) -> String {
 pub const TOOL_GUIDANCE_BLOCK: &str = "You can make several tool calls in one turn: they run in parallel and each is answered separately. When independent lookups would serve the reply, make them together in one turn; when a call's input depends on another call's result, wait for that result and make the dependent call in a later turn. Fan out only when calls are genuinely independent. Registration-only and working-line-only batches do not count toward tool turns. Suggested tool turn totals are advisory, not a limit; tools remain available beyond the suggestion.";
 /// Render an identity template against an optional agent name.
 ///
-/// `{{#agentName}}...{{/agentName}}` keeps its body only when the trimmed
-/// name is non-empty; `{{^agentName}}...{{/agentName}}` keeps its body only
+/// `{{#userName}}...{{/userName}}` keeps its body only when the trimmed
+/// name is non-empty; `{{^userName}}...{{/userName}}` keeps its body only
 /// when it is empty. Compatibility with Langfuse-served Mind bodies:
 /// `{{mindName}}` reads the agent name, `{{#archetype}}...{{/archetype}}`
 /// is always empty and `{{archetype}}` renders empty. Unknown placeholders
 /// stay literal.
-pub fn render_identity(template: &str, agent_name: Option<&str>) -> String {
-    let name = agent_name
+pub fn render_identity(template: &str, user_name: Option<&str>) -> String {
+    let name = user_name
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .unwrap_or_default();
-    let vars = [("agentName", name), ("mindName", name), ("archetype", "")];
-    let sectioned = render_sections(template, "agentName", !name.is_empty());
+    let vars = [("userName", name), ("mindName", name), ("archetype", "")];
+    let sectioned = render_sections(template, "userName", !name.is_empty());
     let sectioned = render_sections(&sectioned, "archetype", false);
     interpolate(&sectioned, &vars)
 }
@@ -405,8 +405,8 @@ mod tests {
     #[test]
     fn unclosed_sections_leave_the_tail_literal() {
         assert_eq!(
-            render_identity("a {{#agentName}}b", Some("x")),
-            "a {{#agentName}}b"
+            render_identity("a {{#userName}}b", Some("x")),
+            "a {{#userName}}b"
         );
     }
 }

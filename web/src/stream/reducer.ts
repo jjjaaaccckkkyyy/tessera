@@ -49,9 +49,9 @@ export interface ThreadBubble {
   rootGenerationId: string | null;
   parentGenerationId: string | null;
   threadId: string | null;
-  botId: string | null;
-  botHandle: string | null;
-  botName: string | null;
+  agentId: string | null;
+  agentHandle: string | null;
+  agentName: string | null;
   text: string;
   status: "sent" | GenerationStatus;
   hop: number;
@@ -96,9 +96,9 @@ export type ThreadStreamAction =
       rootGenerationId?: string;
       threadId: string;
       text: string;
-      botId?: string | null;
-      botHandle?: string | null;
-      botName?: string | null;
+      agentId?: string | null;
+      agentHandle?: string | null;
+      agentName?: string | null;
       createdAtMs?: number;
     }
   | {
@@ -109,9 +109,9 @@ export type ThreadStreamAction =
       threadId?: string;
       dispatched?: Array<{
         generationId: string;
-        botId: string;
-        botHandle: string;
-        botName: string;
+        agentId: string;
+        agentHandle: string;
+        agentName: string;
         hop?: number;
       }>;
     }
@@ -179,9 +179,9 @@ function ensureAiBubble(
   generationId: string,
   meta?: {
     threadId?: string | null;
-    botId?: string | null;
-    botHandle?: string | null;
-    botName?: string | null;
+    agentId?: string | null;
+    agentHandle?: string | null;
+    agentName?: string | null;
     hop?: number;
     parentGenerationId?: string | null;
     rootGenerationId?: string | null;
@@ -191,9 +191,9 @@ function ensureAiBubble(
   if (generationId in next.byGeneration) {
     const existing = next.messages[next.byGeneration[generationId]];
     if (meta?.threadId && !existing.threadId) existing.threadId = meta.threadId;
-    if (meta?.botId && !existing.botId) existing.botId = meta.botId;
-    if (meta?.botHandle && !existing.botHandle) existing.botHandle = meta.botHandle;
-    if (meta?.botName && !existing.botName) existing.botName = meta.botName;
+    if (meta?.agentId && !existing.agentId) existing.agentId = meta.agentId;
+    if (meta?.agentHandle && !existing.agentHandle) existing.agentHandle = meta.agentHandle;
+    if (meta?.agentName && !existing.agentName) existing.agentName = meta.agentName;
     if (meta?.hop !== undefined && existing.hop === 0) existing.hop = meta.hop;
     if (meta?.parentGenerationId && !existing.parentGenerationId) {
       existing.parentGenerationId = meta.parentGenerationId;
@@ -211,9 +211,9 @@ function ensureAiBubble(
     rootGenerationId: meta?.rootGenerationId ?? generationId,
     parentGenerationId: meta?.parentGenerationId ?? null,
     threadId: meta?.threadId ?? null,
-    botId: meta?.botId ?? null,
-    botHandle: meta?.botHandle ?? null,
-    botName: meta?.botName ?? null,
+    agentId: meta?.agentId ?? null,
+    agentHandle: meta?.agentHandle ?? null,
+    agentName: meta?.agentName ?? null,
     text: "",
     status: "running",
     hop: meta?.hop ?? 0,
@@ -293,9 +293,9 @@ function hydrateFromBackend(
       rootGenerationId: matched?.rootGenerationId ?? genId,
       parentGenerationId: matched?.parentGenerationId ?? null,
       threadId: action.threadId,
-      botId: role === "ai" ? (matched?.botId ?? null) : null,
-      botHandle: role === "ai" ? (matched?.botHandle ?? null) : null,
-      botName: role === "ai" ? (matched?.botName ?? null) : null,
+      agentId: role === "ai" ? (matched?.agentId ?? null) : null,
+      agentHandle: role === "ai" ? (matched?.agentHandle ?? null) : null,
+      agentName: role === "ai" ? (matched?.agentName ?? null) : null,
       text: cm.text,
       status: role === "human" ? "sent" : (matched?.status ?? "delivered"),
       hop: matched?.hop ?? 0,
@@ -359,9 +359,9 @@ function hydrateFromBackend(
           rootGenerationId: meta.rootGenerationId,
           parentGenerationId: meta.parentGenerationId,
           threadId: meta.threadId,
-          botId: null,
-          botHandle: null,
-          botName: null,
+          agentId: null,
+          agentHandle: null,
+          agentName: null,
           text: meta.prompt,
           status: "sent",
           hop: 0,
@@ -391,9 +391,9 @@ function hydrateFromBackend(
         rootGenerationId: meta.rootGenerationId,
         parentGenerationId: meta.parentGenerationId,
         threadId: meta.threadId,
-        botId: meta.botId,
-        botHandle: meta.botHandle,
-        botName: meta.botName,
+        agentId: meta.agentId,
+        agentHandle: meta.agentHandle,
+        agentName: meta.agentName,
         text: meta.replyText ?? prevAi?.text ?? "",
         status: meta.status,
         hop: meta.hop,
@@ -446,9 +446,9 @@ export function reduceThreadStream(
         rootGenerationId: action.rootGenerationId ?? action.generationId,
         parentGenerationId: null,
         threadId: action.threadId,
-        botId: null,
-        botHandle: null,
-        botName: null,
+        agentId: null,
+        agentHandle: null,
+        agentName: null,
         text: action.text,
         status: "sent",
         hop: 0,
@@ -465,9 +465,9 @@ export function reduceThreadStream(
     }
     ensureAiBubble(next, action.generationId, {
       threadId: action.threadId,
-      botId: action.botId ?? null,
-      botHandle: action.botHandle ?? null,
-      botName: action.botName ?? null,
+      agentId: action.agentId ?? null,
+      agentHandle: action.agentHandle ?? null,
+      agentName: action.agentName ?? null,
       rootGenerationId: action.rootGenerationId ?? action.generationId,
       createdAtMs: action.createdAtMs ?? Date.now(),
     });
@@ -501,9 +501,9 @@ export function reduceThreadStream(
       for (const entry of action.dispatched) {
         ensureAiBubble(next, entry.generationId, {
           threadId: action.threadId ?? null,
-          botId: entry.botId,
-          botHandle: entry.botHandle,
-          botName: entry.botName,
+          agentId: entry.agentId,
+          agentHandle: entry.agentHandle,
+          agentName: entry.agentName,
           hop: entry.hop ?? 0,
           rootGenerationId: action.rootGenerationId,
         });
@@ -549,9 +549,9 @@ export function reduceThreadStream(
 
       const bubble = ensureAiBubble(next, payload.generationId, {
         threadId: payload.threadId,
-        botId: payload.botId,
-        botHandle: payload.botHandle,
-        botName: payload.botName,
+        agentId: payload.agentId,
+        agentHandle: payload.agentHandle,
+        agentName: payload.agentName,
       });
 
       if (isTerminal(bubble.status)) {
@@ -603,9 +603,9 @@ export function reduceThreadStream(
 
       const bubble = ensureAiBubble(next, payload.generationId, {
         threadId: payload.threadId,
-        botId: payload.botId,
-        botHandle: payload.botHandle,
-        botName: payload.botName,
+        agentId: payload.agentId,
+        agentHandle: payload.agentHandle,
+        agentName: payload.agentName,
         hop: payload.hop,
         parentGenerationId: payload.parentGenerationId,
         rootGenerationId: payload.rootGenerationId,
@@ -651,9 +651,9 @@ export function reduceThreadStream(
       const next = cloneState(state);
       const bubble = ensureAiBubble(next, payload.generationId, {
         threadId: payload.threadId,
-        botId: payload.botId,
-        botHandle: payload.botHandle,
-        botName: payload.botName,
+        agentId: payload.agentId,
+        agentHandle: payload.agentHandle,
+        agentName: payload.agentName,
       });
 
       if (isTerminal(bubble.status)) {

@@ -1,7 +1,7 @@
 use chrono::{SecondsFormat, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 use tessera_core::envelope::{
-    AgentIdentity, InferenceRoute, PlanEvent, PlanSource, PrepareEnvelopeInput, PromptSelection,
+    InferenceRoute, PlanEvent, PlanSource, PrepareEnvelopeInput, PromptSelection, UserIdentity,
     prepare_envelope, validate_envelope,
 };
 use tessera_core::outlet::{CallbackBody, OutletDescriptor};
@@ -17,10 +17,10 @@ fn fixed_time() -> chrono::DateTime<Utc> {
         .unwrap()
 }
 
-fn identity(agent_id: &str, agent_name: Option<&str>) -> AgentIdentity {
-    AgentIdentity {
-        agent_id: agent_id.to_owned(),
-        agent_name: agent_name.map(str::to_owned),
+fn identity(user_id: &str, user_name: Option<&str>) -> UserIdentity {
+    UserIdentity {
+        user_id: user_id.to_owned(),
+        user_name: user_name.map(str::to_owned),
     }
 }
 
@@ -41,7 +41,7 @@ fn prepare_envelope_rejects_blank_agent_id_or_prompt() {
             fixed_time(),
         )
         .unwrap_err();
-        assert!(err.contains("agent_id"), "unexpected error: {err}");
+        assert!(err.contains("user_id"), "unexpected error: {err}");
     }
 
     for bad_prompt in ["", "   ", "\n\t "] {
@@ -68,8 +68,8 @@ fn prepare_envelope_stamps_identity_and_defaults_strictly() {
     .unwrap();
 
     assert_eq!(env.json()["v"], json!(1));
-    assert_eq!(env.agent_id(), "sub-user-42");
-    assert_eq!(env.agent_name(), Some("Ada Lovelace"));
+    assert_eq!(env.user_id(), "sub-user-42");
+    assert_eq!(env.user_name(), Some("Ada Lovelace"));
     assert_eq!(env.interface_id(), "mcp");
     assert_eq!(env.session_id(), "default");
     assert_eq!(env.prompt(), "  keep indentation\nline 2");
@@ -105,8 +105,8 @@ fn prepare_envelope_omits_absent_or_blank_agent_name() {
             fixed_time(),
         )
         .unwrap();
-        assert_eq!(env.agent_name(), None);
-        assert!(env.json().get("agentName").is_none());
+        assert_eq!(env.user_name(), None);
+        assert!(env.json().get("userName").is_none());
     }
 }
 
@@ -196,7 +196,7 @@ fn prepare_envelope_preserves_generation_knobs_and_validates_bounds() {
             effort: Some("high".into()),
             max_output_tokens: Some(4096),
             temperature: Some(0.0),
-            bot_id: Some("bot-analyst".into()),
+            agent_id: Some("bot-analyst".into()),
             allow_agent_prompt_setup: Some(false),
             system_message: Some("Be concise.".into()),
             generation: Some(json!({ "totalMs": 30000, "idleMs": 10000, "maxTurn": 4 })),
@@ -214,7 +214,7 @@ fn prepare_envelope_preserves_generation_knobs_and_validates_bounds() {
     assert_eq!(env.effort(), Some("high"));
     assert_eq!(env.max_output_tokens(), Some(4096));
     assert_eq!(env.temperature(), Some(0.0));
-    assert_eq!(env.bot_id(), Some("bot-analyst"));
+    assert_eq!(env.agent_id(), Some("bot-analyst"));
     assert!(!env.allow_agent_prompt_setup());
     assert_eq!(env.system_message(), Some("Be concise."));
     assert_eq!(env.generation_bounds().total_ms, Some(30000));
@@ -263,7 +263,7 @@ fn validate_envelope_accepts_canonical_shape_and_rejects_legacy_wire_keys() {
     // Canonical shape: generationId, string prompt, object systemPromptTemplate.
     let new_wire = json!({
         "v": 1,
-        "agentId": "a-1",
+        "userId": "a-1",
         "interfaceId": "mcp",
         "generationId": "gen-1",
         "prompt": "hello world",
@@ -284,7 +284,7 @@ fn validate_envelope_accepts_canonical_shape_and_rejects_legacy_wire_keys() {
     // Legacy shape: messageId, messageText, object prompt are rejected.
     let legacy_wire = json!({
         "v": 1,
-        "agentId": "a-1",
+        "userId": "a-1",
         "interfaceId": "web",
         "messageId": "msg-1",
         "messageText": "legacy hello",
@@ -368,7 +368,7 @@ fn callback_body_and_plan_event_require_generation_id() {
 
     let cb_from_gen_id: CallbackBody = serde_json::from_value(json!({
         "v": 1,
-        "agentId": "agent-1",
+        "userId": "agent-1",
         "interfaceId": "mcp",
         "generationId": "gen-from-wire",
         "providerGenerationId": "gen-mock-1",
@@ -386,7 +386,7 @@ fn callback_body_and_plan_event_require_generation_id() {
     assert!(
         serde_json::from_value::<CallbackBody>(json!({
             "v": 1,
-            "agentId": "agent-1",
+            "userId": "agent-1",
             "interfaceId": "web",
             "messageId": "msg-push-1",
             "providerGenerationId": "gen-mock-1",
@@ -416,7 +416,7 @@ fn callback_body_and_plan_event_require_generation_id() {
         "v": 1,
         "event": "working-lines",
         "ephemeral": true,
-        "agentId": "agent-1",
+        "userId": "agent-1",
         "interfaceId": "mcp",
         "generationId": "gen-plan-wire",
         "attemptId": "att-1",
@@ -435,7 +435,7 @@ fn callback_body_and_plan_event_require_generation_id() {
             "v": 1,
             "event": "working-lines",
             "ephemeral": true,
-            "agentId": "agent-1",
+            "userId": "agent-1",
             "interfaceId": "mcp",
             "messageId": "msg-plan-wire",
             "attemptId": "att-1",

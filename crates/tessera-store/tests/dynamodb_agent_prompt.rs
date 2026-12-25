@@ -73,7 +73,7 @@ async fn run_agent_prompt_store_test(client: Client, table: String) {
         .get_item()
         .table_name(&table)
         .key("pk", AttributeValue::S(keys.agent_prompt("owner-1")))
-        .key("sk", AttributeValue::S("BOT#bot-a".into()))
+        .key("sk", AttributeValue::S("AGENT#bot-a".into()))
         .consistent_read(true)
         .send()
         .await
@@ -128,7 +128,7 @@ async fn run_agent_prompt_store_test(client: Client, table: String) {
         .get_item()
         .table_name(&table)
         .key("pk", AttributeValue::S(keys.agent_prompt("owner-1")))
-        .key("sk", AttributeValue::S("BOT#bot-a".into()))
+        .key("sk", AttributeValue::S("AGENT#bot-a".into()))
         .consistent_read(true)
         .send()
         .await

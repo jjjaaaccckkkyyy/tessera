@@ -32,8 +32,8 @@ const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedIdentity {
     pub principal: Principal,
-    pub agent_id: String,
-    pub agent_name: Option<String>,
+    pub user_id: String,
+    pub user_name: Option<String>,
     pub id_token_exp: u64,
 }
 
@@ -79,9 +79,9 @@ struct IdTokenClaims {
     iss: String,
     aud: AudClaim,
     sub: String,
-    agent_id: String,
+    user_id: String,
     #[serde(default)]
-    agent_name: Option<String>,
+    user_name: Option<String>,
     exp: u64,
     #[serde(default)]
     nbf: Option<u64>,
@@ -319,8 +319,8 @@ impl JwtVerifier {
             log::debug!(reason = "id_aud_mismatch", kid:% = header.kid; "id_token verifier rejected");
             return None;
         }
-        if claims.agent_id != principal.sub {
-            log::debug!(reason = "id_agent_id_mismatch", kid:% = header.kid; "id_token verifier rejected");
+        if claims.user_id != principal.sub {
+            log::debug!(reason = "id_user_id_mismatch", kid:% = header.kid; "id_token verifier rejected");
             return None;
         }
         if now >= claims.exp {
@@ -346,8 +346,8 @@ impl JwtVerifier {
             return None;
         }
 
-        let agent_name = claims
-            .agent_name
+        let user_name = claims
+            .user_name
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
@@ -355,13 +355,13 @@ impl JwtVerifier {
             kid:% = header.kid,
             subject:% = claims.sub,
             client_id:% = principal.client_id,
-            has_agent_name = agent_name.is_some();
+            has_user_name = user_name.is_some();
             "id_token verifier accepted"
         );
         Some(VerifiedIdentity {
             principal,
-            agent_id: claims.agent_id,
-            agent_name,
+            user_id: claims.user_id,
+            user_name,
             id_token_exp: claims.exp,
         })
     }

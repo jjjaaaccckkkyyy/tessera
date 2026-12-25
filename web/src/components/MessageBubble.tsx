@@ -12,7 +12,7 @@ import {
   Wrench,
 } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
-import type { BotRecord } from "../types/api";
+import type { AgentRecord } from "../types/api";
 import { formatTime } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
 import {
@@ -392,7 +392,7 @@ function SafeMarkdown({ text, streaming = false }: { text: string; streaming?: b
 
 interface MessageBubbleProps {
   bubble: ThreadBubble;
-  bot?: BotRecord;
+  bot?: AgentRecord;
   selected?: boolean;
   onSelect?: () => void;
 }
@@ -427,7 +427,7 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
     );
   }
 
-  const displayName = bot?.name || bubble.botName || (bubble.botHandle ? `@${bubble.botHandle}` : "Assistant");
+  const displayName = bot?.name || bubble.agentName || (bubble.agentHandle ? `@${bubble.agentHandle}` : "Assistant");
   const color = bot?.avatarColor || "#3C8CE7";
   const isRunning = bubble.status === "running" || bubble.status === "queued";
   const isFailed = bubble.status === "failed";

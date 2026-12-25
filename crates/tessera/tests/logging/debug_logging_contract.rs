@@ -55,7 +55,7 @@ impl Inlet for PipelineInlet {
         log_context::with_fields(
             [
                 ("generation_id", envelope.generation_id().to_owned()),
-                ("agent_id", envelope.agent_id().to_owned()),
+                ("user_id", envelope.user_id().to_owned()),
                 ("session_id", envelope.session_id().to_owned()),
                 ("interface_id", envelope.interface_id().to_owned()),
                 ("outlet_service", envelope.outlet_service().to_owned()),
@@ -72,7 +72,7 @@ impl Inlet for PipelineInlet {
                     .outlet_registry
                     .open_stream(
                         StreamOpen {
-                            agent_id: envelope.agent_id().to_owned(),
+                            user_id: envelope.user_id().to_owned(),
                             session_id: envelope.session_id().to_owned(),
                             interface_id: envelope.interface_id().to_owned(),
                             attempt_id: format!("{}:1", envelope.generation_id()),

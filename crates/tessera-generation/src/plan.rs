@@ -58,7 +58,7 @@ impl PlanHook for NoopPlanHook {
 /// kill-switch is enforced once inside `OutletEmitter::emit`.
 pub struct PlanReporter {
     emitter: OutletEmitter,
-    agent_id: String,
+    user_id: String,
     interface_id: String,
     generation_id: String,
     attempt_id: String,
@@ -69,7 +69,7 @@ impl std::fmt::Debug for PlanReporter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PlanReporter")
             .field("report_plan", &self.emitter.report_plan_enabled())
-            .field("agent_id", &self.agent_id)
+            .field("user_id", &self.user_id)
             .field("interface_id", &self.interface_id)
             .field("generation_id", &self.generation_id)
             .field("attempt_id", &self.attempt_id)
@@ -81,14 +81,14 @@ impl PlanReporter {
     /// Builds the attempt's reporter around the attempt's [`OutletEmitter`].
     pub fn new(
         emitter: OutletEmitter,
-        agent_id: impl Into<String>,
+        user_id: impl Into<String>,
         interface_id: impl Into<String>,
         generation_id: impl Into<String>,
         attempt_id: impl Into<String>,
     ) -> Self {
         Self {
             emitter,
-            agent_id: agent_id.into(),
+            user_id: user_id.into(),
             interface_id: interface_id.into(),
             generation_id: generation_id.into(),
             attempt_id: attempt_id.into(),
@@ -179,7 +179,7 @@ impl PlanHook for PlanReporter {
             return;
         };
         let event = match PlanEvent::new(
-            &self.agent_id,
+            &self.user_id,
             &self.interface_id,
             &self.generation_id,
             &self.attempt_id,

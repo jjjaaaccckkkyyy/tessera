@@ -90,7 +90,7 @@ async fn without_a_ledger_nothing_records_and_generation_still_delivers() {
 
 fn failing(generation_id: &str, model: &str) -> Value {
     json!({
-        "v": 1, "agentId": "agent-t8", "agentName": "Atlas", "interfaceId": "web",
+        "v": 1, "userId": "agent-t8", "userName": "Atlas", "interfaceId": "web",
         "prompt": "hello there", "generationId": generation_id,
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": model}],
@@ -159,7 +159,7 @@ async fn a_mid_attempt_fallback_counts_its_failed_leg_as_missing() {
     )
     .with_usage(ledger.clone());
     let wire = json!({
-        "v": 1, "agentId": "agent-t8", "agentName": "Atlas", "interfaceId": "web",
+        "v": 1, "userId": "agent-t8", "userName": "Atlas", "interfaceId": "web",
         "prompt": "hello there", "generationId": "m-fallback",
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": "mock/http-500"}, {"service": "openrouter", "model": "mock/direct"}]

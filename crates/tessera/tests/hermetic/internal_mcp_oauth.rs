@@ -450,7 +450,6 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
                 "user_id": "user-bob",
                 "sub": "user-bob",
                 "agent_id": "bot-beta",
-                "bot_id": "bot-beta",
             }),
         ),
         run_caller(
@@ -459,7 +458,6 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
             json!({
                 "user_id": "user-bob",
                 "agent_id": "bot-alpha",
-                "bot_id": "bot-alpha",
             }),
         ),
         run_caller(
@@ -469,7 +467,6 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
                 "user_id": "user-alice",
                 "sub": "user-alice",
                 "agent_id": "bot-alpha",
-                "bot_id": "bot-alpha",
             }),
         ),
     );

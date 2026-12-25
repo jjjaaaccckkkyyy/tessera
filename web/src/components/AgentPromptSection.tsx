@@ -311,9 +311,9 @@ export function UnsavedChangesBar({
   );
 }
 
-export function emptyUninitializedPrompt(botId: string): AgentPromptResponse {
+export function emptyUninitializedPrompt(agentId: string): AgentPromptResponse {
   return {
-    botId,
+    agentId,
     status: "uninitialized",
     body: "",
     origin: null,

@@ -788,7 +788,7 @@ impl McpHandle {
             log::debug!(
                 narrative = "mcp-actor",
                 generation_id = envelope.generation_id(),
-                agent_id = envelope.agent_id(),
+                user_id = envelope.user_id(),
                 interface_id = envelope.interface_id(),
                 sub = claims.sub,
                 mind = claims.mind;
@@ -798,8 +798,8 @@ impl McpHandle {
         let mut registry = self
             .refresh_with_identity(
                 actor_assertion.as_deref(),
-                Some(envelope.agent_id()),
-                envelope.bot_id(),
+                Some(envelope.user_id()),
+                envelope.agent_id(),
             )
             .await;
         registry.sort_by(|a, b| a.id.cmp(&b.id));
@@ -970,7 +970,7 @@ impl McpHandle {
                         .as_ref()
                         .is_some_and(|auth| auth.delegate_subject)
                     {
-                        Some(envelope.agent_id().to_owned())
+                        Some(envelope.user_id().to_owned())
                     } else {
                         None
                     },
@@ -979,7 +979,7 @@ impl McpHandle {
                         .as_ref()
                         .is_some_and(|auth| auth.delegate_subject)
                     {
-                        envelope.bot_id().map(str::to_owned)
+                        envelope.agent_id().map(str::to_owned)
                     } else {
                         None
                     },

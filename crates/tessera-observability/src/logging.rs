@@ -329,7 +329,7 @@ mod tests {
         log_context::with_fields(
             [
                 ("generation_id", "gen-42".into()),
-                ("agent_id", "agent-7".into()),
+                ("user_id", "agent-7".into()),
             ],
             async {
                 let kvs: &[(&str, KvValue<'_>)] = &[
@@ -349,7 +349,7 @@ mod tests {
                 assert_eq!(parsed["level"], "DEBUG");
                 assert_eq!(parsed["target"], "tessera_llm::runner");
                 assert_eq!(parsed["fields"]["generation_id"], "gen-42");
-                assert_eq!(parsed["fields"]["agent_id"], "agent-7");
+                assert_eq!(parsed["fields"]["user_id"], "agent-7");
                 assert_eq!(parsed["fields"]["outlet_id"], "out-9");
                 assert_eq!(parsed["fields"]["turns"], 3);
                 assert_eq!(parsed["fields"]["ok"], true);

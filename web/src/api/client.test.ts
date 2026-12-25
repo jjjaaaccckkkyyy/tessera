@@ -22,7 +22,7 @@ function fakeJwt(expSecs: number): string {
 
 function makePrompt(overrides: Partial<AgentPromptResponse> = {}): AgentPromptResponse {
   return {
-    botId: "bot-1",
+    agentId: "bot-1",
     status: "set",
     body: "Be concise and cite sources.",
     origin: "user",
@@ -52,8 +52,8 @@ describe("workspaceApi bot prompt methods", () => {
     vi.restoreAllMocks();
   });
 
-  it("getBotPrompt sends authenticated GET and returns parsed AgentPromptResponse", async () => {
-    const payload = makePrompt({ botId: "bot/alpha", status: "uninitialized", body: "", origin: null, revision: 0, updatedAtMs: 0 });
+  it("getAgentPrompt sends authenticated GET and returns parsed AgentPromptResponse", async () => {
+    const payload = makePrompt({ agentId: "bot/alpha", status: "uninitialized", body: "", origin: null, revision: 0, updatedAtMs: 0 });
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify(payload), {
         status: 200,
@@ -62,18 +62,18 @@ describe("workspaceApi bot prompt methods", () => {
     );
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const res = await workspaceApi.getBotPrompt("bot/alpha");
+    const res = await workspaceApi.getAgentPrompt("bot/alpha");
     expect(res).toEqual(payload);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/workspace/bots/bot%2Falpha/prompt");
+    expect(url).toBe("/v1/workspace/agents/bot%2Falpha/prompt");
     expect(init.method ?? "GET").toBe("GET");
     const headers = new Headers(init.headers);
     expect(headers.get("Authorization")).toMatch(/^Bearer /);
     expect(headers.get("X-Id-Token")).toBeTruthy();
   });
 
-  it("updateBotPrompt sends PUT with body and expectedRevision", async () => {
+  it("updateAgentPrompt sends PUT with body and expectedRevision", async () => {
     const payload = makePrompt({ body: "", revision: 3 });
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify(payload), {
@@ -83,19 +83,19 @@ describe("workspaceApi bot prompt methods", () => {
     );
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const res = await workspaceApi.updateBotPrompt("bot-1", {
+    const res = await workspaceApi.updateAgentPrompt("bot-1", {
       body: "",
       expectedRevision: 2,
     });
     expect(res).toEqual(payload);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/workspace/bots/bot-1/prompt");
+    expect(url).toBe("/v1/workspace/agents/bot-1/prompt");
     expect(init.method).toBe("PUT");
     expect(JSON.parse(String(init.body))).toEqual({ body: "", expectedRevision: 2 });
     expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
   });
 
-  it("resetBotPrompt sends POST with expectedRevision", async () => {
+  it("resetAgentPrompt sends POST with expectedRevision", async () => {
     const payload = makePrompt({ status: "uninitialized", body: "", origin: null, revision: 4 });
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify(payload), {
@@ -105,10 +105,10 @@ describe("workspaceApi bot prompt methods", () => {
     );
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const res = await workspaceApi.resetBotPrompt("bot-1", { expectedRevision: 3 });
+    const res = await workspaceApi.resetAgentPrompt("bot-1", { expectedRevision: 3 });
     expect(res).toEqual(payload);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/workspace/bots/bot-1/prompt/reset");
+    expect(url).toBe("/v1/workspace/agents/bot-1/prompt/reset");
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({ expectedRevision: 3 });
   });
@@ -131,7 +131,7 @@ describe("workspaceApi bot prompt methods", () => {
 
     let caught: unknown;
     try {
-      await workspaceApi.updateBotPrompt("bot-1", { body: "Local draft", expectedRevision: 2 });
+      await workspaceApi.updateAgentPrompt("bot-1", { body: "Local draft", expectedRevision: 2 });
     } catch (err) {
       caught = err;
     }
@@ -161,7 +161,7 @@ describe("workspaceApi bot prompt methods", () => {
 
     let caught: unknown;
     try {
-      await workspaceApi.createBot({ name: "Chief" });
+      await workspaceApi.createAgent({ name: "Chief" });
     } catch (err) {
       caught = err;
     }

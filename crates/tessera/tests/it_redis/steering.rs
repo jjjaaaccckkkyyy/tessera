@@ -1008,8 +1008,8 @@ fn content_text(content: &Value) -> String {
 fn envelope_wire(generation_id: &str) -> Value {
     json!({
         "v": 1,
-        "agentId": "agent-it",
-        "agentName": "Atlas",
+        "userId": "agent-it",
+        "userName": "Atlas",
         "interfaceId": "web",
         "prompt": "hello there",
         "generationId": generation_id,

@@ -507,7 +507,7 @@ mod test_support {
     pub fn test_id_token(
         sub: &str,
         client_id: &str,
-        agent_name: Option<&str>,
+        user_name: Option<&str>,
         nonce: Option<&str>,
     ) -> String {
         let cfg = test_auth_config();
@@ -519,7 +519,7 @@ mod test_support {
                 client_id,
                 sub,
                 nonce,
-                display_name: agent_name,
+                display_name: user_name,
                 ttl_secs: 900,
                 now,
             })

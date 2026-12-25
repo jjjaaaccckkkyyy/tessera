@@ -20,7 +20,7 @@ fn envelope(wire: Value) -> tessera::envelope::Envelope {
 
 fn base(generation_id: &str, model: &str) -> Value {
     json!({
-        "v": 1, "agentId": "agent-u2", "agentName": "Atlas", "interfaceId": "web",
+        "v": 1, "userId": "agent-u2", "userName": "Atlas", "interfaceId": "web",
         "prompt": "triage everything", "generationId": generation_id,
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": model}],
@@ -328,7 +328,7 @@ async fn plan_callback_stream(
     registry
         .open_stream(
             tessera::outlet::StreamOpen {
-                agent_id: "agent-1".into(),
+                user_id: "agent-1".into(),
                 session_id: "web".into(),
                 interface_id: "web".into(),
                 attempt_id: "attempt-1".into(),

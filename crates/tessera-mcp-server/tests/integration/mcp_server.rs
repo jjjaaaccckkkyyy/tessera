@@ -75,8 +75,8 @@ fn mint_id(
     iss: &str,
     sub: &str,
     aud: &str,
-    agent_id: &str,
-    agent_name: Option<&str>,
+    user_id: &str,
+    user_name: Option<&str>,
     exp: u64,
     typ: &str,
 ) -> String {
@@ -84,11 +84,11 @@ fn mint_id(
         "iss": iss,
         "aud": aud,
         "sub": sub,
-        "agent_id": agent_id,
+        "user_id": user_id,
         "exp": exp,
     });
-    if let Some(name) = agent_name {
-        claims["agent_name"] = json!(name);
+    if let Some(name) = user_name {
+        claims["user_name"] = json!(name);
     }
     sign_jwt(
         &json!({"alg": "ES256", "typ": typ, "kid": TEST_KID}),
@@ -130,7 +130,7 @@ impl Inlet for WorkerSimInlet {
             .as_str()
             .unwrap()
             .to_owned();
-        let agent_id = wire["agentId"].as_str().unwrap().to_owned();
+        let user_id = wire["userId"].as_str().unwrap().to_owned();
         let interface_id = wire["interfaceId"].as_str().unwrap().to_owned();
         let generation_id = wire["generationId"].as_str().unwrap().to_owned();
         self.captured.lock().unwrap().push(wire);
@@ -141,13 +141,13 @@ impl Inlet for WorkerSimInlet {
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let _ = streams
-                .publish_delta(&outlet_id, &agent_id, &generation_id, "delta", "chunk-1 ")
+                .publish_delta(&outlet_id, &user_id, &generation_id, "delta", "chunk-1 ")
                 .await;
             if emit_plan {
                 let _ = streams
                     .publish(
                         &outlet_id,
-                        &agent_id,
+                        &user_id,
                         &generation_id,
                         "plan",
                         &json!({
@@ -158,17 +158,17 @@ impl Inlet for WorkerSimInlet {
                     .await;
             }
             let _ = streams
-                .publish_delta(&outlet_id, &agent_id, &generation_id, "delta", "chunk-2")
+                .publish_delta(&outlet_id, &user_id, &generation_id, "delta", "chunk-2")
                 .await;
             let _ = streams
                 .publish(
                     &outlet_id,
-                    &agent_id,
+                    &user_id,
                     &generation_id,
                     "reply",
                     &json!({
                         "v": 1,
-                        "agentId": agent_id,
+                        "userId": user_id,
                         "interfaceId": interface_id,
                         "generationId": generation_id,
                         "outcome": "delivered",
@@ -190,18 +190,18 @@ struct RecordingTaskLister {
 impl TaskLister for RecordingTaskLister {
     fn list_live(
         &self,
-        agent_id: String,
+        user_id: String,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Vec<TaskListItem>, TaskError>> + Send + '_>,
     > {
         let seen = Arc::clone(&self.seen_agent_ids);
         Box::pin(async move {
-            seen.lock().unwrap().push(agent_id.clone());
+            seen.lock().unwrap().push(user_id.clone());
             Ok(vec![TaskListItem {
                 generation_id: "gen-task-1".into(),
                 interface_id: "mcp".into(),
-                agent_name: Some("Ada".into()),
-                description: format!("task for {agent_id}"),
+                user_name: Some("Ada".into()),
+                description: format!("task for {user_id}"),
                 estimated_turns: 4,
                 estimate_source: EstimateSource::Model,
                 registered_at: "2026-12-21T00:00:00Z".into(),
@@ -400,7 +400,7 @@ async fn dual_token_rejection_matrix_applies_to_mcp_and_sse_routes() {
             cookie: None,
         },
         AuthCase {
-            label: "mismatched agent_id on X-Id-Token",
+            label: "mismatched user_id on X-Id-Token",
             authz: Some(format!("Bearer {valid_access}")),
             id_tok: Some(mint_id(
                 ISSUER,
@@ -528,7 +528,7 @@ async fn create_agent_and_agent_events_route_are_removed() {
     let err_json = body_json(call_create).await;
     assert_eq!(err_json["error"]["code"], -32602);
 
-    // Old GET /v1/agents/{agent_id}/events route returns 404.
+    // Old GET /v1/agents/{user_id}/events route returns 404.
     let old_route = app
         .oneshot(
             Request::get("/v1/agents/alice/events")
@@ -702,13 +702,13 @@ async fn mcp_oauth_discovery_origin_guard_bola_and_send_prompt_streaming() {
         let cap = captured.lock().unwrap();
         assert_eq!(cap.len(), 1);
         let env = &cap[0];
-        assert_eq!(env["agentId"], "alice");
-        assert_eq!(env["agentName"], "Alice");
+        assert_eq!(env["userId"], "alice");
+        assert_eq!(env["userName"], "Alice");
         assert_eq!(env["generationId"], "gen-stream-1");
         assert_eq!(env["prompt"], "Hello Tessera!");
         assert!(env.get("messageId").is_none());
         assert!(env.get("messageText").is_none());
-        assert!(env.get("botId").is_none());
+        assert!(env.get("agentId").is_none());
         assert!(env.get("allowAgentPromptSetup").is_none());
         assert_eq!(env["sessionId"], "thread-42");
         assert_eq!(env["interfaceId"], "web");
@@ -935,10 +935,10 @@ async fn send_prompt_rejects_identity_spoofing_missing_scope_and_invalid_admissi
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
-    // Caller-supplied agentId and agentName rejected.
+    // Caller-supplied userId and userName rejected.
     for spoof in [
-        json!({ "prompt": "hi", "agentId": "bob" }),
-        json!({ "prompt": "hi", "agentName": "Mallory" }),
+        json!({ "prompt": "hi", "userId": "bob" }),
+        json!({ "prompt": "hi", "userName": "Mallory" }),
         json!({ "prompt": "   " }),
         json!({ "prompt": "hi", "sessionId": "   " }),
         json!({
@@ -1193,7 +1193,7 @@ async fn steer_generation_enforces_ownership_and_list_tasks_uses_verified_agent(
         .unwrap();
     assert_eq!(steer_forbidden.status(), StatusCode::FORBIDDEN);
 
-    // list_tasks rejects caller-supplied agentId.
+    // list_tasks rejects caller-supplied userId.
     let bad_tasks = app
         .clone()
         .oneshot(
@@ -1207,7 +1207,7 @@ async fn steer_generation_enforces_ownership_and_list_tasks_uses_verified_agent(
                         "method": "tools/call",
                         "params": {
                             "name": "list_tasks",
-                            "arguments": { "agentId": "bob" }
+                            "arguments": { "userId": "bob" }
                         }
                     })
                     .to_string(),
@@ -1219,7 +1219,7 @@ async fn steer_generation_enforces_ownership_and_list_tasks_uses_verified_agent(
     let bad_tasks_json = body_json(bad_tasks).await;
     assert_eq!(bad_tasks_json["result"]["isError"], true);
 
-    // list_tasks with no arguments queries strictly for verified agent_id ("alice").
+    // list_tasks with no arguments queries strictly for verified user_id ("alice").
     let tasks = app
         .oneshot(
             Request::post("/mcp")
@@ -1274,7 +1274,7 @@ async fn canonical_events_receives_send_prompt_replies_and_replays_last_event_id
     assert_eq!(
         outlet_id,
         streams
-            .ensure_for_agent("alice", "alice", "mcp-client")
+            .ensure_for_user("alice", "alice", "mcp-client")
             .await
             .unwrap()
     );
@@ -1500,11 +1500,11 @@ async fn send_prompt_omits_agent_name_when_id_token_has_none_and_outlet_checks_a
     {
         let cap = captured.lock().unwrap();
         assert_eq!(cap.len(), 1);
-        assert_eq!(cap[0]["agentId"], "alice");
-        assert!(cap[0].get("agentName").is_none());
+        assert_eq!(cap[0]["userId"], "alice");
+        assert!(cap[0].get("userName").is_none());
     }
 
-    // Same (sub, client_id) but different registered agent_id must be rejected on explicit outlet route.
+    // Same (sub, client_id) but different registered user_id must be rejected on explicit outlet route.
     let mismatched_agent_outlet = streams
         .register("other-agent", "alice", "mcp-client")
         .await
@@ -1664,7 +1664,7 @@ async fn live_sse_endpoints_replay_history_skip_idle_polls_and_wake_on_publish()
 
     // Pre-populate both canonical and explicit outlets.
     let canon_outlet = streams
-        .ensure_for_agent("alice-idle", "alice-idle", "mcp-client")
+        .ensure_for_user("alice-idle", "alice-idle", "mcp-client")
         .await
         .unwrap();
     let explicit_outlet = streams
@@ -1800,7 +1800,7 @@ async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
     let sse_access = test_token("alice-sp-sse", "mcp-client", SCOPES);
     let sse_id = test_id_token("alice-sp-sse", "mcp-client", Some("Alice"), None);
     let sse_outlet = streams
-        .ensure_for_agent("alice-sp-sse", "alice-sp-sse", "mcp-client")
+        .ensure_for_user("alice-sp-sse", "alice-sp-sse", "mcp-client")
         .await
         .unwrap();
     let sse_resp = app
@@ -1873,7 +1873,7 @@ async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
     let json_access = test_token("alice-sp-json", "mcp-client", SCOPES);
     let json_id = test_id_token("alice-sp-json", "mcp-client", Some("Alice"), None);
     let json_outlet = streams
-        .ensure_for_agent("alice-sp-json", "alice-sp-json", "mcp-client")
+        .ensure_for_user("alice-sp-json", "alice-sp-json", "mcp-client")
         .await
         .unwrap();
     let json_app = app.clone();

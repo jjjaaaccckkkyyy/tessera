@@ -204,8 +204,8 @@ async fn openid_configuration(State(core): State<Arc<AuthCore>>) -> Response {
             "iat",
             "nonce",
             "name",
-            "agent_id",
-            "agent_name"
+            "user_id",
+            "user_name"
         ],
     });
     (StatusCode::OK, Json(body)).into_response()

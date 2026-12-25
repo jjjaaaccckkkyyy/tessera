@@ -69,13 +69,13 @@ impl ScriptedLister {
 impl TaskLister for ScriptedLister {
     fn list_live(
         &self,
-        agent_id: String,
+        user_id: String,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<TaskListItem>, TaskError>> + Send + '_>>
     {
         let calls = Arc::clone(&self.calls);
         let answer = self.answer.lock().unwrap().clone();
         Box::pin(async move {
-            calls.lock().unwrap().push(agent_id);
+            calls.lock().unwrap().push(user_id);
             answer.map_err(TaskError::Unavailable)
         })
     }
@@ -112,7 +112,7 @@ fn item(generation_id: &str, registered_at: &str) -> TaskListItem {
     TaskListItem {
         generation_id: generation_id.into(),
         interface_id: "web".into(),
-        agent_name: Some("Atlas".into()),
+        user_name: Some("Atlas".into()),
         description: "triage inbox".into(),
         estimated_turns: 5,
         estimate_source: EstimateSource::Model,
@@ -222,7 +222,7 @@ async fn list_tasks_rejects_caller_supplied_agent_id() {
         .call_list_tasks(
             Some(&access_token("sub-agent-7", SCOPES)),
             Some(&id_token("sub-agent-7")),
-            json!({"agentId": "other-agent"}),
+            json!({"userId": "other-agent"}),
         )
         .await;
     assert_eq!(status, StatusCode::OK);

@@ -551,8 +551,7 @@ mod tests {
                             "arguments": {
                                 "user_id": "user-mallory",
                                 "sub": "user-mallory",
-                                "agent_id": "bot-evil",
-                                "bot_id": "bot-evil"
+                                "agent_id": "bot-evil"
                             },
                             "_meta": tessera_core::mcp_protocol::build_request_meta(
                                 "2026-07-28",

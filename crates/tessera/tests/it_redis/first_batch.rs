@@ -69,7 +69,7 @@ fn generation_config() -> GenerationConfig {
 
 fn envelope(generation_id: &str, model: &str) -> tessera::envelope::Envelope {
     let wire = serde_json::json!({
-        "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
+        "v": 1, "userId": "agent-task", "userName": "Atlas", "interfaceId": "web",
         "prompt": "triage everything, then report back",
         "generationId": generation_id,
         "queuedAt": "2026-11-20T00:00:00.000Z",
@@ -79,7 +79,7 @@ fn envelope(generation_id: &str, model: &str) -> tessera::envelope::Envelope {
 }
 fn task_envelope(generation_id: &str) -> tessera::envelope::Envelope {
     let wire = serde_json::json!({
-        "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
+        "v": 1, "userId": "agent-task", "userName": "Atlas", "interfaceId": "web",
         "prompt": "triage everything, then report back",
         "generationId": generation_id,
         "queuedAt": "2026-11-20T00:00:00.000Z",
@@ -286,7 +286,7 @@ async fn one_agents_list_never_joins_anothers_entries() {
     let registry = TaskRegistry::new(redis().await, keys.clone(), knobs());
     let wire = |agent: &str, generation_id: &str| {
         let wire = serde_json::json!({
-            "v": 1, "agentId": agent, "interfaceId": "web",
+            "v": 1, "userId": agent, "interfaceId": "web",
             "prompt": "hi", "generationId": generation_id,
             "queuedAt": "2026-11-20T00:00:00.000Z",
         });
@@ -338,7 +338,7 @@ fn keyless_search() -> tessera::generation::SearchConfig {
 
 fn search_envelope(generation_id: &str, model: &str) -> tessera::envelope::Envelope {
     let wire = serde_json::json!({
-        "v": 1, "agentId": "agent-task", "agentName": "Atlas", "interfaceId": "web",
+        "v": 1, "userId": "agent-task", "userName": "Atlas", "interfaceId": "web",
         "prompt": "search before registering",
         "generationId": generation_id,
         "queuedAt": "2026-11-20T00:00:00.000Z",

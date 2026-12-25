@@ -57,17 +57,17 @@ impl Harness {
         }
     }
 
-    fn envelope(&self, generation_id: &str, agent_name: Option<&str>) -> Envelope {
+    fn envelope(&self, generation_id: &str, user_name: Option<&str>) -> Envelope {
         let mut wire = serde_json::json!({
             "v": 1,
-            "agentId": "agent-7",
+            "userId": "agent-7",
             "interfaceId": "web",
             "prompt": "hi",
             "generationId": generation_id,
             "queuedAt": "2026-11-18T10:00:00.000Z"
         });
-        if let Some(name) = agent_name {
-            wire["agentName"] = name.into();
+        if let Some(name) = user_name {
+            wire["userName"] = name.into();
         }
         validate_envelope(&wire, &it_support::inference().default_route)
             .expect("the fixture is valid")
@@ -232,7 +232,7 @@ async fn the_register_upsert_writes_the_hash_ttls_and_the_index() {
     let hash = h.hash("agent-7", "msg-1").await;
     assert_eq!(hash["generationId"], "msg-1");
     assert_eq!(hash["interfaceId"], "web");
-    assert_eq!(hash["agentName"], "Atlas");
+    assert_eq!(hash["userName"], "Atlas");
     assert_eq!(hash["description"], "write the report");
     assert_eq!(hash["estimatedTurns"], "5");
     assert_eq!(hash["estimateSource"], "model");
@@ -436,7 +436,7 @@ async fn list_returns_newest_first_capped_at_list_max() {
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].generation_id, "msg-3");
     assert_eq!(listed[1].generation_id, "msg-2");
-    assert_eq!(listed[0].agent_name.as_deref(), Some("Atlas"));
+    assert_eq!(listed[0].user_name.as_deref(), Some("Atlas"));
     h.teardown().await;
 }
 
@@ -674,7 +674,7 @@ async fn entries_without_agent_name_list_with_none() {
     registry.write(&env, &registration(None)).await.unwrap();
     let listed = registry.list(&env).await.unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].agent_name, None);
+    assert_eq!(listed[0].user_name, None);
     assert_eq!(listed[0].interface_id, "web");
     h.teardown().await;
 }

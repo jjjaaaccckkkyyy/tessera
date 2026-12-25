@@ -403,7 +403,7 @@ async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
     let streams = Streams::memory();
 
     let err = streams
-        .ensure_for_agent("", "sub-1", "client-a")
+        .ensure_for_user("", "sub-1", "client-a")
         .await
         .unwrap_err();
     assert!(matches!(
@@ -412,7 +412,7 @@ async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
     ));
 
     let err = streams
-        .ensure_for_agent("agent-1", "", "")
+        .ensure_for_user("agent-1", "", "")
         .await
         .unwrap_err();
     assert!(matches!(
@@ -425,7 +425,7 @@ async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
     for _ in 0..16 {
         let s = streams.clone();
         joins.push(tokio::spawn(async move {
-            s.ensure_for_agent("agent-1", "sub-1", "client-a")
+            s.ensure_for_user("agent-1", "sub-1", "client-a")
                 .await
                 .unwrap()
         }));
@@ -439,7 +439,7 @@ async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
 
     assert_eq!(
         streams
-            .ensure_for_agent("agent-1", "sub-1", "client-a")
+            .ensure_for_user("agent-1", "sub-1", "client-a")
             .await
             .unwrap(),
         primary
@@ -470,19 +470,19 @@ async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
     );
 
     let other_agent = streams
-        .ensure_for_agent("agent-2", "sub-1", "client-a")
+        .ensure_for_user("agent-2", "sub-1", "client-a")
         .await
         .unwrap();
     let other_sub = streams
-        .ensure_for_agent("agent-1", "sub-2", "client-a")
+        .ensure_for_user("agent-1", "sub-2", "client-a")
         .await
         .unwrap();
     let other_client = streams
-        .ensure_for_agent("agent-1", "sub-1", "client-b")
+        .ensure_for_user("agent-1", "sub-1", "client-b")
         .await
         .unwrap();
     let client_creds = streams
-        .ensure_for_agent("agent-1", "", "confidential-client")
+        .ensure_for_user("agent-1", "", "confidential-client")
         .await
         .unwrap();
     let gen_outlet = streams
@@ -491,8 +491,8 @@ async fn ensure_for_agent_is_idempotent_isolated_and_validates_inputs() {
         .unwrap();
 
     // Length-prefixed hashing prevents concatenation collisions.
-    let split_a = streams.ensure_for_agent("a", "bc", "d").await.unwrap();
-    let split_b = streams.ensure_for_agent("ab", "c", "d").await.unwrap();
+    let split_a = streams.ensure_for_user("a", "bc", "d").await.unwrap();
+    let split_b = streams.ensure_for_user("ab", "c", "d").await.unwrap();
     assert_ne!(split_a, split_b);
 
     let all: HashSet<_> = [
@@ -636,7 +636,7 @@ async fn open_delta_publisher_validates_owner_streams_deltas_without_durable_wri
         Some(&TransportError::StreamNotFound)
     );
 
-    // Rejects empty outletId and empty agent_id.
+    // Rejects empty outletId and empty user_id.
     let err = streams
         .open_delta_publisher("", "agent-1")
         .await

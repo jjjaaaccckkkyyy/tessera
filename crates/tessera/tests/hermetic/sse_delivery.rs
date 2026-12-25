@@ -32,7 +32,7 @@ fn sse_wire(outlet_id: Option<&str>) -> Value {
     }
     json!({
         "v": 1,
-        "agentId": "agent-sse",
+        "userId": "agent-sse",
         "interfaceId": "web",
         "outlet": outlet,
         "prompt": "hello",
@@ -67,7 +67,7 @@ async fn open_sse(registry: &OutletRegistry, env: &Envelope) -> Result<OutletStr
     registry
         .open_stream(
             StreamOpen {
-                agent_id: env.agent_id().to_owned(),
+                user_id: env.user_id().to_owned(),
                 session_id: env.session_id().to_owned(),
                 interface_id: env.interface_id().to_owned(),
                 attempt_id: "attempt-1".into(),
@@ -166,7 +166,7 @@ async fn streaming_outlet_sends_plans_and_reply_without_ever_calling_http_callba
 
     let reporter = PlanReporter::new(
         stream.emitter(),
-        env.agent_id(),
+        env.user_id(),
         env.interface_id(),
         env.generation_id(),
         "attempt-1",
@@ -227,7 +227,7 @@ async fn tool_round_emits_tool_events_even_when_report_plan_is_disabled() {
     let stream = open_sse(&reg, &env).await.unwrap();
     let reporter = PlanReporter::new(
         stream.emitter(),
-        env.agent_id(),
+        env.user_id(),
         env.interface_id(),
         env.generation_id(),
         "attempt-1",
@@ -294,7 +294,7 @@ async fn tool_round_populates_builtin_details_and_omits_mcp_and_blocked_details(
     let stream = open_sse(&reg, &env).await.unwrap();
     let reporter = PlanReporter::new(
         stream.emitter(),
-        env.agent_id(),
+        env.user_id(),
         env.interface_id(),
         env.generation_id(),
         "attempt-details",
@@ -608,7 +608,7 @@ async fn callback_outlet_continues_working_for_callback_paths() {
 
     let wire = json!({
         "v": 1,
-        "agentId": "agent-sse",
+        "userId": "agent-sse",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
         "prompt": "hello",
@@ -619,7 +619,7 @@ async fn callback_outlet_continues_working_for_callback_paths() {
     let stream = reg
         .open_stream(
             StreamOpen {
-                agent_id: env.agent_id().to_owned(),
+                user_id: env.user_id().to_owned(),
                 session_id: env.session_id().to_owned(),
                 interface_id: env.interface_id().to_owned(),
                 attempt_id: "attempt-1".into(),
@@ -636,7 +636,7 @@ async fn callback_outlet_continues_working_for_callback_paths() {
 
     let reporter = PlanReporter::new(
         stream.emitter(),
-        env.agent_id(),
+        env.user_id(),
         env.interface_id(),
         env.generation_id(),
         "attempt-1",

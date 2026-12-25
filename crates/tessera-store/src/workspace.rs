@@ -2,11 +2,11 @@
 //! `(pk: S, sk: S)` with zero extra tables, plus a matching in-memory backend.
 //!
 //! Partition keys (all prefixed with `Keys::prefix()`):
-//! - `{prefix}ws:bots:{agent_id}` (`sk = bot_id`)
-//! - `{prefix}ws:threads:{agent_id}` (`sk = thread_id`)
-//! - `{prefix}ws:thread-meta:{agent_id}:{thread_id}` (`sk = generation_id`)
-//! - `{prefix}ws:routines:{agent_id}` (`sk = routine_id`)
-//! - `{prefix}ws:routine-index` (`sk = "{agent_id}#{routine_id}"`)
+//! - `{prefix}ws:agents:{user_id}` (`sk = agent_id`)
+//! - `{prefix}ws:threads:{user_id}` (`sk = thread_id`)
+//! - `{prefix}ws:thread-meta:{user_id}:{thread_id}` (`sk = generation_id`)
+//! - `{prefix}ws:routines:{user_id}` (`sk = routine_id`)
+//! - `{prefix}ws:routine-index` (`sk = "{user_id}#{routine_id}"`)
 //!
 //! Using `sk = generation_id` for `thread-meta` keeps `get_message_meta` and
 //! `update_message_settled` O(1) without a secondary index, while
@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use tessera_core::keys::Keys;
 use tessera_core::workspace::{
-    BotRecord, GenerationStatus, MessageUsage, RoutineRecord, ThreadMessageMeta, ThreadRecord,
-    ToolCallSummary, starter_bots,
+    AgentRecord, GenerationStatus, MessageUsage, RoutineRecord, ThreadMessageMeta, ThreadRecord,
+    ToolCallSummary, starter_agents,
 };
 
 use crate::ddb::attr_s;
@@ -50,7 +50,7 @@ pub enum WorkspaceStoreError {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RoutineIndexEntry {
-    agent_id: String,
+    user_id: String,
     routine_id: String,
     next_run_at_ms: u64,
     enabled: bool,
@@ -58,7 +58,7 @@ struct RoutineIndexEntry {
 
 #[derive(Default)]
 struct MemState {
-    bots: HashMap<String, HashMap<String, BotRecord>>,
+    bots: HashMap<String, HashMap<String, AgentRecord>>,
     threads: HashMap<String, HashMap<String, ThreadRecord>>,
     thread_meta: HashMap<String, HashMap<String, ThreadMessageMeta>>,
     routines: HashMap<String, HashMap<String, RoutineRecord>>,
@@ -106,40 +106,40 @@ impl WorkspaceStore {
         &self.keys
     }
 
-    pub fn bots_pk(&self, agent_id: &str) -> String {
-        format!("{}ws:bots:{agent_id}", self.keys.prefix())
+    pub fn agents_pk(&self, user_id: &str) -> String {
+        format!("{}ws:agents:{user_id}", self.keys.prefix())
     }
 
-    pub fn threads_pk(&self, agent_id: &str) -> String {
-        format!("{}ws:threads:{agent_id}", self.keys.prefix())
+    pub fn threads_pk(&self, user_id: &str) -> String {
+        format!("{}ws:threads:{user_id}", self.keys.prefix())
     }
 
-    pub fn thread_meta_pk(&self, agent_id: &str, thread_id: &str) -> String {
-        format!(
-            "{}ws:thread-meta:{agent_id}:{thread_id}",
-            self.keys.prefix()
-        )
+    pub fn thread_meta_pk(&self, user_id: &str, thread_id: &str) -> String {
+        format!("{}ws:thread-meta:{user_id}:{thread_id}", self.keys.prefix())
     }
 
-    pub fn routines_pk(&self, agent_id: &str) -> String {
-        format!("{}ws:routines:{agent_id}", self.keys.prefix())
+    pub fn routines_pk(&self, user_id: &str) -> String {
+        format!("{}ws:routines:{user_id}", self.keys.prefix())
     }
 
     pub fn routine_index_pk(&self) -> String {
         format!("{}ws:routine-index", self.keys.prefix())
     }
 
-    pub fn routine_index_sk(agent_id: &str, routine_id: &str) -> String {
-        format!("{agent_id}#{routine_id}")
+    pub fn routine_index_sk(user_id: &str, routine_id: &str) -> String {
+        format!("{user_id}#{routine_id}")
     }
 
     // -----------------------------------------------------------------------
     // Bots
     // -----------------------------------------------------------------------
 
-    /// Lists all bots owned by `agent_id`, sorted by `(created_at_ms, handle)`.
-    pub async fn list_bots(&self, agent_id: &str) -> Result<Vec<BotRecord>, WorkspaceStoreError> {
-        let pk = self.bots_pk(agent_id);
+    /// Lists all bots owned by `user_id`, sorted by `(created_at_ms, handle)`.
+    pub async fn list_agents(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<AgentRecord>, WorkspaceStoreError> {
+        let pk = self.agents_pk(user_id);
         let mut bots = match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
@@ -150,36 +150,36 @@ impl WorkspaceStore {
                     .unwrap_or_default()
             }
             Backend::Dynamo { client, table_name } => {
-                query_all_payloads::<BotRecord>(client, table_name, &pk).await?
+                query_all_payloads::<AgentRecord>(client, table_name, &pk).await?
             }
         };
         bots.sort_by(|a, b| (a.created_at_ms, &a.handle).cmp(&(b.created_at_ms, &b.handle)));
         Ok(bots)
     }
 
-    pub async fn get_bot(
+    pub async fn get_agent(
         &self,
+        user_id: &str,
         agent_id: &str,
-        bot_id: &str,
-    ) -> Result<Option<BotRecord>, WorkspaceStoreError> {
-        let pk = self.bots_pk(agent_id);
+    ) -> Result<Option<AgentRecord>, WorkspaceStoreError> {
+        let pk = self.agents_pk(user_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
-                Ok(guard.bots.get(&pk).and_then(|m| m.get(bot_id)).cloned())
+                Ok(guard.bots.get(&pk).and_then(|m| m.get(agent_id)).cloned())
             }
             Backend::Dynamo { client, table_name } => {
-                get_payload(client, table_name, &pk, bot_id).await
+                get_payload(client, table_name, &pk, agent_id).await
             }
         }
     }
 
-    pub async fn put_bot(
+    pub async fn put_agent(
         &self,
-        agent_id: &str,
-        bot: &BotRecord,
+        user_id: &str,
+        bot: &AgentRecord,
     ) -> Result<(), WorkspaceStoreError> {
-        let pk = self.bots_pk(agent_id);
+        let pk = self.agents_pk(user_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
@@ -187,71 +187,71 @@ impl WorkspaceStore {
                     .bots
                     .entry(pk)
                     .or_default()
-                    .insert(bot.bot_id.clone(), bot.clone());
+                    .insert(bot.agent_id.clone(), bot.clone());
                 Ok(())
             }
             Backend::Dynamo { client, table_name } => {
-                put_payload(client, table_name, &pk, &bot.bot_id, bot).await
+                put_payload(client, table_name, &pk, &bot.agent_id, bot).await
             }
         }
     }
 
-    pub async fn delete_bot(
+    pub async fn delete_agent(
         &self,
+        user_id: &str,
         agent_id: &str,
-        bot_id: &str,
     ) -> Result<(), WorkspaceStoreError> {
-        let pk = self.bots_pk(agent_id);
+        let pk = self.agents_pk(user_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
                 if let Some(map) = guard.bots.get_mut(&pk) {
-                    map.remove(bot_id);
+                    map.remove(agent_id);
                 }
                 Ok(())
             }
             Backend::Dynamo { client, table_name } => {
-                delete_item(client, table_name, &pk, bot_id).await
+                delete_item(client, table_name, &pk, agent_id).await
             }
         }
     }
 
-    /// Idempotently seeds the 3 starter bots for `agent_id` **only when the
+    /// Idempotently seeds the 3 starter bots for `user_id` **only when the
     /// user currently has 0 bots**.
     ///
     /// Existing bots are never overwritten, and deleting a starter bot after
     /// seeding will not resurrect it on subsequent calls.
     pub async fn seed_starter_bots(
         &self,
-        agent_id: &str,
+        user_id: &str,
         now_ms: u64,
-    ) -> Result<Vec<BotRecord>, WorkspaceStoreError> {
-        let pk = self.bots_pk(agent_id);
+    ) -> Result<Vec<AgentRecord>, WorkspaceStoreError> {
+        let pk = self.agents_pk(user_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
                 let map = guard.bots.entry(pk).or_default();
                 if map.is_empty() {
-                    for bot in starter_bots(now_ms) {
-                        map.insert(bot.bot_id.clone(), bot);
+                    for bot in starter_agents(now_ms) {
+                        map.insert(bot.agent_id.clone(), bot);
                     }
                 }
-                let mut out: Vec<BotRecord> = map.values().cloned().collect();
+                let mut out: Vec<AgentRecord> = map.values().cloned().collect();
                 out.sort_by(|a, b| (a.created_at_ms, &a.handle).cmp(&(b.created_at_ms, &b.handle)));
                 Ok(out)
             }
             Backend::Dynamo { client, table_name } => {
-                let existing = self.list_bots(agent_id).await?;
+                let existing = self.list_agents(user_id).await?;
                 if !existing.is_empty() {
                     return Ok(existing);
                 }
-                for bot in starter_bots(now_ms) {
+                for bot in starter_agents(now_ms) {
                     let payload = encode_json(&bot)?;
                     let res = client
                         .put_item()
                         .table_name(table_name)
                         .item("pk", AttributeValue::S(pk.clone()))
-                        .item("sk", AttributeValue::S(bot.bot_id.clone()))
+                        .item("sk", AttributeValue::S(bot.agent_id.clone()))
                         .item("payload", AttributeValue::S(payload))
                         .condition_expression(
                             "attribute_not_exists(pk) AND attribute_not_exists(sk)",
@@ -264,7 +264,7 @@ impl WorkspaceStore {
                         Err(err) => return Err(WorkspaceStoreError::Unavailable(err.to_string())),
                     }
                 }
-                self.list_bots(agent_id).await
+                self.list_agents(user_id).await
             }
         }
     }
@@ -273,13 +273,13 @@ impl WorkspaceStore {
     // Threads
     // -----------------------------------------------------------------------
 
-    /// Lists all threads owned by `agent_id`, newest
+    /// Lists all threads owned by `user_id`, newest
     /// `last_message_at_ms.unwrap_or(updated_at_ms)` first.
     pub async fn list_threads(
         &self,
-        agent_id: &str,
+        user_id: &str,
     ) -> Result<Vec<ThreadRecord>, WorkspaceStoreError> {
-        let pk = self.threads_pk(agent_id);
+        let pk = self.threads_pk(user_id);
         let mut threads = match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
@@ -303,10 +303,10 @@ impl WorkspaceStore {
 
     pub async fn get_thread(
         &self,
-        agent_id: &str,
+        user_id: &str,
         thread_id: &str,
     ) -> Result<Option<ThreadRecord>, WorkspaceStoreError> {
-        let pk = self.threads_pk(agent_id);
+        let pk = self.threads_pk(user_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
@@ -324,10 +324,10 @@ impl WorkspaceStore {
 
     pub async fn put_thread(
         &self,
-        agent_id: &str,
+        user_id: &str,
         thread: &ThreadRecord,
     ) -> Result<(), WorkspaceStoreError> {
-        let pk = self.threads_pk(agent_id);
+        let pk = self.threads_pk(user_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
@@ -347,11 +347,11 @@ impl WorkspaceStore {
     /// Deletes a thread and all persisted `thread-meta` entries for it.
     pub async fn delete_thread(
         &self,
-        agent_id: &str,
+        user_id: &str,
         thread_id: &str,
     ) -> Result<(), WorkspaceStoreError> {
-        let pk = self.threads_pk(agent_id);
-        let meta_pk = self.thread_meta_pk(agent_id, thread_id);
+        let pk = self.threads_pk(user_id);
+        let meta_pk = self.thread_meta_pk(user_id, thread_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
@@ -372,13 +372,13 @@ impl WorkspaceStore {
     /// existing thread using optimistic concurrency in DynamoDB.
     pub async fn touch_thread_preview(
         &self,
-        agent_id: &str,
+        user_id: &str,
         thread_id: &str,
         last_message_at_ms: u64,
         last_preview: Option<String>,
         updated_at_ms: u64,
     ) -> Result<(), WorkspaceStoreError> {
-        let pk = self.threads_pk(agent_id);
+        let pk = self.threads_pk(user_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
@@ -436,10 +436,10 @@ impl WorkspaceStore {
 
     pub async fn put_message_meta(
         &self,
-        agent_id: &str,
+        user_id: &str,
         meta: &ThreadMessageMeta,
     ) -> Result<(), WorkspaceStoreError> {
-        let pk = self.thread_meta_pk(agent_id, &meta.thread_id);
+        let pk = self.thread_meta_pk(user_id, &meta.thread_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
@@ -458,11 +458,11 @@ impl WorkspaceStore {
 
     pub async fn get_message_meta(
         &self,
-        agent_id: &str,
+        user_id: &str,
         thread_id: &str,
         generation_id: &str,
     ) -> Result<Option<ThreadMessageMeta>, WorkspaceStoreError> {
-        let pk = self.thread_meta_pk(agent_id, thread_id);
+        let pk = self.thread_meta_pk(user_id, thread_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
@@ -481,7 +481,7 @@ impl WorkspaceStore {
     #[allow(clippy::too_many_arguments)]
     pub async fn update_message_settled(
         &self,
-        agent_id: &str,
+        user_id: &str,
         thread_id: &str,
         generation_id: &str,
         status: GenerationStatus,
@@ -492,7 +492,7 @@ impl WorkspaceStore {
         usage: Option<MessageUsage>,
         settled_at_ms: u64,
     ) -> Result<(), WorkspaceStoreError> {
-        let pk = self.thread_meta_pk(agent_id, thread_id);
+        let pk = self.thread_meta_pk(user_id, thread_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
@@ -560,10 +560,10 @@ impl WorkspaceStore {
     /// `(created_at_ms, generation_id)`.
     pub async fn list_message_meta(
         &self,
-        agent_id: &str,
+        user_id: &str,
         thread_id: &str,
     ) -> Result<Vec<ThreadMessageMeta>, WorkspaceStoreError> {
-        let pk = self.thread_meta_pk(agent_id, thread_id);
+        let pk = self.thread_meta_pk(user_id, thread_id);
         let mut items = match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
@@ -587,12 +587,12 @@ impl WorkspaceStore {
     // Routines
     // -----------------------------------------------------------------------
 
-    /// Lists all routines owned by `agent_id`, sorted by `(created_at_ms, routine_id)`.
+    /// Lists all routines owned by `user_id`, sorted by `(created_at_ms, routine_id)`.
     pub async fn list_routines(
         &self,
-        agent_id: &str,
+        user_id: &str,
     ) -> Result<Vec<RoutineRecord>, WorkspaceStoreError> {
-        let pk = self.routines_pk(agent_id);
+        let pk = self.routines_pk(user_id);
         let mut routines = match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
@@ -614,10 +614,10 @@ impl WorkspaceStore {
 
     pub async fn get_routine(
         &self,
-        agent_id: &str,
+        user_id: &str,
         routine_id: &str,
     ) -> Result<Option<RoutineRecord>, WorkspaceStoreError> {
-        let pk = self.routines_pk(agent_id);
+        let pk = self.routines_pk(user_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
@@ -636,14 +636,14 @@ impl WorkspaceStore {
     /// Writes a routine and updates `{prefix}ws:routine-index` atomically.
     pub async fn put_routine(
         &self,
-        agent_id: &str,
+        user_id: &str,
         routine: &RoutineRecord,
     ) -> Result<(), WorkspaceStoreError> {
-        let pk = self.routines_pk(agent_id);
+        let pk = self.routines_pk(user_id);
         let idx_pk = self.routine_index_pk();
-        let idx_sk = Self::routine_index_sk(agent_id, &routine.routine_id);
+        let idx_sk = Self::routine_index_sk(user_id, &routine.routine_id);
         let idx_entry = RoutineIndexEntry {
-            agent_id: agent_id.to_owned(),
+            user_id: user_id.to_owned(),
             routine_id: routine.routine_id.clone(),
             next_run_at_ms: routine.next_run_at_ms,
             enabled: routine.enabled,
@@ -680,7 +680,7 @@ impl WorkspaceStore {
                     .table_name(table_name)
                     .item("pk", AttributeValue::S(idx_pk))
                     .item("sk", AttributeValue::S(idx_sk))
-                    .item("agent_id", AttributeValue::S(idx_entry.agent_id))
+                    .item("user_id", AttributeValue::S(idx_entry.user_id))
                     .item("routine_id", AttributeValue::S(idx_entry.routine_id))
                     .item(
                         "next_run_at_ms",
@@ -706,12 +706,12 @@ impl WorkspaceStore {
     /// Deletes a routine and its `{prefix}ws:routine-index` entry atomically.
     pub async fn delete_routine(
         &self,
-        agent_id: &str,
+        user_id: &str,
         routine_id: &str,
     ) -> Result<(), WorkspaceStoreError> {
-        let pk = self.routines_pk(agent_id);
+        let pk = self.routines_pk(user_id);
         let idx_pk = self.routine_index_pk();
-        let idx_sk = Self::routine_index_sk(agent_id, routine_id);
+        let idx_sk = Self::routine_index_sk(user_id, routine_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
@@ -748,8 +748,8 @@ impl WorkspaceStore {
     }
 
     /// Lists all enabled routines across all agents with
-    /// `next_run_at_ms <= now_ms`, returning `(agent_id, RoutineRecord)` pairs
-    /// sorted by `(next_run_at_ms, agent_id, routine_id)`.
+    /// `next_run_at_ms <= now_ms`, returning `(user_id, RoutineRecord)` pairs
+    /// sorted by `(next_run_at_ms, user_id, routine_id)`.
     pub async fn list_due_routines(
         &self,
         now_ms: u64,
@@ -762,7 +762,7 @@ impl WorkspaceStore {
                     if !entry.enabled || entry.next_run_at_ms > now_ms {
                         continue;
                     }
-                    let pk = self.routines_pk(&entry.agent_id);
+                    let pk = self.routines_pk(&entry.user_id);
                     if let Some(routine) = guard
                         .routines
                         .get(&pk)
@@ -770,7 +770,7 @@ impl WorkspaceStore {
                         && routine.enabled
                         && routine.next_run_at_ms <= now_ms
                     {
-                        out.push((entry.agent_id.clone(), routine.clone()));
+                        out.push((entry.user_id.clone(), routine.clone()));
                     }
                 }
                 out
@@ -785,11 +785,11 @@ impl WorkspaceStore {
                         continue;
                     }
                     if let Some(routine) =
-                        self.get_routine(&entry.agent_id, &entry.routine_id).await?
+                        self.get_routine(&entry.user_id, &entry.routine_id).await?
                         && routine.enabled
                         && routine.next_run_at_ms <= now_ms
                     {
-                        out.push((entry.agent_id, routine));
+                        out.push((entry.user_id, routine));
                     }
                 }
                 out
@@ -813,16 +813,16 @@ impl WorkspaceStore {
     /// advanced it.
     pub async fn advance_routine_tick(
         &self,
-        agent_id: &str,
+        user_id: &str,
         routine_id: &str,
         expected_next_run_at_ms: u64,
         new_next_run_at_ms: u64,
         last_run_at_ms: u64,
         last_generation_id: &str,
     ) -> Result<bool, WorkspaceStoreError> {
-        let pk = self.routines_pk(agent_id);
+        let pk = self.routines_pk(user_id);
         let idx_pk = self.routine_index_pk();
-        let idx_sk = Self::routine_index_sk(agent_id, routine_id);
+        let idx_sk = Self::routine_index_sk(user_id, routine_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
@@ -843,7 +843,7 @@ impl WorkspaceStore {
                 guard.routine_index.insert(
                     idx_sk,
                     RoutineIndexEntry {
-                        agent_id: agent_id.to_owned(),
+                        user_id: user_id.to_owned(),
                         routine_id: routine_id.to_owned(),
                         next_run_at_ms: new_next_run_at_ms,
                         enabled: true,
@@ -852,7 +852,7 @@ impl WorkspaceStore {
                 Ok(true)
             }
             Backend::Dynamo { client, table_name } => {
-                let Some(mut routine) = self.get_routine(agent_id, routine_id).await? else {
+                let Some(mut routine) = self.get_routine(user_id, routine_id).await? else {
                     return Ok(false);
                 };
                 if !routine.enabled || routine.next_run_at_ms != expected_next_run_at_ms {
@@ -864,7 +864,7 @@ impl WorkspaceStore {
                 routine.updated_at_ms = routine.updated_at_ms.max(last_run_at_ms);
 
                 let idx_entry = RoutineIndexEntry {
-                    agent_id: agent_id.to_owned(),
+                    user_id: user_id.to_owned(),
                     routine_id: routine_id.to_owned(),
                     next_run_at_ms: new_next_run_at_ms,
                     enabled: true,
@@ -895,7 +895,7 @@ impl WorkspaceStore {
                     .table_name(table_name)
                     .item("pk", AttributeValue::S(idx_pk))
                     .item("sk", AttributeValue::S(idx_sk))
-                    .item("agent_id", AttributeValue::S(idx_entry.agent_id))
+                    .item("user_id", AttributeValue::S(idx_entry.user_id))
                     .item("routine_id", AttributeValue::S(idx_entry.routine_id))
                     .item(
                         "next_run_at_ms",
@@ -1161,7 +1161,7 @@ mod tests {
             thread_id: id.to_owned(),
             title: format!("Thread {id}"),
             kind: ThreadKind::Group,
-            participant_bot_ids: vec!["bot-chief".to_owned(), "bot-builder".to_owned()],
+            participant_agent_ids: vec!["agent-chief".to_owned(), "agent-builder".to_owned()],
             max_handoff_hops: 3,
             created_at_ms: 100,
             updated_at_ms,
@@ -1175,9 +1175,9 @@ mod tests {
             generation_id: gen_id.to_owned(),
             root_generation_id: gen_id.to_owned(),
             thread_id: thread_id.to_owned(),
-            bot_id: "bot-chief".to_owned(),
-            bot_handle: "chief".to_owned(),
-            bot_name: "Chief of Staff".to_owned(),
+            agent_id: "agent-chief".to_owned(),
+            agent_handle: "chief".to_owned(),
+            agent_name: "Chief of Staff".to_owned(),
             prompt: "hello".to_owned(),
             reply_text: None,
             status: GenerationStatus::Queued,
@@ -1196,7 +1196,7 @@ mod tests {
         RoutineRecord {
             routine_id: id.to_owned(),
             name: format!("Routine {id}"),
-            bot_id: "bot-chief".to_owned(),
+            agent_id: "agent-chief".to_owned(),
             thread_id: "t-1".to_owned(),
             prompt: "status report".to_owned(),
             interval_secs: 300,
@@ -1215,18 +1215,22 @@ mod tests {
 
         let seeded_a = ws.seed_starter_bots("agent-a", 1_000).await.unwrap();
         assert_eq!(seeded_a.len(), 3);
-        assert!(ws.list_bots("agent-b").await.unwrap().is_empty());
+        assert!(ws.list_agents("agent-b").await.unwrap().is_empty());
 
         // Edit one starter bot and delete another; re-seeding must not overwrite or resurrect.
-        let mut edited = ws.get_bot("agent-a", "bot-chief").await.unwrap().unwrap();
+        let mut edited = ws
+            .get_agent("agent-a", "agent-chief")
+            .await
+            .unwrap()
+            .unwrap();
         edited.name = "Custom Chief".to_owned();
-        ws.put_bot("agent-a", &edited).await.unwrap();
-        ws.delete_bot("agent-a", "bot-builder").await.unwrap();
+        ws.put_agent("agent-a", &edited).await.unwrap();
+        ws.delete_agent("agent-a", "agent-builder").await.unwrap();
 
         let reseeded = ws.seed_starter_bots("agent-a", 2_000).await.unwrap();
         assert_eq!(reseeded.len(), 2);
         assert_eq!(
-            ws.get_bot("agent-a", "bot-chief")
+            ws.get_agent("agent-a", "agent-chief")
                 .await
                 .unwrap()
                 .unwrap()
@@ -1234,7 +1238,7 @@ mod tests {
             "Custom Chief"
         );
         assert!(
-            ws.get_bot("agent-a", "bot-builder")
+            ws.get_agent("agent-a", "agent-builder")
                 .await
                 .unwrap()
                 .is_none()
@@ -1244,7 +1248,7 @@ mod tests {
         let seeded_b = ws.seed_starter_bots("agent-b", 3_000).await.unwrap();
         assert_eq!(seeded_b.len(), 3);
         assert_eq!(
-            ws.get_bot("agent-b", "bot-chief")
+            ws.get_agent("agent-b", "agent-chief")
                 .await
                 .unwrap()
                 .unwrap()
@@ -1469,9 +1473,9 @@ mod tests {
             "generationId": "g-legacy",
             "rootGenerationId": "g-legacy",
             "threadId": "t-1",
-            "botId": "bot-1",
-            "botHandle": "chief",
-            "botName": "Chief",
+            "agentId": "bot-1",
+            "agentHandle": "chief",
+            "agentName": "Chief",
             "prompt": "hi",
             "replyText": "hello",
             "status": "delivered",

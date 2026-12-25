@@ -328,7 +328,7 @@ pub fn stale_bound(
 fn envelope_log_fields(envelope: &Envelope, delivery: u32) -> Vec<(&'static str, String)> {
     let mut fields = vec![
         ("generation_id", envelope.generation_id().to_owned()),
-        ("agent_id", envelope.agent_id().to_owned()),
+        ("user_id", envelope.user_id().to_owned()),
         ("session_id", envelope.session_id().to_owned()),
         ("interface_id", envelope.interface_id().to_owned()),
         ("outlet_service", envelope.outlet_service().to_owned()),
@@ -350,7 +350,7 @@ fn stream_open_for(envelope: &Envelope) -> StreamOpen {
     // correlate live delta/reasoning/tool frames with the owning generation.
     // `PlanReporter` still mints its own per-attempt UUID for plan events.
     StreamOpen {
-        agent_id: envelope.agent_id().to_owned(),
+        user_id: envelope.user_id().to_owned(),
         session_id: envelope.session_id().to_owned(),
         interface_id: envelope.interface_id().to_owned(),
         attempt_id: envelope.generation_id().to_owned(),
@@ -406,7 +406,7 @@ struct Pointer {
     bucket: String,
     key: String,
     generation_id: String,
-    agent_id: String,
+    user_id: String,
     interface_id: String,
     bytes: usize,
 }
@@ -429,7 +429,7 @@ fn parse_pointer(wire: &Value) -> Option<Pointer> {
             "bucket",
             "key",
             "generationId",
-            "agentId",
+            "userId",
             "interfaceId",
             "bytes",
         ]
@@ -450,7 +450,7 @@ fn parse_pointer(wire: &Value) -> Option<Pointer> {
         bucket: nonempty("bucket")?.to_owned(),
         key: nonempty("key")?.to_owned(),
         generation_id: nonempty("generationId")?.to_owned(),
-        agent_id: nonempty("agentId")?.to_owned(),
+        user_id: nonempty("userId")?.to_owned(),
         interface_id: nonempty("interfaceId")?.to_owned(),
         bytes: usize::try_from(bytes).ok()?,
     })
@@ -633,7 +633,7 @@ fn hydrate<R>(shared: &Shared<R>, bytes: &[u8], pointer: &Pointer) -> Option<Env
         }
     };
     if envelope.generation_id() != pointer.generation_id
-        || envelope.agent_id() != pointer.agent_id
+        || envelope.user_id() != pointer.user_id
         || envelope.interface_id() != pointer.interface_id
     {
         log::error!(
@@ -1055,7 +1055,7 @@ async fn run_generation<R: Responder>(
         }
     };
 
-    let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
+    let key = ContextKey::new(envelope.user_id(), envelope.session_id());
     let loaded_context = if envelope.is_system_task() {
         crate::context::LoadedContext::empty(key)
     } else {
@@ -1212,9 +1212,9 @@ fn failed_body(envelope: &Envelope, error: &str) -> CallbackBody {
                     .to_owned(),
             ),
         );
-        if let Some(bot_id) = envelope.bot_id() {
+        if let Some(agent_id) = envelope.agent_id() {
             body.extra
-                .insert("botId".into(), Value::String(bot_id.to_owned()));
+                .insert("agentId".into(), Value::String(agent_id.to_owned()));
         }
     }
     body

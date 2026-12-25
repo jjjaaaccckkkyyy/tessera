@@ -22,7 +22,7 @@ fn bundled_bodies_match_the_source_contract() {
         BUNDLED_TOOLS_GUIDE_TEMPLATE,
         "use web_fetch for api calls or fetching raw content directly.\nuse extract_document with a prompt to extract information from a web page, pdf, image, or text url using an llm.\nto create html use file_* tools"
     );
-    assert!(BUNDLED_IDENTITY_TEMPLATE.contains("{{agentName}}"));
+    assert!(BUNDLED_IDENTITY_TEMPLATE.contains("{{userName}}"));
     assert!(!BUNDLED_IDENTITY_TEMPLATE.contains("mindName"));
     assert!(!BUNDLED_IDENTITY_TEMPLATE.contains("archetype"));
     assert!(TOOL_GUIDANCE_BLOCK.contains("parallel"));
@@ -74,7 +74,7 @@ fn identity_renders_with_a_name_and_bare_without_one() {
 #[test]
 fn identity_stays_compatible_with_served_mind_templates() {
     // Langfuse-served bodies may still carry the old variables (prompts.md);
-    // they render against agentName with archetype always empty.
+    // they render against userName with archetype always empty.
     assert_eq!(
         render_identity(
             "You are {{mindName}}{{#archetype}}, a {{archetype}}{{/archetype}}.",

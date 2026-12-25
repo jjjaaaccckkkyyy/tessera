@@ -40,10 +40,10 @@ fn fast_knobs() -> StreamKnobs {
     }
 }
 
-fn make_body(agent_id: &str, generation_id: &str, reply_text: &str) -> CallbackBody {
+fn make_body(user_id: &str, generation_id: &str, reply_text: &str) -> CallbackBody {
     CallbackBody {
         v: 1,
-        agent_id: agent_id.into(),
+        user_id: user_id.into(),
         interface_id: "web".into(),
         generation_id: generation_id.into(),
         outcome: Outcome::Delivered,
@@ -53,10 +53,10 @@ fn make_body(agent_id: &str, generation_id: &str, reply_text: &str) -> CallbackB
     }
 }
 
-fn make_failed_body(agent_id: &str, generation_id: &str, err: &str) -> CallbackBody {
+fn make_failed_body(user_id: &str, generation_id: &str, err: &str) -> CallbackBody {
     CallbackBody {
         v: 1,
-        agent_id: agent_id.into(),
+        user_id: user_id.into(),
         interface_id: "web".into(),
         generation_id: generation_id.into(),
         outcome: Outcome::FailedDeterministic,
@@ -66,9 +66,9 @@ fn make_failed_body(agent_id: &str, generation_id: &str, err: &str) -> CallbackB
     }
 }
 
-fn make_plan(agent_id: &str, generation_id: &str, attempt_id: &str, text: &str) -> PlanEvent {
+fn make_plan(user_id: &str, generation_id: &str, attempt_id: &str, text: &str) -> PlanEvent {
     PlanEvent::new(
-        agent_id,
+        user_id,
         "web",
         generation_id,
         attempt_id,
@@ -483,7 +483,7 @@ fn open_for(
     envelope_report_plan: Option<bool>,
 ) -> StreamOpen {
     StreamOpen {
-        agent_id: "agent-1".into(),
+        user_id: "agent-1".into(),
         session_id: "sess-1".into(),
         interface_id: "web".into(),
         attempt_id: attempt_id.into(),

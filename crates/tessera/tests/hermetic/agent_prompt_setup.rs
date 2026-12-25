@@ -290,10 +290,10 @@ async fn armed_turn_injects_guidance_exposes_tool_saves_hides_next_round_and_act
 
     let wire1 = json!({
         "v": 1,
-        "agentId": "owner-1",
-        "agentName": "Atlas",
+        "userId": "owner-1",
+        "userName": "Atlas",
         "interfaceId": "web",
-        "botId": "bot-atlas",
+        "agentId": "bot-atlas",
         "allowAgentPromptSetup": true,
         "systemMessage": "You are Atlas (@atlas).\n\nRole: Concise research analyst.",
         "prompt": "Compare Q3 revenue trends",
@@ -420,10 +420,10 @@ async fn armed_turn_injects_guidance_exposes_tool_saves_hides_next_round_and_act
     let exporter_turn2 = MemoryExporter::default();
     let wire2 = json!({
         "v": 1,
-        "agentId": "owner-1",
-        "agentName": "Atlas",
+        "userId": "owner-1",
+        "userName": "Atlas",
         "interfaceId": "web",
-        "botId": "bot-atlas",
+        "agentId": "bot-atlas",
         "allowAgentPromptSetup": true,
         "systemMessage": "You are Atlas (@atlas).\n\nRole: Concise research analyst.",
         "prompt": "Follow up question",
@@ -492,29 +492,29 @@ async fn unarmed_turns_omit_guidance_and_tool() {
 
     let cases = vec![
         json!({
-            "v": 1, "agentId": "owner-1", "interfaceId": "web",
+            "v": 1, "userId": "owner-1", "interfaceId": "web",
             "allowAgentPromptSetup": true,
             "prompt": "hi", "generationId": "m-t86-u1",
             "queuedAt": "2026-12-24T00:00:00.000Z",
             "inference": [{"service": "openrouter", "model": "mock/ok"}],
         }),
         json!({
-            "v": 1, "agentId": "owner-1", "interfaceId": "web",
-            "botId": "bot-uninit", "allowAgentPromptSetup": false,
+            "v": 1, "userId": "owner-1", "interfaceId": "web",
+            "agentId": "bot-uninit", "allowAgentPromptSetup": false,
             "prompt": "hi", "generationId": "m-t86-u2",
             "queuedAt": "2026-12-24T00:00:00.000Z",
             "inference": [{"service": "openrouter", "model": "mock/ok"}],
         }),
         json!({
-            "v": 1, "agentId": "owner-1", "interfaceId": "web",
-            "botId": "bot-set", "allowAgentPromptSetup": true,
+            "v": 1, "userId": "owner-1", "interfaceId": "web",
+            "agentId": "bot-set", "allowAgentPromptSetup": true,
             "prompt": "hi", "generationId": "m-t86-u3",
             "queuedAt": "2026-12-24T00:00:00.000Z",
             "inference": [{"service": "openrouter", "model": "mock/ok"}],
         }),
         json!({
-            "v": 1, "agentId": "owner-1", "interfaceId": "web",
-            "botId": "bot-blank", "allowAgentPromptSetup": true,
+            "v": 1, "userId": "owner-1", "interfaceId": "web",
+            "agentId": "bot-blank", "allowAgentPromptSetup": true,
             "prompt": "hi", "generationId": "m-t86-u4",
             "queuedAt": "2026-12-24T00:00:00.000Z",
             "inference": [{"service": "openrouter", "model": "mock/ok"}],
@@ -580,8 +580,8 @@ async fn validation_error_returns_contract_text_and_keeps_tool_offered() {
     let store = AgentPromptStore::memory(tessera::keys::Keys::with_prefix("t86-val:"));
     let env = validate_envelope(
         &json!({
-            "v": 1, "agentId": "owner-1", "interfaceId": "web",
-            "botId": "bot-val", "allowAgentPromptSetup": true,
+            "v": 1, "userId": "owner-1", "interfaceId": "web",
+            "agentId": "bot-val", "allowAgentPromptSetup": true,
             "prompt": "hi", "generationId": "m-t86-val",
             "queuedAt": "2026-12-24T00:00:00.000Z",
             "inference": [{"service": "openrouter", "model": "mock/ok"}],
@@ -649,8 +649,8 @@ async fn already_initialized_race_returns_exact_error_and_hides_tool() {
     let store = start_mock_ddb(DdbUpdateMode::ConditionalCheckFailed).await;
     let env = validate_envelope(
         &json!({
-            "v": 1, "agentId": "owner-1", "interfaceId": "web",
-            "botId": "bot-race", "allowAgentPromptSetup": true,
+            "v": 1, "userId": "owner-1", "interfaceId": "web",
+            "agentId": "bot-race", "allowAgentPromptSetup": true,
             "prompt": "hi", "generationId": "m-t86-race",
             "queuedAt": "2026-12-24T00:00:00.000Z",
             "inference": [{"service": "openrouter", "model": "mock/ok"}],
@@ -728,8 +728,8 @@ async fn transient_store_error_fails_soft_and_keeps_setup_armed() {
     for gen_id in ["m-t86-tmp-1", "m-t86-tmp-2"] {
         let env = validate_envelope(
             &json!({
-                "v": 1, "agentId": "owner-1", "interfaceId": "web",
-                "botId": "bot-tmp", "allowAgentPromptSetup": true,
+                "v": 1, "userId": "owner-1", "interfaceId": "web",
+                "agentId": "bot-tmp", "allowAgentPromptSetup": true,
                 "prompt": "hi", "generationId": gen_id,
                 "queuedAt": "2026-12-24T00:00:00.000Z",
                 "inference": [{"service": "openrouter", "model": "mock/ok"}],
@@ -1160,14 +1160,14 @@ fn capture_outlet_registry() -> (OutletRegistry, Arc<Mutex<Vec<CallbackBody>>>) 
     (registry, bodies)
 }
 
-fn bg_envelope(gen_id: &str, bot_id: &str) -> Value {
+fn bg_envelope(gen_id: &str, agent_id: &str) -> Value {
     json!({
         "v": 1,
-        "agentId": "owner-1",
-        "agentName": "Nova",
+        "userId": "owner-1",
+        "userName": "Nova",
         "interfaceId": SYSTEM_INTERFACE_ID,
-        "sessionId": prompt_generation_session_id(bot_id),
-        "botId": bot_id,
+        "sessionId": prompt_generation_session_id(agent_id),
+        "agentId": agent_id,
         "allowAgentPromptSetup": false,
         "systemTask": "generate_agent_prompt",
         "systemMessage": "Name: Nova\nHandle: @nova\nRole: Security reviewer",
@@ -1278,7 +1278,7 @@ async fn background_generation_commits_prompt_sets_extra_skips_chat_stack_and_wr
             .is_empty()
     );
 
-    // Callback body carries systemTask, botId, agentPromptRevision and fallback text.
+    // Callback body carries systemTask, agentId, agentPromptRevision and fallback text.
     let settled = bodies.lock().unwrap().clone();
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].outcome, Outcome::Delivered);
@@ -1290,7 +1290,7 @@ async fn background_generation_commits_prompt_sets_extra_skips_chat_stack_and_wr
         settled[0].extra.get("systemTask"),
         Some(&json!("generate_agent_prompt"))
     );
-    assert_eq!(settled[0].extra.get("botId"), Some(&json!("bot-bg")));
+    assert_eq!(settled[0].extra.get("agentId"), Some(&json!("bot-bg")));
     assert_eq!(settled[0].extra.get("agentPromptRevision"), Some(&json!(2)));
 
     // Only `set_agent_prompt` offered; lean prompt stack omits chat core/persona/tools_guide/ambient.
@@ -1323,7 +1323,7 @@ async fn background_generation_commits_prompt_sets_extra_skips_chat_stack_and_wr
         "system task must not inject chat core/persona prompts"
     );
 
-    // Attempt trace carries sys:prompt-gen:{bot_id} and system interfaceId.
+    // Attempt trace carries sys:prompt-gen:{agent_id} and system interfaceId.
     let roots = exporter.roots("tessera.generation");
     assert_eq!(roots.len(), 1);
     assert_eq!(
@@ -1433,7 +1433,7 @@ async fn background_generation_without_tool_call_clears_pending_records_error_an
         settled[0].extra.get("systemTask"),
         Some(&json!("generate_agent_prompt"))
     );
-    assert_eq!(settled[0].extra.get("botId"), Some(&json!("bot-no-tool")));
+    assert_eq!(settled[0].extra.get("agentId"), Some(&json!("bot-no-tool")));
 }
 
 #[tokio::test]
@@ -1474,7 +1474,7 @@ async fn background_generation_superseded_short_circuits_without_llm_call() {
         reply.extra.get("systemTask"),
         Some(&json!("generate_agent_prompt"))
     );
-    assert_eq!(reply.extra.get("botId"), Some(&json!("bot-sup")));
+    assert_eq!(reply.extra.get("agentId"), Some(&json!("bot-sup")));
     assert_eq!(reply.extra.get("superseded"), Some(&json!(true)));
     assert_eq!(
         store.get("owner-1", "bot-sup").await.unwrap().body,
@@ -1585,11 +1585,11 @@ async fn direct_chat_does_not_arm_setup_while_fresh_generation_is_pending() {
     )
     .with_agent_prompts(store);
 
-    for (gen_id, bot_id) in [("m-chat-fresh", "bot-fresh"), ("m-chat-stale", "bot-stale")] {
+    for (gen_id, agent_id) in [("m-chat-fresh", "bot-fresh"), ("m-chat-stale", "bot-stale")] {
         let env = validate_envelope(
             &json!({
-                "v": 1, "agentId": "owner-1", "interfaceId": "web",
-                "botId": bot_id, "allowAgentPromptSetup": true,
+                "v": 1, "userId": "owner-1", "interfaceId": "web",
+                "agentId": agent_id, "allowAgentPromptSetup": true,
                 "prompt": "hi", "generationId": gen_id,
                 "queuedAt": "2026-12-24T00:00:00.000Z",
                 "inference": [{"service": "openrouter", "model": "mock/ok"}],
