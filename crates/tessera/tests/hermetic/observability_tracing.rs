@@ -1259,3 +1259,59 @@ fn masking_processor_quotes_all_system_reminders_even_when_mask_off_without_touc
         "tools description must remain untouched"
     );
 }
+
+#[test]
+fn thread_session_id_is_exported_without_user_prefix() {
+    use tessera::generation::ToolCallReport;
+
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), false, None);
+    let mut attempt_start = start("user-uuid-1");
+    attempt_start.session_id = "thr-e8b494de39144ace90df0704f19e5992";
+    let attempt = tracer.begin_attempt(&attempt_start);
+
+    let generation = attempt.start_generation("operator/default", "[]", &[]);
+    generation.finish_success("ok", Some(5), Some(3), GenerationAttribution::default());
+
+    let call = ToolCallReport {
+        tool: "memory_recall".into(),
+        call_id: Some("call-1".into()),
+        ok: true,
+        error: None,
+        latency_ms: 5,
+        started_at_ms: Some(1_700_000_000_000),
+        ended_at_ms: Some(1_700_000_000_005),
+        result_count: 1,
+        provider: None,
+        tier: None,
+        served_mode: None,
+        fetch: None,
+        input: Some(r#"{"query":"hi"}"#.into()),
+        shrink: None,
+        ask: None,
+        output: "{}".into(),
+        round_index: 0,
+    };
+    let round = attempt.start_tool_round();
+    attempt.record_tool_observation(&call, Some(&round));
+    round.end();
+    attempt.settle(delivered("ok"));
+    tracer.flush();
+
+    let expected = Some(Attr::String("thr-e8b494de39144ace90df0704f19e5992".into()));
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(attr(&roots[0], "session.id"), expected);
+    assert_eq!(
+        attr(&roots[0], "user.id"),
+        Some(Attr::String("user-uuid-1".into()))
+    );
+
+    let gens = exporter.roots(tessera::observability::INFERENCE_SPAN_NAME);
+    assert_eq!(gens.len(), 1);
+    assert_eq!(attr(&gens[0], "session.id"), expected);
+
+    let tools = exporter.roots(tessera::observability::TOOL_SPAN_NAME);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(attr(&tools[0], "session.id"), expected);
+}

@@ -446,7 +446,11 @@ impl Tracer {
         if let Some(system_message) = start.system_message {
             input.insert("systemMessage".into(), Value::String(system_message.into()));
         }
-        let session = format!("{}:{}", start.user_id, start.session_id);
+        let session = if start.session_id.starts_with("thr-") {
+            start.session_id.to_owned()
+        } else {
+            format!("{}:{}", start.user_id, start.session_id)
+        };
         let mut attributes = vec![
             KeyValue::new("session.id", session.clone()),
             KeyValue::new("session_id", start.session_id.to_owned()),
