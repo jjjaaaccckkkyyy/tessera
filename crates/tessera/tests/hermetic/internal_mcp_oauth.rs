@@ -102,6 +102,7 @@ fn build_test_app(public_url: &str, issuer_url: &str, jwks: &Value) -> Router {
         required_scope: DEFAULT_REQUIRED_SCOPE.to_owned(),
         allowed_origins: Vec::new(),
         verifier,
+        memory: None,
         shutdown: CancellationToken::new(),
     })
 }

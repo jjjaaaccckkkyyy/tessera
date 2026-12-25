@@ -1,6 +1,7 @@
 //! Stateless OAuth-protected internal MCP Streamable HTTP resource server.
 
 pub mod config;
+pub mod memory;
 pub mod run;
 
 use std::sync::Arc;
@@ -24,6 +25,10 @@ use tokio_util::sync::CancellationToken;
 
 pub use config::{DEFAULT_INTERNAL_MCP_PORT, InternalMcpArgs, InternalMcpConfig};
 pub use run::run;
+
+use crate::memory::{
+    ForgetRequest, MemoryBackend, MemoryError, RecallRequest, StoreRequest, memory_tool_schemas,
+};
 
 pub const SUPPORTED_MCP_VERSIONS: &[&str] = SERVER_SUPPORTED_VERSIONS;
 pub const DEFAULT_REQUIRED_SCOPE: &str = "internal:tools";
@@ -66,6 +71,7 @@ pub struct InternalMcpDeps {
     pub required_scope: String,
     pub allowed_origins: Vec<String>,
     pub verifier: JwtVerifier,
+    pub memory: Option<Arc<dyn MemoryBackend>>,
     pub shutdown: CancellationToken,
 }
 
@@ -341,7 +347,7 @@ async fn mcp_post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
                     id,
                     finalize_cacheable_result(
                         era,
-                        tools_list_payload(),
+                        tools_list_payload(state.deps.memory.is_some()),
                         CATALOG_TTL_MS,
                         CacheScope::Public,
                         SERVER_NAME,
@@ -350,7 +356,9 @@ async fn mcp_post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
                 )),
             )
                 .into_response(),
-            "tools/call" => handle_tool_call(&caller, era, id, &req.params),
+            "tools/call" => {
+                handle_tool_call(&caller, era, id, &req.params, state.deps.memory.as_deref()).await
+            }
             "initialize" => (
                 StatusCode::NOT_FOUND,
                 Json(rpc_error(
@@ -412,10 +420,17 @@ async fn mcp_post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
 
     match req.method.as_str() {
         "ping" => (StatusCode::OK, Json(rpc_result(id, json!({})))).into_response(),
-        "tools/list" => {
-            (StatusCode::OK, Json(rpc_result(id, tools_list_payload()))).into_response()
+        "tools/list" => (
+            StatusCode::OK,
+            Json(rpc_result(
+                id,
+                tools_list_payload(state.deps.memory.is_some()),
+            )),
+        )
+            .into_response(),
+        "tools/call" => {
+            handle_tool_call(&caller, era, id, &req.params, state.deps.memory.as_deref()).await
         }
-        "tools/call" => handle_tool_call(&caller, era, id, &req.params),
         _ => (
             StatusCode::OK,
             Json(rpc_error(id, -32601, "Method not found")),
@@ -424,25 +439,28 @@ async fn mcp_post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     }
 }
 
-fn tools_list_payload() -> Value {
-    json!({
-        "tools": [{
-            "name": "whoami",
-            "description": "Return the verified OAuth user and agent identity for the current request",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }]
-    })
+fn tools_list_payload(has_memory: bool) -> Value {
+    let mut tools = vec![json!({
+        "name": "whoami",
+        "description": "Return the verified OAuth user and agent identity for the current request",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }
+    })];
+    if has_memory {
+        tools.extend(memory_tool_schemas());
+    }
+    json!({ "tools": tools })
 }
 
-fn handle_tool_call(
+async fn handle_tool_call(
     caller: &InternalCaller,
     era: ProtocolEra,
     id: Value,
     params: &Value,
+    memory: Option<&dyn MemoryBackend>,
 ) -> Response {
     let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
     match tool_name {
@@ -469,7 +487,85 @@ fn handle_tool_call(
             );
             (StatusCode::OK, Json(rpc_result(id, result))).into_response()
         }
+        "memory_store" | "memory_recall" | "memory_forget" => {
+            let Some(backend) = memory else {
+                return (StatusCode::OK, Json(rpc_error(id, -32602, "Unknown tool")))
+                    .into_response();
+            };
+            let empty_args = json!({});
+            let args = params.get("arguments").unwrap_or(&empty_args);
+            if tool_name == "memory_store" {
+                let outcome = match StoreRequest::parse(args) {
+                    Ok(req) => backend.store(caller, req).await,
+                    Err(e) => Err(e),
+                };
+                format_memory_result(era, id, outcome)
+            } else if tool_name == "memory_recall" {
+                let outcome = match RecallRequest::parse(args) {
+                    Ok(req) => backend.recall(caller, req).await,
+                    Err(e) => Err(e),
+                };
+                format_memory_result(era, id, outcome)
+            } else {
+                let outcome = match ForgetRequest::parse(args) {
+                    Ok(req) => backend.forget(caller, req).await,
+                    Err(e) => Err(e),
+                };
+                format_memory_result(era, id, outcome)
+            }
+        }
         _ => (StatusCode::OK, Json(rpc_error(id, -32602, "Unknown tool"))).into_response(),
+    }
+}
+
+fn format_memory_result<T: serde::Serialize>(
+    era: ProtocolEra,
+    id: Value,
+    outcome: Result<T, MemoryError>,
+) -> Response {
+    match outcome {
+        Ok(res) => match serde_json::to_value(res) {
+            Ok(body) => {
+                let result = finalize_result(
+                    era,
+                    json!({
+                        "content": [{ "type": "text", "text": body.to_string() }],
+                        "structuredContent": body,
+                        "isError": false
+                    }),
+                    SERVER_NAME,
+                    env!("CARGO_PKG_VERSION"),
+                );
+                (StatusCode::OK, Json(rpc_result(id, result))).into_response()
+            }
+            Err(e) => {
+                let result = finalize_result(
+                    era,
+                    json!({
+                        "content": [{ "type": "text", "text": format!("failed to serialize memory result: {e}") }],
+                        "isError": true
+                    }),
+                    SERVER_NAME,
+                    env!("CARGO_PKG_VERSION"),
+                );
+                (StatusCode::OK, Json(rpc_result(id, result))).into_response()
+            }
+        },
+        Err(MemoryError::InvalidInput(msg)) => {
+            (StatusCode::OK, Json(rpc_error(id, -32602, &msg))).into_response()
+        }
+        Err(MemoryError::Backend(msg)) => {
+            let result = finalize_result(
+                era,
+                json!({
+                    "content": [{ "type": "text", "text": msg }],
+                    "isError": true
+                }),
+                SERVER_NAME,
+                env!("CARGO_PKG_VERSION"),
+            );
+            (StatusCode::OK, Json(rpc_result(id, result))).into_response()
+        }
     }
 }
 
@@ -495,28 +591,237 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
     use axum::body::Body;
     use axum::http::{Method, Request};
     use tessera_auth::{Auth, test_auth_config, test_token_with_claims};
     use tower::ServiceExt;
 
-    #[tokio::test]
-    async fn whoami_returns_verified_user_and_agent_id_and_ignores_spoof_args() {
+    use crate::memory::{
+        BoxFuture, EntityRecord, FactRecord, ForgetResult, RecallResult, StoreResult, Visibility,
+    };
+
+    const RESOURCE_BASE: &str = "http://127.0.0.1:18093";
+    const ISSUER: &str = "https://tessera.test";
+
+    #[derive(Default)]
+    struct StubState {
+        last_caller: Option<InternalCaller>,
+        backend_error: Option<String>,
+    }
+
+    #[derive(Clone, Default)]
+    struct StubMemoryBackend {
+        state: Arc<Mutex<StubState>>,
+    }
+
+    impl StubMemoryBackend {
+        fn with_error(msg: &str) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(StubState {
+                    last_caller: None,
+                    backend_error: Some(msg.to_owned()),
+                })),
+            }
+        }
+
+        fn last_caller(&self) -> Option<InternalCaller> {
+            self.state.lock().unwrap().last_caller.clone()
+        }
+    }
+
+    impl MemoryBackend for StubMemoryBackend {
+        fn store<'a>(
+            &'a self,
+            caller: &'a InternalCaller,
+            req: StoreRequest,
+        ) -> BoxFuture<'a, Result<StoreResult, MemoryError>> {
+            let mut st = self.state.lock().unwrap();
+            st.last_caller = Some(caller.clone());
+            let err = st.backend_error.clone();
+            Box::pin(async move {
+                if let Some(msg) = err {
+                    return Err(MemoryError::Backend(msg));
+                }
+                Ok(StoreResult {
+                    fact_id: "fact:stub1".to_owned(),
+                    subject_slug: "jack".to_owned(),
+                    object_slug: "tessera".to_owned(),
+                    predicate: req.predicate,
+                    visibility: req.visibility,
+                    superseded_count: 0,
+                })
+            })
+        }
+
+        fn recall<'a>(
+            &'a self,
+            caller: &'a InternalCaller,
+            _req: RecallRequest,
+        ) -> BoxFuture<'a, Result<RecallResult, MemoryError>> {
+            let mut st = self.state.lock().unwrap();
+            st.last_caller = Some(caller.clone());
+            let err = st.backend_error.clone();
+            Box::pin(async move {
+                if let Some(msg) = err {
+                    return Err(MemoryError::Backend(msg));
+                }
+                Ok(RecallResult {
+                    entities: vec![EntityRecord {
+                        slug: "tessera".to_owned(),
+                        name: "Tessera".to_owned(),
+                        kind: "project".to_owned(),
+                        summary: "Agent platform".to_owned(),
+                        visibility: Visibility::Shared,
+                    }],
+                    facts: vec![FactRecord {
+                        fact_id: "fact:stub1".to_owned(),
+                        subject_slug: "jack".to_owned(),
+                        predicate: "builds".to_owned(),
+                        object_slug: "tessera".to_owned(),
+                        statement: "Jack builds Tessera".to_owned(),
+                        visibility: Visibility::Shared,
+                        valid_from: "2026-01-01T00:00:00+00:00".to_owned(),
+                        invalid_at: None,
+                    }],
+                })
+            })
+        }
+
+        fn forget<'a>(
+            &'a self,
+            caller: &'a InternalCaller,
+            req: ForgetRequest,
+        ) -> BoxFuture<'a, Result<ForgetResult, MemoryError>> {
+            let mut st = self.state.lock().unwrap();
+            st.last_caller = Some(caller.clone());
+            let err = st.backend_error.clone();
+            Box::pin(async move {
+                if let Some(msg) = err {
+                    return Err(MemoryError::Backend(msg));
+                }
+                Ok(ForgetResult {
+                    affected: 1,
+                    hard: req.hard,
+                })
+            })
+        }
+    }
+
+    fn test_app(memory: Option<Arc<dyn MemoryBackend>>) -> (Router, String) {
         let auth = Auth::memory(test_auth_config()).unwrap();
-        let resource_base = "http://127.0.0.1:18093";
-        let resource_url = format!("{resource_base}/mcp");
+        let resource_url = format!("{RESOURCE_BASE}/mcp");
         let verifier = JwtVerifier::from_jwks_value(
-            "https://tessera.test",
-            vec![resource_base.to_owned(), resource_url.clone()],
+            ISSUER,
+            vec![RESOURCE_BASE.to_owned(), resource_url.clone()],
             &auth.jwks_json(),
         )
         .unwrap();
         let app = build_router(InternalMcpDeps {
-            public_url: resource_base.to_owned(),
-            oauth_issuer_url: "https://tessera.test".to_owned(),
+            public_url: RESOURCE_BASE.to_owned(),
+            oauth_issuer_url: ISSUER.to_owned(),
             required_scope: DEFAULT_REQUIRED_SCOPE.to_owned(),
             allowed_origins: Vec::new(),
             verifier,
+            memory,
+            shutdown: CancellationToken::new(),
+        });
+        let token = test_token_with_claims(
+            "user-alice",
+            "tessera-worker",
+            &resource_url,
+            DEFAULT_REQUIRED_SCOPE,
+            Some("tessera-worker"),
+            Some("bot-123"),
+            120,
+        );
+        (app, token)
+    }
+
+    async fn call_mcp_full(
+        app: &Router,
+        token: &str,
+        era: &str,
+        method: &str,
+        tool_name: Option<&str>,
+        mut params: Value,
+    ) -> (StatusCode, HeaderMap, Value) {
+        if era == "2026-07-28" {
+            params["_meta"] = tessera_core::mcp_protocol::build_request_meta(era, "t", "1");
+        }
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("mcp-protocol-version", era);
+        if era == "2026-07-28" {
+            builder = builder.header("mcp-method", method);
+            if let Some(name) = tool_name {
+                builder = builder.header("mcp-name", name);
+            }
+        }
+        let req = builder
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": params,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, headers, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn call_mcp(
+        app: &Router,
+        token: &str,
+        era: &str,
+        method: &str,
+        tool_name: Option<&str>,
+        params: Value,
+    ) -> (StatusCode, Value) {
+        let (status, _, body) = call_mcp_full(app, token, era, method, tool_name, params).await;
+        (status, body)
+    }
+
+    fn valid_store_args() -> Value {
+        json!({
+            "subject": { "name": "Jack", "kind": "person" },
+            "predicate": "builds",
+            "object": { "name": "Tessera", "kind": "project" },
+            "statement": "Jack builds Tessera",
+            "user_id": "user-mallory",
+            "agent_id": "bot-evil"
+        })
+    }
+
+    #[tokio::test]
+    async fn whoami_returns_verified_user_and_agent_id_and_ignores_spoof_args() {
+        let auth = Auth::memory(test_auth_config()).unwrap();
+        let resource_url = format!("{RESOURCE_BASE}/mcp");
+        let verifier = JwtVerifier::from_jwks_value(
+            ISSUER,
+            vec![RESOURCE_BASE.to_owned(), resource_url.clone()],
+            &auth.jwks_json(),
+        )
+        .unwrap();
+        let app = build_router(InternalMcpDeps {
+            public_url: RESOURCE_BASE.to_owned(),
+            oauth_issuer_url: ISSUER.to_owned(),
+            required_scope: DEFAULT_REQUIRED_SCOPE.to_owned(),
+            allowed_origins: Vec::new(),
+            verifier,
+            memory: None,
             shutdown: CancellationToken::new(),
         });
 
@@ -533,46 +838,27 @@ mod tests {
                 agent_id,
                 120,
             );
-            let req = Request::builder()
-                .method(Method::POST)
-                .uri("/mcp")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header("mcp-protocol-version", "2026-07-28")
-                .header("mcp-method", "tools/call")
-                .header("mcp-name", "whoami")
-                .body(Body::from(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "whoami",
-                            "arguments": {
-                                "user_id": "user-mallory",
-                                "sub": "user-mallory",
-                                "agent_id": "bot-evil"
-                            },
-                            "_meta": tessera_core::mcp_protocol::build_request_meta(
-                                "2026-07-28",
-                                "t",
-                                "1",
-                            )
-                        }
-                    })
-                    .to_string(),
-                ))
-                .unwrap();
-            let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), expected_status);
+            let (status, headers, payload) = call_mcp_full(
+                &app,
+                &token,
+                "2026-07-28",
+                "tools/call",
+                Some("whoami"),
+                json!({
+                    "name": "whoami",
+                    "arguments": {
+                        "user_id": "user-mallory",
+                        "sub": "user-mallory",
+                        "agent_id": "bot-evil"
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(status, expected_status);
             if expected_status == StatusCode::UNAUTHORIZED {
-                assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
+                assert!(headers.contains_key(header::WWW_AUTHENTICATE));
                 continue;
             }
-            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-                .await
-                .unwrap();
-            let payload: Value = serde_json::from_slice(&bytes).unwrap();
             let body = &payload["result"]["structuredContent"];
             assert_eq!(body["userId"], "user-alice");
             assert_eq!(body["sub"], "user-alice");
@@ -580,5 +866,173 @@ mod tests {
             assert_eq!(body["clientId"], "tessera-worker");
             assert_eq!(body["actSub"], "tessera-worker");
         }
+    }
+
+    #[tokio::test]
+    async fn tools_list_toggles_memory_tools_and_preserves_public_cache_scope() {
+        let (app_no_mem, token) = test_app(None);
+        for era in ["2026-07-28", "2025-11-25"] {
+            let (status, payload) =
+                call_mcp(&app_no_mem, &token, era, "tools/list", None, json!({})).await;
+            assert_eq!(status, StatusCode::OK);
+            let names: Vec<&str> = payload["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, vec!["whoami"]);
+            if era == "2026-07-28" {
+                assert_eq!(payload["result"]["cacheScope"], "public");
+            }
+        }
+
+        let (app_mem, token) = test_app(Some(Arc::new(StubMemoryBackend::default())));
+        for era in ["2026-07-28", "2025-11-25"] {
+            let (status, payload) =
+                call_mcp(&app_mem, &token, era, "tools/list", None, json!({})).await;
+            assert_eq!(status, StatusCode::OK);
+            let names: Vec<&str> = payload["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                names,
+                vec!["whoami", "memory_store", "memory_recall", "memory_forget"]
+            );
+            if era == "2026-07-28" {
+                assert_eq!(payload["result"]["cacheScope"], "public");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_tools_work_in_both_eras_and_use_verified_caller() {
+        let stub = StubMemoryBackend::default();
+        let (app, token) = test_app(Some(Arc::new(stub.clone())));
+
+        for era in ["2026-07-28", "2025-11-25"] {
+            let (status, store_resp) = call_mcp(
+                &app,
+                &token,
+                era,
+                "tools/call",
+                Some("memory_store"),
+                json!({ "name": "memory_store", "arguments": valid_store_args() }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(store_resp["result"]["isError"], false);
+            assert_eq!(
+                store_resp["result"]["structuredContent"]["fact_id"],
+                "fact:stub1"
+            );
+            let caller = stub.last_caller().expect("caller recorded");
+            assert_eq!(caller.user_id, "user-alice");
+            assert_eq!(caller.agent_id, "bot-123");
+
+            let (status, recall_resp) = call_mcp(
+                &app,
+                &token,
+                era,
+                "tools/call",
+                Some("memory_recall"),
+                json!({
+                    "name": "memory_recall",
+                    "arguments": {
+                        "query": "tessera",
+                        "user_id": "user-mallory",
+                        "agent_id": "bot-evil"
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(recall_resp["result"]["isError"], false);
+            assert_eq!(
+                recall_resp["result"]["structuredContent"]["entities"][0]["slug"],
+                "tessera"
+            );
+            let caller = stub.last_caller().expect("caller recorded");
+            assert_eq!(caller.user_id, "user-alice");
+            assert_eq!(caller.agent_id, "bot-123");
+
+            let (status, forget_resp) = call_mcp(
+                &app,
+                &token,
+                era,
+                "tools/call",
+                Some("memory_forget"),
+                json!({
+                    "name": "memory_forget",
+                    "arguments": {
+                        "fact_id": "fact:stub1",
+                        "hard": true,
+                        "user_id": "user-mallory",
+                        "agent_id": "bot-evil"
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(forget_resp["result"]["isError"], false);
+            assert_eq!(forget_resp["result"]["structuredContent"]["affected"], 1);
+            assert_eq!(forget_resp["result"]["structuredContent"]["hard"], true);
+            let caller = stub.last_caller().expect("caller recorded");
+            assert_eq!(caller.user_id, "user-alice");
+            assert_eq!(caller.agent_id, "bot-123");
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_tools_handle_invalid_input_backend_error_and_disabled() {
+        let (app_disabled, token) = test_app(None);
+        let (status, disabled_resp) = call_mcp(
+            &app_disabled,
+            &token,
+            "2026-07-28",
+            "tools/call",
+            Some("memory_store"),
+            json!({ "name": "memory_store", "arguments": valid_store_args() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(disabled_resp["error"]["code"], -32602);
+        assert_eq!(disabled_resp["error"]["message"], "Unknown tool");
+
+        let (app_ok, token) = test_app(Some(Arc::new(StubMemoryBackend::default())));
+        let (status, invalid_resp) = call_mcp(
+            &app_ok,
+            &token,
+            "2026-07-28",
+            "tools/call",
+            Some("memory_store"),
+            json!({ "name": "memory_store", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(invalid_resp["error"]["code"], -32602);
+        assert!(
+            invalid_resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("subject")
+        );
+
+        let (app_err, token) = test_app(Some(Arc::new(StubMemoryBackend::with_error("db down"))));
+        let (status, backend_resp) = call_mcp(
+            &app_err,
+            &token,
+            "2026-07-28",
+            "tools/call",
+            Some("memory_store"),
+            json!({ "name": "memory_store", "arguments": valid_store_args() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(backend_resp["result"]["isError"], true);
+        assert_eq!(backend_resp["result"]["content"][0]["text"], "db down");
     }
 }
