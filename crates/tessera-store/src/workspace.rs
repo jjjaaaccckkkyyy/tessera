@@ -58,7 +58,7 @@ struct RoutineIndexEntry {
 
 #[derive(Default)]
 struct MemState {
-    bots: HashMap<String, HashMap<String, AgentRecord>>,
+    agents: HashMap<String, HashMap<String, AgentRecord>>,
     threads: HashMap<String, HashMap<String, ThreadRecord>>,
     thread_meta: HashMap<String, HashMap<String, ThreadMessageMeta>>,
     routines: HashMap<String, HashMap<String, RoutineRecord>>,
@@ -74,7 +74,7 @@ enum Backend {
     Memory(Arc<Mutex<MemState>>),
 }
 
-/// User-scoped workspace metadata store for bots, threads, thread message
+/// User-scoped workspace metadata store for agents, threads, thread message
 /// metadata, and scheduled routines.
 #[derive(Clone)]
 pub struct WorkspaceStore {
@@ -131,20 +131,20 @@ impl WorkspaceStore {
     }
 
     // -----------------------------------------------------------------------
-    // Bots
+    // Agents
     // -----------------------------------------------------------------------
 
-    /// Lists all bots owned by `user_id`, sorted by `(created_at_ms, handle)`.
+    /// Lists all agents owned by `user_id`, sorted by `(created_at_ms, handle)`.
     pub async fn list_agents(
         &self,
         user_id: &str,
     ) -> Result<Vec<AgentRecord>, WorkspaceStoreError> {
         let pk = self.agents_pk(user_id);
-        let mut bots = match &self.backend {
+        let mut agents = match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
                 guard
-                    .bots
+                    .agents
                     .get(&pk)
                     .map(|m| m.values().cloned().collect())
                     .unwrap_or_default()
@@ -153,8 +153,8 @@ impl WorkspaceStore {
                 query_all_payloads::<AgentRecord>(client, table_name, &pk).await?
             }
         };
-        bots.sort_by(|a, b| (a.created_at_ms, &a.handle).cmp(&(b.created_at_ms, &b.handle)));
-        Ok(bots)
+        agents.sort_by(|a, b| (a.created_at_ms, &a.handle).cmp(&(b.created_at_ms, &b.handle)));
+        Ok(agents)
     }
 
     pub async fn get_agent(
@@ -166,7 +166,7 @@ impl WorkspaceStore {
         match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("workspace memory lock");
-                Ok(guard.bots.get(&pk).and_then(|m| m.get(agent_id)).cloned())
+                Ok(guard.agents.get(&pk).and_then(|m| m.get(agent_id)).cloned())
             }
             Backend::Dynamo { client, table_name } => {
                 get_payload(client, table_name, &pk, agent_id).await
@@ -177,21 +177,21 @@ impl WorkspaceStore {
     pub async fn put_agent(
         &self,
         user_id: &str,
-        bot: &AgentRecord,
+        agent: &AgentRecord,
     ) -> Result<(), WorkspaceStoreError> {
         let pk = self.agents_pk(user_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
                 guard
-                    .bots
+                    .agents
                     .entry(pk)
                     .or_default()
-                    .insert(bot.agent_id.clone(), bot.clone());
+                    .insert(agent.agent_id.clone(), agent.clone());
                 Ok(())
             }
             Backend::Dynamo { client, table_name } => {
-                put_payload(client, table_name, &pk, &bot.agent_id, bot).await
+                put_payload(client, table_name, &pk, &agent.agent_id, agent).await
             }
         }
     }
@@ -205,7 +205,7 @@ impl WorkspaceStore {
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
-                if let Some(map) = guard.bots.get_mut(&pk) {
+                if let Some(map) = guard.agents.get_mut(&pk) {
                     map.remove(agent_id);
                 }
                 Ok(())
@@ -216,12 +216,12 @@ impl WorkspaceStore {
         }
     }
 
-    /// Idempotently seeds the 3 starter bots for `user_id` **only when the
-    /// user currently has 0 bots**.
+    /// Idempotently seeds the 3 starter agents for `user_id` **only when the
+    /// user currently has 0 agents**.
     ///
-    /// Existing bots are never overwritten, and deleting a starter bot after
+    /// Existing agents are never overwritten, and deleting a starter agent after
     /// seeding will not resurrect it on subsequent calls.
-    pub async fn seed_starter_bots(
+    pub async fn seed_starter_agents(
         &self,
         user_id: &str,
         now_ms: u64,
@@ -230,10 +230,10 @@ impl WorkspaceStore {
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("workspace memory lock");
-                let map = guard.bots.entry(pk).or_default();
+                let map = guard.agents.entry(pk).or_default();
                 if map.is_empty() {
-                    for bot in starter_agents(now_ms) {
-                        map.insert(bot.agent_id.clone(), bot);
+                    for agent in starter_agents(now_ms) {
+                        map.insert(agent.agent_id.clone(), agent);
                     }
                 }
                 let mut out: Vec<AgentRecord> = map.values().cloned().collect();
@@ -245,13 +245,13 @@ impl WorkspaceStore {
                 if !existing.is_empty() {
                     return Ok(existing);
                 }
-                for bot in starter_agents(now_ms) {
-                    let payload = encode_json(&bot)?;
+                for agent in starter_agents(now_ms) {
+                    let payload = encode_json(&agent)?;
                     let res = client
                         .put_item()
                         .table_name(table_name)
                         .item("pk", AttributeValue::S(pk.clone()))
-                        .item("sk", AttributeValue::S(bot.agent_id.clone()))
+                        .item("sk", AttributeValue::S(agent.agent_id.clone()))
                         .item("payload", AttributeValue::S(payload))
                         .condition_expression(
                             "attribute_not_exists(pk) AND attribute_not_exists(sk)",
@@ -1206,14 +1206,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bots_crud_and_seed_idempotency_and_tenant_isolation() {
+    async fn agents_crud_and_seed_idempotency_and_tenant_isolation() {
         let ws = store();
 
-        let seeded_a = ws.seed_starter_bots("agent-a", 1_000).await.unwrap();
+        let seeded_a = ws.seed_starter_agents("agent-a", 1_000).await.unwrap();
         assert_eq!(seeded_a.len(), 3);
         assert!(ws.list_agents("agent-b").await.unwrap().is_empty());
 
-        // Edit one starter bot and delete another; re-seeding must not overwrite or resurrect.
+        // Edit one starter agent and delete another; re-seeding must not overwrite or resurrect.
         let mut edited = ws
             .get_agent("agent-a", "agent-chief")
             .await
@@ -1223,7 +1223,7 @@ mod tests {
         ws.put_agent("agent-a", &edited).await.unwrap();
         ws.delete_agent("agent-a", "agent-builder").await.unwrap();
 
-        let reseeded = ws.seed_starter_bots("agent-a", 2_000).await.unwrap();
+        let reseeded = ws.seed_starter_agents("agent-a", 2_000).await.unwrap();
         assert_eq!(reseeded.len(), 2);
         assert_eq!(
             ws.get_agent("agent-a", "agent-chief")
@@ -1241,7 +1241,7 @@ mod tests {
         );
 
         // agent-b gets its own fresh starter set unaffected by agent-a.
-        let seeded_b = ws.seed_starter_bots("agent-b", 3_000).await.unwrap();
+        let seeded_b = ws.seed_starter_agents("agent-b", 3_000).await.unwrap();
         assert_eq!(seeded_b.len(), 3);
         assert_eq!(
             ws.get_agent("agent-b", "agent-chief")

@@ -1,4 +1,4 @@
-//! Durable per-Bot Agent prompt store backed by the shared DynamoDB context
+//! Durable per-Agent prompt store backed by the shared DynamoDB context
 //! table `(pk: S, sk: S)` with no TTL, plus a matching in-memory adapter.
 //!
 //! Item key:
@@ -123,7 +123,7 @@ impl AgentPromptStore {
         format!("AGENT#{agent_id}")
     }
 
-    /// Reads a Bot's Agent prompt; missing items return synthetic rev-0 `Uninitialized`.
+    /// Reads an Agent's prompt; missing items return synthetic rev-0 `Uninitialized`.
     pub async fn get(
         &self,
         owner_id: &str,
@@ -468,7 +468,7 @@ impl AgentPromptStore {
     }
 
     /// Commits a background-generated prompt body only when the existing item still
-    /// holds `generation_id`. Never resurrects deleted bots.
+    /// holds `generation_id`. Never resurrects deleted agents.
     pub async fn commit_generated(
         &self,
         owner_id: &str,
@@ -626,7 +626,7 @@ impl AgentPromptStore {
         }
     }
 
-    /// Resets a Bot's Agent prompt to `Uninitialized` in place with revision CAS.
+    /// Resets an Agent's prompt to `Uninitialized` in place with revision CAS.
     /// Never deletes the item, avoiding ABA races against concurrent writers.
     pub async fn reset(
         &self,
@@ -707,7 +707,7 @@ impl AgentPromptStore {
         }
     }
 
-    /// Deletes a Bot's Agent prompt row (idempotent when missing).
+    /// Deletes an Agent's prompt row (idempotent when missing).
     pub async fn delete(
         &self,
         owner_id: &str,

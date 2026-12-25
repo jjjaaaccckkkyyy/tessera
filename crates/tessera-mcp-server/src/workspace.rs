@@ -132,24 +132,24 @@ pub(crate) fn workspace_routes<I: Inlet>() -> Router<Arc<AppState<I>>> {
         .route("/v1/workspace/me", get(get_me::<I>))
         .route(
             "/v1/workspace/agents",
-            get(list_agents::<I>).post(create_bot::<I>),
+            get(list_agents::<I>).post(create_agent::<I>),
         )
         .route("/v1/workspace/agents/seed", post(seed_agents::<I>))
         .route(
             "/v1/workspace/agents/{agent_id}",
-            patch(update_bot::<I>).delete(delete_agent::<I>),
+            patch(update_agent::<I>).delete(delete_agent::<I>),
         )
         .route(
             "/v1/workspace/agents/{agent_id}/prompt",
-            get(get_bot_prompt::<I>).put(put_bot_prompt::<I>),
+            get(get_agent_prompt::<I>).put(put_agent_prompt::<I>),
         )
         .route(
             "/v1/workspace/agents/{agent_id}/prompt/reset",
-            post(reset_bot_prompt::<I>),
+            post(reset_agent_prompt::<I>),
         )
         .route(
             "/v1/workspace/agents/{agent_id}/prompt/generate",
-            post(generate_bot_prompt::<I>),
+            post(generate_agent_prompt::<I>),
         )
         .route(
             "/v1/workspace/threads",
@@ -447,27 +447,28 @@ fn validate_envelope_route_admission(
     Ok(())
 }
 
-struct ResolvedBotRoute {
+struct ResolvedAgentRoute {
     inference: Option<Value>,
     effort: Option<String>,
 }
 
-fn resolve_bot_inference_and_validate<I>(
+fn resolve_agent_inference_and_validate<I>(
     state: &AppState<I>,
-    bot: &AgentRecord,
+    agent: &AgentRecord,
     override_service: Option<RouteService>,
     override_model: Option<&str>,
     override_effort: Option<&str>,
-) -> Result<ResolvedBotRoute, String> {
+) -> Result<ResolvedAgentRoute, String> {
     let admission = &state.deps.inference;
     let default_route = admission.default_route.first();
 
-    let eff_service = override_service.or(bot.service);
+    let eff_service = override_service.or(agent.service);
     let eff_model = override_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            bot.model
+            agent
+                .model
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -476,7 +477,8 @@ fn resolve_bot_inference_and_validate<I>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            bot.effort
+            agent
+                .effort
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -522,7 +524,7 @@ fn resolve_bot_inference_and_validate<I>(
     )?;
     validate_envelope_route_admission(admission, &env)?;
 
-    Ok(ResolvedBotRoute {
+    Ok(ResolvedAgentRoute {
         inference,
         effort: eff_effort,
     })
@@ -560,12 +562,12 @@ async fn get_me<I: Inlet>(
 }
 
 // ---------------------------------------------------------------------------
-// Bots CRUD + Seed
+// Agents CRUD + Seed
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CreateBotRequest {
+struct CreateAgentRequest {
     #[serde(default)]
     handle: Option<String>,
     name: String,
@@ -583,7 +585,7 @@ struct CreateBotRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UpdateBotRequest {
+struct UpdateAgentRequest {
     #[serde(default)]
     handle: Option<String>,
     #[serde(default)]
@@ -605,14 +607,14 @@ async fn list_agents<I: Inlet>(
     headers: HeaderMap,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Read).await?;
-    let bots = ws.workspace.list_agents(&identity.user_id).await?;
-    Ok((StatusCode::OK, Json(json!({ "agents": bots }))).into_response())
+    let agents = ws.workspace.list_agents(&identity.user_id).await?;
+    Ok((StatusCode::OK, Json(json!({ "agents": agents }))).into_response())
 }
 
-async fn create_bot<I: Inlet>(
+async fn create_agent<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
     headers: HeaderMap,
-    Json(req): Json<CreateBotRequest>,
+    Json(req): Json<CreateAgentRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     let name = require_non_empty(&req.name, "name must not be empty")?;
@@ -628,7 +630,7 @@ async fn create_bot<I: Inlet>(
             let normalized = normalize_agent_handle(&raw).map_err(WorkspaceError::BadRequest)?;
             if existing.iter().any(|b| b.handle == normalized) {
                 return Err(WorkspaceError::Conflict(format!(
-                    "bot handle '@{normalized}' already exists"
+                    "agent handle '@{normalized}' already exists"
                 )));
             }
             normalized
@@ -640,7 +642,7 @@ async fn create_bot<I: Inlet>(
     let avatar_color = trimmed_non_empty(req.avatar_color.as_deref()).unwrap_or_else(|| {
         DEFAULT_AVATAR_COLORS[existing.len() % DEFAULT_AVATAR_COLORS.len()].to_owned()
     });
-    let bot = AgentRecord {
+    let agent = AgentRecord {
         agent_id: format!("agent-{}", uuid::Uuid::new_v4().simple()),
         handle,
         name: name.to_owned(),
@@ -652,8 +654,8 @@ async fn create_bot<I: Inlet>(
         created_at_ms: now,
         updated_at_ms: now,
     };
-    ws.workspace.put_agent(&identity.user_id, &bot).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "agent": bot }))).into_response())
+    ws.workspace.put_agent(&identity.user_id, &agent).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "agent": agent }))).into_response())
 }
 
 async fn seed_agents<I: Inlet>(
@@ -666,73 +668,73 @@ async fn seed_agents<I: Inlet>(
         .list_agents(&identity.user_id)
         .await?
         .is_empty();
-    let bots = ws
+    let agents = ws
         .workspace
-        .seed_starter_bots(&identity.user_id, now_ms())
+        .seed_starter_agents(&identity.user_id, now_ms())
         .await?;
     Ok((
         StatusCode::OK,
-        Json(json!({ "agents": bots, "seeded": seeded })),
+        Json(json!({ "agents": agents, "seeded": seeded })),
     )
         .into_response())
 }
 
-async fn update_bot<I: Inlet>(
+async fn update_agent<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<UpdateBotRequest>,
+    Json(req): Json<UpdateAgentRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
-    let mut bot = ws
+    let mut agent = ws
         .workspace
         .get_agent(&identity.user_id, &agent_id)
         .await?
-        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+        .ok_or_else(|| WorkspaceError::NotFound("agent not found".into()))?;
 
     if let Some(raw_handle) = req.handle {
         let normalized = normalize_agent_handle(&raw_handle).map_err(WorkspaceError::BadRequest)?;
-        if normalized != bot.handle {
+        if normalized != agent.handle {
             let all = ws.workspace.list_agents(&identity.user_id).await?;
             if all
                 .iter()
-                .any(|b| b.agent_id != bot.agent_id && b.handle == normalized)
+                .any(|a| a.agent_id != agent.agent_id && a.handle == normalized)
             {
                 return Err(WorkspaceError::Conflict(format!(
-                    "bot handle '@{normalized}' already exists"
+                    "agent handle '@{normalized}' already exists"
                 )));
             }
-            bot.handle = normalized;
+            agent.handle = normalized;
         }
     }
     if let Some(name) = req.name {
-        bot.name = require_non_empty(&name, "name must not be empty")?.to_owned();
+        agent.name = require_non_empty(&name, "name must not be empty")?.to_owned();
     }
     if let Some(role) = req.role {
-        bot.role = role.trim().to_owned();
+        agent.role = role.trim().to_owned();
     }
     if let Some(service_patch) = req.service {
-        bot.service = parse_optional_service(service_patch.as_deref())?;
+        agent.service = parse_optional_service(service_patch.as_deref())?;
     }
     if let Some(model_patch) = req.model {
-        bot.model = trimmed_non_empty(model_patch.as_deref());
+        agent.model = trimmed_non_empty(model_patch.as_deref());
     }
     if let Some(effort_patch) = req.effort {
-        bot.effort = trimmed_non_empty(effort_patch.as_deref());
+        agent.effort = trimmed_non_empty(effort_patch.as_deref());
     }
     validate_route_fields(
         &state,
-        bot.service,
-        bot.model.as_deref(),
-        bot.effort.as_deref(),
+        agent.service,
+        agent.model.as_deref(),
+        agent.effort.as_deref(),
     )
     .map_err(WorkspaceError::BadRequest)?;
     if let Some(color) = trimmed_non_empty(req.avatar_color.as_deref()) {
-        bot.avatar_color = color;
+        agent.avatar_color = color;
     }
-    bot.updated_at_ms = now_ms();
-    ws.workspace.put_agent(&identity.user_id, &bot).await?;
-    Ok((StatusCode::OK, Json(json!({ "agent": bot }))).into_response())
+    agent.updated_at_ms = now_ms();
+    ws.workspace.put_agent(&identity.user_id, &agent).await?;
+    Ok((StatusCode::OK, Json(json!({ "agent": agent }))).into_response())
 }
 
 async fn delete_agent<I: Inlet>(
@@ -744,7 +746,7 @@ async fn delete_agent<I: Inlet>(
     ws.workspace
         .get_agent(&identity.user_id, &agent_id)
         .await?
-        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+        .ok_or_else(|| WorkspaceError::NotFound("agent not found".into()))?;
     ws.agent_prompts
         .delete(&identity.user_id, &agent_id)
         .await
@@ -789,20 +791,20 @@ impl AgentPromptResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PutBotPromptRequest {
+struct PutAgentPromptRequest {
     body: String,
     expected_revision: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ResetBotPromptRequest {
+struct ResetAgentPromptRequest {
     expected_revision: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GenerateBotPromptRequest {
+struct GenerateAgentPromptRequest {
     expected_revision: u64,
     #[serde(default)]
     guidance: Option<String>,
@@ -840,15 +842,18 @@ fn map_agent_prompt_err(agent_id: String, err: AgentPromptStoreError) -> Workspa
     }
 }
 
-fn build_bot_prompt_generation_system_message(bot: &AgentRecord) -> String {
-    let mut parts = vec![format!("Teammate profile: {} (@{}).", bot.name, bot.handle)];
-    if !bot.role.trim().is_empty() {
-        parts.push(format!("Role: {}.", bot.role.trim()));
+fn build_agent_prompt_generation_system_message(agent: &AgentRecord) -> String {
+    let mut parts = vec![format!(
+        "Teammate profile: {} (@{}).",
+        agent.name, agent.handle
+    )];
+    if !agent.role.trim().is_empty() {
+        parts.push(format!("Role: {}.", agent.role.trim()));
     }
     parts.join("\n\n")
 }
 
-fn build_bot_prompt_generation_user_prompt(
+fn build_agent_prompt_generation_user_prompt(
     record: &AgentPromptRecord,
     guidance: Option<&str>,
 ) -> String {
@@ -875,7 +880,7 @@ fn build_bot_prompt_generation_user_prompt(
     sections.join("\n\n")
 }
 
-async fn get_bot_prompt<I: Inlet>(
+async fn get_agent_prompt<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
@@ -884,7 +889,7 @@ async fn get_bot_prompt<I: Inlet>(
     ws.workspace
         .get_agent(&identity.user_id, &agent_id)
         .await?
-        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+        .ok_or_else(|| WorkspaceError::NotFound("agent not found".into()))?;
     let record = ws
         .agent_prompts
         .get(&identity.user_id, &agent_id)
@@ -897,17 +902,17 @@ async fn get_bot_prompt<I: Inlet>(
         .into_response())
 }
 
-async fn put_bot_prompt<I: Inlet>(
+async fn put_agent_prompt<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<PutBotPromptRequest>,
+    Json(req): Json<PutAgentPromptRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     ws.workspace
         .get_agent(&identity.user_id, &agent_id)
         .await?
-        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+        .ok_or_else(|| WorkspaceError::NotFound("agent not found".into()))?;
     let record = ws
         .agent_prompts
         .set_by_user(
@@ -926,17 +931,17 @@ async fn put_bot_prompt<I: Inlet>(
         .into_response())
 }
 
-async fn reset_bot_prompt<I: Inlet>(
+async fn reset_agent_prompt<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<ResetBotPromptRequest>,
+    Json(req): Json<ResetAgentPromptRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     ws.workspace
         .get_agent(&identity.user_id, &agent_id)
         .await?
-        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+        .ok_or_else(|| WorkspaceError::NotFound("agent not found".into()))?;
     let record = ws
         .agent_prompts
         .reset(
@@ -954,18 +959,18 @@ async fn reset_bot_prompt<I: Inlet>(
         .into_response())
 }
 
-async fn generate_bot_prompt<I: Inlet>(
+async fn generate_agent_prompt<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<GenerateBotPromptRequest>,
+    Json(req): Json<GenerateAgentPromptRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
-    let bot = ws
+    let agent = ws
         .workspace
         .get_agent(&identity.user_id, &agent_id)
         .await?
-        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+        .ok_or_else(|| WorkspaceError::NotFound("agent not found".into()))?;
 
     let guidance = trimmed_non_empty(req.guidance.as_deref());
     if let Some(ref g) = guidance
@@ -976,7 +981,7 @@ async fn generate_bot_prompt<I: Inlet>(
         ));
     }
 
-    let route = resolve_bot_inference_and_validate(&state, &bot, None, None, None)
+    let route = resolve_agent_inference_and_validate(&state, &agent, None, None, None)
         .map_err(WorkspaceError::BadRequest)?;
 
     let generation_id = format!("pgen-{}", uuid::Uuid::new_v4().simple());
@@ -1014,7 +1019,7 @@ async fn generate_bot_prompt<I: Inlet>(
     let mut envelope = match prepare_envelope(
         &agent_identity,
         PrepareEnvelopeInput {
-            prompt: build_bot_prompt_generation_user_prompt(&record, guidance.as_deref()),
+            prompt: build_agent_prompt_generation_user_prompt(&record, guidance.as_deref()),
             generation_id: Some(generation_id.clone()),
             session_id: Some(prompt_generation_session_id(&agent_id)),
             interface_id: Some(SYSTEM_INTERFACE_ID.to_owned()),
@@ -1026,7 +1031,7 @@ async fn generate_bot_prompt<I: Inlet>(
             allow_agent_prompt_setup: None,
             search: Some(json!({ "provider": [] })),
             fetch: Some(json!({ "off": true })),
-            system_message: Some(build_bot_prompt_generation_system_message(&bot)),
+            system_message: Some(build_agent_prompt_generation_system_message(&agent)),
             ..PrepareEnvelopeInput::default()
         },
         &admission.default_route,
@@ -1175,13 +1180,13 @@ async fn validate_and_load_participants(
         ThreadKind::Direct => {
             if raw_ids.len() != 1 {
                 return Err(Box::new(bad_request_json(
-                    "direct threads require exactly 1 participant bot id",
+                    "direct threads require exactly 1 participant agent id",
                 )));
             }
             let id = raw_ids[0].trim();
             if id.is_empty() {
                 return Err(Box::new(bad_request_json(
-                    "participant bot id must not be empty",
+                    "participant agent id must not be empty",
                 )));
             }
             vec![id.to_owned()]
@@ -1190,15 +1195,15 @@ async fn validate_and_load_participants(
             validate_group_participants(raw_ids).map_err(|m| Box::new(bad_request_json(&m)))?
         }
     };
-    let mut bots = Vec::with_capacity(ids.len());
+    let mut agents = Vec::with_capacity(ids.len());
     for id in ids {
         match ws.workspace.get_agent(user_id, &id).await {
-            Ok(Some(bot)) => bots.push(bot),
-            Ok(None) => return Err(Box::new(not_found_json(&format!("bot '{id}' not found")))),
+            Ok(Some(agent)) => agents.push(agent),
+            Ok(None) => return Err(Box::new(not_found_json(&format!("agent '{id}' not found")))),
             Err(err) => return Err(Box::new(map_ws_err(err))),
         }
     }
-    Ok(bots)
+    Ok(agents)
 }
 
 async fn list_threads<I: Inlet>(
@@ -1216,15 +1221,16 @@ async fn create_thread<I: Inlet>(
     Json(req): Json<CreateThreadRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
-    let bots =
+    let agents =
         validate_and_load_participants(ws, &identity.user_id, req.kind, &req.participant_agent_ids)
             .await?;
     let title = trimmed_non_empty(req.title.as_deref()).unwrap_or_else(|| {
         if req.kind == ThreadKind::Direct {
-            bots[0].name.clone()
+            agents[0].name.clone()
         } else {
-            bots.iter()
-                .map(|b| b.name.as_str())
+            agents
+                .iter()
+                .map(|a| a.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
         }
@@ -1235,7 +1241,7 @@ async fn create_thread<I: Inlet>(
         thread_id: format!("thr-{}", uuid::Uuid::new_v4().simple()),
         title,
         kind: req.kind,
-        participant_agent_ids: bots.into_iter().map(|b| b.agent_id).collect(),
+        participant_agent_ids: agents.into_iter().map(|a| a.agent_id).collect(),
         max_handoff_hops,
         created_at_ms: now,
         updated_at_ms: now,
@@ -1262,8 +1268,9 @@ async fn update_thread<I: Inlet>(
         thread.title = require_non_empty(&title, "title must not be empty")?.to_owned();
     }
     if let Some(ids) = req.participant_agent_ids {
-        let bots = validate_and_load_participants(ws, &identity.user_id, thread.kind, &ids).await?;
-        thread.participant_agent_ids = bots.into_iter().map(|b| b.agent_id).collect();
+        let agents =
+            validate_and_load_participants(ws, &identity.user_id, thread.kind, &ids).await?;
+        thread.participant_agent_ids = agents.into_iter().map(|a| a.agent_id).collect();
     }
     if let Some(hops) = req.max_handoff_hops {
         thread.max_handoff_hops = clamp_handoff_hops(Some(hops));
@@ -1329,19 +1336,19 @@ async fn get_thread_messages<I: Inlet>(
         .into_response())
 }
 
-fn build_bot_system_message(
-    bot: &AgentRecord,
+fn build_agent_system_message(
+    agent: &AgentRecord,
     thread: &ThreadRecord,
     participants: &[AgentRecord],
 ) -> String {
-    let mut parts = vec![format!("You are {} (@{}).", bot.name, bot.handle)];
-    if !bot.role.trim().is_empty() {
-        parts.push(format!("Role: {}.", bot.role.trim()));
+    let mut parts = vec![format!("You are {} (@{}).", agent.name, agent.handle)];
+    if !agent.role.trim().is_empty() {
+        parts.push(format!("Role: {}.", agent.role.trim()));
     }
     if thread.kind == ThreadKind::Group && participants.len() > 1 {
         let roster: Vec<String> = participants
             .iter()
-            .filter(|p| p.agent_id != bot.agent_id)
+            .filter(|p| p.agent_id != agent.agent_id)
             .map(|p| {
                 if p.role.trim().is_empty() {
                     format!("@{} ({})", p.handle, p.name)
@@ -1365,7 +1372,7 @@ struct DispatchRequest<'a> {
     client_id: &'a str,
     thread: &'a ThreadRecord,
     participants: &'a [AgentRecord],
-    bot: &'a AgentRecord,
+    agent: &'a AgentRecord,
     prompt: &'a str,
     display_prompt: &'a str,
     generation_id: String,
@@ -1385,28 +1392,28 @@ struct DispatchSuccess {
     duplicate: bool,
 }
 
-async fn dispatch_bot_turn<I: Inlet>(
+async fn dispatch_agent_turn<I: Inlet>(
     state: Arc<AppState<I>>,
     ws: WorkspaceDeps,
     req: DispatchRequest<'_>,
 ) -> Result<DispatchSuccess, Box<Response>> {
     let admission = &state.deps.inference;
-    let route = resolve_bot_inference_and_validate(
+    let route = resolve_agent_inference_and_validate(
         &state,
-        req.bot,
+        req.agent,
         req.override_service,
         req.override_model,
         req.override_effort,
     )
     .map_err(|detail| Box::new(bad_request_json(&detail)))?;
 
-    let system_message = build_bot_system_message(req.bot, req.thread, req.participants);
-    let agent_identity = UserIdentity {
+    let system_message = build_agent_system_message(req.agent, req.thread, req.participants);
+    let user_identity = UserIdentity {
         user_id: req.user_id.to_owned(),
         user_name: req.user_name.map(str::to_owned),
     };
     let mut envelope = prepare_envelope(
-        &agent_identity,
+        &user_identity,
         PrepareEnvelopeInput {
             prompt: req.prompt.to_owned(),
             generation_id: Some(req.generation_id.clone()),
@@ -1415,7 +1422,7 @@ async fn dispatch_bot_turn<I: Inlet>(
             report_plan: Some(req.report_plan),
             inference: route.inference,
             effort: route.effort,
-            agent_id: Some(req.bot.agent_id.clone()),
+            agent_id: Some(req.agent.agent_id.clone()),
             allow_agent_prompt_setup: Some(req.allow_agent_prompt_setup),
             system_message: Some(system_message),
             ..PrepareEnvelopeInput::default()
@@ -1477,9 +1484,9 @@ async fn dispatch_bot_turn<I: Inlet>(
             generation_id: req.generation_id.clone(),
             root_generation_id: req.root_generation_id.clone(),
             thread_id: req.thread.thread_id.clone(),
-            agent_id: req.bot.agent_id.clone(),
-            agent_handle: req.bot.handle.clone(),
-            agent_name: req.bot.name.clone(),
+            agent_id: req.agent.agent_id.clone(),
+            agent_handle: req.agent.handle.clone(),
+            agent_name: req.agent.name.clone(),
             prompt: req.display_prompt.to_owned(),
             reply_text: None,
             status: GenerationStatus::Running,
@@ -1548,7 +1555,7 @@ async fn dispatch_bot_turn<I: Inlet>(
                 client_id: req.client_id.to_owned(),
                 thread: req.thread.clone(),
                 participants: req.participants.to_vec(),
-                bot: req.bot.clone(),
+                agent: req.agent.clone(),
                 outlet_id: outlet_id.clone(),
                 generation_id: req.generation_id.clone(),
                 root_generation_id: req.root_generation_id,
@@ -1573,7 +1580,7 @@ struct SettlementContext {
     client_id: String,
     thread: ThreadRecord,
     participants: Vec<AgentRecord>,
-    bot: AgentRecord,
+    agent: AgentRecord,
     outlet_id: String,
     generation_id: String,
     root_generation_id: String,
@@ -1681,7 +1688,7 @@ async fn watch_generation_settlement<I: Inlet>(
                             .await;
                     }
 
-                    // Group bot-to-bot handoff routing with strict hop + root-dispatch caps.
+                    // Group agent-to-agent handoff routing with strict hop + root-dispatch caps.
                     if ctx.thread.kind == ThreadKind::Group
                         && status == GenerationStatus::Delivered
                         && ctx.hop < ctx.thread.max_handoff_hops
@@ -1756,7 +1763,7 @@ async fn dispatch_group_handoffs<I: Inlet>(
     let targets = resolve_group_mentions(
         reply_text,
         &ctx.participants,
-        Some(&ctx.bot.agent_id),
+        Some(&ctx.agent.agent_id),
         ctx.hop,
         ctx.thread.max_handoff_hops,
     );
@@ -1789,10 +1796,10 @@ async fn dispatch_group_handoffs<I: Inlet>(
             );
             break;
         }
-        let Some(target_bot) = ctx
+        let Some(target_agent) = ctx
             .participants
             .iter()
-            .find(|b| b.agent_id == target_agent_id)
+            .find(|a| a.agent_id == target_agent_id)
         else {
             continue;
         };
@@ -1805,11 +1812,11 @@ async fn dispatch_group_handoffs<I: Inlet>(
             continue;
         }
         let handoff_prompt = format!(
-            "[bot @{} | gen={}] {}",
-            ctx.bot.handle, ctx.generation_id, reply_text
+            "[agent @{} | gen={}] {}",
+            ctx.agent.handle, ctx.generation_id, reply_text
         );
         handoff_count += 1;
-        let res = dispatch_bot_turn(
+        let res = dispatch_agent_turn(
             Arc::clone(state),
             ws.clone(),
             DispatchRequest {
@@ -1819,7 +1826,7 @@ async fn dispatch_group_handoffs<I: Inlet>(
                 client_id: &ctx.client_id,
                 thread: &ctx.thread,
                 participants: &ctx.participants,
-                bot: target_bot,
+                agent: target_agent,
                 prompt: &handoff_prompt,
                 display_prompt: &handoff_prompt,
                 generation_id: next_gen_id,
@@ -1862,31 +1869,31 @@ async fn send_thread_message<I: Inlet>(
 
     let mut participants = Vec::with_capacity(thread.participant_agent_ids.len());
     for agent_id in &thread.participant_agent_ids {
-        if let Ok(Some(bot)) = ws.workspace.get_agent(&identity.user_id, agent_id).await {
-            participants.push(bot);
+        if let Ok(Some(agent)) = ws.workspace.get_agent(&identity.user_id, agent_id).await {
+            participants.push(agent);
         }
     }
     if participants.is_empty() {
         return Err(WorkspaceError::BadRequest(
-            "thread has no available participant bots".into(),
+            "thread has no available participant agents".into(),
         ));
     }
 
     let override_service = parse_optional_service(req.service.as_deref())?;
     let asked_agent_id = trimmed_non_empty(req.agent_id.as_deref());
 
-    let target_bots: Vec<&AgentRecord> = match thread.kind {
+    let target_agents: Vec<&AgentRecord> = match thread.kind {
         ThreadKind::Direct => {
-            let bot = &participants[0];
+            let agent = &participants[0];
             if asked_agent_id
                 .as_deref()
-                .is_some_and(|id| id != bot.agent_id)
+                .is_some_and(|id| id != agent.agent_id)
             {
                 return Err(WorkspaceError::BadRequest(
                     "agentId does not match direct thread participant".into(),
                 ));
             }
-            vec![bot]
+            vec![agent]
         }
         ThreadKind::Group => {
             let mentioned =
@@ -1923,16 +1930,16 @@ async fn send_thread_message<I: Inlet>(
         None => uuid::Uuid::new_v4().to_string(),
     };
     let report_plan = req.report_plan.unwrap_or(true);
-    let mut dispatched = Vec::with_capacity(target_bots.len());
+    let mut dispatched = Vec::with_capacity(target_agents.len());
     let mut last_outlet_id = String::new();
 
-    for (idx, bot) in target_bots.iter().enumerate() {
+    for (idx, agent) in target_agents.iter().enumerate() {
         let gen_id = if idx == 0 {
             root_generation_id.clone()
         } else {
-            handoff_generation_id(&root_generation_id, 0, &bot.agent_id)
+            handoff_generation_id(&root_generation_id, 0, &agent.agent_id)
         };
-        let ok = dispatch_bot_turn(
+        let ok = dispatch_agent_turn(
             Arc::clone(&state),
             ws.clone(),
             DispatchRequest {
@@ -1942,7 +1949,7 @@ async fn send_thread_message<I: Inlet>(
                 client_id: &identity.principal.client_id,
                 thread: &thread,
                 participants: &participants,
-                bot,
+                agent,
                 prompt,
                 display_prompt: prompt,
                 generation_id: gen_id,
@@ -1960,9 +1967,9 @@ async fn send_thread_message<I: Inlet>(
         last_outlet_id = ok.outlet_id;
         dispatched.push(json!({
             "generationId": ok.generation_id,
-            "agentId": bot.agent_id,
-            "agentHandle": bot.handle,
-            "agentName": bot.name,
+            "agentId": agent.agent_id,
+            "agentHandle": agent.handle,
+            "agentName": agent.name,
             "duplicate": ok.duplicate,
             "hop": 0,
         }));
@@ -2146,7 +2153,7 @@ async fn create_routine<I: Inlet>(
     ws.workspace
         .get_agent(&identity.user_id, &req.agent_id)
         .await?
-        .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+        .ok_or_else(|| WorkspaceError::NotFound("agent not found".into()))?;
     ws.workspace
         .get_thread(&identity.user_id, &req.thread_id)
         .await?
@@ -2197,7 +2204,7 @@ async fn update_routine<I: Inlet>(
         ws.workspace
             .get_agent(&identity.user_id, &agent_id)
             .await?
-            .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
+            .ok_or_else(|| WorkspaceError::NotFound("agent not found".into()))?;
         routine.agent_id = agent_id;
     }
     if let Some(thread_id) = req.thread_id {
@@ -2263,11 +2270,11 @@ async fn run_routine_now<I: Inlet>(
         .get_routine(&identity.user_id, &routine_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("routine not found".into()))?;
-    let bot = ws
+    let agent = ws
         .workspace
         .get_agent(&identity.user_id, &routine.agent_id)
         .await?
-        .ok_or_else(|| WorkspaceError::NotFound("routine bot not found".into()))?;
+        .ok_or_else(|| WorkspaceError::NotFound("routine agent not found".into()))?;
     let thread = ws
         .workspace
         .get_thread(&identity.user_id, &routine.thread_id)
@@ -2276,19 +2283,19 @@ async fn run_routine_now<I: Inlet>(
 
     let mut participants = Vec::new();
     for id in &thread.participant_agent_ids {
-        if let Ok(Some(b)) = ws.workspace.get_agent(&identity.user_id, id).await {
-            participants.push(b);
+        if let Ok(Some(a)) = ws.workspace.get_agent(&identity.user_id, id).await {
+            participants.push(a);
         }
     }
-    if !participants.iter().any(|b| b.agent_id == bot.agent_id) {
-        participants.push(bot.clone());
+    if !participants.iter().any(|a| a.agent_id == agent.agent_id) {
+        participants.push(agent.clone());
     }
 
     let now = now_ms();
     let tick_bucket = routine_tick_bucket(now, routine.interval_secs);
     let generation_id = routine_generation_id(&routine.routine_id, tick_bucket);
 
-    let ok = dispatch_bot_turn(
+    let ok = dispatch_agent_turn(
         Arc::clone(&state),
         ws.clone(),
         DispatchRequest {
@@ -2298,7 +2305,7 @@ async fn run_routine_now<I: Inlet>(
             client_id: &identity.principal.client_id,
             thread: &thread,
             participants: &participants,
-            bot: &bot,
+            agent: &agent,
             prompt: &routine.prompt,
             display_prompt: &routine.prompt,
             generation_id: generation_id.clone(),
@@ -2374,14 +2381,14 @@ pub(crate) async fn run_due_routines_once<I: Inlet>(
             }
         }
 
-        let Some(bot) = ws
+        let Some(agent) = ws
             .workspace
             .get_agent(&user_id, &routine.agent_id)
             .await
             .ok()
             .flatten()
         else {
-            log::debug!(user_id:% = user_id, routine_id:% = routine.routine_id; "routine bot missing; skipped");
+            log::debug!(user_id:% = user_id, routine_id:% = routine.routine_id; "routine agent missing; skipped");
             continue;
         };
         let Some(thread) = ws
@@ -2397,16 +2404,16 @@ pub(crate) async fn run_due_routines_once<I: Inlet>(
 
         let mut participants = Vec::new();
         for id in &thread.participant_agent_ids {
-            if let Ok(Some(b)) = ws.workspace.get_agent(&user_id, id).await {
-                participants.push(b);
+            if let Ok(Some(a)) = ws.workspace.get_agent(&user_id, id).await {
+                participants.push(a);
             }
         }
-        if !participants.iter().any(|b| b.agent_id == bot.agent_id) {
-            participants.push(bot.clone());
+        if !participants.iter().any(|a| a.agent_id == agent.agent_id) {
+            participants.push(agent.clone());
         }
 
         let target = ws.lookup_routine_target(&user_id, &routine.routine_id);
-        match dispatch_bot_turn(
+        match dispatch_agent_turn(
             Arc::clone(state),
             ws.clone(),
             DispatchRequest {
@@ -2416,7 +2423,7 @@ pub(crate) async fn run_due_routines_once<I: Inlet>(
                 client_id: &target.client_id,
                 thread: &thread,
                 participants: &participants,
-                bot: &bot,
+                agent: &agent,
                 prompt: &routine.prompt,
                 display_prompt: &routine.prompt,
                 generation_id: generation_id.clone(),
@@ -2475,7 +2482,7 @@ pub(crate) fn spawn_routine_scheduler<I: Inlet>(
 mod tests {
     use super::*;
 
-    fn test_bot(id: &str, handle: &str, name: &str, role: &str) -> AgentRecord {
+    fn test_agent(id: &str, handle: &str, name: &str, role: &str) -> AgentRecord {
         AgentRecord {
             agent_id: id.to_owned(),
             handle: handle.to_owned(),
@@ -2508,19 +2515,19 @@ mod tests {
     }
 
     #[test]
-    fn build_bot_system_message_keeps_identity_role_and_group_roster() {
-        let chief = test_bot("b1", "chief", "Chief of Staff", "Coordinator");
-        let builder = test_bot("b2", "builder", "Systems Builder", "Architecture");
+    fn build_agent_system_message_keeps_identity_role_and_group_roster() {
+        let chief = test_agent("b1", "chief", "Chief of Staff", "Coordinator");
+        let builder = test_agent("b2", "builder", "Systems Builder", "Architecture");
         let direct = test_thread(ThreadKind::Direct, vec!["b1"]);
         let group = test_thread(ThreadKind::Group, vec!["b1", "b2"]);
 
-        let direct_msg = build_bot_system_message(&chief, &direct, std::slice::from_ref(&chief));
+        let direct_msg = build_agent_system_message(&chief, &direct, std::slice::from_ref(&chief));
         assert_eq!(
             direct_msg,
             "You are Chief of Staff (@chief).\n\nRole: Coordinator."
         );
 
-        let group_msg = build_bot_system_message(&chief, &group, &[chief.clone(), builder]);
+        let group_msg = build_agent_system_message(&chief, &group, &[chief.clone(), builder]);
         assert!(group_msg.starts_with("You are Chief of Staff (@chief).\n\nRole: Coordinator."));
         assert!(
             group_msg
