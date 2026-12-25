@@ -1591,8 +1591,9 @@ async fn sse_streams_close_cleanly_at_effective_exp() {
     );
 }
 
-struct ReadCounterLogger {
+pub(crate) struct ReadCounterLogger {
     counts: Mutex<std::collections::HashMap<String, usize>>,
+    subscribe_counts: Mutex<std::collections::HashMap<String, usize>>,
 }
 
 impl log::Log for ReadCounterLogger {
@@ -1601,14 +1602,18 @@ impl log::Log for ReadCounterLogger {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        if record.args().to_string() != "outlet stream read" {
+        let msg = record.args().to_string();
+        let target = if msg == "outlet stream read" {
+            &self.counts
+        } else if msg == "outlet subscribed" {
+            &self.subscribe_counts
+        } else {
             return;
-        }
+        };
         let Some(outlet_id) = record.key_values().get("outlet_id".into()) else {
             return;
         };
-        *self
-            .counts
+        *target
             .lock()
             .unwrap()
             .entry(outlet_id.to_string())
@@ -1618,11 +1623,12 @@ impl log::Log for ReadCounterLogger {
     fn flush(&self) {}
 }
 
-fn install_read_counter() -> &'static ReadCounterLogger {
+pub(crate) fn install_read_counter() -> &'static ReadCounterLogger {
     static INSTALLED: std::sync::OnceLock<&'static ReadCounterLogger> = std::sync::OnceLock::new();
     INSTALLED.get_or_init(|| {
         let logger: &'static ReadCounterLogger = Box::leak(Box::new(ReadCounterLogger {
             counts: Mutex::new(std::collections::HashMap::new()),
+            subscribe_counts: Mutex::new(std::collections::HashMap::new()),
         }));
         let _ = log::set_logger(logger);
         log::set_max_level(log::LevelFilter::Trace);
@@ -1630,9 +1636,19 @@ fn install_read_counter() -> &'static ReadCounterLogger {
     })
 }
 
-fn outlet_read_count(logger: &ReadCounterLogger, outlet_id: &str) -> usize {
+pub(crate) fn outlet_read_count(logger: &ReadCounterLogger, outlet_id: &str) -> usize {
     logger
         .counts
+        .lock()
+        .unwrap()
+        .get(outlet_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn outlet_subscribe_count(logger: &ReadCounterLogger, outlet_id: &str) -> usize {
+    logger
+        .subscribe_counts
         .lock()
         .unwrap()
         .get(outlet_id)
@@ -1853,6 +1869,33 @@ async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
         reads_before,
         "send_prompt SSE must not execute periodic idle Streams::read polls while live"
     );
+    // 50 consecutive ephemeral deltas must trigger zero additional Streams::read calls.
+    drop(sse_next);
+    for i in 0..50 {
+        streams
+            .publish_delta(
+                &sse_outlet,
+                "alice-sp-sse",
+                "gen-sp-sse",
+                "delta",
+                &format!("c{i} "),
+            )
+            .await
+            .unwrap();
+        let chunk = sse_body.next().await.unwrap().unwrap();
+        assert!(
+            std::str::from_utf8(&chunk)
+                .unwrap()
+                .contains(&format!("c{i} ")),
+            "expected streamed progress delta c{i}"
+        );
+    }
+    assert_eq!(
+        outlet_read_count(logger, &sse_outlet),
+        reads_before,
+        "send_prompt SSE must not call Streams::read on ephemeral deltas"
+    );
+    let sse_next = std::pin::pin!(sse_body.next());
     streams
         .publish(
             &sse_outlet,
@@ -1924,6 +1967,28 @@ async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
         json_reads_before,
         "send_prompt JSON must not execute periodic idle Streams::read polls while live"
     );
+    for i in 0..50 {
+        streams
+            .publish_delta(
+                &json_outlet,
+                "alice-sp-json",
+                "gen-sp-json",
+                "delta",
+                &format!("j{i}"),
+            )
+            .await
+            .unwrap();
+    }
+    tokio::task::yield_now().await;
+    tokio::select! {
+        _ = &mut json_task => panic!("send_prompt JSON returned unexpectedly on deltas"),
+        _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+    }
+    assert_eq!(
+        outlet_read_count(logger, &json_outlet),
+        json_reads_before,
+        "send_prompt JSON must not call Streams::read on ephemeral deltas"
+    );
     streams
         .publish(
             &json_outlet,
@@ -1939,6 +2004,47 @@ async fn send_prompt_wait_for_reply_skips_idle_polls_while_live() {
     assert_eq!(
         json_val["result"]["structuredContent"]["replyText"],
         "json-ok"
+    );
+
+    // Mode 3: waitForReply=false must not subscribe to the live outlet stream.
+    let async_access = test_token("alice-sp-async", "mcp-client", SCOPES);
+    let async_id = test_id_token("alice-sp-async", "mcp-client", Some("Alice"), None);
+    let async_outlet = streams
+        .ensure_for_user("alice-sp-async", "alice-sp-async", "mcp-client")
+        .await
+        .unwrap();
+    let subs_before = outlet_subscribe_count(logger, &async_outlet);
+    let async_resp = app
+        .oneshot(
+            Request::post("/mcp")
+                .header(header::AUTHORIZATION, format!("Bearer {async_access}"))
+                .header(header::ACCEPT, "application/json")
+                .header("x-id-token", &async_id)
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_prompt",
+                            "arguments": {
+                                "prompt": "fire and forget",
+                                "generationId": "gen-sp-async",
+                                "waitForReply": false
+                            }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(async_resp.status(), StatusCode::OK);
+    assert_eq!(
+        outlet_subscribe_count(logger, &async_outlet),
+        subs_before,
+        "send_prompt with waitForReply=false must not open a live subscription"
     );
 }
 

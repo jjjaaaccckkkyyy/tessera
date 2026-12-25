@@ -1601,7 +1601,7 @@ async fn watch_generation_settlement<I: Inlet>(
     let streams = state.deps.streams.clone();
     let shutdown = state.deps.shutdown.clone();
     let deadline = tokio::time::Instant::now() + DEFAULT_SETTLE_TIMEOUT;
-    let mut after = "0-0".to_owned();
+    let mut after = format!("{}-0", now_ms().saturating_sub(5_000));
     let mut tool_calls: Vec<ToolCallSummary> = Vec::new();
 
     loop {
@@ -1694,48 +1694,55 @@ async fn watch_generation_settlement<I: Inlet>(
             }
         }
 
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => break,
-            _ = tokio::time::sleep_until(deadline) => break,
-            sig = live_sub.recv(), if live_sub.is_live() => {
-                if let Some(LiveSignal::Delta { generation_id: gid, kind, text }) = sig
-                    && gid == ctx.generation_id
-                    && kind == "tool"
-                    && tool_calls.len() < MAX_TOOL_SUMMARIES
-                {
-                    let summary = match serde_json::from_str::<Value>(&text) {
-                        Ok(parsed) => {
-                            let name = parsed
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool")
-                                .to_owned();
-                            let status = parsed
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("event")
-                                .to_owned();
-                            let detail = parsed
-                                .get("detail")
-                                .and_then(Value::as_str)
-                                .map(truncate_preview);
-                            ToolCallSummary {
-                                name,
-                                status,
-                                detail,
-                            }
-                        }
-                        Err(_) => ToolCallSummary {
-                            name: "tool".to_owned(),
-                            status: "event".to_owned(),
-                            detail: Some(truncate_preview(&text)),
-                        },
-                    };
-                    tool_calls.push(summary);
-                }
+        loop {
+            if shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
+                return;
             }
-            _ = tokio::time::sleep(fallback_poll_delay(100, 25)), if !live_sub.is_live() => {}
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                _ = tokio::time::sleep_until(deadline) => return,
+                sig = live_sub.recv(), if live_sub.is_live() => match sig {
+                    Some(LiveSignal::DurableWake { .. }) | None => break,
+                    Some(LiveSignal::Delta { generation_id: gid, kind, text }) => {
+                        if gid == ctx.generation_id
+                            && kind == "tool"
+                            && tool_calls.len() < MAX_TOOL_SUMMARIES
+                        {
+                            let summary = match serde_json::from_str::<Value>(&text) {
+                                Ok(parsed) => {
+                                    let name = parsed
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool")
+                                        .to_owned();
+                                    let status = parsed
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("event")
+                                        .to_owned();
+                                    let detail = parsed
+                                        .get("detail")
+                                        .and_then(Value::as_str)
+                                        .map(truncate_preview);
+                                    ToolCallSummary {
+                                        name,
+                                        status,
+                                        detail,
+                                    }
+                                }
+                                Err(_) => ToolCallSummary {
+                                    name: "tool".to_owned(),
+                                    status: "event".to_owned(),
+                                    detail: Some(truncate_preview(&text)),
+                                },
+                            };
+                            tool_calls.push(summary);
+                        }
+                    }
+                },
+                _ = tokio::time::sleep(fallback_poll_delay(100, 25)), if !live_sub.is_live() => break,
+            }
         }
     }
 }

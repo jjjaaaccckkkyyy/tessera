@@ -1593,3 +1593,97 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn settlement_watcher_does_not_reread_stream_on_ephemeral_deltas() {
+    let logger = crate::mcp_server::install_read_counter();
+
+    let h = setup(60, false);
+    let agent_resp = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/agents",
+        "ws-read-user",
+        ALL_SCOPES,
+        Some(json!({ "handle": "reader", "name": "Reader", "role": "helper" })),
+    )
+    .await;
+    assert_eq!(agent_resp.status(), StatusCode::CREATED);
+    let agent_id = body_json(agent_resp).await["agent"]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let thread_resp = send_authed(
+        &h.app,
+        "POST",
+        "/v1/workspace/threads",
+        "ws-read-user",
+        ALL_SCOPES,
+        Some(json!({ "title": "read check", "kind": "direct", "participantAgentIds": [agent_id] })),
+    )
+    .await;
+    assert_eq!(thread_resp.status(), StatusCode::CREATED);
+    let thread_id = body_json(thread_resp).await["thread"]["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let msg_resp = send_authed(
+        &h.app,
+        "POST",
+        &format!("/v1/workspace/threads/{thread_id}/messages"),
+        "ws-read-user",
+        ALL_SCOPES,
+        Some(json!({ "prompt": "hello", "generationId": "gen-read-1" })),
+    )
+    .await;
+    assert_eq!(msg_resp.status(), StatusCode::ACCEPTED);
+    let outlet_id = body_json(msg_resp).await["outletId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let reads_before = crate::mcp_server::outlet_read_count(logger, &outlet_id);
+    assert!(reads_before >= 1, "expected initial stream read");
+
+    for i in 0..50 {
+        h.streams
+            .publish_delta(
+                &outlet_id,
+                "ws-read-user",
+                "gen-read-1",
+                "delta",
+                &format!("t{i} "),
+            )
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let reads_after_deltas = crate::mcp_server::outlet_read_count(logger, &outlet_id);
+    assert_eq!(
+        reads_after_deltas, reads_before,
+        "watch_generation_settlement must not call Streams::read on ephemeral deltas"
+    );
+
+    h.streams
+        .publish(
+            &outlet_id,
+            "ws-read-user",
+            "gen-read-1",
+            "reply",
+            &json!({"generationId": "gen-read-1", "outcome": "delivered", "replyText": "done"}),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let meta = h
+        .workspace
+        .get_message_meta("ws-read-user", &thread_id, "gen-read-1")
+        .await
+        .unwrap()
+        .expect("message meta settled");
+    assert_eq!(meta.reply_text.as_deref(), Some("done"));
+    h.shutdown.cancel();
+}

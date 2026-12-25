@@ -23,6 +23,32 @@ export interface SseClientCallbacks {
   getLastEventId: () => string | null;
 }
 
+const MIN_RETRY_MS = 100;
+const MAX_RETRY_MS = 30_000;
+const DEFAULT_BASE_BACKOFF_MS = 400;
+const MAX_BACKOFF_MS = 8_000;
+
+export function clampServerRetryMs(rawMs: number): number {
+  return Math.max(MIN_RETRY_MS, Math.min(MAX_RETRY_MS, Math.round(rawMs)));
+}
+
+export function computeReconnectDelayMs(
+  backoffMs: number,
+  serverRetryMs: number | null,
+  immediate: boolean,
+  rand: () => number = Math.random,
+): number {
+  const sample = Math.max(0, Math.min(1, rand()));
+  if (serverRetryMs !== null) {
+    const base = clampServerRetryMs(serverRetryMs);
+    const half = base / 2;
+    return Math.round(half + sample * half);
+  }
+  const base = immediate ? 150 : Math.min(MAX_BACKOFF_MS, Math.max(MIN_RETRY_MS, backoffMs));
+  const half = base / 2;
+  return Math.round(half + sample * half);
+}
+
 export class TesseraSseClient {
   private readonly callbacks: SseClientCallbacks;
   private disposed = false;
@@ -32,7 +58,8 @@ export class TesseraSseClient {
   private proactiveTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectCount = 0;
-  private backoffMs = 400;
+  private backoffMs = DEFAULT_BASE_BACKOFF_MS;
+  private serverRetryMs: number | null = null;
 
   constructor(callbacks: SseClientCallbacks) {
     this.callbacks = callbacks;
@@ -68,8 +95,8 @@ export class TesseraSseClient {
     if (this.disposed) return;
     this.clearTimers();
     this.callbacks.onStateChange("reconnecting");
-    const delay = immediate ? 150 : this.backoffMs;
-    this.backoffMs = Math.min(8000, this.backoffMs * 1.8);
+    const delay = computeReconnectDelayMs(this.backoffMs, this.serverRetryMs, immediate);
+    this.backoffMs = Math.min(MAX_BACKOFF_MS, this.backoffMs * 1.8);
     this.reconnectTimer = setTimeout(() => {
       if (this.disposed) return;
       this.reconnectCount += 1;
@@ -188,7 +215,8 @@ export class TesseraSseClient {
       }
     }
 
-    this.backoffMs = 400;
+    this.backoffMs = DEFAULT_BASE_BACKOFF_MS;
+    this.serverRetryMs = null;
     this.callbacks.onError?.(null);
     this.callbacks.onStateChange("live");
     this.scheduleProactiveRollover(tokens.effectiveExpSecs);
@@ -228,6 +256,9 @@ export class TesseraSseClient {
 
   private deliverFrames(frames: SseFrame[], connId: number): void {
     for (const frame of frames) {
+      if (frame.retryMs !== undefined) {
+        this.serverRetryMs = clampServerRetryMs(frame.retryMs);
+      }
       const isDurable = frame.event === "reply";
       // Durable frames are idempotent by stream ID across overlap windows;
       // ephemeral frames come ONLY from the currently promoted stream to avoid

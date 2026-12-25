@@ -1354,8 +1354,12 @@ async fn handle_send_prompt<I: Inlet>(
             ("wants_sse", wants_sse.to_string()),
         ],
         async move {
-            // Subscribe BEFORE enqueue so zero live deltas or fast replies are missed.
-            let mut sub = subscribe_or_fallback(&state.deps.streams, &outlet_id).await;
+            // Subscribe BEFORE enqueue when waiting so zero live deltas or fast replies are missed.
+            let sub = if wait_for_reply {
+                Some(subscribe_or_fallback(&state.deps.streams, &outlet_id).await)
+            } else {
+                None
+            };
 
             let push = Push {
                 generation_id: generation_id.clone(),
@@ -1378,7 +1382,7 @@ async fn handle_send_prompt<I: Inlet>(
                 }
             };
 
-            if !wait_for_reply {
+            let Some(mut sub) = sub else {
                 return tool_json_ok(
                     id,
                     json!({
@@ -1390,14 +1394,23 @@ async fn handle_send_prompt<I: Inlet>(
                         "eventsUrl": events_url,
                     }),
                 );
-            }
+            };
+
+            let initial_after = if duplicate {
+                "0-0".to_owned()
+            } else {
+                format!(
+                    "{}-0",
+                    Utc::now().timestamp_millis().saturating_sub(5_000).max(0)
+                )
+            };
 
             if wants_sse {
                 let streams = state.deps.streams.clone();
                 let shutdown = state.deps.shutdown.clone();
                 let deadline = tokio::time::Instant::now() + DEFAULT_WAIT_TIMEOUT;
                 let stream = async_stream::stream! {
-                    let mut after = "0-0".to_owned();
+                    let mut after = initial_after;
                     let mut progress: u64 = 0;
                     'outer: loop {
                         if shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
@@ -1446,29 +1459,35 @@ async fn handle_send_prompt<I: Inlet>(
                                 }
                             }
                         }
-                        tokio::select! {
-                            biased;
-                            () = shutdown.cancelled() => break 'outer,
-                            _ = tokio::time::sleep_until(deadline) => continue,
-                            sig = sub.recv(), if sub.is_live() => match sig {
-                                Some(LiveSignal::Delta { generation_id: gid, kind, text }) if gid == generation_id => {
-                                    progress += 1;
-                                    let notif = json!({
-                                        "jsonrpc": "2.0",
-                                        "method": "notifications/progress",
-                                        "params": {
-                                            "progressToken": generation_id,
-                                            "progress": progress,
-                                            "message": text,
-                                            "kind": kind
+                        loop {
+                            if shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                () = shutdown.cancelled() => break 'outer,
+                                _ = tokio::time::sleep_until(deadline) => break,
+                                sig = sub.recv(), if sub.is_live() => match sig {
+                                    Some(LiveSignal::Delta { generation_id: gid, kind, text }) => {
+                                        if gid == generation_id {
+                                            progress += 1;
+                                            let notif = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "notifications/progress",
+                                                "params": {
+                                                    "progressToken": generation_id,
+                                                    "progress": progress,
+                                                    "message": text,
+                                                    "kind": kind
+                                                }
+                                            });
+                                            yield Ok::<_, Infallible>(Event::default().event("message").data(notif.to_string()));
                                         }
-                                    });
-                                    yield Ok::<_, Infallible>(Event::default().event("message").data(notif.to_string()));
-                                }
-                                Some(LiveSignal::DurableWake { .. }) | None => {}
-                                _ => {}
-                            },
-                            _ = tokio::time::sleep(fallback_poll_delay(150, 30)), if !sub.is_live() => {}
+                                    }
+                                    Some(LiveSignal::DurableWake { .. }) | None => break,
+                                },
+                                _ = tokio::time::sleep(fallback_poll_delay(150, 30)), if !sub.is_live() => break,
+                            }
                         }
                     }
                 };
@@ -1484,7 +1503,7 @@ async fn handle_send_prompt<I: Inlet>(
 
             // Synchronous JSON response waiting for terminal reply on the outlet.
             let deadline = tokio::time::Instant::now() + DEFAULT_WAIT_TIMEOUT;
-            let mut after = "0-0".to_owned();
+            let mut after = initial_after;
             loop {
                 if state.deps.shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
                     return (
@@ -1513,12 +1532,22 @@ async fn handle_send_prompt<I: Inlet>(
                         }
                     }
                 }
-                tokio::select! {
-                    biased;
-                    () = state.deps.shutdown.cancelled() => continue,
-                    _ = tokio::time::sleep_until(deadline) => continue,
-                    _sig = sub.recv(), if sub.is_live() => {}
-                    _ = tokio::time::sleep(fallback_poll_delay(150, 30)), if !sub.is_live() => {}
+                loop {
+                    if state.deps.shutdown.is_cancelled()
+                        || tokio::time::Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = state.deps.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        sig = sub.recv(), if sub.is_live() => match sig {
+                            Some(LiveSignal::DurableWake { .. }) | None => break,
+                            Some(LiveSignal::Delta { .. }) => {}
+                        },
+                        _ = tokio::time::sleep(fallback_poll_delay(150, 30)), if !sub.is_live() => break,
+                    }
                 }
             }
         },
