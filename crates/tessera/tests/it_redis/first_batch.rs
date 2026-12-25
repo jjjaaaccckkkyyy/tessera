@@ -347,11 +347,12 @@ fn search_envelope(generation_id: &str, model: &str) -> tessera::envelope::Envel
     validate_envelope(&wire, &inference().default_route).expect("the fixture is valid")
 }
 
-/// U4: on the real loop, tool work without an accepted registration is
-/// blocked. The model searches before registering; the call is refused with
-/// the first-batch error, no task is stored, and the push still delivers.
+/// `register_task` is optional: on the real loop, tool work runs even without
+/// an accepted registration. The model searches before registering; the call
+/// executes through the ring (keyless: `BRAVE_API_KEY` error, not a gate
+/// refusal), no task is stored, and the push delivers.
 #[tokio::test]
-async fn unregistered_tool_work_is_blocked_before_the_first_batch() {
+async fn unregistered_tool_work_executes_without_register_task() {
     let mock = support::mock_openai::start().await;
     let keys = keys();
     let registry = TaskRegistry::new(redis().await, keys.clone(), knobs());
@@ -372,23 +373,28 @@ async fn unregistered_tool_work_is_blocked_before_the_first_batch() {
             CancellationToken::new(),
         )
         .await
-        .expect("a gated push still delivers");
+        .expect("an unregistered push still delivers");
     assert_eq!(reply.reply_text, "Searched and done.");
     let bodies = mock.recorded.bodies().await;
-    assert_eq!(bodies.len(), 2, "one gated round, then the answer");
+    assert_eq!(bodies.len(), 2, "one search round, then the answer");
     let second = bodies[1].to_string();
     assert!(
-        second.contains(
-            "initial tool work requires exactly one register_task call in the same batch"
-        ),
-        "the search call is refused until the working line registers: {second}"
+        !second.contains("initial tool work requires"),
+        "the search call is not blocked by register_task: {second}"
+    );
+    assert!(
+        second.contains("BRAVE_API_KEY"),
+        "the search executed through the ring: {second}"
     );
     let hash: std::collections::HashMap<String, String> = redis::cmd("HGETALL")
         .arg(keys.task_entry("agent-task", "msg-gated"))
         .query_async(&mut redis().await)
         .await
         .unwrap();
-    assert!(hash.is_empty(), "blocked work stores nothing: {hash:?}");
+    assert!(
+        hash.is_empty(),
+        "unregistered work stores nothing: {hash:?}"
+    );
     teardown(&keys).await;
 }
 

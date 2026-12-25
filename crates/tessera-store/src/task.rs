@@ -535,9 +535,9 @@ impl TaskLister for TaskRegistry {
 /// The built-in working-lines tool: the only writer to the task registry
 /// during generation. MCP servers may not bind this name (the catalog
 /// rejects it); the responder offers it whenever the tasks seam is wired.
-/// The posture is mandatory first-batch: the description tells the model to
-/// call it in its first tool batch for multi-step work, while one-shot
-/// answers stay unregistered without calling.
+/// The posture is optional/preferred first-batch: the description encourages
+/// the model to call it in its first tool batch for multi-step work without
+/// blocking tool calls when omitted, while one-shot answers stay unregistered.
 pub use tessera_core::tools::{
     REGISTER_TASK_TOOL_NAME, parse_register_task_arguments, register_task_tool_spec,
 };
@@ -546,12 +546,12 @@ pub use tessera_core::tools::{
 /// Entries persist in Redis only while output text has not started streaming,
 /// acting strictly as a hint for selecting which generation id to steer.
 /// The first valid call of the attempt writes (registering a long generation
-/// or confirming a short one stays unregistered) and opens the responder's
-/// first-batch gate; replays are rejected without touching the registry, so
-/// no revision mutates the entry and no steers bump lands. A Redis failure
-/// keeps the registration and rides an error observation — generation
-/// continues, like every other tool failure. A loss to the settling flag or
-/// the done tombstone rides an error observation and leaves the gate closed.
+/// or confirming a short one stays unregistered) and marks registration
+/// accepted; replays are rejected without touching the registry, so no
+/// revision mutates the entry and no steers bump lands. A Redis failure keeps
+/// the registration and rides an error observation — generation continues,
+/// like every other tool failure. A loss to the settling flag or the done
+/// tombstone rides an error observation and leaves registration unaccepted.
 #[derive(Clone)]
 pub struct TaskToolExecutor {
     registry: TaskRegistry,
@@ -625,8 +625,7 @@ impl TaskToolExecutor {
             Some((registration.estimated_turns, registration.estimate_source));
     }
 
-    /// Whether one registration was accepted for this attempt: the responder
-    /// refuses every other tool's work until this turns true.
+    /// Whether one registration was accepted for this attempt.
     pub fn accepted(&self) -> bool {
         use std::sync::atomic::Ordering;
 

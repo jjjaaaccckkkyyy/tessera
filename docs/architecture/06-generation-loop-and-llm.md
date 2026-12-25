@@ -48,9 +48,8 @@ flowchart TD
     Calls -->|"Yes"| Done["Return GenOutcome"]
     Calls -->|"No"| Record["model_response -> CallTools"]
     Record --> Step
-    Step -->|"CallTools"| Gate{"TaskGate & short-circuit check"}
-    Gate -->|"Rejected or short-circuit"| Commit["commit_tool_round (declaration order)"]
-    Gate -->|"Execute"| Plan["PlanHook::on_tool_round (report_plan)"]
+    Step -->|"CallTools"| Reg["Optional register_task (runs first)"]
+    Reg --> Plan["PlanHook::on_tool_round (report_plan)"]
     Plan --> Batch["join_all tool batch (CombinedExecutor)"]
     Batch --> Budget["Clamp <= TOOL_CONTEXT_MAX_BYTES (1,048,576)"]
     Budget --> Commit
@@ -78,7 +77,7 @@ Before the first model request, `GenerationResponder` loads the per-Bot prompt v
 
 ### Concurrent tool batch and budget clamping
 
-`TesseraTurnPolicy::execute_tools` executes unblocked pending calls concurrently through `futures::future::join_all`. Results are stored by original index in `by_index` and committed in declaration order. `CombinedExecutor` (`crates/tessera-worker/src/drain/responder/tools.rs`) dispatches `register_task`, `report_plan`, `web_search`, `web_fetch`, and bound MCP tools.
+`TesseraTurnPolicy::execute_tools` runs any `register_task` call first (rejecting duplicates once accepted), then executes remaining pending calls concurrently through `futures::future::join_all`. `register_task` is a preference, not a hard dependency: substantive calls run even without an accepted registration, and a lone `register_task` keeps all remaining tools offered on the next turn. Results are stored by original index in `by_index` and committed in declaration order. `CombinedExecutor` (`crates/tessera-worker/src/drain/responder/tools.rs`) dispatches `register_task`, `report_plan`, `web_search`, `web_fetch`, and bound MCP tools.
 
 After execution, `clamp_tool_budget` checks each answer against `TOOL_CONTEXT_MAX_BYTES` (`1_048_576` bytes, 1 MiB) remaining across the attempt. Oversized outputs clamp into a `tool_context_budget_exceeded` error observation so the model synthesizes from existing evidence or narrows its query. MCP results can shrink beforehand through `ToolResultSummarizer` (`crates/tessera-generation/src/summarize.rs`), which allows at most `MAX_CONCURRENT` (`2`) calls, trims input to `MAX_INPUT_BYTES` (`16_384`), caps output at `MAX_OUTPUT_BYTES` (`2_048`) and `MAX_OUTPUT_TOKENS` (`384`), and times out after `TIMEOUT` (`2s`).
 

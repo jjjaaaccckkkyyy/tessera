@@ -58,7 +58,7 @@ Remote MCP servers connect exclusively over Streamable HTTP (with legacy SSE fal
 
 For OAuth servers, `bearer_for` caches tokens with a 30-second expiry margin and supports `client-secret-basic` or `private-key-jwt` (Ed25519/EdDSA and RSA/RS256 assertions expiring in 300 seconds). Actor-enabled servers pass the envelope's actor assertion as bearer credential and omit authorization headers from the catalog key. `McpHandle::bind_for` filters reserved names (`register_task`, `report_plan`, `web_fetch`), duplicates, over-cap definitions (`DEFAULT_TOOL_DEFINITION_MAX_BYTES`), per-server limits (`DEFAULT_TOOLS_MAX_PER_SERVER`), and per-push limits (`DEFAULT_TOOLS_MAX_BOUND`).
 
-Inside the tool loop, `TaskToolExecutor` enforces first-batch registration for `register_task`. Generations estimating more than `TASK_REGISTER_MIN_TURNS_DEFAULT` (3) turns write a task hash with TTL `TASK_ENTRY_TTL_SECONDS_DEFAULT` (160 s, clamped above the generation ceiling plus `TASK_SETTLE_MARGIN_SECONDS` of 45 s) and update the per-agent index set with `TASK_INDEX_TTL_SECONDS` (600 s). Writes lose cleanly if the generation record is already `settling` or `settled`.
+Inside the tool loop, `TaskToolExecutor` handles optional `register_task` calls without blocking other tools. Generations estimating more than `TASK_REGISTER_MIN_TURNS_DEFAULT` (3) turns write a task hash with TTL `TASK_ENTRY_TTL_SECONDS_DEFAULT` (160 s, clamped above the generation ceiling plus `TASK_SETTLE_MARGIN_SECONDS` of 45 s) and update the per-agent index set with `TASK_INDEX_TTL_SECONDS` (600 s). Writes lose cleanly if the generation record is already `settling` or `settled`.
 
 ```mermaid
 flowchart TD
@@ -72,7 +72,7 @@ flowchart TD
   Filter["Filter reserved, dupes, 16 KiB def cap, 32/64 caps"]
   Save["Catalog::put (<= 1 MiB, secret scan, 6h TTL)"]
   Exec["McpClient session (pin SUPPORTED_REVISIONS)"]
-  TaskGate{"register_task accepted?"}
+  TaskGate{"register_task called?"}
   WriteTask["TaskRegistry::write (turns > 3, TTL 160s/600s)"]
 
   Push --> CatCheck
@@ -86,8 +86,8 @@ flowchart TD
   Actor --> Save
   Save --> Filter
   Filter --> TaskGate
-  TaskGate -->|Yes| Exec
-  TaskGate -->|Pending| WriteTask
+  TaskGate -->|No| Exec
+  TaskGate -->|Yes| WriteTask
   WriteTask --> Exec
 ```
 
