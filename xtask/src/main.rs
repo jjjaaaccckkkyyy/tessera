@@ -2,6 +2,7 @@ mod dev;
 mod env;
 mod setup;
 mod signal;
+mod sse_bench;
 mod test_it;
 
 use std::path::{Path, PathBuf};
@@ -41,6 +42,8 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Benchmark concurrent SSE delivery latency, memory, and backend ops.
+    SseBench(sse_bench::SseBenchArgs),
 }
 
 fn run_cargo_gate(root: &Path, args: &[&str]) -> anyhow::Result<()> {
@@ -107,6 +110,7 @@ fn main() -> ExitCode {
         // must not leak into hermetic or integration tests.
         Cmd::TestIt { args } => test_it::run_test_it(&root, std::env::vars().collect(), &args),
         Cmd::CiCheck { args } => run_ci_check(&root, &args),
+        Cmd::SseBench(args) => sse_bench::run_sse_bench(&root, args),
     };
 
     match result {

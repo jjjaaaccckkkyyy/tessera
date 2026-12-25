@@ -13,7 +13,8 @@ use tessera_store::redis_client;
 use tessera_store::steering::SteeringDeps;
 use tessera_store::task::{TaskKnobs, TaskRegistry};
 use tessera_store::workspace::WorkspaceStore;
-use tessera_transport::Streams;
+use tessera_transport::{Http2BusConfig, PushUrl, Streams};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{McpServerArgs, McpServerConfig};
@@ -56,11 +57,35 @@ pub async fn run(args: McpServerArgs) -> anyhow::Result<()> {
         log::warn!(error:%, jwks_url:% = config.oauth_jwks_url; "initial JWKS fetch deferred");
     }
 
-    let streams = Streams::redis_with_pubsub(
-        redis.clone(),
-        redis_client.clone(),
+    let push_listener =
+        TcpListener::bind((config.live_push_bind_addr.as_str(), config.live_push_port))
+            .await
+            .with_context(|| {
+                format!(
+                    "binding MCP internal HTTP/2 push listener {}:{}",
+                    config.live_push_bind_addr, config.live_push_port
+                )
+            })?;
+    let push_addr = push_listener.local_addr()?;
+    let self_push_url = match config.live_push_advertise_url.clone() {
+        Some(url) => url,
+        None => PushUrl::parse(
+            &format!("http://{push_addr}"),
+            &config.live_push_allowed_hosts,
+        )
+        .context("building default LIVE_PUSH_ADVERTISE_URL from bound push listener")?,
+    };
+    let bus_config = Http2BusConfig::new(
+        config.live_push_secret.clone(),
+        config.live_push_allowed_hosts.clone(),
+    )?
+    .with_self_push_url(self_push_url.clone());
+    let (streams, bus) = Streams::dynamodb_with_http2(
+        db.clone(),
+        &config.context_table,
         &config.redis_key_prefix,
-    );
+        bus_config,
+    )?;
     let owners = Owners::dynamodb(db.clone(), config.auth_table_name.clone());
     let fabric = SqsFabric::new(&sdk, &config.queue_url);
     let store = match config.claim_bucket.as_deref() {
@@ -102,6 +127,16 @@ pub async fn run(args: McpServerArgs) -> anyhow::Result<()> {
     );
 
     let shutdown = CancellationToken::new();
+    let push_shutdown = CancellationToken::new();
+    let push_cancel = push_shutdown.clone();
+    let push_router = bus.push_router();
+    let push_task = tokio::spawn(async move {
+        let _ = axum::serve(push_listener, push_router)
+            .with_graceful_shutdown(async move {
+                push_cancel.cancelled().await;
+            })
+            .await;
+    });
     let inlet = SqsInlet::new(
         redis.clone(),
         redis_client,
@@ -136,18 +171,24 @@ pub async fn run(args: McpServerArgs) -> anyhow::Result<()> {
     let port = listener.local_addr()?.port();
     log::info!(
         port,
+        push_url:% = self_push_url,
+        replica_id:% = bus.replica_id(),
         public_url:% = config.public_url,
         oauth_issuer:% = config.oauth_issuer_url;
         "tessera-mcp-server listening"
     );
 
-    axum::serve(listener, router)
+    let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             shutdown.cancel();
         })
         .await
-        .context("serving tessera-mcp-server")
+        .context("serving tessera-mcp-server");
+    push_shutdown.cancel();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), push_task).await;
+    bus.shutdown();
+    serve_result
 }
 
 async fn shutdown_signal() {

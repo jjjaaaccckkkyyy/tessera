@@ -1,10 +1,13 @@
 //! Narrow MCP server CLI and environment configuration.
 
+use std::net::IpAddr;
+
 use tessera_core::effort::Effort;
 use tessera_core::envelope::{InferencePolicy, openrouter_only, parse_inference_policy};
 use tessera_core::keys::DEFAULT_KEY_PREFIX;
 use tessera_core::types::{DEFAULT_OPENROUTER_MODEL, DEFAULT_SEEN_TTL_SECONDS};
 use tessera_store::steering::SteeringKnobs;
+use tessera_transport::{AllowedPushHosts, PushUrl};
 
 #[derive(Clone, Debug)]
 pub struct IntakeConfig {
@@ -44,6 +47,9 @@ impl Default for InferenceAdmission {
 }
 
 pub const DEFAULT_MCP_PORT: u16 = 8091;
+pub const DEFAULT_MCP_LIVE_PUSH_PORT: u16 = 8096;
+pub const DEFAULT_LIVE_PUSH_ALLOWED_HOSTS: &str = "127.0.0.1,::1,localhost";
+pub const DEFAULT_DEV_LIVE_PUSH_SECRET: &str = "tessera-dev-live-push-secret";
 pub const DEFAULT_REDIS_URI: &str = "redis://:password@localhost:6382/24";
 
 pub fn intake_max_backlog_default(worker_concurrency: u64, stale_envelope_ms: u64) -> u64 {
@@ -121,9 +127,28 @@ pub struct McpServerArgs {
     /// Optional default inference routing JSON array (matches worker `GENERATION_INFERENCE_ROUTING`).
     #[arg(long, env = "GENERATION_INFERENCE_ROUTING")]
     pub generation_inference_routing: Option<String>,
+    /// Bind address for the private internal HTTP/2 push listener.
+    #[arg(long, env = "LIVE_PUSH_BIND_ADDR", default_value = "127.0.0.1")]
+    pub live_push_bind_addr: String,
+    /// Listen port for the private internal HTTP/2 push listener (0 selects ephemeral).
+    #[arg(long, env = "LIVE_PUSH_PORT", default_value_t = DEFAULT_MCP_LIVE_PUSH_PORT)]
+    pub live_push_port: u16,
+    /// Optional advertised base URL written into DynamoDB `outlet:sub` routes.
+    #[arg(long, env = "LIVE_PUSH_ADVERTISE_URL")]
+    pub live_push_advertise_url: Option<String>,
+    /// Shared bearer secret protecting `POST /internal/live/push`.
+    #[arg(long, env = "LIVE_PUSH_SECRET", hide_env_values = true)]
+    pub live_push_secret: Option<String>,
+    /// Comma-separated host/IP/CIDR allowlist for outbound HTTP/2 push URLs.
+    #[arg(
+        long,
+        env = "LIVE_PUSH_ALLOWED_HOSTS",
+        default_value = DEFAULT_LIVE_PUSH_ALLOWED_HOSTS
+    )]
+    pub live_push_allowed_hosts: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct McpServerConfig {
     pub port: u16,
     pub public_url: String,
@@ -140,10 +165,32 @@ pub struct McpServerConfig {
     pub endpoint_url: Option<String>,
     pub redis_uri: String,
     pub redis_key_prefix: String,
+    pub live_push_bind_addr: String,
+    pub live_push_port: u16,
+    pub live_push_advertise_url: Option<PushUrl>,
+    pub live_push_secret: String,
+    pub live_push_allowed_hosts: AllowedPushHosts,
     pub intake: IntakeConfig,
     pub inference: InferenceAdmission,
     pub task_list_max: usize,
     pub steering: SteeringKnobs,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerConfig")
+            .field("port", &self.port)
+            .field("public_url", &self.public_url)
+            .field("context_table", &self.context_table)
+            .field("live_push_bind_addr", &self.live_push_bind_addr)
+            .field("live_push_port", &self.live_push_port)
+            .field("live_push_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+fn is_loopback_bind(addr: &str) -> bool {
+    addr == "localhost" || addr.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl McpServerConfig {
@@ -185,6 +232,31 @@ impl McpServerConfig {
             .map(|s| s.trim().trim_end_matches('/').to_owned())
             .filter(|s| !s.is_empty())
             .collect();
+        let live_push_bind_addr = args.live_push_bind_addr.trim().to_owned();
+        let live_push_allowed_hosts = AllowedPushHosts::parse_csv(&args.live_push_allowed_hosts)?;
+        let live_push_advertise_url = match args
+            .live_push_advertise_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(PushUrl::parse(raw, &live_push_allowed_hosts)?),
+            None => None,
+        };
+        let live_push_secret = match args
+            .live_push_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(secret) => secret.to_owned(),
+            None if is_loopback_bind(&live_push_bind_addr) => {
+                DEFAULT_DEV_LIVE_PUSH_SECRET.to_owned()
+            }
+            None => anyhow::bail!(
+                "LIVE_PUSH_SECRET is required when LIVE_PUSH_BIND_ADDR is non-loopback"
+            ),
+        };
         Ok(Self {
             port: args.port,
             public_url: args.public_url.trim_end_matches('/').to_owned(),
@@ -207,6 +279,11 @@ impl McpServerConfig {
                 .filter(|s| !s.trim().is_empty()),
             redis_uri: args.redis_uri.clone(),
             redis_key_prefix: args.redis_key_prefix.clone(),
+            live_push_bind_addr,
+            live_push_port: args.live_push_port,
+            live_push_advertise_url,
+            live_push_secret,
+            live_push_allowed_hosts,
             intake: IntakeConfig {
                 port: args.port,
                 body_warn_bytes: 1_048_576,

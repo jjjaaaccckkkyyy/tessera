@@ -11,6 +11,7 @@ pub use tessera_mcp_server::config::{
     DEFAULT_MCP_PORT, DEFAULT_REDIS_URI, InferenceAdmission, IntakeConfig, McpServerArgs,
     McpServerConfig, intake_max_backlog_default,
 };
+pub use tessera_sse_gateway::config::{DEFAULT_SSE_PORT, SseGatewayArgs, SseGatewayConfig};
 pub use tessera_worker::config::{
     CallbackServiceConfig, ConfigError, DEFAULT_BRAVE_BASE_URL, DEFAULT_CONTEXT_TABLE_NAME,
     DEFAULT_CORE_PROMPT_NAME, DEFAULT_EXA_BASE_URL, DEFAULT_FETCH_BUDGET_MS,

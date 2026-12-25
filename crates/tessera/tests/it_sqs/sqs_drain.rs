@@ -791,7 +791,7 @@ async fn spawn_split_stack(
     fixture: &DaemonFixture,
     mock_base_url: &str,
     model: Option<&str>,
-) -> (RoleProcess, RoleProcess, RoleProcess, u16) {
+) -> (RoleProcess, RoleProcess, RoleProcess, RoleProcess, u16, u16) {
     // LocalStack hands back a `*.localhost.localstack.cloud` URL, which the
     // https-or-loopback rule refuses; the path-style loopback form is the same queue.
     let queue_name = infra.queue_url.rsplit('/').next().unwrap();
@@ -836,11 +836,13 @@ async fn spawn_split_stack(
 
     let mut mcp_envs = vec![
         ("MCP_SERVER_PORT", "0"),
+        ("LIVE_PUSH_PORT", "0"),
         ("MCP_PUBLIC_URL", "http://127.0.0.1:0"),
         ("OAUTH_ISSUER_URL", "https://example.test"),
         ("OAUTH_AUDIENCE", "https://example.test"),
         ("OAUTH_JWKS_URL", jwks_url.as_str()),
         ("AUTH_TABLE_NAME", fixture.table.as_str()),
+        ("CONTEXT_TABLE", fixture.context.as_str()),
         ("ENVELOPE_QUEUE_URL", queue_url.as_str()),
         ("REDIS_URI", redis_uri.as_str()),
         ("REDIS_KEY_PREFIX", infra.prefix.as_str()),
@@ -854,7 +856,6 @@ async fn spawn_split_stack(
         "OPENROUTER_API_KEY",
         "OPENROUTER_BASE_URL",
         "ISOQUANT_API_KEY",
-        "CONTEXT_TABLE",
         "S3_CLAIM_CHECK_BUCKET",
         "CALLBACK_URL",
         "CALLBACK_SECRET",
@@ -873,6 +874,42 @@ async fn spawn_split_stack(
     )
     .await;
     let mcp_port = mcp_port.expect("mcp port");
+
+    let (sse_proc, sse_port) = spawn_role(
+        "sse",
+        &[
+            ("SSE_GATEWAY_PORT", "0"),
+            ("LIVE_PUSH_PORT", "0"),
+            ("SSE_PUBLIC_URL", "http://127.0.0.1:0"),
+            ("SSE_DRAIN_WINDOW_MS", "200"),
+            ("OAUTH_ISSUER_URL", "https://example.test"),
+            ("OAUTH_AUDIENCE", "https://example.test"),
+            ("OAUTH_JWKS_URL", jwks_url.as_str()),
+            ("CONTEXT_TABLE", fixture.context.as_str()),
+            ("REDIS_KEY_PREFIX", infra.prefix.as_str()),
+            ("RUN_SQS_S3_ENDPOINT_URL", sqs_ep.as_str()),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_ACCESS_KEY_ID", "test"),
+            ("AWS_SECRET_ACCESS_KEY", "test"),
+        ],
+        &[
+            "AUTH_CONFIG_FILE",
+            "AUTH_TABLE_NAME",
+            "REDIS_URI",
+            "ENVELOPE_QUEUE_URL",
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_BASE_URL",
+            "OPENROUTER_MODEL",
+            "ISOQUANT_API_KEY",
+            "S3_CLAIM_CHECK_BUCKET",
+            "CALLBACK_URL",
+            "CALLBACK_SECRET",
+        ],
+        "tessera-sse-gateway listening",
+        true,
+    )
+    .await;
+    let sse_port = sse_port.expect("sse port");
 
     let mut worker_envs = vec![
         ("WORKER_HEALTH_PORT", "0"),
@@ -911,7 +948,14 @@ async fn spawn_split_stack(
     )
     .await;
 
-    (http_proc, mcp_proc, worker_proc, mcp_port)
+    (
+        http_proc,
+        mcp_proc,
+        sse_proc,
+        worker_proc,
+        mcp_port,
+        sse_port,
+    )
 }
 
 #[tokio::test]
@@ -919,14 +963,14 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
     let infra = Infra::new(false).await;
     let fixture = DaemonFixture::new().await;
     let mock = support::mock_openai::start().await;
-    let (http_proc, mcp_proc, worker_proc, mcp_port) =
+    let (http_proc, mcp_proc, sse_proc, worker_proc, mcp_port, sse_port) =
         spawn_split_stack(&infra, &fixture, &mock.base_url, None).await;
 
     let generation_id = id("run");
     let (agent, _outlet) = fixture.push(mcp_port, &generation_id).await;
     infra.wait_queue_empty(SETTLE_WITHIN).await;
     let mut feed = reqwest::Client::new()
-        .get(format!("http://127.0.0.1:{mcp_port}/v1/events"))
+        .get(format!("http://127.0.0.1:{sse_port}/v1/events"))
         .bearer_auth(&fixture.token)
         .header("x-id-token", &fixture.id_token)
         .header("last-event-id", "0-0")
@@ -974,9 +1018,11 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
 
     http_proc.send_sigterm();
     mcp_proc.send_sigterm();
+    sse_proc.send_sigterm();
     worker_proc.send_sigterm();
     let _http_logs = http_proc.wait_clean(Duration::from_secs(15)).await;
     let _mcp_logs = mcp_proc.wait_clean(Duration::from_secs(15)).await;
+    let _sse_logs = sse_proc.wait_clean(Duration::from_secs(15)).await;
     let worker_logs = worker_proc.wait_clean(Duration::from_secs(15)).await;
     assert!(worker_logs.contains("drain stopped"), "{worker_logs}");
     assert!(
@@ -994,7 +1040,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     let mock = support::mock_openai::start().await;
     // Trickle streams one chunk per ~150 ms, so generation is still in
     // flight when SIGTERM lands instead of racing it.
-    let (http_proc, mcp_proc, worker_proc, mcp_port) =
+    let (http_proc, mcp_proc, sse_proc, worker_proc, mcp_port, _sse_port) =
         spawn_split_stack(&infra, &fixture, &mock.base_url, Some("mock/trickle")).await;
 
     let generation_id = id("run-inflight");
@@ -1011,13 +1057,27 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
 
     http_proc.send_sigterm();
     mcp_proc.send_sigterm();
+    sse_proc.send_sigterm();
     worker_proc.send_sigterm();
     let _http_logs = http_proc.wait_clean(Duration::from_secs(30)).await;
     let _mcp_logs = mcp_proc.wait_clean(Duration::from_secs(30)).await;
+    let _sse_logs = sse_proc.wait_clean(Duration::from_secs(30)).await;
     let worker_logs = worker_proc.wait_clean(Duration::from_secs(30)).await;
     // No browser was connected at shutdown. The event must still be available.
-    let streams = tessera_transport::Streams::redis(infra.redis.clone(), &infra.prefix);
+    let bus_config = tessera_transport::Http2BusConfig::new(
+        "tessera-dev-live-push-secret",
+        tessera_transport::AllowedPushHosts::loopback(),
+    )
+    .unwrap();
+    let (streams, bus) = tessera_transport::Streams::dynamodb_with_http2(
+        fixture.db.clone(),
+        fixture.context.clone(),
+        &infra.prefix,
+        bus_config,
+    )
+    .unwrap();
     let events = streams.read(&outlet, "0-0").await.unwrap();
+    bus.shutdown();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, "reply");
     let reply = events.into_iter().next().unwrap().payload;

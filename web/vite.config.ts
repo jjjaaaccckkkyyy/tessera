@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 
 const httpTarget = process.env.TESSERA_HTTP_URL ?? "http://127.0.0.1:18090";
 const mcpTarget = process.env.TESSERA_MCP_URL ?? "http://127.0.0.1:18091";
+const sseTarget = process.env.TESSERA_SSE_URL ?? "http://127.0.0.1:18094";
 
 function sameOriginProxy(target: string): ProxyOptions {
   // Keep changeOrigin: false so the browser's original Origin/Host headers
@@ -20,6 +21,8 @@ const proxy: Record<string, ProxyOptions> = {
   "/oauth": sameOriginProxy(httpTarget),
   "/.well-known": sameOriginProxy(httpTarget),
   "/mcp": sameOriginProxy(mcpTarget),
+  "/v1/events": sameOriginProxy(sseTarget),
+  "/v1/outlets": sameOriginProxy(sseTarget),
   "/v1": sameOriginProxy(mcpTarget),
 };
 

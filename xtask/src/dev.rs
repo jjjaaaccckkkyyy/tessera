@@ -64,6 +64,9 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     let skip_web = no_web || env_map.get("DEV_SKIP_WEB").map(String::as_str) == Some("1");
     let http_port = env_first_or(&env_map, &["DEV_HTTP_PORT", "INTAKE_PORT"], "18090");
     let mcp_port = env_first_or(&env_map, &["DEV_MCP_PORT", "MCP_SERVER_PORT"], "18091");
+    let sse_port = env_first_or(&env_map, &["DEV_SSE_PORT", "SSE_GATEWAY_PORT"], "18094");
+    let sse_live_push_port = env_first_or(&env_map, &["DEV_SSE_LIVE_PUSH_PORT"], "18095");
+    let mcp_live_push_port = env_first_or(&env_map, &["DEV_MCP_LIVE_PUSH_PORT"], "18096");
     let internal_mcp_port = env_first_or(
         &env_map,
         &["DEV_INTERNAL_MCP_PORT", "INTERNAL_MCP_PORT"],
@@ -86,6 +89,11 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
         &mut env_map,
         "TESSERA_MCP_URL",
         format!("http://127.0.0.1:{mcp_port}"),
+    );
+    set_default(
+        &mut env_map,
+        "TESSERA_SSE_URL",
+        format!("http://127.0.0.1:{sse_port}"),
     );
 
     let auth_config_raw = env_or(
@@ -181,6 +189,11 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     );
     set_default(
         &mut env_map,
+        "SSE_PUBLIC_URL",
+        format!("http://localhost:{sse_port}"),
+    );
+    set_default(
+        &mut env_map,
         "INTERNAL_MCP_PUBLIC_URL",
         format!("http://127.0.0.1:{internal_mcp_port}"),
     );
@@ -208,6 +221,13 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
         "MCP_ALLOWED_ORIGINS",
         format!(
             "http://localhost:{http_port},http://localhost:{mcp_port},http://127.0.0.1:{http_port},http://127.0.0.1:{mcp_port},{web_origin},http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173"
+        ),
+    );
+    set_default(
+        &mut env_map,
+        "SSE_ALLOWED_ORIGINS",
+        format!(
+            "http://localhost:{http_port},http://localhost:{mcp_port},http://localhost:{sse_port},http://127.0.0.1:{http_port},http://127.0.0.1:{mcp_port},http://127.0.0.1:{sse_port},{web_origin},http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173"
         ),
     );
 
@@ -305,6 +325,9 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     let mcp_port_num: u16 = mcp_port
         .parse()
         .with_context(|| format!("invalid MCP port: {mcp_port}"))?;
+    let sse_port_num: u16 = sse_port
+        .parse()
+        .with_context(|| format!("invalid SSE port: {sse_port}"))?;
     let internal_mcp_port_num: u16 = internal_mcp_port
         .parse()
         .with_context(|| format!("invalid internal MCP port: {internal_mcp_port}"))?;
@@ -327,18 +350,36 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
         Duration::from_secs(15),
     )?;
 
-    println!("[dev-stack] starting tessera mcp on :{mcp_port}");
+    println!("[dev-stack] starting tessera mcp on :{mcp_port} (push :{mcp_live_push_port})");
     let mcp_child = Command::new(&tessera_bin)
         .current_dir(root)
         .arg("mcp")
         .envs(&env_map)
         .env("MCP_SERVER_PORT", &mcp_port)
+        .env("LIVE_PUSH_PORT", &mcp_live_push_port)
         .spawn()
         .context("spawn tessera mcp")?;
     guard.push("tessera mcp", mcp_child);
     wait_for_service_health(
         "tessera mcp",
         mcp_port_num,
+        &mut guard,
+        Duration::from_secs(15),
+    )?;
+
+    println!("[dev-stack] starting tessera sse on :{sse_port} (push :{sse_live_push_port})");
+    let sse_child = Command::new(&tessera_bin)
+        .current_dir(root)
+        .arg("sse")
+        .envs(&env_map)
+        .env("SSE_GATEWAY_PORT", &sse_port)
+        .env("LIVE_PUSH_PORT", &sse_live_push_port)
+        .spawn()
+        .context("spawn tessera sse")?;
+    guard.push("tessera sse", sse_child);
+    wait_for_service_health(
+        "tessera sse",
+        sse_port_num,
         &mut guard,
         Duration::from_secs(15),
     )?;
@@ -384,7 +425,7 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     }
 
     println!(
-        "[dev-stack] stack running (http=:{http_port}, mcp=:{mcp_port}, internal-mcp=:{internal_mcp_port}, worker-health=:{worker_health_port}); press Ctrl-C to stop"
+        "[dev-stack] stack running (http=:{http_port}, mcp=:{mcp_port}, sse=:{sse_port}, internal-mcp=:{internal_mcp_port}, worker-health=:{worker_health_port}); press Ctrl-C to stop"
     );
 
     loop {

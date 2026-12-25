@@ -10,8 +10,8 @@ publish.workspace = true
 # Service-backed test tiers. They need TEST_REDIS_URL (db 25..=31) and, for
 # it-sqs, TEST_SQS_ENDPOINT_URL; a selected tier fails rather than skips when
 # its service variable is missing. `.cargo/config.toml` supplies dev defaults.
-it-redis = ["tessera-transport/it-redis"]
-it-sqs = ["it-redis", "tessera-auth/it-dynamodb", "tessera-store/it-dynamodb"]
+it-redis = []
+it-sqs = ["it-redis", "tessera-auth/it-dynamodb", "tessera-store/it-dynamodb", "tessera-transport/it-dynamodb"]
 
 [dependencies]
 tessera-auth.workspace = true
@@ -27,6 +27,7 @@ tessera-generation.workspace = true
 tessera-observability.workspace = true
 tessera-http.workspace = true
 tessera-mcp-server.workspace = true
+tessera-sse-gateway.workspace = true
 tessera-internal-mcp.workspace = true
 tessera-worker.workspace = true
 anyhow.workspace = true

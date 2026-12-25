@@ -1,8 +1,8 @@
 //! Operator CLI and environment knob definitions (`WorkerArgs`).
 
 use super::{
-    DEFAULT_CONTEXT_TABLE_NAME, DEFAULT_ISOQUANT_BASE_URL, DEFAULT_OPENROUTER_MODEL,
-    DEFAULT_WORKER_HEALTH_PORT, DEV_REDIS_URI,
+    DEFAULT_CONTEXT_TABLE_NAME, DEFAULT_ISOQUANT_BASE_URL, DEFAULT_LIVE_PUSH_ALLOWED_HOSTS,
+    DEFAULT_OPENROUTER_MODEL, DEFAULT_WORKER_HEALTH_PORT, DEV_REDIS_URI,
 };
 use crate::keys::DEFAULT_KEY_PREFIX;
 use tessera_core::types::DEFAULT_SEEN_TTL_SECONDS;
@@ -568,4 +568,14 @@ pub struct WorkerArgs {
     /// when unset, reuses reply inference routing with maxOutputTokens 8000.
     #[arg(long, env = "INLINE_COMPACT_INFERENCE_ROUTING")]
     pub inline_compact_inference_routing: Option<String>,
+    /// Shared bearer secret sent on outbound HTTP/2 pushes to `POST /internal/live/push`.
+    #[arg(long, env = "LIVE_PUSH_SECRET", hide_env_values = true)]
+    pub live_push_secret: Option<String>,
+    /// Comma-separated host/IP/CIDR allowlist for outbound HTTP/2 push URLs.
+    #[arg(
+        long,
+        env = "LIVE_PUSH_ALLOWED_HOSTS",
+        default_value = DEFAULT_LIVE_PUSH_ALLOWED_HOSTS
+    )]
+    pub live_push_allowed_hosts: String,
 }

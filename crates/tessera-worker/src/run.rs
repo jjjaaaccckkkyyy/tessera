@@ -17,7 +17,7 @@ use tessera_store::redis_client;
 use tessera_store::steering::SteeringDeps;
 use tessera_store::task::{TaskKnobs, TaskRegistry};
 use tessera_store::usage::{DurableUsageStore, UsageLedger};
-use tessera_transport::Streams;
+use tessera_transport::{Http2BusConfig, Streams};
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction::Compactor;
@@ -35,8 +35,6 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
         .await
         .context("connecting to Redis")?;
     redis_client::check_floor(&mut redis).await?;
-    let redis_client =
-        redis::Client::open(config.redis.uri.as_str()).context("building Redis client")?;
 
     let mut aws_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
     if let Some(endpoint) = &config.sqs.endpoint_url {
@@ -45,7 +43,16 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
     let sdk = aws_loader.load().await;
     let db = aws_sdk_dynamodb::Client::new(&sdk);
 
-    let streams = Streams::redis_with_pubsub(redis.clone(), redis_client, &config.redis.key_prefix);
+    let bus_config = Http2BusConfig::new(
+        config.live_push.secret.clone(),
+        config.live_push.allowed_hosts.clone(),
+    )?;
+    let (streams, bus) = Streams::dynamodb_with_http2(
+        db.clone(),
+        &config.context_table,
+        &config.redis.key_prefix,
+        bus_config,
+    )?;
     let mut outlet_registry = OutletRegistry::with_sse(config.outlet.clone(), streams);
     if let Some(cb) = &config.callback {
         outlet_registry.register(Arc::new(CallbackService::new(
@@ -217,6 +224,7 @@ pub async fn run(args: WorkerArgs) -> anyhow::Result<()> {
         let _ = handle.await;
     }
     drain.shutdown().await;
+    bus.shutdown();
     tracer.flush();
     log::info!("tessera-worker stopped");
     Ok(())

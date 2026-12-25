@@ -544,15 +544,22 @@ async fn streaming_outlet_enforces_attempt_timeout_and_retry_backoff() {
         }
     });
 
-    let client = redis::Client::open(format!("redis://127.0.0.1:{}/0", addr.port())).unwrap();
-    let manager = client
-        .get_connection_manager_lazy(
-            redis::aio::ConnectionManagerConfig::new()
-                .set_number_of_retries(0)
-                .set_connection_timeout(Some(Duration::from_secs(5))),
-        )
-        .unwrap();
-    let streams = Streams::redis(manager, "test:");
+    let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-east-1"))
+        .endpoint_url(format!("http://127.0.0.1:{}", addr.port()))
+        .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+            "test", "test", None, None, "hermetic",
+        ))
+        .load()
+        .await;
+    let db = aws_sdk_dynamodb::Client::new(&sdk);
+    let bus_config = tessera_transport::Http2BusConfig::new(
+        "hermetic-live-push-secret",
+        tessera_transport::AllowedPushHosts::loopback(),
+    )
+    .unwrap();
+    let (streams, bus) =
+        Streams::dynamodb_with_http2(db, "hermetic-timeout-table", "test:", bus_config).unwrap();
     let reg = sse_registry(streams, 2, 120, 80);
     let env = validate(&sse_wire(Some("outlet-hang"))).unwrap();
 
@@ -568,6 +575,7 @@ async fn streaming_outlet_enforces_attempt_timeout_and_retry_backoff() {
         "transport hang surfaces as retryable error: {err:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(2));
+    bus.shutdown();
 
     // Confirm plan event send path compiles cleanly on SSE stream as well.
     let _plan = PlanEvent::new(
