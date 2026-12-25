@@ -320,7 +320,7 @@ Key `AuthConfig` JSON fields (`config/auth.json` default; full schema in [`confi
 | `cookieSecret` / `cookie_secret` (override: `COOKIE_SECRET`) | unset (optional) | HMAC secret (`>= 32` bytes when set) for CSRF/session binding. |
 | `signingKeys[].kmsKeyId` / `kms_key_id` | unset | AWS KMS P-256 key ID/ARN/alias used via `Sign` (`ECDSA_SHA_256`, `RAW`) instead of `privateKeyPem`. Mutually exclusive with `privateKeyPem`. |
 | `idTokenTtlSecs` / `id_token_ttl_secs` | `900` | `ES256` OIDC `id_token` lifetime in seconds (must be `>= 1`). |
-| `openid` | Public scope | Grants OIDC `id_token` issuance carrying `agent_id` (`sub`) and optional `agent_name` (`display_name`). |
+| `openid` | Public scope | Grants OIDC `id_token` issuance carrying `user_id` (`sub`) and optional `user_name` (`display_name`). |
 | `prompts:write` | Public scope | Required by MCP `send_prompt`. Replaces retired `envelopes:write`. |
 | `tasks:read` | Public scope | Required by MCP `list_tasks`. |
 | `steering:write` | Public scope | Required by MCP `steer_generation`. |
@@ -376,7 +376,7 @@ The standalone MCP + canonical SSE gateway (`crates/tessera-mcp-server/src/confi
 | `TASK_LIST_MAX` | `20` | Maximum live tasks returned by MCP `list_tasks`. |
 | `STEERING_MAX_TEXT_BYTES` | `4096` | UTF-8 byte bound for MCP `steer_generation` text. |
 | `STEERING_TTL_SECONDS` | `300` | Post-settlement steering rejection window in seconds. |
-| `CONTEXT_TABLE` (`--context-table`) | `tessera-context` | DynamoDB table shared between `ContextStore` and `WorkspaceStore` (`ws:*` partitions for bots, threads, thread message metadata, and routines). |
+| `CONTEXT_TABLE` (`--context-table`) | `tessera-context` | DynamoDB table shared between `ContextStore` and `WorkspaceStore` (`ws:*` partitions for agents, threads, thread message metadata, and routines). |
 | `ROUTINE_POLL_INTERVAL_MS` (`--routine-poll-interval-ms`) | `15000` | Poll interval in milliseconds for the workspace routine scheduler on `tessera mcp`. |
 | `ROUTINE_MIN_INTERVAL_SECS` (`--routine-min-interval-secs`) | `60` | Minimum allowed cadence in seconds when creating or updating a workspace routine. |
 | `GENERATION_INFERENCE_ROUTING` (`--generation-inference-routing`) | unset | Optional JSON route list forwarded as the default inference policy (for example `[{"service":"isoquant","model":"deepseek-v4.1-flash","effort":"low"}]`). |

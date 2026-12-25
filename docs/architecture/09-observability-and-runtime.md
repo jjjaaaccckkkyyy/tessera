@@ -10,7 +10,7 @@ At process boot, `load_dotenv` checks `TESSERA_NO_DOTENV` (`NO_DOTENV_ENV`). Whe
 
 Next, `init_logging` validates `LOG_FORMAT` (`text`, `compact`, or `json`) and runs `validate_rust_log` on `RUST_LOG` (default `DEFAULT_LOG_FILTER = "info"`). Strict validation rejects typos and bad levels immediately because `env_logger` otherwise ignores malformed directives with only a warning.
 
-Correlation fields propagate asynchronously through `tokio::task_local!` in `tessera_core::log_context`. Callers attach scrubbed fields (`generation_id`, `agent_id`, `session_id`, `interface_id`, `outlet_service`, `outlet_id` for SSE only, `delivery`, `delivery_attempt`) with `with_fields` and carry them across spawned tasks with `spawn_with_context`. Raw `outlet.target` maps and bearer secrets are never added to `LogContext`.
+Correlation fields propagate asynchronously through `tokio::task_local!` in `tessera_core::log_context`. Callers attach scrubbed fields (`generation_id`, `user_id`, `session_id`, `interface_id`, `outlet_service`, `outlet_id` for SSE only, `delivery`, `delivery_attempt`) with `with_fields` and carry them across spawned tasks with `spawn_with_context`. Raw `outlet.target` maps and bearer secrets are never added to `LogContext`.
 
 ```mermaid
 flowchart TD
@@ -103,7 +103,7 @@ flowchart TB
 | --- | --- | --- | --- |
 | Dotenv control | `NO_DOTENV_ENV` / `ENV_FILE_ENV` | `"TESSERA_NO_DOTENV"` / `"TESSERA_ENV_FILE"` | `crates/tessera-observability/src/dotenv.rs` |
 | Log filter and format | `RUST_LOG_ENV` / `LOG_FORMAT_ENV` / `DEFAULT_LOG_FILTER` | `"RUST_LOG"` / `"LOG_FORMAT"` / `"info"` | `crates/tessera-observability/src/logging.rs` |
-| Attempt log context | `generation_id`, `agent_id`, `session_id`, `interface_id`, `outlet_service`, `outlet_id`, `delivery`, `delivery_attempt` | Propagated via `LogContext`; raw `outlet.target` is never attached | `crates/tessera-worker/src/drain/mod.rs` |
+| Attempt log context | `generation_id`, `user_id`, `session_id`, `interface_id`, `outlet_service`, `outlet_id`, `delivery`, `delivery_attempt` | Propagated via `LogContext`; raw `outlet.target` is never attached | `crates/tessera-worker/src/drain/mod.rs` |
 | LLM provider ID | `providerGenerationId` / `provider_generation_id` | Distinct from Tessera's `generationId`; logged on `"llm turn finished"` and exported on `langfuse.observation.metadata.providerGenerationId` (while `langfuse.trace.metadata.generationId` holds Tessera's push ID) | `crates/tessera-llm/src/runner.rs`, `crates/tessera-observability/src/tracing.rs` |
 | Span names | `SPAN_NAME`, `INFERENCE_SPAN_NAME`, `TOOL_ROUND_SPAN_NAME`, `TOOL_SPAN_NAME`, `COMPACTION_SPAN_NAME` | `tessera.generation`, `.inference`, `.tool_round`, `.tool`, `tessera.compaction` | `crates/tessera-observability/src/tracing.rs` |
 | Service and tag | `SERVICE_NAME` / `TRACE_TAG` | `"tessera"` / `"tessera"` | `crates/tessera-observability/src/tracing.rs` |

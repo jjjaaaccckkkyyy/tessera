@@ -24,7 +24,7 @@ flowchart TD
     Dual --> Req["Protected MCP or SSE request"]
     Req --> VerifyJwt{"JwtVerifier::authenticate_identity valid?"}
     VerifyJwt -->|"typ=at+jwt on X-Id-Token, mismatch, or expired"| R401["401 Unauthorized (WWW-Authenticate)"]
-    VerifyJwt -->|"Yes (agent_id == sub)"| Own{"Scope and Owners match generation#?"}
+    VerifyJwt -->|"Yes (user_id == sub)"| Own{"Scope and Owners match generation#?"}
     Own -->|"No"| R403["403 Forbidden"]
     Own -->|"Yes"| OK["VerifiedIdentity admitted"]
 ```
@@ -33,7 +33,7 @@ Important enforcement invariants verified in source and tests include the follow
 
 - Presence of an `Authorization` header disables BFF cookie fallback even when the Bearer token fails verification.
 - Multiple `Authorization` or `X-Id-Token` headers are rejected with `401`.
-- Because `tessera-auth` signs both access tokens and `id_token` with the same P-256 (`ES256`) `KeyRing`, `JwtVerifier::authenticate_identity` rejects `typ: "at+jwt"` on `X-Id-Token` and enforces `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, `id_token.agent_id == access_token.sub`, `now < exp`, and `nbf <= now`.
+- Because `tessera-auth` signs both access tokens and `id_token` with the same P-256 (`ES256`) `KeyRing`, `JwtVerifier::authenticate_identity` rejects `typ: "at+jwt"` on `X-Id-Token` and enforces `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, `id_token.user_id == access_token.sub`, `now < exp`, and `nbf <= now`.
 - Passkey registration captures optional `display_name` on `PasskeyRegChallenge` during `start_register` and persists it on `UserRecord` only inside `finish_register` once WebAuthn attestation succeeds; `PATCH /identity/profile` updates it later.
 - BFF sessions use client namespace `"bff-session"`, which OAuth client registration forbids.
 - `actor` is never granted by default when `scope` is omitted or on BFF sessions.
@@ -59,8 +59,8 @@ sequenceDiagram
 
     C->>M: POST /mcp tools/call send_prompt (Bearer + X-Id-Token)
     M->>A: authenticate_identity + require prompts:write
-    A-->>M: VerifiedIdentity (agent_id, agent_name) or 401/403
-    M->>M: Reject caller agentId/agentName, call prepare_envelope
+    A-->>M: VerifiedIdentity (user_id, user_name) or 401/403
+    M->>M: Reject caller userId/userName, call prepare_envelope
     M->>O: bind_generation (generation#<sha256>)
     O-->>M: Bound or 403 or 503
     M->>R: Streams::ensure_for_agent (canonical SSE)
@@ -82,14 +82,14 @@ sequenceDiagram
 
 ## Internal `Envelope` validation and normalization rules
 
-`prepare_envelope` (`crates/tessera-core/src/envelope/prepare.rs`) builds v1 SQS `Envelope` values from verified `AgentIdentity` plus `PrepareEnvelopeInput` and runs `validate_envelope`. `validate_envelope` enforces zod 4 compatible issue ordering, abort semantics, and error text formatted as `<path>: <message>`. Root validation strips unrecognized top-level keys, while nested objects enforce strict key checks.
+`prepare_envelope` (`crates/tessera-core/src/envelope/prepare.rs`) builds v1 SQS `Envelope` values from verified `UserIdentity` plus `PrepareEnvelopeInput` and runs `validate_envelope`. `validate_envelope` enforces zod 4 compatible issue ordering, abort semantics, and error text formatted as `<path>: <message>`. Root validation strips unrecognized top-level keys, while nested objects enforce strict key checks.
 
 ```mermaid
 flowchart TD
-    In["PrepareEnvelopeInput + AgentIdentity"] --> Prep["Stamp v=1, agentId, agentName, generationId, prompt, outlet"]
+    In["PrepareEnvelopeInput + UserIdentity"] --> Prep["Stamp v=1, userId, userName, generationId, prompt, outlet"]
     Prep --> Pre{"Removed root keys or model+inference?"}
     Pre -->|"Yes"| E400["Validation error (first Issue detail)"]
-    Pre -->|"No"| Req{"Required fields valid (v=1, agentId, interfaceId, generationId, prompt, queuedAt)?"}
+    Pre -->|"No"| Req{"Required fields valid (v=1, userId, interfaceId, generationId, prompt, queuedAt)?"}
     Req -->|"No"| E400
     Req -->|"Yes"| Def["Apply defaults (retries=0, sessionId=default, outlet=sse)"]
     Def --> Sid{"sessionId non-blank and <= 256 UTF-16 units?"}
@@ -159,9 +159,9 @@ Status codes below are verified directly from handler code and contract tests. I
 
 ## Key gateway notes
 
-- Standalone `tessera-http` serves only `Auth::router()`, `/healthz`, and `/readyz`; REST intake routes (`POST /v1/envelopes`, `POST /v1/prompts`, `POST /v1/agents`, `POST /v1/outlets`, `GET /v1/tasks/{agentId}`, `POST /v1/envelopes/{id}/steering`) are retired per [ADR-0012](../adr/0012-oidc-identity-mcp-gateway-and-generation-id.md).
+- Standalone `tessera-http` serves only `Auth::router()`, `/healthz`, and `/readyz`; REST intake routes (`POST /v1/envelopes`, `POST /v1/prompts`, `POST /v1/agents`, `POST /v1/outlets`, `GET /v1/tasks/{userId}`, `POST /v1/envelopes/{id}/steering`) are retired per [ADR-0012](../adr/0012-oidc-identity-mcp-gateway-and-generation-id.md).
 - `tessera-mcp-server` requires both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>` via `JwtVerifier::authenticate_identity` and does not accept BFF session cookies.
-- `send_prompt` rejects caller-supplied `agentId` or `agentName` and stamps both from the verified `id_token` via `prepare_envelope`.
+- `send_prompt` rejects caller-supplied `userId` or `userName` and stamps both from the verified `id_token` via `prepare_envelope`.
 - `tessera http` and `tessera mcp` run as separate processes via `tessera_http::run` and `tessera_mcp_server::run`, eliminating the former combined daemon router per [ADR-0013](../adr/0013-separate-cli-subcommands-http-mcp-worker.md).
 
 ## Symbol reference
@@ -175,7 +175,7 @@ Status codes below are verified directly from handler code and contract tests. I
 | HTTP OAuth/OIDC server and config | `crates/tessera-http/src/config.rs`, `crates/tessera-http/src/server.rs` | `HttpArgs`, `HttpConfig`, `build_router`, `REQUEST_TIMEOUT`, `SHUTDOWN_TIMEOUT`, `serve` |
 | Shared ownership and inlet | `crates/tessera-mcp-server/src/config.rs`, `crates/tessera-mcp-server/src/intake/mod.rs`, `crates/tessera-mcp-server/src/intake/ownership.rs`, `crates/tessera-mcp-server/src/intake/inlet.rs` | `IntakeConfig`, `InferenceAdmission`, `Owners`, `Inlet`, `InletKnobs`, `InletOutcome`, `Push`, `SqsInlet`, `CLAIM_LEASE_SECONDS`, `release_claim` |
 | Inbound MCP server | `crates/tessera-mcp-server/src/server.rs`, `crates/tessera-mcp-server/src/run.rs` | `McpServerDeps`, `SUPPORTED_MCP_VERSIONS`, `build_router`, `canonical_events`, `run` |
-| Envelope preparation and schema | `crates/tessera-core/src/envelope/mod.rs`, `crates/tessera-core/src/envelope/prepare.rs`, `crates/tessera-core/src/envelope/schema.rs`, `crates/tessera-core/src/envelope/attachments.rs` | `Envelope`, `AgentIdentity`, `PrepareEnvelopeInput`, `prepare_envelope`, `validate_envelope`, `DEFAULT_SESSION_ID`, `AGENT_ID_MAX`, `SESSION_ID_MAX`, `Schema`, `Keys`, `Issue`, `canonical_numbers`, `EnvelopeAttachment`, `ATTACHMENT_MAX_COUNT`, `ATTACHMENT_TEXT_MAX_RAW_BYTES`, `ATTACHMENT_MAX_RAW_BYTES`, `ATTACHMENT_MAX_TOTAL_RAW_BYTES`, `is_canonical_base64`, `sniff_magic_mime`, `decode_utf8_attachment` |
+| Envelope preparation and schema | `crates/tessera-core/src/envelope/mod.rs`, `crates/tessera-core/src/envelope/prepare.rs`, `crates/tessera-core/src/envelope/schema.rs`, `crates/tessera-core/src/envelope/attachments.rs` | `Envelope`, `UserIdentity`, `PrepareEnvelopeInput`, `prepare_envelope`, `validate_envelope`, `DEFAULT_SESSION_ID`, `USER_ID_MAX`, `AGENT_ID_MAX`, `SESSION_ID_MAX`, `Schema`, `Keys`, `Issue`, `canonical_numbers`, `EnvelopeAttachment`, `ATTACHMENT_MAX_COUNT`, `ATTACHMENT_TEXT_MAX_RAW_BYTES`, `ATTACHMENT_MAX_RAW_BYTES`, `ATTACHMENT_MAX_TOTAL_RAW_BYTES`, `is_canonical_base64`, `sniff_magic_mime`, `decode_utf8_attachment` |
 | Outlet catalog and SSE validation | `crates/tessera-core/src/outlet/catalog.rs`, `crates/tessera-core/src/outlet/sse.rs` | `OutletCatalog`, `OutletCatalogEntry`, `SseService`, `validate_sse_target` |
 | Claim-check bounds | `crates/tessera-queue/src/claim_check.rs` | `SQS_INLINE_BYTES`, `CLAIM_CHECK_MAX_BODY_BYTES`, `ClaimCheckPointer`, `ClaimCheckStore`, `claim_check_key` |
 | Contract tests | `crates/tessera-auth/tests/oauth_flows.rs`, `crates/tessera-http/tests/default_sse_intake.rs`, `crates/tessera/tests/intake_door.rs`, `crates/tessera/tests/envelope.rs`, `crates/tessera/tests/attachments.rs` | `test_auth`, `test_token`, `OutletCatalog`, `validate_envelope`, `InletOutcome`, `summarize_attachments` |

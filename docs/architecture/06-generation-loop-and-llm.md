@@ -60,9 +60,9 @@ flowchart TD
 
 ### Prompt resolution and assembly
 
-Before the first model request, `GenerationResponder` loads the per-Bot prompt via `AgentPromptStore` (`crates/tessera-store/src/agent_prompt.rs`) when `botId` is present (injecting bundled setup guidance and arming one-shot `set_agent_prompt` when uninitialized and `allowAgentPromptSetup` is `true`) and calls `PromptSource::resolve` (`crates/tessera-generation/src/prompt_source.rs`) to resolve `core`, `persona`, `tools_guide`, and `identity` prompts against Langfuse with a `CACHE_TTL` of `60s`.
+Before the first model request, `GenerationResponder` loads the per-Agent prompt via `AgentPromptStore` (`crates/tessera-store/src/agent_prompt.rs`) when `agentId` is present (injecting bundled setup guidance and arming one-shot `set_agent_prompt` when uninitialized and `allowAgentPromptSetup` is `true`) and calls `PromptSource::resolve` (`crates/tessera-generation/src/prompt_source.rs`) to resolve `core`, `persona`, `tools_guide`, and `identity` prompts against Langfuse with a `CACHE_TTL` of `60s`.
 
-`assemble_with_anchors` (`crates/tessera-generation/src/prompts.rs`) orders messages as core (plus `TOOL_GUIDANCE_BLOCK` when tools are bound), persona, tools guide, identity, per-Bot `agent_prompt`, caller `systemMessage`, summary, replayed exchanges, and incoming human turn. It emits the ambient reminder as the first `<system-reminder type="ambient">` part on the incoming human message and returns `PromptCacheAnchors` pointing at `global_system_idx`, `agent_system_idx`, and `current_turn_idx`.
+`assemble_with_anchors` (`crates/tessera-generation/src/prompts.rs`) orders messages as core (plus `TOOL_GUIDANCE_BLOCK` when tools are bound), persona, tools guide, identity, per-Agent `agent_prompt`, caller `systemMessage`, summary, replayed exchanges, and incoming human turn. It emits the ambient reminder as the first `<system-reminder type="ambient">` part on the incoming human message and returns `PromptCacheAnchors` pointing at `global_system_idx`, `agent_system_idx`, and `current_turn_idx`.
 
 ### Effort, bound clamping, and step ceilings
 
