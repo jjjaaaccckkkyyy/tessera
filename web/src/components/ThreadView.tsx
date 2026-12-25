@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { Menu, PanelRight, Plus, Sparkles, Users } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
 import type { AgentRecord, ThreadRecord, WorkspaceMe } from "../types/api";
-import { BotAvatar } from "./BotAvatar";
+import { AgentAvatar } from "./AgentAvatar";
 import { BrandMark } from "./BrandMark";
 import { Composer } from "./Composer";
 import { ErrorBanner } from "./ErrorBanner";
@@ -12,7 +12,7 @@ import { MessageListSkeleton } from "./Skeletons";
 interface ThreadViewProps {
   me: WorkspaceMe | null;
   thread: ThreadRecord | null;
-  bots: AgentRecord[];
+  agents: AgentRecord[];
   bubbles: ThreadBubble[];
   loading: boolean;
   error: string | null;
@@ -28,14 +28,14 @@ interface ThreadViewProps {
   onToggleActivity: () => void;
   onRetryLoad: () => void;
   onDismissError: () => void;
-  onSeedBots: () => void;
-  onNewBot: () => void;
-  hasAnyBots: boolean;
+  onSeedAgents: () => void;
+  onNewAgent: () => void;
+  hasAnyAgents: boolean;
 }
 
 export function ThreadView({
   thread,
-  bots,
+  agents,
   bubbles,
   loading,
   error,
@@ -51,20 +51,20 @@ export function ThreadView({
   onToggleActivity,
   onRetryLoad,
   onDismissError,
-  onSeedBots,
-  onNewBot,
-  hasAnyBots,
+  onSeedAgents,
+  onNewAgent,
+  hasAnyAgents,
 }: ThreadViewProps) {
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
-  const botMap = new Map(bots.map((b) => [b.agentId, b]));
+  const agentMap = new Map(agents.map((b) => [b.agentId, b]));
 
   const participants = thread
     ? thread.participantAgentIds
-        .map((id) => botMap.get(id))
+        .map((id) => agentMap.get(id))
         .filter((b): b is AgentRecord => Boolean(b))
     : [];
 
-  const primaryBot = thread?.kind === "direct" ? participants[0] ?? null : null;
+  const primaryAgent = thread?.kind === "direct" ? participants[0] ?? null : null;
   const lastBubbleTextLen = bubbles.length > 0 ? bubbles[bubbles.length - 1].text.length : 0;
 
   useEffect(() => {
@@ -95,10 +95,10 @@ export function ThreadView({
 
         {thread ? (
           <div className="flex min-w-0 flex-1 items-center gap-3">
-            {thread.kind === "direct" && primaryBot ? (
-              <BotAvatar
-                name={primaryBot.name}
-                color={primaryBot.avatarColor}
+            {thread.kind === "direct" && primaryAgent ? (
+              <AgentAvatar
+                name={primaryAgent.name}
+                color={primaryAgent.avatarColor}
                 size="sm"
                 running={runningGenerations.length > 0}
               />
@@ -110,7 +110,7 @@ export function ThreadView({
                     className="inline-flex rounded-[10px] border-2"
                     style={{ borderColor: "var(--bg-canvas)" }}
                   >
-                    <BotAvatar name={p.name} color={p.avatarColor} size="xs" />
+                    <AgentAvatar name={p.name} color={p.avatarColor} size="xs" />
                   </span>
                 ))}
               </div>
@@ -130,12 +130,12 @@ export function ThreadView({
                 <h1 className="font-display m-0 truncate text-[18px] leading-tight font-semibold">
                   {thread.title}
                 </h1>
-                {primaryBot && (
+                {primaryAgent && (
                   <span
                     className="hidden shrink-0 text-[12.5px] font-semibold sm:inline"
                     style={{ color: "var(--text-muted)" }}
                   >
-                    @{primaryBot.handle}
+                    @{primaryAgent.handle}
                   </span>
                 )}
               </div>
@@ -146,12 +146,12 @@ export function ThreadView({
                 >
                   {participants.map((p) => `@${p.handle}`).join(" · ") || "No participants"}
                 </div>
-              ) : primaryBot?.role ? (
+              ) : primaryAgent?.role ? (
                 <div
                   className="truncate text-[12px] font-semibold"
                   style={{ color: "var(--text-muted)" }}
                 >
-                  {primaryBot.role}
+                  {primaryAgent.role}
                 </div>
               ) : null}
             </div>
@@ -198,17 +198,17 @@ export function ThreadView({
           <div className="mx-auto flex h-full max-w-md flex-col items-center justify-center px-6 text-center">
             <BrandMark size="lg" className="mb-5" />
             <h2 className="font-display m-0 text-[24px] font-semibold">
-              {hasAnyBots ? "Pick a teammate to chat" : "Welcome to Tessera"}
+              {hasAnyAgents ? "Pick a teammate to chat" : "Welcome to Tessera"}
             </h2>
             <p className="mt-2 mb-6 text-[15px]" style={{ color: "var(--text-secondary)" }}>
-              {hasAnyBots
+              {hasAnyAgents
                 ? "Choose a teammate or group chat on the left to start a conversation."
                 : "Start with three friendly teammates or create your own custom companion."}
             </p>
-            {hasAnyBots ? (
+            {hasAnyAgents ? (
               <button
                 type="button"
-                onClick={onNewBot}
+                onClick={onNewAgent}
                 className="pixar-btn pixar-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-[14px] font-bold"
               >
                 <Plus className="h-4 w-4" />
@@ -218,7 +218,7 @@ export function ThreadView({
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
                   type="button"
-                  onClick={onSeedBots}
+                  onClick={onSeedAgents}
                   className="pixar-btn pixar-primary inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-[14px] font-bold"
                 >
                   <Sparkles className="h-4 w-4" />
@@ -226,7 +226,7 @@ export function ThreadView({
                 </button>
                 <button
                   type="button"
-                  onClick={onNewBot}
+                  onClick={onNewAgent}
                   className="pixar-btn rounded-full border px-4 py-2.5 text-[14px] font-bold"
                   style={{
                     backgroundColor: "var(--bg-elevated)",
@@ -243,20 +243,20 @@ export function ThreadView({
           <MessageListSkeleton />
         ) : bubbles.length === 0 ? (
           <div className="mx-auto flex h-full max-w-xl flex-col items-center justify-center px-6 py-8 text-center">
-            {primaryBot ? (
+            {primaryAgent ? (
               <>
-                <BotAvatar
-                  name={primaryBot.name}
-                  color={primaryBot.avatarColor}
+                <AgentAvatar
+                  name={primaryAgent.name}
+                  color={primaryAgent.avatarColor}
                   size="lg"
                   className="mb-4"
                 />
                 <h2 className="font-display m-0 text-[26px] font-semibold">
-                  Hi, I&apos;m {primaryBot.name}
+                  Hi, I&apos;m {primaryAgent.name}
                 </h2>
-                {primaryBot.role && (
+                {primaryAgent.role && (
                   <p className="mt-2.5 mb-7 max-w-md text-[15px]" style={{ color: "var(--text-secondary)" }}>
-                    {primaryBot.role}
+                    {primaryAgent.role}
                   </p>
                 )}
               </>
@@ -282,16 +282,16 @@ export function ThreadView({
         ) : (
           <div className="mx-auto max-w-2xl space-y-5 px-4 py-6 sm:px-6">
             {bubbles.map((bubble) => {
-              const bot = bubble.agentId
-                ? botMap.get(bubble.agentId)
+              const agent = bubble.agentId
+                ? agentMap.get(bubble.agentId)
                 : bubble.agentHandle
-                  ? bots.find((b) => b.handle === bubble.agentHandle)
-                  : primaryBot ?? undefined;
+                  ? agents.find((b) => b.handle === bubble.agentHandle)
+                  : primaryAgent ?? undefined;
               return (
                 <MessageBubble
                   key={bubble.key}
                   bubble={bubble}
-                  bot={bot}
+                  agent={agent}
                   selected={
                     bubble.role === "ai" &&
                     bubble.generationId !== null &&
@@ -317,7 +317,7 @@ export function ThreadView({
           onChange={onDraftChange}
           onSend={onSend}
           onSteer={onSteer}
-          bots={participants.length > 0 ? participants : bots}
+          agents={participants.length > 0 ? participants : agents}
           isGroup={thread.kind === "group"}
           runningGenerations={runningGenerations}
         />

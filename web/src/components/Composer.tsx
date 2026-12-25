@@ -9,14 +9,14 @@ import { ArrowUp, Compass, CornerDownLeft } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
 import type { AgentRecord } from "../types/api";
 import { findActiveMention } from "../utils/format";
-import { BotAvatar } from "./BotAvatar";
+import { AgentAvatar } from "./AgentAvatar";
 
 interface ComposerProps {
   value: string;
   onChange: (value: string) => void;
   onSend: (text: string) => Promise<void>;
   onSteer: (generationId: string, text: string) => Promise<void>;
-  bots: AgentRecord[];
+  agents: AgentRecord[];
   isGroup: boolean;
   runningGenerations: ThreadBubble[];
   disabled?: boolean;
@@ -37,7 +37,7 @@ export function Composer({
   onChange,
   onSend,
   onSteer,
-  bots,
+  agents,
   isGroup,
   runningGenerations,
   disabled = false,
@@ -81,7 +81,7 @@ export function Composer({
   const mentionOptions = useMemo<MentionOption[]>(() => {
     if (!activeMention) return [];
     const q = activeMention.query;
-    const list: MentionOption[] = bots
+    const list: MentionOption[] = agents
       .filter(
         (b) =>
           b.handle.toLowerCase().includes(q) || b.name.toLowerCase().includes(q),
@@ -98,13 +98,13 @@ export function Composer({
         id: "__everyone__",
         handle: "everyone",
         name: "Everyone",
-        role: `Ping all ${bots.length} teammates`,
+        role: `Ping all ${agents.length} teammates`,
         color: "#3C8CE7",
         isEveryone: true,
       });
     }
     return list;
-  }, [activeMention, bots, isGroup]);
+  }, [activeMention, agents, isGroup]);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -203,7 +203,7 @@ export function Composer({
                 backgroundColor: idx === selectedIndex ? "var(--bg-active)" : "transparent",
               }}
             >
-              <BotAvatar name={opt.name} color={opt.color} size="sm" />
+              <AgentAvatar name={opt.name} color={opt.color} size="sm" />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="truncate text-[14px] font-bold" style={{ color: "var(--text-primary)" }}>
@@ -238,7 +238,7 @@ export function Composer({
             <Compass className="h-4 w-4 shrink-0" />
             <span className="truncate">
               {effectiveSteering
-                ? `Guiding @${activeSteerTarget?.agentHandle || "bot"}`
+                ? `Guiding @${activeSteerTarget?.agentHandle || "agent"}`
                 : "Reply in progress"}
             </span>
             {runningGenerations.length > 1 && effectiveSteering && (
@@ -255,7 +255,7 @@ export function Composer({
               >
                 {runningGenerations.map((g) => (
                   <option key={g.key} value={g.generationId ?? ""}>
-                    @{g.agentHandle || "bot"}
+                    @{g.agentHandle || "agent"}
                   </option>
                 ))}
               </select>

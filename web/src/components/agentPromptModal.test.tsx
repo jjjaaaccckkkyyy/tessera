@@ -10,7 +10,7 @@ import {
 import { clearTokens, setTokensFromResponse } from "../auth/tokenStore";
 import type { AgentPromptResponse, AgentRecord } from "../types/api";
 import {
-  BotPromptTab,
+  AgentPromptTab,
   DEFAULT_AGENT_PROMPT_MAX_BYTES,
   InitialPromptDisclosure,
   MAX_PROMPT_GUIDANCE_BYTES,
@@ -27,9 +27,9 @@ import {
   reconcilePromptRefresh,
   utf8ByteLength,
 } from "./AgentPromptSection";
-import { BotFormModal } from "./Modals";
+import { AgentFormModal } from "./Modals";
 
-const sampleBot: AgentRecord = {
+const sampleAgent: AgentRecord = {
   agentId: "bot-1",
   handle: "researcher",
   name: "Research Analyst",
@@ -232,9 +232,9 @@ describe("AgentPromptSection helpers and UI", () => {
     ).toBe(false);
   });
 
-  it("renders BotPromptTab loading, error+retry, and editable states cleanly", () => {
+  it("renders AgentPromptTab loading, error+retry, and editable states cleanly", () => {
     const loadingHtml = renderToStaticMarkup(
-      <BotPromptTab
+      <AgentPromptTab
         role="Research"
         prompt={null}
         draft=""
@@ -256,7 +256,7 @@ describe("AgentPromptSection helpers and UI", () => {
     expect(loadingHtml).toContain("Loading prompt");
 
     const errorHtml = renderToStaticMarkup(
-      <BotPromptTab
+      <AgentPromptTab
         role="Research"
         prompt={null}
         draft=""
@@ -279,7 +279,7 @@ describe("AgentPromptSection helpers and UI", () => {
     expect(errorHtml).toContain("Retry");
 
     const readyHtml = renderToStaticMarkup(
-      <BotPromptTab
+      <AgentPromptTab
         role="Research"
         prompt={makePrompt({ origin: "agent", revision: 2 })}
         draft={"a".repeat(16385)}
@@ -300,7 +300,7 @@ describe("AgentPromptSection helpers and UI", () => {
     );
     expect(readyHtml).toContain("Written by teammate");
     expect(readyHtml).toContain("over limit");
-    expect(readyHtml).toContain('id="bot-prompt-textarea"');
+    expect(readyHtml).toContain('id="agent-prompt-textarea"');
   });
 
   it("renders collapsed initial prompt disclosure by default and expands with byte meter", () => {
@@ -316,7 +316,7 @@ describe("AgentPromptSection helpers and UI", () => {
     );
     expect(collapsed).toContain("Write initial prompt manually");
     expect(collapsed).toContain("teammate");
-    expect(collapsed).not.toContain('id="bot-initial-prompt"');
+    expect(collapsed).not.toContain('id="agent-initial-prompt"');
 
     const expanded = renderToStaticMarkup(
       <InitialPromptDisclosure
@@ -328,16 +328,16 @@ describe("AgentPromptSection helpers and UI", () => {
         onChange={vi.fn()}
       />,
     );
-    expect(expanded).toContain('id="bot-initial-prompt"');
+    expect(expanded).toContain('id="agent-initial-prompt"');
     expect(expanded).toContain("19 B");
     expect(expanded).toContain("~3,000 tokens");
   });
 
-  it("BotFormModal renders two tabs on edit, collapsed manual prompt on create, and keeps Teammate copy", () => {
+  it("AgentFormModal renders two tabs on edit, collapsed manual prompt on create, and keeps Teammate copy", () => {
     const createHtml = renderToStaticMarkup(
-      <BotFormModal
-        bot={null}
-        existingBots={[sampleBot]}
+      <AgentFormModal
+        agent={null}
+        existingAgents={[sampleAgent]}
         me={null}
         onSave={vi.fn()}
         onClose={vi.fn()}
@@ -345,13 +345,13 @@ describe("AgentPromptSection helpers and UI", () => {
     );
     expect(createHtml).toContain("New teammate");
     expect(createHtml).toContain("Write initial prompt manually");
-    expect(createHtml).not.toContain('id="bot-initial-prompt"');
+    expect(createHtml).not.toContain('id="agent-initial-prompt"');
     expect(createHtml).not.toMatch(/New agent|Create agent|Edit agent/i);
 
     const editHtml = renderToStaticMarkup(
-      <BotFormModal
-        bot={sampleBot}
-        existingBots={[sampleBot]}
+      <AgentFormModal
+        agent={sampleAgent}
+        existingAgents={[sampleAgent]}
         me={null}
         onSave={vi.fn()}
         onClose={vi.fn()}
@@ -377,7 +377,7 @@ describe("AgentPromptSection helpers and UI", () => {
     });
 
     const html = renderToStaticMarkup(
-      <BotPromptTab
+      <AgentPromptTab
         role="Research"
         prompt={empty}
         draft={empty.body}
@@ -397,7 +397,7 @@ describe("AgentPromptSection helpers and UI", () => {
       />,
     );
     expect(html).toContain("Pending first-chat setup");
-    expect(html).toContain('id="bot-prompt-textarea"');
+    expect(html).toContain('id="agent-prompt-textarea"');
     expect(html).not.toContain('role="alert"');
 
     expect(
@@ -490,7 +490,7 @@ describe("Background prompt generation and steering", () => {
     expect(descriptor.detail).toContain("Shorter replies, warmer tone");
 
     const tabHtml = renderToStaticMarkup(
-      <BotPromptTab
+      <AgentPromptTab
         role="Research"
         prompt={pending}
         draft={pending.body}
@@ -528,7 +528,7 @@ describe("Background prompt generation and steering", () => {
       lastGenerationError: "Model timed out while drafting prompt.",
     });
     const html = renderToStaticMarkup(
-      <BotPromptTab
+      <AgentPromptTab
         role="Research"
         prompt={failedPrompt}
         draft={failedPrompt.body}
@@ -553,7 +553,7 @@ describe("Background prompt generation and steering", () => {
     expect(html).toContain("Regenerate prompt");
 
     const stillGeneratingHtml = renderToStaticMarkup(
-      <BotPromptTab
+      <AgentPromptTab
         role="Research"
         prompt={{
           ...failedPrompt,

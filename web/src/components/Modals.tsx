@@ -13,10 +13,10 @@ import type {
   ThreadRecord,
   WorkspaceMe,
 } from "../types/api";
-import { BOT_COLOR_SWATCHES, deriveBotHandle } from "../utils/format";
-import { BotAvatar } from "./BotAvatar";
+import { AGENT_COLOR_SWATCHES, deriveAgentHandle } from "../utils/format";
+import { AgentAvatar } from "./AgentAvatar";
 import {
-  BotPromptTab,
+  AgentPromptTab,
   DEFAULT_AGENT_PROMPT_MAX_BYTES,
   InitialPromptDisclosure,
   MAX_PROMPT_GUIDANCE_BYTES,
@@ -103,9 +103,9 @@ const inputStyle = {
 
 const labelClass = "mb-1.5 block text-[13px] font-bold";
 
-export function BotFormModal({
-  bot,
-  existingBots = [],
+export function AgentFormModal({
+  agent,
+  existingAgents = [],
   me,
   initialTab = "details",
   initialPromptDraft,
@@ -115,8 +115,8 @@ export function BotFormModal({
   onDelete,
   onClose,
 }: {
-  bot: AgentRecord | null;
-  existingBots?: AgentRecord[];
+  agent: AgentRecord | null;
+  existingAgents?: AgentRecord[];
   me: WorkspaceMe | null;
   initialTab?: "details" | "prompt";
   initialPromptDraft?: string;
@@ -130,14 +130,14 @@ export function BotFormModal({
   onDelete?: (agentId: string) => Promise<void>;
   onClose: () => void;
 }) {
-  const [activeTab, setActiveTab] = useState<"details" | "prompt">(bot ? initialTab : "details");
-  const [handle, setHandle] = useState(bot?.handle ?? "");
-  const [name, setName] = useState(bot?.name ?? "");
-  const [role, setRole] = useState(bot?.role ?? "");
-  const [service, setService] = useState<"" | RouteService>(bot?.service ?? "");
-  const [model, setModel] = useState(bot?.model ?? "");
-  const [effort, setEffort] = useState(bot?.effort ?? "");
-  const [avatarColor, setAvatarColor] = useState(bot?.avatarColor ?? BOT_COLOR_SWATCHES[0]);
+  const [activeTab, setActiveTab] = useState<"details" | "prompt">(agent ? initialTab : "details");
+  const [handle, setHandle] = useState(agent?.handle ?? "");
+  const [name, setName] = useState(agent?.name ?? "");
+  const [role, setRole] = useState(agent?.role ?? "");
+  const [service, setService] = useState<"" | RouteService>(agent?.service ?? "");
+  const [model, setModel] = useState(agent?.model ?? "");
+  const [effort, setEffort] = useState(agent?.effort ?? "");
+  const [avatarColor, setAvatarColor] = useState(agent?.avatarColor ?? AGENT_COLOR_SWATCHES[0]);
   const [routingOpen, setRoutingOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -149,7 +149,7 @@ export function BotFormModal({
 
   const [prompt, setPrompt] = useState<AgentPromptResponse | null>(null);
   const [promptDraft, setPromptDraft] = useState(initialPromptDraft ?? "");
-  const [promptLoading, setPromptLoading] = useState(Boolean(bot));
+  const [promptLoading, setPromptLoading] = useState(Boolean(agent));
   const [promptBusy, setPromptBusy] = useState(false);
   const [promptError, setPromptError] = useState<string | null>(initialPromptError);
   const [promptNotice, setPromptNotice] = useState<string | null>(null);
@@ -168,7 +168,7 @@ export function BotFormModal({
   promptDraftRef.current = promptDraft;
   const prevRefreshTokenRef = useRef(promptRefreshToken);
 
-  const promptDirty = bot !== null && prompt !== null && promptDraft !== prompt.body;
+  const promptDirty = agent !== null && prompt !== null && promptDraft !== prompt.body;
   const promptMaxBytes = prompt?.maxBytes || DEFAULT_AGENT_PROMPT_MAX_BYTES;
   const promptOverLimit = utf8ByteLength(promptDraft) > promptMaxBytes;
   const promptCanSave = canSavePrompt({
@@ -181,14 +181,14 @@ export function BotFormModal({
 
   const fetchPrompt = useCallback(
     async (opts?: { preserveDraft?: boolean }) => {
-      if (!bot) return;
+      if (!agent) return;
       const seq = ++promptReqSeqRef.current;
       setPromptLoading(true);
       if (!preserveInitialDraftRef.current) {
         setPromptError(null);
       }
       try {
-        const fetched = await workspaceApi.getAgentPrompt(bot.agentId);
+        const fetched = await workspaceApi.getAgentPrompt(agent.agentId);
         if (seq !== promptReqSeqRef.current) return;
         setPrompt(fetched);
         if (opts?.preserveDraft || preserveInitialDraftRef.current) {
@@ -200,7 +200,7 @@ export function BotFormModal({
       } catch (err) {
         if (seq !== promptReqSeqRef.current) return;
         if (err instanceof ApiError && err.status === 404) {
-          const empty = emptyUninitializedPrompt(bot.agentId);
+          const empty = emptyUninitializedPrompt(agent.agentId);
           setPrompt(empty);
           if (opts?.preserveDraft || preserveInitialDraftRef.current) {
             preserveInitialDraftRef.current = false;
@@ -218,19 +218,19 @@ export function BotFormModal({
         }
       }
     },
-    [bot],
+    [agent],
   );
 
   const refreshPromptInBackground = useCallback(async () => {
-    if (!bot) return;
+    if (!agent) return;
     const seq = ++promptReqSeqRef.current;
     try {
       let latest: AgentPromptResponse;
       try {
-        latest = await workspaceApi.getAgentPrompt(bot.agentId);
+        latest = await workspaceApi.getAgentPrompt(agent.agentId);
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
-          latest = emptyUninitializedPrompt(bot.agentId);
+          latest = emptyUninitializedPrompt(agent.agentId);
         } else {
           return;
         }
@@ -264,31 +264,31 @@ export function BotFormModal({
     } catch {
       // silent background refresh failure
     }
-  }, [bot]);
+  }, [agent]);
 
   useEffect(() => {
-    if (!bot) return;
+    if (!agent) return;
     void fetchPrompt({ preserveDraft: preserveInitialDraftRef.current });
     return () => {
       promptReqSeqRef.current += 1;
     };
-  }, [bot, fetchPrompt]);
+  }, [agent, fetchPrompt]);
 
   useEffect(() => {
-    if (!bot) return;
+    if (!agent) return;
     if (promptRefreshToken === prevRefreshTokenRef.current) return;
     prevRefreshTokenRef.current = promptRefreshToken;
     void refreshPromptInBackground();
-  }, [bot, promptRefreshToken, refreshPromptInBackground]);
+  }, [agent, promptRefreshToken, refreshPromptInBackground]);
 
   const hasPendingGeneration = Boolean(prompt?.pendingGeneration);
   useEffect(() => {
-    if (!bot || !hasPendingGeneration) return;
+    if (!agent || !hasPendingGeneration) return;
     const id = setInterval(() => {
       void refreshPromptInBackground();
     }, 3000);
     return () => clearInterval(id);
-  }, [bot, hasPendingGeneration, refreshPromptInBackground]);
+  }, [agent, hasPendingGeneration, refreshPromptInBackground]);
 
   const requestClose = () => {
     if (promptDirty) {
@@ -334,13 +334,13 @@ export function BotFormModal({
   };
 
   const handleSavePrompt = async () => {
-    if (!bot || !prompt || promptOverLimit) return;
+    if (!agent || !prompt || promptOverLimit) return;
     setPromptError(null);
     setPromptNotice(null);
     setConfirmReset(false);
     setPromptBusy(true);
     try {
-      const saved = await workspaceApi.updateAgentPrompt(bot.agentId, {
+      const saved = await workspaceApi.updateAgentPrompt(agent.agentId, {
         body: promptDraft,
         expectedRevision: prompt.revision,
       });
@@ -385,12 +385,12 @@ export function BotFormModal({
   };
 
   const handleConfirmResetPrompt = async () => {
-    if (!bot || !prompt) return;
+    if (!agent || !prompt) return;
     setPromptError(null);
     setPromptNotice(null);
     setPromptBusy(true);
     try {
-      const reset = await workspaceApi.resetAgentPrompt(bot.agentId, {
+      const reset = await workspaceApi.resetAgentPrompt(agent.agentId, {
         expectedRevision: prompt.revision,
       });
       setPrompt(reset);
@@ -413,7 +413,7 @@ export function BotFormModal({
   };
 
   const handleGeneratePrompt = async () => {
-    if (!bot || !prompt) return;
+    if (!agent || !prompt) return;
     if (utf8ByteLength(guidanceDraft) > MAX_PROMPT_GUIDANCE_BYTES) return;
     setPromptError(null);
     setPromptNotice(null);
@@ -421,7 +421,7 @@ export function BotFormModal({
     setPromptGenerating(true);
     try {
       const trimmedGuidance = guidanceDraft.trim();
-      const res = await workspaceApi.generateAgentPrompt(bot.agentId, {
+      const res = await workspaceApi.generateAgentPrompt(agent.agentId, {
         expectedRevision: prompt.revision,
         ...(trimmedGuidance ? { guidance: trimmedGuidance } : {}),
       });
@@ -474,16 +474,16 @@ export function BotFormModal({
     }
   };
 
-  const derivedHandle = bot
-    ? bot.handle
-    : deriveBotHandle(
+  const derivedHandle = agent
+    ? agent.handle
+    : deriveAgentHandle(
         name,
-        existingBots.map((b) => b.handle),
+        existingAgents.map((b) => b.handle),
       );
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!bot && initialPromptOverLimit) {
+    if (!agent && initialPromptOverLimit) {
       setError(`Initial prompt exceeds the ${DEFAULT_AGENT_PROMPT_MAX_BYTES} byte UTF-8 limit.`);
       return;
     }
@@ -491,7 +491,7 @@ export function BotFormModal({
     setBusy(true);
     try {
       const payload: AgentInput = {
-        ...(bot ? { handle: handle.trim().replace(/^@/, "") } : {}),
+        ...(agent ? { handle: handle.trim().replace(/^@/, "") } : {}),
         name: name.trim(),
         role: role.trim(),
         service: service === "" ? null : service,
@@ -500,8 +500,8 @@ export function BotFormModal({
         avatarColor,
       };
       const maybeInitialPrompt =
-        !bot && initialPrompt.trim().length > 0 ? initialPrompt : undefined;
-      const shouldClose = await onSave(payload, bot?.agentId, maybeInitialPrompt);
+        !agent && initialPrompt.trim().length > 0 ? initialPrompt : undefined;
+      const shouldClose = await onSave(payload, agent?.agentId, maybeInitialPrompt);
       if (shouldClose !== false) {
         onClose();
       }
@@ -513,11 +513,11 @@ export function BotFormModal({
   };
 
   const handleDelete = async () => {
-    if (!bot || !onDelete) return;
+    if (!agent || !onDelete) return;
     setError(null);
     setBusy(true);
     try {
-      await onDelete(bot.agentId);
+      await onDelete(agent.agentId);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete teammate.");
@@ -526,12 +526,12 @@ export function BotFormModal({
     }
   };
 
-  const formId = "bot-form-modal";
-  const isPromptTab = Boolean(bot) && activeTab === "prompt";
+  const formId = "agent-form-modal";
+  const isPromptTab = Boolean(agent) && activeTab === "prompt";
 
   return (
     <ModalShell
-      title={bot ? `Edit ${bot.name}` : "New teammate"}
+      title={agent ? `Edit ${agent.name}` : "New teammate"}
       onClose={requestClose}
       maxWidth="max-w-xl"
       footer={
@@ -573,7 +573,7 @@ export function BotFormModal({
         ) : (
           <div className="flex items-center justify-between gap-2">
             <div>
-              {bot && onDelete && (
+              {agent && onDelete && (
                 <button
                   type="button"
                   disabled={busy}
@@ -609,18 +609,18 @@ export function BotFormModal({
                 disabled={
                   busy ||
                   !name.trim() ||
-                  (bot ? !handle.trim() : initialPromptOverLimit)
+                  (agent ? !handle.trim() : initialPromptOverLimit)
                 }
                 className="pixar-btn pixar-primary rounded-full px-5 py-2 text-[13px] font-bold disabled:opacity-45"
               >
-                {busy ? "Saving…" : bot ? "Save changes" : "Create teammate"}
+                {busy ? "Saving…" : agent ? "Save changes" : "Create teammate"}
               </button>
             </div>
           </div>
         )
       }
     >
-      {bot && (
+      {agent && (
         <div className="mb-4">
           <div
             role="tablist"
@@ -687,7 +687,7 @@ export function BotFormModal({
       )}
 
       {isPromptTab ? (
-        <BotPromptTab
+        <AgentPromptTab
           role={role}
           prompt={prompt}
           draft={promptDraft}
@@ -723,9 +723,9 @@ export function BotFormModal({
           {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
 
         <div className="flex items-center gap-3.5">
-          <BotAvatar name={name || handle || "B"} color={avatarColor} size="lg" />
+          <AgentAvatar name={name || handle || "A"} color={avatarColor} size="lg" />
           <div className="flex flex-wrap gap-2">
-            {BOT_COLOR_SWATCHES.map((swatch) => {
+            {AGENT_COLOR_SWATCHES.map((swatch) => {
               const isSelected = avatarColor === swatch;
               return (
                 <button
@@ -750,11 +750,11 @@ export function BotFormModal({
 
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <div>
-            <label htmlFor="bot-name" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+            <label htmlFor="agent-name" className={labelClass} style={{ color: "var(--text-secondary)" }}>
               Name *
             </label>
             <input
-              id="bot-name"
+              id="agent-name"
               required
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -763,13 +763,13 @@ export function BotFormModal({
               style={inputStyle}
             />
           </div>
-          {bot ? (
+          {agent ? (
             <div>
-              <label htmlFor="bot-handle" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              <label htmlFor="agent-handle" className={labelClass} style={{ color: "var(--text-secondary)" }}>
                 Handle *
               </label>
               <input
-                id="bot-handle"
+                id="agent-handle"
                 required
                 value={handle}
                 onChange={(e) => setHandle(e.target.value)}
@@ -799,11 +799,11 @@ export function BotFormModal({
         </div>
 
         <div>
-          <label htmlFor="bot-role" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+          <label htmlFor="agent-role" className={labelClass} style={{ color: "var(--text-secondary)" }}>
             Role
           </label>
           <input
-            id="bot-role"
+            id="agent-role"
             value={role}
             onChange={(e) => setRole(e.target.value)}
             placeholder="Code & Architecture"
@@ -812,7 +812,7 @@ export function BotFormModal({
           />
         </div>
 
-        {!bot && (
+        {!agent && (
           <InitialPromptDisclosure
             open={manualPromptOpen}
             value={initialPrompt}
@@ -847,11 +847,11 @@ export function BotFormModal({
               style={{ borderColor: "var(--border-hairline)", backgroundColor: "var(--bg-surface)" }}
             >
               <div>
-                <label htmlFor="bot-model" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+                <label htmlFor="agent-model" className={labelClass} style={{ color: "var(--text-secondary)" }}>
                   Model
                 </label>
                 <input
-                  id="bot-model"
+                  id="agent-model"
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
                   placeholder={me?.defaultModel || "default model"}
@@ -861,12 +861,12 @@ export function BotFormModal({
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="bot-service" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+                  <label htmlFor="agent-service" className={labelClass} style={{ color: "var(--text-secondary)" }}>
                     Service
                   </label>
                   <div className="relative">
                     <select
-                      id="bot-service"
+                      id="agent-service"
                       value={service}
                       onChange={(e) => setService(e.target.value as "" | RouteService)}
                       className="w-full appearance-none rounded-xl border py-2 pr-9 pl-3 text-[13.5px] outline-none"
@@ -883,11 +883,11 @@ export function BotFormModal({
                   </div>
                 </div>
                 <div>
-                  <label htmlFor="bot-effort" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+                  <label htmlFor="agent-effort" className={labelClass} style={{ color: "var(--text-secondary)" }}>
                     Effort
                   </label>
                   <input
-                    id="bot-effort"
+                    id="agent-effort"
                     value={effort}
                     onChange={(e) => setEffort(e.target.value)}
                     placeholder="low / medium / high"
@@ -906,16 +906,16 @@ export function BotFormModal({
 }
 
 export function GroupFormModal({
-  bots,
+  agents,
   onCreate,
   onClose,
 }: {
-  bots: AgentRecord[];
+  agents: AgentRecord[];
   onCreate: (input: ThreadInput) => Promise<void>;
   onClose: () => void;
 }) {
   const [title, setTitle] = useState("");
-  const [selected, setSelected] = useState<string[]>(() => bots.slice(0, 2).map((b) => b.agentId));
+  const [selected, setSelected] = useState<string[]>(() => agents.slice(0, 2).map((b) => b.agentId));
   const [maxHandoffHops, setMaxHandoffHops] = useState(3);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -975,24 +975,24 @@ export function GroupFormModal({
             Participants ({selected.length}/6, min 2)
           </span>
           <div className="space-y-1.5">
-            {bots.map((bot) => {
-              const checked = selected.includes(bot.agentId);
+            {agents.map((agent) => {
+              const checked = selected.includes(agent.agentId);
               return (
                 <button
-                  key={bot.agentId}
+                  key={agent.agentId}
                   type="button"
-                  onClick={() => toggle(bot.agentId)}
+                  onClick={() => toggle(agent.agentId)}
                   className="flex w-full items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition-colors"
                   style={{
                     backgroundColor: checked ? "var(--pastel-sky)" : "var(--bg-surface)",
                     borderColor: checked ? "var(--pastel-sky-border)" : "var(--border-hairline)",
                   }}
                 >
-                  <BotAvatar name={bot.name} color={bot.avatarColor} size="sm" />
+                  <AgentAvatar name={agent.name} color={agent.avatarColor} size="sm" />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium">{bot.name}</div>
+                    <div className="truncate text-[13px] font-medium">{agent.name}</div>
                     <div className="truncate text-[12px] font-medium" style={{ color: "var(--text-muted)" }}>
-                      @{bot.handle}
+                      @{agent.handle}
                     </div>
                   </div>
                   <span
@@ -1013,7 +1013,7 @@ export function GroupFormModal({
         <div>
           <div className="mb-1 flex items-center justify-between text-[12px]">
             <label htmlFor="group-hops" style={{ color: "var(--text-secondary)" }}>
-              Max bot-to-bot handoff hops
+              Max agent-to-agent handoff hops
             </label>
             <span className="font-mono font-medium">{maxHandoffHops}</span>
           </div>
@@ -1066,22 +1066,22 @@ export function GroupFormModal({
 }
 
 export function RoutineFormModal({
-  bots,
+  agents,
   threads,
-  defaultBotId,
+  defaultAgentId,
   defaultThreadId,
   onCreate,
   onClose,
 }: {
-  bots: AgentRecord[];
+  agents: AgentRecord[];
   threads: ThreadRecord[];
-  defaultBotId?: string;
+  defaultAgentId?: string;
   defaultThreadId?: string;
   onCreate: (input: RoutineInput) => Promise<void>;
   onClose: () => void;
 }) {
   const [name, setName] = useState("");
-  const [agentId, setBotId] = useState(defaultBotId || bots[0]?.agentId || "");
+  const [agentId, setAgentId] = useState(defaultAgentId || agents[0]?.agentId || "");
   const [threadId, setThreadId] = useState(defaultThreadId || threads[0]?.threadId || "");
   const [prompt, setPrompt] = useState("");
   const [intervalSecs, setIntervalSecs] = useState(3600);
@@ -1132,17 +1132,17 @@ export function RoutineFormModal({
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
-            <label htmlFor="rt-bot" className={labelClass} style={{ color: "var(--text-secondary)" }}>
-              Bot *
+            <label htmlFor="rt-agent" className={labelClass} style={{ color: "var(--text-secondary)" }}>
+              Agent *
             </label>
             <select
-              id="rt-bot"
+              id="rt-agent"
               value={agentId}
-              onChange={(e) => setBotId(e.target.value)}
+              onChange={(e) => setAgentId(e.target.value)}
               className="w-full rounded-xl border px-2.5 py-2 text-[13px] outline-none"
               style={inputStyle}
             >
-              {bots.map((b) => (
+              {agents.map((b) => (
                 <option key={b.agentId} value={b.agentId}>
                   {b.name} (@{b.handle})
                 </option>

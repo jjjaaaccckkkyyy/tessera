@@ -1,13 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentRecord, ThreadRecord } from "../types/api";
-import { deriveBotHandle } from "../utils/format";
+import { deriveAgentHandle } from "../utils/format";
 import { ActivityDrawer } from "./ActivityDrawer";
 import { AuthScreen } from "./AuthScreen";
-import { BotAvatar } from "./BotAvatar";
+import { AgentAvatar } from "./AgentAvatar";
 import { ErrorBanner } from "./ErrorBanner";
 import { MessageBubble } from "./MessageBubble";
-import { BotFormModal } from "./Modals";
+import { AgentFormModal } from "./Modals";
 import { ShortcutsModal } from "./ShortcutsModal";
 import { ThreadView } from "./ThreadView";
 
@@ -31,13 +31,13 @@ describe("web UI components", () => {
     expect(minimal).not.toContain("Dismiss error");
   });
 
-  it("BotAvatar renders initials and optional running indicator", () => {
-    const idle = renderToStaticMarkup(<BotAvatar name="Chief of Staff" color="#123456" />);
+  it("AgentAvatar renders initials and optional running indicator", () => {
+    const idle = renderToStaticMarkup(<AgentAvatar name="Chief of Staff" color="#123456" />);
     expect(idle).toContain("CO");
     expect(idle).not.toContain("var(--status-live)");
 
     const running = renderToStaticMarkup(
-      <BotAvatar name="Researcher" color="#654321" running />,
+      <AgentAvatar name="Researcher" color="#654321" running />,
     );
     expect(running).toContain("var(--status-live)");
   });
@@ -129,27 +129,27 @@ describe("web UI components", () => {
     expect(openHtml).toContain("Activity");
   });
 
-  it("deriveBotHandle slugifies, falls back for non-ASCII, respects max length, and disambiguates", () => {
-    expect(deriveBotHandle("Systems Builder")).toBe("systems-builder");
-    expect(deriveBotHandle("  @My Cool!! Bot_v2  ")).toBe("my-cool-bot-v2");
-    expect(deriveBotHandle("🤖 日本語")).toBe("teammate");
-    expect(deriveBotHandle("Everyone")).toBe("everyone-2");
-    expect(deriveBotHandle("Systems Builder", ["@Systems-Builder"])).toBe("systems-builder-2");
+  it("deriveAgentHandle slugifies, falls back for non-ASCII, respects max length, and disambiguates", () => {
+    expect(deriveAgentHandle("Systems Builder")).toBe("systems-builder");
+    expect(deriveAgentHandle("  @My Cool!! Bot_v2  ")).toBe("my-cool-bot-v2");
+    expect(deriveAgentHandle("🤖 日本語")).toBe("teammate");
+    expect(deriveAgentHandle("Everyone")).toBe("everyone-2");
+    expect(deriveAgentHandle("Systems Builder", ["@Systems-Builder"])).toBe("systems-builder-2");
     expect(
-      deriveBotHandle("Systems Builder", ["systems-builder", "systems-builder-2"]),
+      deriveAgentHandle("Systems Builder", ["systems-builder", "systems-builder-2"]),
     ).toBe("systems-builder-3");
 
     const long = "a".repeat(40);
-    const first = deriveBotHandle(long);
-    const second = deriveBotHandle(long, [first]);
+    const first = deriveAgentHandle(long);
+    const second = deriveAgentHandle(long, [first]);
     expect(first).toHaveLength(32);
     expect(second).toHaveLength(32);
     expect(second.endsWith("-2")).toBe(true);
   });
 
-  it("BotFormModal hides handle and instructions on create, previews auto-derived handle, and preserves Teammate copy", () => {
+  it("AgentFormModal hides handle and instructions on create, previews auto-derived handle, and preserves Teammate copy", () => {
     const existing: AgentRecord = {
-      agentId: "bot-1",
+      agentId: "agent-1",
       handle: "researcher",
       name: "Research Analyst",
       role: "Evidence & Synthesis",
@@ -162,9 +162,9 @@ describe("web UI components", () => {
     };
 
     const createHtml = renderToStaticMarkup(
-      <BotFormModal
-        bot={null}
-        existingBots={[existing]}
+      <AgentFormModal
+        agent={null}
+        existingAgents={[existing]}
         me={null}
         onSave={vi.fn()}
         onClose={vi.fn()}
@@ -174,26 +174,26 @@ describe("web UI components", () => {
     expect(createHtml).toContain("Create teammate");
     expect(createHtml).toContain('data-testid="derived-handle-preview"');
     expect(createHtml).toContain("Auto-derived from name");
-    expect(createHtml).not.toContain('id="bot-handle"');
-    expect(createHtml).not.toContain('id="bot-instructions"');
+    expect(createHtml).not.toContain('id="agent-handle"');
+    expect(createHtml).not.toContain('id="agent-instructions"');
 
     const editHtml = renderToStaticMarkup(
-      <BotFormModal
-        bot={existing}
-        existingBots={[existing]}
+      <AgentFormModal
+        agent={existing}
+        existingAgents={[existing]}
         me={null}
         onSave={vi.fn()}
         onClose={vi.fn()}
       />,
     );
     expect(editHtml).toContain("Edit Research Analyst");
-    expect(editHtml).toContain('id="bot-handle"');
-    expect(editHtml).not.toContain('id="bot-instructions"');
+    expect(editHtml).toContain('id="agent-handle"');
+    expect(editHtml).not.toContain('id="agent-instructions"');
   });
 
-  it("ThreadView empty direct chat displays primaryBot.role beneath greeting", () => {
-    const bot: AgentRecord = {
-      agentId: "bot-1",
+  it("ThreadView empty direct chat displays primaryAgent.role beneath greeting", () => {
+    const agent: AgentRecord = {
+      agentId: "agent-1",
       handle: "researcher",
       name: "Research Analyst",
       role: "Evidence & Synthesis",
@@ -208,7 +208,7 @@ describe("web UI components", () => {
       threadId: "t-1",
       title: "Research Analyst",
       kind: "direct",
-      participantAgentIds: [bot.agentId],
+      participantAgentIds: [agent.agentId],
       maxHandoffHops: 3,
       createdAtMs: 1,
       updatedAtMs: 1,
@@ -220,7 +220,7 @@ describe("web UI components", () => {
       <ThreadView
         me={null}
         thread={thread}
-        bots={[bot]}
+        agents={[agent]}
         bubbles={[]}
         loading={false}
         error={null}
@@ -236,9 +236,9 @@ describe("web UI components", () => {
         onToggleActivity={vi.fn()}
         onRetryLoad={vi.fn()}
         onDismissError={vi.fn()}
-        onSeedBots={vi.fn()}
-        onNewBot={vi.fn()}
-        hasAnyBots
+        onSeedAgents={vi.fn()}
+        onNewAgent={vi.fn()}
+        hasAnyAgents
       />,
     );
     expect(html).toContain("Research Analyst");

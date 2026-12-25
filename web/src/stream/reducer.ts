@@ -332,7 +332,7 @@ function hydrateFromBackend(
   for (const meta of orderedMeta) {
     if (attachedGenIds.has(meta.generationId)) continue;
 
-    // For bot-to-bot handoff turns (hop > 0), skip duplicating a synthetic human bubble.
+    // For agent-to-agent handoff turns (hop > 0), skip duplicating a synthetic human bubble.
     if (meta.hop === 0 && meta.prompt) {
       const humanKey = `human:${meta.generationId}`;
       if (!next.messages.some((m) => m.key === humanKey)) {

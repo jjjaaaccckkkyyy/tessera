@@ -20,18 +20,18 @@ import type {
   WorkspaceMe,
 } from "../types/api";
 import { formatInterval, shortId } from "../utils/format";
-import { BotAvatar } from "./BotAvatar";
+import { AgentAvatar } from "./AgentAvatar";
 import { BrandMark } from "./BrandMark";
 import { SidebarSkeleton } from "./Skeletons";
 
 interface SidebarProps {
   me: WorkspaceMe | null;
   displayNameOverride: string | null;
-  bots: AgentRecord[];
+  agents: AgentRecord[];
   threads: ThreadRecord[];
   routines: RoutineRecord[];
   activeThreadId: string | null;
-  runningBotIds: Set<string>;
+  runningAgentIds: Set<string>;
   sseState: SseConnectionState;
   loading: boolean;
   collapsed: boolean;
@@ -39,10 +39,10 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   onCloseMobile: () => void;
   onOpenPalette: () => void;
-  onSelectBot: (bot: AgentRecord) => void;
-  onEditBot: (bot: AgentRecord) => void;
-  onNewBot: () => void;
-  onSeedBots: () => void;
+  onSelectAgent: (agent: AgentRecord) => void;
+  onEditAgent: (agent: AgentRecord) => void;
+  onNewAgent: () => void;
+  onSeedAgents: () => void;
   onSelectThread: (threadId: string) => void;
   onNewGroup: () => void;
   onDeleteThread: (thread: ThreadRecord) => void;
@@ -66,11 +66,11 @@ const SSE_META: Record<SseConnectionState, { label: string; color: string; bg: s
 export function Sidebar({
   me,
   displayNameOverride,
-  bots,
+  agents,
   threads,
   routines,
   activeThreadId,
-  runningBotIds,
+  runningAgentIds,
   sseState,
   loading,
   collapsed,
@@ -78,10 +78,10 @@ export function Sidebar({
   onToggleCollapse,
   onCloseMobile,
   onOpenPalette,
-  onSelectBot,
-  onEditBot,
-  onNewBot,
-  onSeedBots,
+  onSelectAgent,
+  onEditAgent,
+  onNewAgent,
+  onSeedAgents,
   onSelectThread,
   onNewGroup,
   onDeleteThread,
@@ -92,10 +92,10 @@ export function Sidebar({
   onEditProfile,
   onLogout,
 }: SidebarProps) {
-  const botMap = new Map(bots.map((b) => [b.agentId, b]));
+  const agentMap = new Map(agents.map((a) => [a.agentId, a]));
   const groupThreads = threads.filter((t) => t.kind === "group");
   const activeThread = threads.find((t) => t.threadId === activeThreadId) ?? null;
-  const activeDirectBotId =
+  const activeDirectAgentId =
     activeThread?.kind === "direct" ? activeThread.participantAgentIds[0] ?? null : null;
 
   const statusInfo = SSE_META[sseState];
@@ -202,22 +202,22 @@ export function Sidebar({
           <SidebarSkeleton />
         ) : isCompact ? (
           <div className="flex flex-col items-center gap-2.5 py-2">
-            {bots.map((bot) => (
+            {agents.map((agent) => (
               <button
-                key={bot.agentId}
+                key={agent.agentId}
                 type="button"
-                onClick={() => onSelectBot(bot)}
-                title={`${bot.name} (@${bot.handle})`}
+                onClick={() => onSelectAgent(agent)}
+                title={`${agent.name} (@${agent.handle})`}
                 className="rounded-2xl p-1 transition-colors"
                 style={{
-                  backgroundColor: activeDirectBotId === bot.agentId ? "var(--bg-active)" : "transparent",
+                  backgroundColor: activeDirectAgentId === agent.agentId ? "var(--bg-active)" : "transparent",
                 }}
               >
-                <BotAvatar
-                  name={bot.name}
-                  color={bot.avatarColor}
+                <AgentAvatar
+                  name={agent.name}
+                  color={agent.avatarColor}
                   size="sm"
-                  running={runningBotIds.has(bot.agentId)}
+                  running={runningAgentIds.has(agent.agentId)}
                 />
               </button>
             ))}
@@ -234,19 +234,19 @@ export function Sidebar({
                 </span>
                 <button
                   type="button"
-                  onClick={onNewBot}
+                  onClick={onNewAgent}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-xl transition-colors hover:bg-[var(--bg-hover)]"
                   style={{ color: "var(--text-secondary)" }}
-                  aria-label="New bot"
+                  aria-label="New agent"
                   title="New teammate"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
               </div>
-              {bots.length === 0 ? (
+              {agents.length === 0 ? (
                 <button
                   type="button"
-                  onClick={onSeedBots}
+                  onClick={onSeedAgents}
                   className="pixar-btn flex w-full items-center justify-center gap-2 rounded-2xl border px-3 py-2.5 text-[13px] font-bold"
                   style={{
                     backgroundColor: "var(--pastel-sky)",
@@ -259,15 +259,15 @@ export function Sidebar({
                 </button>
               ) : (
                 <ul className="m-0 list-none space-y-1 p-0">
-                  {bots.map((bot) => {
-                    const isActive = activeDirectBotId === bot.agentId;
-                    const isRunning = runningBotIds.has(bot.agentId);
+                  {agents.map((agent) => {
+                    const isActive = activeDirectAgentId === agent.agentId;
+                    const isRunning = runningAgentIds.has(agent.agentId);
                     return (
-                      <li key={bot.agentId} className="group relative">
+                      <li key={agent.agentId} className="group relative">
                         <button
                           type="button"
                           onClick={() => {
-                            onSelectBot(bot);
+                            onSelectAgent(agent);
                             onCloseMobile();
                           }}
                           className="flex w-full items-center gap-3 rounded-2xl border px-2.5 py-2 text-left transition-colors"
@@ -277,9 +277,9 @@ export function Sidebar({
                             boxShadow: isActive ? "var(--shadow-card)" : "none",
                           }}
                         >
-                          <BotAvatar
-                            name={bot.name}
-                            color={bot.avatarColor}
+                          <AgentAvatar
+                            name={agent.name}
+                            color={agent.avatarColor}
                             size="sm"
                             running={isRunning}
                           />
@@ -288,20 +288,20 @@ export function Sidebar({
                               className="truncate text-[14px] leading-tight font-bold"
                               style={{ color: "var(--text-primary)" }}
                             >
-                              {bot.name}
+                              {agent.name}
                             </div>
                             <div
                               className="truncate text-[12px] leading-tight font-medium"
                               style={{ color: "var(--text-muted)" }}
                             >
-                              @{bot.handle}
+                              @{agent.handle}
                             </div>
                           </div>
                         </button>
                         <button
                           type="button"
-                          onClick={() => onEditBot(bot)}
-                          aria-label={`Edit ${bot.name}`}
+                          onClick={() => onEditAgent(agent)}
+                          aria-label={`Edit ${agent.name}`}
                           title="Edit teammate"
                           className="touch-reveal absolute top-1/2 right-2 -translate-y-1/2 rounded-lg p-1.5 hover:bg-[var(--bg-elevated)]"
                           style={{ color: "var(--text-secondary)" }}
@@ -327,11 +327,11 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={onNewGroup}
-                  disabled={bots.length < 2}
+                  disabled={agents.length < 2}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-xl transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-40"
                   style={{ color: "var(--text-secondary)" }}
                   aria-label="New group chat"
-                  title={bots.length < 2 ? "Create at least 2 teammates first" : "New group chat"}
+                  title={agents.length < 2 ? "Create at least 2 teammates first" : "New group chat"}
                 >
                   <Plus className="h-4 w-4" />
                 </button>
@@ -346,7 +346,7 @@ export function Sidebar({
                     const isActive = activeThreadId === thread.threadId;
                     const participants = thread.participantAgentIds
                       .slice(0, 3)
-                      .map((id) => botMap.get(id))
+                      .map((id) => agentMap.get(id))
                       .filter((b): b is AgentRecord => Boolean(b));
                     return (
                       <li key={thread.threadId} className="group relative">
@@ -373,7 +373,7 @@ export function Sidebar({
                                     borderColor: isActive ? "var(--pastel-coral)" : "var(--bg-surface)",
                                   }}
                                 >
-                                  <BotAvatar name={p.name} color={p.avatarColor} size="2xs" />
+                                  <AgentAvatar name={p.name} color={p.avatarColor} size="2xs" />
                                 </span>
                               ))
                             ) : (
@@ -432,7 +432,7 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={onNewRoutine}
-                  disabled={bots.length === 0 || threads.length === 0}
+                  disabled={agents.length === 0 || threads.length === 0}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-xl transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-40"
                   style={{ color: "var(--text-secondary)" }}
                   aria-label="New routine"
@@ -448,7 +448,7 @@ export function Sidebar({
               ) : (
                 <ul className="m-0 list-none space-y-1 p-0">
                   {routines.map((routine) => {
-                    const bot = botMap.get(routine.agentId);
+                    const agent = agentMap.get(routine.agentId);
                     return (
                       <li
                         key={routine.routineId}
@@ -478,7 +478,7 @@ export function Sidebar({
                               style={{ color: "var(--text-muted)" }}
                             >
                               Every {formatInterval(routine.intervalSecs)}
-                              {bot ? ` · ${bot.name}` : ""}
+                              {agent ? ` · ${agent.name}` : ""}
                             </div>
                           </div>
                           <button

@@ -37,8 +37,8 @@ When `disposition` is `Disposition::KeepForRedrive` (the 9th-delivery cap settle
 - `HMGET` reads `steeringJson` so the drained entry count reflects entries rather than deleted hash fields.
 - `HSET` writes `status = "settled"`, `verdict`, and `settledAtMs`.
 - `HDEL` removes `steeringCount` and `steeringJson`.
-- `SREM` removes `generationId` from `task:<agentId>`.
-- `DEL` removes `task:<agentId>:<generationId>`.
+- `SREM` removes `generationId` from `task:<userId>`.
+- `DEL` removes `task:<userId>:<generationId>`.
 - `EXPIRE` refreshes the generation record TTL (`record_ttl_seconds`, default `3600`).
 
 ## Settle-once commit and crash recovery sequence

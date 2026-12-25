@@ -367,12 +367,12 @@ function createMockLlmServer() {
 
     try {
       // Group chat @mention ping-pong mode
-      if (lastUserText.includes("[bot @chief")) {
+      if (lastUserText.includes("[agent @chief")) {
         sendDelta({ role: "assistant", reasoning_content: "Responding to @chief handoff." });
         await sleep(80);
         sendDelta({ content: "Passing back to @chief for review." });
         sendDelta({}, "stop");
-      } else if (lastUserText.includes("[bot @researcher")) {
+      } else if (lastUserText.includes("[agent @researcher")) {
         sendDelta({ role: "assistant", reasoning_content: "Responding to @researcher handoff." });
         await sleep(80);
         sendDelta({ content: "Handing off to @researcher for check." });
@@ -762,7 +762,7 @@ async function signInViaBrowser(page, origin, email, mailBridge, screenshotPath)
   await page.locator('section[aria-label="Teammates"]').waitFor({ state: "visible", timeout: 20_000 });
 }
 
-async function seedAndWaitBots(page) {
+async function seedAndWaitAgents(page) {
   const seedBtn = page.getByRole("button", { name: "Add starter teammates" }).first();
   await seedBtn.waitFor({ state: "visible", timeout: 10_000 });
   await seedBtn.click();
@@ -1031,7 +1031,7 @@ async function main() {
 
     if (LIVE_ISOQUANT) {
       await signInViaBrowser(page, origin, "live-isoquant@tessera.local", mailBridge);
-      await seedAndWaitBots(page);
+      await seedAndWaitAgents(page);
 
       // Select @chief and wait for header to switch to @chief
       await page.locator('section[aria-label="Teammates"]').getByText("@chief").click();
@@ -1152,7 +1152,7 @@ async function main() {
     record("1. Auth & zero localStorage tokens", true, `localStorageKeys=${JSON.stringify(localStorageKeys)}`);
 
     // Seed starter teammates via UI button
-    await seedAndWaitBots(page);
+    await seedAndWaitAgents(page);
 
     // Mint User A & User B API tokens for cross-user isolation + DB verification checks
     const userATokens = await mintTokensViaHttp({
@@ -1168,10 +1168,10 @@ async function main() {
       mailBridge,
     });
     const userAMe = await (await fetchJsonWithRefresh(origin, "/v1/workspace/me", userATokens)).json();
-    const userABots = (await (await fetchJsonWithRefresh(origin, "/v1/workspace/agents", userATokens)).json()).agents;
-    const chiefBot = userABots.find((b) => b.handle === "chief");
-    const researcherBot = userABots.find((b) => b.handle === "researcher");
-    assert.ok(chiefBot && researcherBot, "Starter bots @chief and @researcher missing");
+    const userAAgents = (await (await fetchJsonWithRefresh(origin, "/v1/workspace/agents", userATokens)).json()).agents;
+    const chiefAgent = userAAgents.find((b) => b.handle === "chief");
+    const researcherAgent = userAAgents.find((b) => b.handle === "researcher");
+    assert.ok(chiefAgent && researcherAgent, "Starter bots @chief and @researcher missing");
 
     // Assertion 3: Slow streaming + forced 5s id_token expiry + mid-turn steering + reload + DynamoDB persistence
     await page.locator('section[aria-label="Teammates"]').getByText("@chief").click();
@@ -1255,11 +1255,11 @@ async function main() {
       userAThreads.find(
         (t) =>
           t.kind === "direct" &&
-          t.participantAgentIds.includes(chiefBot.agentId) &&
+          t.participantAgentIds.includes(chiefAgent.agentId) &&
           t.lastMessagePreview?.includes("SLOW_STREAM_TEST"),
       ) ||
       userAThreads.find(
-        (t) => t.kind === "direct" && t.participantAgentIds.includes(chiefBot.agentId),
+        (t) => t.kind === "direct" && t.participantAgentIds.includes(chiefAgent.agentId),
       );
     assert.ok(directThread, "Direct thread for @chief not found");
     const threadMsgsBefore = await (
@@ -1418,7 +1418,7 @@ async function main() {
       method: "POST",
       body: JSON.stringify({
         name: "E2E Health Pulse",
-        agentId: chiefBot.agentId,
+        agentId: chiefAgent.agentId,
         threadId: directThread.threadId,
         prompt: "ROUTINE health check",
         intervalSecs: 5,
@@ -1486,8 +1486,8 @@ async function main() {
     // Assertion 2: Cross-user isolation (User B cannot access User A's bot/thread/message/steer/routine)
     const freshB = await refreshTokenPair(origin, userBTokens.refresh_token);
     const isolationChecks = [
-      ["PATCH bot", "PATCH", `/v1/workspace/agents/${chiefBot.agentId}`, { name: "Hijack" }],
-      ["DELETE bot", "DELETE", `/v1/workspace/agents/${chiefBot.agentId}`],
+      ["PATCH bot", "PATCH", `/v1/workspace/agents/${chiefAgent.agentId}`, { name: "Hijack" }],
+      ["DELETE bot", "DELETE", `/v1/workspace/agents/${chiefAgent.agentId}`],
       ["PATCH thread", "PATCH", `/v1/workspace/threads/${directThread.threadId}`, { title: "Hijack" }],
       ["DELETE thread", "DELETE", `/v1/workspace/threads/${directThread.threadId}`],
       ["GET messages", "GET", `/v1/workspace/threads/${directThread.threadId}/messages`],

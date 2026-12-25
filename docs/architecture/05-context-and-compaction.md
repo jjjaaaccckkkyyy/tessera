@@ -6,7 +6,7 @@ This reference page documents server-owned Agent context storage, post-SQS hydra
 
 Tessera owns conversation history rather than carrying it on envelopes, as recorded in [ADR-0001](../adr/0001-tessera-owns-context.md). Storage moved from Redis to DynamoDB in [ADR-0008](../adr/0008-dynamodb-agent-context.md), which superseded the Redis storage decisions in [ADR-0001](../adr/0001-tessera-owns-context.md) and [ADR-0005](../adr/0005-context-store-schema.md).
 
-Partition keying also evolved. [ADR-0007](../adr/0007-context-keyed-by-interface.md) keyed context by `agentId` plus `interfaceId`. [ADR-0011](../adr/0011-session-scoped-context-hydration.md) superseded [ADR-0007](../adr/0007-context-keyed-by-interface.md) and now keys DynamoDB partitions by `ContextKey { agent_id, session_id }`. Optional `sessionId` values default to `"default"` (`DEFAULT_SESSION_ID`), while `interfaceId` returns to prompt and trace metadata. Under [ADR-0012](../adr/0012-oidc-identity-mcp-gateway-and-generation-id.md), `agent_id` is derived strictly from the verified OIDC `id_token`.
+Partition keying also evolved. [ADR-0007](../adr/0007-context-keyed-by-interface.md) keyed context by `userId` plus `interfaceId` (originally named `agentId` before [ADR-0016](../adr/0016-user-id-and-agent-id-domain-identity.md)). [ADR-0011](../adr/0011-session-scoped-context-hydration.md) superseded [ADR-0007](../adr/0007-context-keyed-by-interface.md) and now keys DynamoDB partitions by `ContextKey { user_id, session_id }`. Optional `sessionId` values default to `"default"` (`DEFAULT_SESSION_ID`), while `interfaceId` returns to prompt and trace metadata. Under [ADR-0012](../adr/0012-oidc-identity-mcp-gateway-and-generation-id.md) and [ADR-0016](../adr/0016-user-id-and-agent-id-domain-identity.md), `user_id` is derived strictly from the verified OIDC `id_token`.
 
 ## Post-SQS hydration and delivered-only persistence
 
@@ -50,11 +50,11 @@ sequenceDiagram
 
 ## DynamoDB context schema and read/write contract
 
-Each conversation lives in one DynamoDB partition keyed by `Keys::context` (`{prefix}context:{agent_id}:{session_id}`) in table `DEFAULT_CONTEXT_TABLE_NAME` (`"tessera-context"`). A `META` row stores `{summary, epoch, revision, head_seq, tail_seq, expires_at, min_item_ttl_at}`. Chunked turns live under `MSG#<20-digit-epoch>#<20-digit-seq>#<6-digit-chunk>`.
+Each conversation lives in one DynamoDB partition keyed by `Keys::context` (`{prefix}context:{user_id}:{session_id}`) in table `DEFAULT_CONTEXT_TABLE_NAME` (`"tessera-context"`). A `META` row stores `{summary, epoch, revision, head_seq, tail_seq, expires_at, min_item_ttl_at}`. Chunked turns live under `MSG#<20-digit-epoch>#<20-digit-seq>#<6-digit-chunk>`.
 
 ```mermaid
 flowchart TD
-    Key["ContextKey { agent_id, session_id } / pk = {prefix}context:{agent_id}:{session_id}"] --> Read["load_dynamo (consistent_read)"]
+    Key["ContextKey { user_id, session_id } / pk = {prefix}context:{user_id}:{session_id}"] --> Read["load_dynamo (consistent_read)"]
     Read --> Meta["GET sk = META"]
     Meta --> Expired{"META missing, malformed, or expires_at <= now?"}
     Expired -- "Yes" --> Empty["Return LoadedContext::empty"]
@@ -111,8 +111,8 @@ Post-settle compaction runs after SQS deletion via `Compactor::compact_settled` 
 
 The live source contains several comments that predate [ADR-0008](../adr/0008-dynamodb-agent-context.md) and [ADR-0011](../adr/0011-session-scoped-context-hydration.md):
 
-- `crates/tessera-worker/src/compaction.rs` describes `ContextStore::compact_rewrite` as "atomic Lua" and `Compactor::compact_settled` as compacting the "agent + interface conversation". The live code keys DynamoDB by `ContextKey::new(envelope.agent_id(), envelope.session_id())` and uses a conditional `update_item` check on `epoch`, `revision`, and `head_seq`.
-- `crates/tessera-core/src/keys.rs` describes its helpers as a "Redis key layout", even though `Keys::context` generates DynamoDB partition keys (`{prefix}context:{agent_id}:{session_id}`).
+- `crates/tessera-worker/src/compaction.rs` describes `ContextStore::compact_rewrite` as "atomic Lua" and `Compactor::compact_settled` as compacting the "agent + interface conversation". The live code keys DynamoDB by `ContextKey::new(envelope.user_id(), envelope.session_id())` and uses a conditional `update_item` check on `epoch`, `revision`, and `head_seq`.
+- `crates/tessera-core/src/keys.rs` describes its helpers as a "Redis key layout", even though `Keys::context` generates DynamoDB partition keys (`{prefix}context:{user_id}:{session_id}`).
 - `crates/tessera-store/src/usage.rs` writes usage counters into the shared `{}gen:{generation_id}` hash.
 - [ADR-0001](../adr/0001-tessera-owns-context.md) describes an out-of-band postprocess consumer. In live code, post-settle compaction runs in-process at the tail of `resume_post_finish_settle` (`crates/tessera-worker/src/drain/settle.rs`).
 
