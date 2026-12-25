@@ -10,12 +10,12 @@ The [policy implementation](./src/policies.rs) combines four decisions:
 
 | Policy | Responsibility |
 | --- | --- |
-| `TaskGatePolicy` | Select offered tools and check task registration before substantive work runs. |
+| `TaskGatePolicy` | Select offered tools and handle optional `register_task` visibility/state without blocking substantive work. |
 | `PlanPolicy` | Report eligible tool rounds through the [plan hook](./src/plan.rs). |
 | `SteeringPolicy` | Read caller steering through `BetweenTurns` and append it to the session. |
 | `InlineCompactPolicy` | Check transcript size and replace older turns with a validated summary when needed. |
 
-After a normal tool round, steering runs before inline compaction. The short-circuit hook drains steering without running compaction. Inline compaction affects the current `RunSession`; [post-settlement compaction](../tessera-worker/src/compaction.rs) rewrites stored Agent context.
+After each tool round, steering runs before inline compaction. Inline compaction affects the current `RunSession`; [post-settlement compaction](../tessera-worker/src/compaction.rs) rewrites stored Agent context.
 
 For model inputs, start with [route resolution](./src/resolve.rs), [prompt selection](./src/prompt_source.rs), [prompt assembly](./src/prompts.rs) or [attachments](./src/attachments.rs). [Tool result summarization](./src/summarize.rs) reduces one tool result rather than the conversation history.
 

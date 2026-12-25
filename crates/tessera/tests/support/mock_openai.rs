@@ -849,9 +849,9 @@ async fn chat(
             .into_response();
     }
 
-    if model == "mock/answer-only-violation" {
-        // The recovery misbehaves: request one carries a lone empty
-        // registration, request two calls a tool anyway.
+    if model == "mock/register-only-then-tool-then-answer" {
+        // Turn 1 emits a lone register_task; Turn 2 calls web_search;
+        // Turn 3 answers text.
         let seen = rec
             .0
             .lock()
@@ -859,9 +859,10 @@ async fn chat(
             .iter()
             .filter(|(_, body)| body["model"] == model)
             .count();
-        let (name, arguments) = if seen > 1 {
-            ("web_search", serde_json::json!({"query": "x"}).to_string())
-        } else {
+        if seen > 2 {
+            return sse_text("Registered then searched.");
+        }
+        let (name, arguments) = if seen == 1 {
             (
                 "register_task",
                 serde_json::json!({
@@ -870,8 +871,13 @@ async fn chat(
                 })
                 .to_string(),
             )
+        } else {
+            (
+                "web_search",
+                serde_json::json!({"query": "recent Mars sample return news"}).to_string(),
+            )
         };
-        let text = if seen > 1 { "still calling" } else { "" };
+        let call_id = if seen == 1 { "call_1" } else { "call_2" };
         return (
             StatusCode::OK,
             [
@@ -881,10 +887,9 @@ async fn chat(
             Body::from_stream(async_stream::stream! {
                 yield Ok::<Bytes, Infallible>(chunk(json!({
                     "role": "assistant",
-                    "content": text,
                     "tool_calls": [{
                         "index": 0,
-                        "id": "call_1",
+                        "id": call_id,
                         "type": "function",
                         "function": {"name": name, "arguments": arguments},
                     }],
@@ -955,9 +960,9 @@ async fn chat(
     if model == "mock/register-only-then-answer" || model == "mock/register-only-empty-then-answer"
     {
         // Registration-only coverage: the first request carries a lone
-        // valid registration, with or without answer text. The empty
-        // variant's second request must arrive with no tools bound; both
-        // variants then answer text.
+        // valid registration, with or without answer text. Both variants
+        // continue with tools still bound on the second request and then
+        // answer text.
         let seen = rec
             .0
             .lock()

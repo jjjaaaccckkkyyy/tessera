@@ -37,7 +37,6 @@ pub struct PendingCall {
 pub struct BeforeModelCtx<'a> {
     pub tool_turns: u64,
     pub steps: u64,
-    pub answer_only: bool,
     pub spec: &'a GenSpec,
 }
 
@@ -58,20 +57,12 @@ pub struct ToolBatchCtx<'a> {
 
 /// Outcome returned by [`TurnPolicy::execute_tools`].
 pub enum ToolBatchDecision {
-    /// Normal executed (or gate-rejected) batch.
+    /// Normal executed tool batch.
     Continue {
         answers: Vec<String>,
         reports: Vec<ToolCallReport>,
         increment_step: bool,
         increment_tool_turn: bool,
-    },
-    /// Registration-only short-circuit: append round & answers, then either
-    /// return the model's text immediately (`finish_now = true`) or re-prompt
-    /// answer-only (`finish_now = false`).
-    ShortCircuit {
-        answers: Vec<String>,
-        reports: Vec<ToolCallReport>,
-        finish_now: bool,
     },
     /// Attempt deadline expired during tool execution: fail retryably with
     /// pre-round [`LoopResume`].
@@ -99,11 +90,6 @@ pub trait TurnPolicy: Send {
         next_turn_index: &'a mut u64,
         spec: &'a GenSpec,
         client: &'a LlmClient,
-    ) -> impl Future<Output = ()> + Send + 'a;
-
-    fn after_short_circuit<'a>(
-        &'a mut self,
-        session: &'a mut RunSession,
     ) -> impl Future<Output = ()> + Send + 'a;
 }
 
@@ -228,7 +214,6 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
         ],
         async move {
         let mut state = LoopState::from_resume(spec, resume);
-        let mut answer_only = false;
         let mut last_turn: Option<LastTurnMeta> = None;
 
         loop {
@@ -239,7 +224,6 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                     let decision = policy.before_model(&BeforeModelCtx {
                         tool_turns: state.tool_turns,
                         steps: state.steps,
-                        answer_only,
                         spec,
                     });
                     let offered_names: Vec<String> = decision
@@ -379,13 +363,6 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                         ));
                     }
 
-                    if answer_only {
-                        return Err(Box::new(GenError::Provider {
-                            message: "Gordon answer-only recovery must not call tools".into(),
-                            retryable: false,
-                        }));
-                    }
-
                     let assistant_blocks =
                         build_assistant_blocks(spec.service, &text, &reasoning, &response.choice);
                     let turn_policy = batch_turn_policy(&prepared.policy, &assistant_blocks)?;
@@ -476,40 +453,6 @@ pub(crate) async fn run_agent_loop<P: TurnPolicy>(
                                 message,
                                 retryable: false,
                             }));
-                        }
-                        ToolBatchDecision::ShortCircuit {
-                            answers,
-                            reports,
-                            finish_now,
-                        } => {
-                            log::debug!(
-                                step = state.steps,
-                                tool_turns = state.tool_turns,
-                                calls_count = pending_views.len(),
-                                tool_names:% = tool_names.join(","),
-                                decision = "short_circuit",
-                                finish_now;
-                                "tool batch decided"
-                            );
-                            state.tool_calls.extend(reports);
-                            let (tool_results, rig_answers) = pair_answers(calls, answers);
-                            state.session.commit_tool_round(
-                                meta.assistant_blocks,
-                                tool_results,
-                                rig_answers,
-                            )?;
-                            if finish_now {
-                                return Ok(state.into_outcome(
-                                    meta.text,
-                                    meta.usage,
-                                    meta.provider,
-                                    meta.generation_id,
-                                    meta.served_model,
-                                    meta.request_id,
-                                ));
-                            }
-                            answer_only = true;
-                            policy.after_short_circuit(&mut state.session).await;
                         }
                         ToolBatchDecision::Continue {
                             answers,

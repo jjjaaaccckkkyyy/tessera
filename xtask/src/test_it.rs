@@ -132,12 +132,17 @@ pub fn run_test_it(
     while localstack_port == redis_port {
         localstack_port = pick_free_port()?;
     }
+    let mut surreal_port = pick_free_port()?;
+    while surreal_port == redis_port || surreal_port == localstack_port {
+        surreal_port = pick_free_port()?;
+    }
 
     let pid = std::process::id();
     let redis_name = format!("tessera-it-redis-{pid}");
     let ls_name = format!("tessera-it-localstack-{pid}");
+    let surreal_name = format!("tessera-it-surrealdb-{pid}");
     let _guard = ContainerGuard {
-        names: vec![redis_name.clone(), ls_name.clone()],
+        names: vec![redis_name.clone(), ls_name.clone(), surreal_name.clone()],
     };
 
     let status = Command::new("docker")
@@ -180,9 +185,33 @@ pub fn run_test_it(
         bail!("docker run localstack failed: {status}");
     }
 
+    let status = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--name",
+            &surreal_name,
+            "-p",
+            &format!("127.0.0.1:{surreal_port}:8000"),
+            "surrealdb/surrealdb:v4.1.5",
+            "start",
+            "--user",
+            "root",
+            "--pass",
+            "root",
+            "memory",
+        ])
+        .stdout(Stdio::null())
+        .status()
+        .context("failed to start surrealdb container")?;
+    if !status.success() {
+        bail!("docker run surrealdb failed: {status}");
+    }
+
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut redis_ready = false;
     let mut ls_ready = false;
+    let mut surreal_ready = false;
 
     while Instant::now() < deadline {
         if stop_requested() {
@@ -209,7 +238,12 @@ pub fn run_test_it(
         {
             ls_ready = true;
         }
-        if redis_ready && ls_ready {
+        if !surreal_ready
+            && http_get_body("127.0.0.1", surreal_port, "/health", Duration::from_secs(2)).is_ok()
+        {
+            surreal_ready = true;
+        }
+        if redis_ready && ls_ready && surreal_ready {
             break;
         }
         for _ in 0..10 {
@@ -220,9 +254,9 @@ pub fn run_test_it(
         }
     }
 
-    if !redis_ready || !ls_ready {
+    if !redis_ready || !ls_ready || !surreal_ready {
         bail!(
-            "timed out waiting for ephemeral services (redis={redis_ready}, localstack={ls_ready})"
+            "timed out waiting for ephemeral services (redis={redis_ready}, localstack={ls_ready}, surreal={surreal_ready})"
         );
     }
 
@@ -238,11 +272,20 @@ pub fn run_test_it(
         "TEST_DYNAMODB_ENDPOINT_URL".to_string(),
         format!("http://127.0.0.1:{localstack_port}"),
     );
+    env_map.insert(
+        "TEST_SURREALDB_URL".to_string(),
+        format!("ws://127.0.0.1:{surreal_port}"),
+    );
 
     if command_exists("cargo-nextest") {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(root)
-            .args(["nextest", "run", "--features", "tessera/it-sqs"])
+            .args([
+                "nextest",
+                "run",
+                "--features",
+                "tessera/it-sqs,tessera-internal-mcp/it-surreal",
+            ])
             .envs(&env_map);
         if raw_args.is_empty() {
             cmd.arg("--workspace");
@@ -275,7 +318,7 @@ pub fn run_test_it(
             "--no-run",
             "--message-format=json",
             "--features",
-            "tessera/it-sqs",
+            "tessera/it-sqs,tessera-internal-mcp/it-surreal",
         ])
         .args(&cargo_args)
         .envs(&env_map)

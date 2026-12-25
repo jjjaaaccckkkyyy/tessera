@@ -87,6 +87,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11"
 sha3 = "0.12.0"
 subtle = "2.6"
+surrealdb = { version = "4.1.5", default-features = false, features = ["protocol-ws", "rustls", "regex-unicode"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7.20"

@@ -1,6 +1,6 @@
 # Configuration reference
 
-Every operator knob: flag wins over env wins over the built-in default. Config structs live in `crates/tessera-http/src/config.rs` (`HttpArgs`), `crates/tessera-mcp-server/src/config.rs` (`McpServerArgs`), and `crates/tessera-worker/src/config/args.rs` (`WorkerArgs`), shared between the standalone binaries (`tessera-http`, `tessera-mcp-server`, `tessera-worker`) and the `tessera` subcommands (`tessera http`, `tessera mcp`, `tessera worker`).
+Every operator knob: flag wins over env wins over the built-in default. Config structs live in `crates/tessera-http/src/config.rs` (`HttpArgs`), `crates/tessera-mcp-server/src/config.rs` (`McpServerArgs`), `crates/tessera-worker/src/config/args.rs` (`WorkerArgs`), and `crates/tessera-internal-mcp/src/config.rs` (`InternalMcpArgs`), shared between the standalone binaries (`tessera-http`, `tessera-mcp-server`, `tessera-worker`, `tessera-internal-mcp`) and the `tessera` subcommands (`tessera http`, `tessera mcp`, `tessera worker`, `tessera internal-mcp`).
 
 ## tessera http
 
@@ -401,3 +401,22 @@ The worker runtime (`crates/tessera-worker/src/config/mod.rs` and `crates/tesser
 | `CALLBACK_SECRET` | unset | Opt-in worker-only HMAC-SHA3-512 Digest proof secret for `CALLBACK_URL`. Must be non-empty and set together with `CALLBACK_URL`. Accepted on `tessera worker` / `tessera-worker` only; never on `tessera http` or `tessera mcp`. |
 
 On `isoquant` inference legs, `tessera-worker` sends the `Isoquant-ZDR: required` HTTP header (`crates/tessera-llm/src/wire.rs`) and serializes effort as top-level `reasoning_effort` (`crates/tessera-llm/src/providers.rs`), while `openrouter` legs omit `Isoquant-ZDR` and send `reasoning: { "effort": ... }`.
+
+## tessera internal-mcp
+
+The OAuth-protected internal MCP Streamable HTTP resource server (`crates/tessera-internal-mcp/src/config.rs`, `InternalMcpArgs`) serves `whoami` and, when `SURREALDB_URL` is set, the **Graph memory** tools (`memory_store`, `memory_recall`, `memory_forget`) described in [ADR-0018](adr/0018-internal-mcp-surrealdb-graph-memory.md).
+
+| Flag | Environment variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `--bind-addr` | `INTERNAL_MCP_BIND_ADDR` | `0.0.0.0` | Bind address for the internal MCP HTTP listener. |
+| `--port` | `INTERNAL_MCP_PORT` | `18093` | Listen port for `/mcp`, RFC 9728 metadata, `/healthz`, and `/readyz` (must be `> 0`). |
+| `--public-url` | `INTERNAL_MCP_PUBLIC_URL` | `http://localhost:<port>` | Public URL advertised as `resource` in RFC 9728 metadata and used to derive expected JWT `aud` values. |
+| `--oauth-issuer-url` | `OAUTH_ISSUER_URL` | required | OAuth 2.1 issuer URL verified in JWT `iss` and advertised in RFC 9728 metadata. |
+| `--oauth-jwks-url` | `OAUTH_JWKS_URL` | `<oauth-issuer-url>/.well-known/jwks.json` | JWKS endpoint URL used for stateless JWT verification. |
+| `--required-scope` | `INTERNAL_MCP_REQUIRED_SCOPE` | `internal:tools` | OAuth scope required to call `/mcp`. |
+| `--allowed-origins` | `INTERNAL_MCP_ALLOWED_ORIGINS` | unset | Comma-separated allowed `Origin` headers. |
+| `--surrealdb-url` | `SURREALDB_URL` | unset | Optional SurrealDB WebSocket URL (`ws://` or `wss://`); unset leaves memory tools disabled. |
+| `--surrealdb-ns` | `SURREALDB_NS` | `tessera` | SurrealDB namespace used for graph memory. |
+| `--surrealdb-db` | `SURREALDB_DB` | `memory` | SurrealDB database used for graph memory. |
+| `--surrealdb-user` | `SURREALDB_USER` | `root` | SurrealDB username (override outside local development). |
+| `--surrealdb-pass` | `SURREALDB_PASS` | `root` | SurrealDB password (override outside local development). |

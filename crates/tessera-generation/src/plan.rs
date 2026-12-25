@@ -23,11 +23,10 @@ pub struct RoundCall<'a> {
     pub arguments: Option<&'a serde_json::Value>,
 }
 
-/// The pending tool round. `iteration` is 1-based. The gate
-/// inputs mirror the source turn: `blocked` rounds (no accepted estimate
-/// backing them) and unregistered pushes submit nothing; `registered_now`
-/// lets the fresh description win the round; `mcp_only` lets an explicit
-/// `report_plan` text supply the line when no search or fetch call did.
+/// The pending tool round. `iteration` is 1-based. `blocked` rounds submit
+/// nothing; `registered_now` lets a fresh accepted registration description
+/// win the round; `mcp_only` lets an explicit `report_plan` text supply the
+/// line when no search or fetch call did.
 #[derive(Clone, Copy, Debug)]
 pub struct ToolRound<'a> {
     pub iteration: u64,
@@ -153,11 +152,9 @@ impl PlanHook for PlanReporter {
         if !self.reporting() || round.iteration == 0 {
             return;
         }
-        // Blocked rounds and pushes with no accepted estimate submit
-        // nothing, like the source turn: only backed work reports a line.
-        // The gate runs before the dedup so a held round never consumes
-        // its iteration.
-        if round.blocked || !round.registered {
+        // Blocked rounds submit nothing. The gate runs before the dedup so a
+        // held round never consumes its iteration.
+        if round.blocked {
             log::debug!(
                 generation_id:% = self.generation_id,
                 iteration = round.iteration,
@@ -203,19 +200,19 @@ impl PlanHook for PlanReporter {
     }
 }
 
-/// Derives the round's working line, mirroring the source turn derivation:
-/// blocked rounds and pushes with no accepted estimate yield nothing; a
-/// round that just registered reports the fresh description; else the
-/// batch's `web_search` queries and valid `web_fetch` working lines join
-/// into one line; else an explicit `report_plan` text fills the gap, but
-/// only for MCP-only rounds (no search or fetch sourcing the line). Sources
-/// ride first-seen order, deduplicated.
+/// Derives the round's working line: blocked rounds yield nothing; a round
+/// that just registered with an accepted estimate reports the fresh
+/// description; else the batch's `web_search` queries and valid `web_fetch`
+/// working lines join into one line; else an explicit `report_plan` text
+/// fills the gap, but only for MCP-only rounds (no search or fetch sourcing
+/// the line). Sources ride first-seen order, deduplicated.
 pub fn round_line(round: &ToolRound<'_>) -> Option<(String, Vec<PlanSource>)> {
-    if round.blocked || !round.registered {
+    if round.blocked {
         return None;
     }
     let calls = round.calls;
-    if round.registered_now
+    if round.registered
+        && round.registered_now
         && let Some(description) = calls
             .iter()
             .find(|call| call.name == "register_task")

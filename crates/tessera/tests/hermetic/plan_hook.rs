@@ -268,6 +268,27 @@ async fn an_unregistered_push_submits_nothing() {
 }
 
 #[tokio::test]
+async fn unregistered_web_search_still_emits_working_line() {
+    let receiver = OutletReceiver::start(SECRET).await;
+    let env = envelope(None);
+    let stream = open_stream(&receiver.url(), true, env.report_plan()).await;
+    let reporter = reporter_for(&stream, &env);
+    let search = json!({"query": "rust async runtimes"});
+    let calls = [RoundCall {
+        name: "web_search",
+        arguments: Some(&search),
+    }];
+    submit_gated(&reporter, &calls, 1, false, false, false);
+    let got = receiver.wait_for(1, Duration::from_secs(5)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].body["text"],
+        json!("Searching the web: rust async runtimes")
+    );
+    assert_eq!(got[0].body["sources"], json!(["web_search"]));
+}
+
+#[tokio::test]
 async fn an_explicit_line_submits_only_for_mcp_only_rounds() {
     let receiver = OutletReceiver::start(SECRET).await;
     let env = envelope(None);

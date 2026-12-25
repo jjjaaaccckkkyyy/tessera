@@ -246,7 +246,7 @@ pub const REGISTER_TASK_TOOL_NAME: &str = "register_task";
 pub fn register_task_tool_spec() -> ToolSpec {
     ToolSpec {
         name: REGISTER_TASK_TOOL_NAME.into(),
-        description: "Register the push's working line before doing multi-step work. Call this in your first batch of tool calls when the request needs several tool calls or a long generation, with a short user-facing description of what you are doing and your estimated turn count. One-shot answers that need no tools stay unregistered: do not call this for them.".into(),
+        description: "Optionally register the push's working line before doing multi-step work. When helpful, include this in your first batch of tool calls (or on its own turn beforehand) with a short user-facing description of what you are doing and your estimated turn count. It is a preference, not a requirement: tool calls still run without it. One-shot answers that need no tools stay unregistered: do not call this for them.".into(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {

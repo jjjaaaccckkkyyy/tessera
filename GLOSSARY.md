@@ -207,3 +207,15 @@ A scheduled recurring prompt (`RoutineRecord`) bound to one **Agent** and one **
 
 **WorkspaceStore**:
 The DynamoDB-backed (plus matching in-memory) metadata store (`crates/tessera-store/src/workspace.rs`) persisting **Agents**, **Threads**, `ThreadMessageMeta` (including pending human prompts for mid-stream reload recovery), and **Routines** inside the shared `CONTEXT_TABLE` under `{prefix}ws:*` partition keys with zero extra tables. See [ADR-0014](docs/adr/0014-grokbot-workspace-and-web-frontend.md) and [ADR-0016](docs/adr/0016-user-id-and-agent-id-domain-identity.md).
+
+**Graph memory**:
+Per-**User** bi-temporal entity-and-fact graph served through `tessera-internal-mcp` and backed by SurrealDB, partitioned into `user` scope (shared across a **User**'s teammate **Agents**) and `agent` scope (each **Agent**'s own notepad with `long_term` and TTL-bound `short_term` tiers).
+_Avoid_: Vector memory, knowledge base, chat history
+
+**Memory entity**:
+A node in **Graph memory** representing a person, project, tool, or concept, keyed deterministically by `<user_id>::user::<slug>` in `user` scope or `<user_id>::agent::<agent_id>::<slug>` in `agent` scope, with optional `expires_at` when created only by `short_term` agent notes.
+_Avoid_: Node, concept record, profile
+
+**Memory fact**:
+A directed bi-temporal relation edge in **Graph memory** linking two **Memory entities** (or looping on one entity for a notepad note) with `scope`, `tier`, `predicate`, `statement`, `valid_from`, optional `invalid_at`, and optional `expires_at`.
+_Avoid_: Edge, triple, memory blob
