@@ -78,7 +78,7 @@ async fn a_retryable_failure_mid_loop_resumes_history_on_the_next_route() {
     let hits = Arc::new(AtomicUsize::new(0));
     let brave_base_url = start_brave_stub(hits.clone()).await;
     let wire = json!({
-        "v": 1, "agentId": "agent-l1", "agentName": "Atlas", "interfaceId": "web",
+        "v": 1, "userId": "agent-l1", "userName": "Atlas", "interfaceId": "web",
         "prompt": "what is new on Mars", "generationId": "m-fallback",
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [

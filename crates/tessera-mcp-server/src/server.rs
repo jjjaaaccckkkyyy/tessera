@@ -23,7 +23,7 @@ use tessera_auth::{
 };
 use tessera_core::effort::Effort;
 use tessera_core::envelope::{
-    AgentIdentity, InferenceSettingsDefaults, PrepareEnvelopeInput, incompatible_effort_for,
+    InferenceSettingsDefaults, PrepareEnvelopeInput, UserIdentity, incompatible_effort_for,
     missing_enabled_provider, prepare_envelope, resolve_route_settings,
 };
 use tessera_core::mcp_protocol::{
@@ -333,7 +333,7 @@ pub(crate) async fn authenticate<I>(
         log::debug!(
             subject:% = identity.principal.sub,
             client_id:% = identity.principal.client_id,
-            agent_id:% = identity.agent_id;
+            user_id:% = identity.user_id;
             "mcp request authenticated"
         );
         return Ok(identity);
@@ -488,7 +488,7 @@ async fn mcp_post<I: Inlet>(
     log::debug!(
         subject:% = identity.principal.sub,
         client_id:% = identity.principal.client_id,
-        agent_id:% = identity.agent_id,
+        user_id:% = identity.user_id,
         method:% = req.method,
         version:% = era.version();
         "mcp json-rpc dispatch"
@@ -618,7 +618,7 @@ async fn mcp_post<I: Inlet>(
 }
 
 /// Canonical per-agent SSE endpoint: resolves/refreshes the owner's stable
-/// `Streams::ensure_for_agent` outlet and streams deltas, `plan`, and `reply`
+/// `Streams::ensure_for_user` outlet and streams deltas, `plan`, and `reply`
 /// events across generations, closing cleanly at `min(access_token.exp, id_token.exp)`.
 async fn canonical_events<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
@@ -638,8 +638,8 @@ async fn canonical_events<I: Inlet>(
     let outlet_id = match state
         .deps
         .streams
-        .ensure_for_agent(
-            &identity.agent_id,
+        .ensure_for_user(
+            &identity.user_id,
             &identity.principal.sub,
             &identity.principal.client_id,
         )
@@ -649,7 +649,7 @@ async fn canonical_events<I: Inlet>(
         Err(error) => {
             log::warn!(
                 error:%,
-                agent_id:% = identity.agent_id;
+                user_id:% = identity.user_id;
                 "failed to ensure canonical outlet stream"
             );
             return service_unavailable();
@@ -696,13 +696,13 @@ async fn outlet_events<I: Inlet>(
         )
         .await
     {
-        Ok(Some(registered_agent)) if registered_agent == identity.agent_id => {}
+        Ok(Some(registered_agent)) if registered_agent == identity.user_id => {}
         Ok(Some(_)) | Ok(None) => return forbidden_json("outlet not owned by principal"),
         Err(error) => {
             log::warn!(
                 error:%,
                 outlet_id:% = outlet_id,
-                agent_id:% = identity.agent_id;
+                user_id:% = identity.user_id;
                 "failed to check outlet ownership"
             );
             return service_unavailable();
@@ -841,8 +841,8 @@ async fn handle_resource_list<I: Inlet>(
     match state
         .deps
         .streams
-        .ensure_for_agent(
-            &identity.agent_id,
+        .ensure_for_user(
+            &identity.user_id,
             &identity.principal.sub,
             &identity.principal.client_id,
         )
@@ -851,7 +851,7 @@ async fn handle_resource_list<I: Inlet>(
         Ok(outlet_id) => {
             let resources = vec![json!({
                 "uri": format!("tessera://outlets/{outlet_id}"),
-                "name": format!("Agent {} SSE stream", identity.agent_id),
+                "name": format!("Agent {} SSE stream", identity.user_id),
                 "mimeType": "application/json",
             })];
             let body = finalize_cacheable_result(
@@ -867,7 +867,7 @@ async fn handle_resource_list<I: Inlet>(
         Err(error) => {
             log::warn!(
                 error:%,
-                agent_id:% = identity.agent_id;
+                user_id:% = identity.user_id;
                 "failed to ensure canonical outlet stream for resource list"
             );
             service_unavailable()
@@ -905,13 +905,13 @@ async fn handle_resource_read<I: Inlet>(
         )
         .await
     {
-        Ok(Some(registered_agent)) if registered_agent == identity.agent_id => {}
+        Ok(Some(registered_agent)) if registered_agent == identity.user_id => {}
         Ok(Some(_)) | Ok(None) => return forbidden_json("outlet not owned by principal"),
         Err(error) => {
             log::warn!(
                 error:%,
                 outlet_id,
-                agent_id:% = identity.agent_id;
+                user_id:% = identity.user_id;
                 "failed to check outlet ownership for resource read"
             );
             return service_unavailable();
@@ -923,7 +923,7 @@ async fn handle_resource_read<I: Inlet>(
             log::warn!(
                 error:%,
                 outlet_id,
-                agent_id:% = identity.agent_id;
+                user_id:% = identity.user_id;
                 "failed to read outlet stream for resource read"
             );
             return service_unavailable();
@@ -966,7 +966,7 @@ async fn handle_tool_call<I: Inlet>(
     log::debug!(
         subject:% = identity.principal.sub,
         client_id:% = identity.principal.client_id,
-        agent_id:% = identity.agent_id,
+        user_id:% = identity.user_id,
         tool = name,
         wants_sse;
         "mcp tool call"
@@ -983,13 +983,13 @@ async fn handle_tool_call<I: Inlet>(
             if !args.is_object() {
                 return tool_error(id, "arguments must be an object");
             }
-            if args.get("agentId").is_some() {
-                return tool_error(id, "agentId is not accepted; it is derived from X-Id-Token");
+            if args.get("userId").is_some() {
+                return tool_error(id, "userId is not accepted; it is derived from X-Id-Token");
             }
             let Some((lister, max)) = &state.deps.tasks else {
                 return tool_json_ok(id, json!({ "tasks": [] }));
             };
-            match lister.list_live(identity.agent_id.clone()).await {
+            match lister.list_live(identity.user_id.clone()).await {
                 Ok(mut items) => {
                     items.truncate(*max);
                     tool_json_ok(id, json!({ "tasks": items }))
@@ -997,7 +997,7 @@ async fn handle_tool_call<I: Inlet>(
                 Err(error) => {
                     log::warn!(
                         error:%,
-                        agent_id:% = identity.agent_id;
+                        user_id:% = identity.user_id;
                         "failed to list live tasks"
                     );
                     service_unavailable()
@@ -1048,7 +1048,7 @@ async fn handle_tool_call<I: Inlet>(
                     log::warn!(
                         error:%,
                         generation_id,
-                        agent_id:% = identity.agent_id;
+                        user_id:% = identity.user_id;
                         "failed to verify generation ownership for steering"
                     );
                     return service_unavailable();
@@ -1057,7 +1057,7 @@ async fn handle_tool_call<I: Inlet>(
             let Some(deps) = &state.deps.steering else {
                 log::warn!(
                     generation_id,
-                    agent_id:% = identity.agent_id;
+                    user_id:% = identity.user_id;
                     "steering store is not configured"
                 );
                 return service_unavailable();
@@ -1088,7 +1088,7 @@ async fn handle_tool_call<I: Inlet>(
                     log::warn!(
                         error:%,
                         generation_id,
-                        agent_id:% = identity.agent_id;
+                        user_id:% = identity.user_id;
                         "failed to append steering entry"
                     );
                     service_unavailable()
@@ -1136,13 +1136,13 @@ async fn handle_send_prompt<I: Inlet>(
     if !args.is_object() {
         return tool_error(id, "arguments must be an object");
     }
-    if args.get("agentId").is_some() {
-        return tool_error(id, "agentId is not accepted; it is derived from X-Id-Token");
+    if args.get("userId").is_some() {
+        return tool_error(id, "userId is not accepted; it is derived from X-Id-Token");
     }
-    if args.get("agentName").is_some() {
+    if args.get("userName").is_some() {
         return tool_error(
             id,
-            "agentName is not accepted; it is derived from X-Id-Token",
+            "userName is not accepted; it is derived from X-Id-Token",
         );
     }
     let Some(prompt) = args
@@ -1202,9 +1202,9 @@ async fn handle_send_prompt<I: Inlet>(
     };
     let inference = args.get("inference").cloned();
 
-    let agent_identity = AgentIdentity {
-        agent_id: identity.agent_id.clone(),
-        agent_name: identity.agent_name.clone(),
+    let agent_identity = UserIdentity {
+        user_id: identity.user_id.clone(),
+        user_name: identity.user_name.clone(),
     };
     let input = PrepareEnvelopeInput {
         prompt: prompt.to_owned(),
@@ -1260,7 +1260,7 @@ async fn handle_send_prompt<I: Inlet>(
         return tool_error(id, &format!("inference: {issue}"));
     }
 
-    let agent_id = envelope.agent_id().to_owned();
+    let user_id = envelope.user_id().to_owned();
     let generation_id = envelope.generation_id().to_owned();
     let interface_id_final = envelope.interface_id().to_owned();
     let session_id_log = envelope.session_id().to_owned();
@@ -1272,7 +1272,7 @@ async fn handle_send_prompt<I: Inlet>(
             .streams
             .authorized(
                 &explicit,
-                &agent_id,
+                &user_id,
                 &identity.principal.sub,
                 &identity.principal.client_id,
             )
@@ -1287,7 +1287,7 @@ async fn handle_send_prompt<I: Inlet>(
                 log::warn!(
                     error:%,
                     outlet_id:% = explicit,
-                    agent_id:% = agent_id;
+                    user_id:% = user_id;
                     "failed to verify explicit outlet ownership"
                 );
                 return service_unavailable();
@@ -1297,8 +1297,8 @@ async fn handle_send_prompt<I: Inlet>(
         match state
             .deps
             .streams
-            .ensure_for_agent(
-                &agent_id,
+            .ensure_for_user(
+                &user_id,
                 &identity.principal.sub,
                 &identity.principal.client_id,
             )
@@ -1308,7 +1308,7 @@ async fn handle_send_prompt<I: Inlet>(
             Err(error) => {
                 log::warn!(
                     error:%,
-                    agent_id:% = agent_id;
+                    user_id:% = user_id;
                     "failed to ensure canonical outlet stream"
                 );
                 return service_unavailable();
@@ -1322,7 +1322,7 @@ async fn handle_send_prompt<I: Inlet>(
         .bind_generation(
             &identity.principal.sub,
             &identity.principal.client_id,
-            &agent_id,
+            &user_id,
             &generation_id,
         )
         .await
@@ -1333,7 +1333,7 @@ async fn handle_send_prompt<I: Inlet>(
             log::warn!(
                 error:%,
                 generation_id:% = generation_id,
-                agent_id:% = agent_id;
+                user_id:% = user_id;
                 "failed to bind generation ownership"
             );
             return service_unavailable();
@@ -1345,7 +1345,7 @@ async fn handle_send_prompt<I: Inlet>(
     tessera_core::log_context::with_fields(
         [
             ("generation_id", generation_id.clone()),
-            ("agent_id", agent_id.clone()),
+            ("user_id", user_id.clone()),
             ("session_id", session_id_log),
             ("interface_id", interface_id_final.clone()),
             ("outlet_service", "sse".to_owned()),
@@ -1359,7 +1359,7 @@ async fn handle_send_prompt<I: Inlet>(
 
             let push = Push {
                 generation_id: generation_id.clone(),
-                agent_id: agent_id.clone(),
+                user_id: user_id.clone(),
                 interface_id: interface_id_final,
                 envelope_json: envelope.to_json(),
             };
@@ -1384,7 +1384,7 @@ async fn handle_send_prompt<I: Inlet>(
                     json!({
                         "accepted": true,
                         "duplicate": duplicate,
-                        "agentId": agent_id,
+                        "userId": user_id,
                         "generationId": generation_id,
                         "outletId": outlet_id,
                         "eventsUrl": events_url,
@@ -1432,7 +1432,7 @@ async fn handle_send_prompt<I: Inlet>(
                                     yield Ok::<_, Infallible>(ev);
                                 } else if event.kind == "reply" && matches_gen {
                                     let final_body = json!({
-                                        "agentId": agent_id,
+                                        "userId": user_id,
                                         "generationId": generation_id,
                                         "outletId": outlet_id,
                                         "eventsUrl": events_url,
@@ -1521,7 +1521,7 @@ async fn handle_send_prompt<I: Inlet>(
                             && event_generation_id(&event.payload) == Some(generation_id.as_str())
                         {
                             let final_body = json!({
-                                "agentId": agent_id,
+                                "userId": user_id,
                                 "generationId": generation_id,
                                 "outletId": outlet_id,
                                 "eventsUrl": events_url,

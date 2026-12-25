@@ -334,8 +334,8 @@ async fn openid_configuration_and_scopes_advertise_oidc_surface() {
         "iat",
         "nonce",
         "name",
-        "agent_id",
-        "agent_name",
+        "user_id",
+        "user_name",
     ] {
         assert!(
             claims.contains(&json!(expected)),
@@ -424,7 +424,7 @@ async fn id_token_minting_across_all_grants_and_omission_without_openid() {
         HeaderValue::from_str(&format!("tessera_session={}", cookies["tessera_session"])).unwrap(),
     );
 
-    // 1. Authorization code WITH openid + nonce, no displayName set -> omits name/agent_name (never email)
+    // 1. Authorization code WITH openid + nonce, no displayName set -> omits name/user_name (never email)
     let (pkce_v, pkce_c) = pkce_pair("oidc-auth-code-verifier-0123456789abcdefghijklm");
     let authz_openid = format!(
         "/oauth/authorize?response_type=code&client_id=tessera-web&redirect_uri={}&code_challenge={pkce_c}&code_challenge_method=S256&scope=openid%20prompts:write&nonce=n-abc-123",
@@ -468,10 +468,10 @@ async fn id_token_minting_across_all_grants_and_omission_without_openid() {
     assert_eq!(claims["iss"], "https://tessera.test");
     assert_eq!(claims["aud"], "tessera-web");
     assert_eq!(claims["sub"], alice_sub);
-    assert_eq!(claims["agent_id"], alice_sub);
+    assert_eq!(claims["user_id"], alice_sub);
     assert_eq!(claims["nonce"], "n-abc-123");
     assert!(claims.get("name").is_none());
-    assert!(claims.get("agent_name").is_none());
+    assert!(claims.get("user_name").is_none());
     assert!(claims.get("email").is_none());
 
     let mut both = HeaderMap::new();
@@ -481,8 +481,8 @@ async fn id_token_minting_across_all_grants_and_omission_without_openid() {
     );
     both.insert(ID_TOKEN_HEADER, HeaderValue::from_str(id_token).unwrap());
     let ident = verifier.authenticate_identity(&both).await.unwrap();
-    assert_eq!(ident.agent_id, alice_sub);
-    assert_eq!(ident.agent_name, None);
+    assert_eq!(ident.user_id, alice_sub);
+    assert_eq!(ident.user_name, None);
     assert_eq!(
         ident.effective_exp(),
         ident.principal.exp.min(claims["exp"].as_u64().unwrap())
@@ -556,7 +556,7 @@ async fn id_token_minting_across_all_grants_and_omission_without_openid() {
     assert_eq!(status, StatusCode::OK);
     assert!(json_body(&bytes).await.get("id_token").is_none());
 
-    // 4. Update profile displayName via Bearer token -> refresh_token mints updated name & agent_name
+    // 4. Update profile displayName via Bearer token -> refresh_token mints updated name & user_name
     let mut bearer_only = HeaderMap::new();
     bearer_only.insert(
         header::AUTHORIZATION,
@@ -587,8 +587,8 @@ async fn id_token_minting_across_all_grants_and_omission_without_openid() {
     let r_id = r_tok["id_token"].as_str().expect("refreshed id_token");
     let (_, r_claims) = decode_jwt_parts(r_id);
     assert_eq!(r_claims["name"], "Alice Lovelace");
-    assert_eq!(r_claims["agent_name"], "Alice Lovelace");
-    assert_eq!(r_claims["agent_id"], alice_sub);
+    assert_eq!(r_claims["user_name"], "Alice Lovelace");
+    assert_eq!(r_claims["user_id"], alice_sub);
     assert!(r_claims.get("nonce").is_none());
 
     // 5. Refresh narrowing scope to exclude openid omits id_token
@@ -643,9 +643,9 @@ async fn id_token_minting_across_all_grants_and_omission_without_openid() {
     let (_, dev_claims) = decode_jwt_parts(dev_id);
     assert_eq!(dev_claims["aud"], "tessera-cli");
     assert_eq!(dev_claims["sub"], alice_sub);
-    assert_eq!(dev_claims["agent_id"], alice_sub);
+    assert_eq!(dev_claims["user_id"], alice_sub);
     assert!(dev_claims.get("name").is_none());
-    assert!(dev_claims.get("agent_name").is_none());
+    assert!(dev_claims.get("user_name").is_none());
 
     let (h, b) = form_body(&[("client_id", "tessera-cli"), ("scope", "prompts:write")]);
     let (_, _, bytes) = send(&app, Method::POST, "/oauth/device_authorization", h, b).await;
@@ -767,7 +767,7 @@ async fn passkey_registration_commits_display_name_only_on_success() {
         claims.get("name").is_none(),
         "failed registration must not persist displayName"
     );
-    assert!(claims.get("agent_name").is_none());
+    assert!(claims.get("user_name").is_none());
 
     // Now test a successful registration WITH displayName "Bob Builder"
     let (sub2, enroll2, cookies2) = enroll_via_otp(&app, &mails, "bob2@example.com").await;
@@ -816,7 +816,7 @@ async fn passkey_registration_commits_display_name_only_on_success() {
     let (_, claims2) = decode_jwt_parts(json_body(&bytes).await["id_token"].as_str().unwrap());
     assert_eq!(claims2["sub"], sub2);
     assert_eq!(claims2["name"], "Bob Builder");
-    assert_eq!(claims2["agent_name"], "Bob Builder");
+    assert_eq!(claims2["user_name"], "Bob Builder");
     assert_ne!(sub, sub2);
 }
 
@@ -968,8 +968,8 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         .authenticate_identity(&make_headers(&access, Some(&valid_id)))
         .await
         .expect("valid dual token pair");
-    assert_eq!(ok.agent_id, "user-1");
-    assert_eq!(ok.agent_name.as_deref(), Some("Ada"));
+    assert_eq!(ok.user_id, "user-1");
+    assert_eq!(ok.user_name.as_deref(), Some("Ada"));
     assert_eq!(ok.principal.sub, "user-1");
     assert_eq!(ok.principal.client_id, "tessera-cli");
     assert_eq!(ok.effective_exp(), ok.principal.exp.min(ok.id_token_exp));
@@ -982,7 +982,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
             "iss": "https://tessera.test",
             "aud": "tessera-cli",
             "sub": "user-1",
-            "agent_id": "user-1",
+            "user_id": "user-1",
             "iat": now,
             "exp": now + 120,
         }),
@@ -993,7 +993,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
         .await
         .expect("absent typ allowed");
     assert_eq!(ok_no_typ.effective_exp(), now + 120);
-    assert_eq!(ok_no_typ.agent_name, None);
+    assert_eq!(ok_no_typ.user_name, None);
 
     // Missing or duplicate X-Id-Token rejected
     assert!(
@@ -1023,12 +1023,12 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
     );
 
     let base_claims =
-        |iss: &str, aud: Value, sub: &str, agent_id: &str, exp: u64, nbf: Option<u64>| {
+        |iss: &str, aud: Value, sub: &str, user_id: &str, exp: u64, nbf: Option<u64>| {
             let mut obj = json!({
                 "iss": iss,
                 "aud": aud,
                 "sub": sub,
-                "agent_id": agent_id,
+                "user_id": user_id,
                 "iat": now,
                 "exp": exp,
             });
@@ -1153,7 +1153,7 @@ async fn jwt_verifier_authenticate_identity_enforces_binding_and_rejects_confusi
             ),
             false,
         ),
-        // agent_id != sub rejected
+        // user_id != sub rejected
         sign_custom_jwt(
             [0x42; 32],
             json!({ "alg": "ES256", "typ": "JWT", "kid": "test-key-1" }),

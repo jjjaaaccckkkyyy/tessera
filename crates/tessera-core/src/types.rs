@@ -41,8 +41,8 @@ pub const PROMPT_GENERATION_STALE_MS: u64 = 5 * 60 * 1000;
 pub const SYSTEM_INTERFACE_ID: &str = "system";
 
 /// Deterministic session identifier for background Bot prompt generation runs.
-pub fn prompt_generation_session_id(bot_id: &str) -> String {
-    format!("sys:prompt-gen:{bot_id}")
+pub fn prompt_generation_session_id(agent_id: &str) -> String {
+    format!("sys:prompt-gen:{agent_id}")
 }
 
 /// Active background prompt-generation claim persisted on an Agent prompt record.
@@ -448,7 +448,7 @@ impl UsageRecordKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageRecord {
-    pub agent_id: String,
+    pub user_id: String,
     pub session_id: String,
     pub generation_id: String,
     pub kind: UsageRecordKind,

@@ -1,7 +1,7 @@
 //! Internal-only v1 SQS Envelope preparation.
 //!
 //! Callers never supply raw Envelope JSON or identity fields over HTTP; the
-//! gateway verifies the OIDC `id_token` into an [`AgentIdentity`] and builds a
+//! gateway verifies the OIDC `id_token` into an [`UserIdentity`] and builds a
 //! validated [`Envelope`] here before pushing to the Inlet.
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -16,15 +16,15 @@ pub const DEFAULT_MCP_INTERFACE_ID: &str = "mcp";
 
 /// Verified agent identity derived strictly from an authenticated OIDC `id_token`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentIdentity {
-    pub agent_id: String,
-    pub agent_name: Option<String>,
+pub struct UserIdentity {
+    pub user_id: String,
+    pub user_name: Option<String>,
 }
 
 /// Minimal caller or internal input for constructing a v1 SQS Envelope.
 ///
-/// Identity (`agentId` / `agentName`) is never carried here; it is stamped
-/// strictly from [`AgentIdentity`] inside [`prepare_envelope`].
+/// Identity (`userId` / `userName`) is never carried here; it is stamped
+/// strictly from [`UserIdentity`] inside [`prepare_envelope`].
 #[derive(Clone, Debug, Default)]
 pub struct PrepareEnvelopeInput {
     pub prompt: String,
@@ -38,7 +38,7 @@ pub struct PrepareEnvelopeInput {
     pub effort: Option<String>,
     pub max_output_tokens: Option<u64>,
     pub temperature: Option<f64>,
-    pub bot_id: Option<String>,
+    pub agent_id: Option<String>,
     pub allow_agent_prompt_setup: Option<bool>,
     pub system_task: Option<SystemTask>,
     pub system_message: Option<String>,
@@ -55,21 +55,21 @@ pub struct PrepareEnvelopeInput {
 }
 
 /// Constructs and validates a v1 SQS [`Envelope`] from a verified
-/// [`AgentIdentity`] and minimal [`PrepareEnvelopeInput`].
+/// [`UserIdentity`] and minimal [`PrepareEnvelopeInput`].
 ///
-/// Rejects blank `agent_id`, blank `prompt`, or explicit blank `generationId`,
+/// Rejects blank `user_id`, blank `prompt`, or explicit blank `generationId`,
 /// generates a UUID v4 `generationId` when omitted, defaults `interfaceId` to
 /// `"mcp"`, defaults `outlet` to built-in `sse` (while preserving
 /// operator-registered non-SSE [`OutletDescriptor`]s per ADR-0010), and
 /// validates the result through [`validate_envelope`].
 pub fn prepare_envelope(
-    identity: &AgentIdentity,
+    identity: &UserIdentity,
     input: PrepareEnvelopeInput,
     default_route: &[InferenceRoute],
     queued_at: DateTime<Utc>,
 ) -> Result<Envelope, String> {
-    if identity.agent_id.trim().is_empty() {
-        return Err("agent_id must not be blank".into());
+    if identity.user_id.trim().is_empty() {
+        return Err("user_id must not be blank".into());
     }
     if input.prompt.trim().is_empty() {
         return Err("prompt must not be blank".into());
@@ -88,14 +88,14 @@ pub fn prepare_envelope(
 
     let mut map = Map::new();
     map.insert("v".into(), json!(1));
-    map.insert("agentId".into(), Value::String(identity.agent_id.clone()));
+    map.insert("userId".into(), Value::String(identity.user_id.clone()));
     if let Some(name) = identity
-        .agent_name
+        .user_name
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
     {
-        map.insert("agentName".into(), Value::String(name.to_owned()));
+        map.insert("userName".into(), Value::String(name.to_owned()));
     }
     map.insert("interfaceId".into(), Value::String(interface_id));
     map.insert("prompt".into(), Value::String(input.prompt));
@@ -132,8 +132,8 @@ pub fn prepare_envelope(
     if let Some(v) = input.fetch {
         map.insert("fetch".into(), v);
     }
-    if let Some(v) = input.bot_id {
-        map.insert("botId".into(), Value::String(v));
+    if let Some(v) = input.agent_id {
+        map.insert("agentId".into(), Value::String(v));
     }
     if let Some(v) = input.allow_agent_prompt_setup {
         map.insert("allowAgentPromptSetup".into(), Value::Bool(v));

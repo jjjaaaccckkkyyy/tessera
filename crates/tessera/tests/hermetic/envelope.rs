@@ -64,7 +64,7 @@ fn every_reference_case_matches_detail_or_normalized_bytes() {
 
 fn base() -> Value {
     json!({
-        "v": 1, "agentId": "agent-1", "interfaceId": "web", "prompt": "hi",
+        "v": 1, "userId": "agent-1", "interfaceId": "web", "prompt": "hi",
         "generationId": "m-1",
         "queuedAt": "2026-11-20T12:00:00.000Z"
     })
@@ -75,7 +75,7 @@ fn ids_are_exposed_for_the_inlet() {
     let route = vec![InferenceRoute::openrouter("a/b")];
     let envelope = validate_envelope(&base(), &route).unwrap();
     assert_eq!(envelope.generation_id(), "m-1");
-    assert_eq!(envelope.agent_id(), "agent-1");
+    assert_eq!(envelope.user_id(), "agent-1");
     assert_eq!(envelope.interface_id(), "web");
     assert_eq!(envelope.queued_at(), "2026-11-20T12:00:00.000Z");
     assert_eq!(
@@ -101,7 +101,7 @@ fn an_explicit_policy_replaces_the_operator_default() {
 fn integral_floats_normalize_like_javascript_numbers() {
     let route = vec![InferenceRoute::openrouter("a/b")];
     let wire: Value = serde_json::from_str(
-        r#"{"v":1.0,"agentId":"a","interfaceId":"web","prompt":"","generationId":"m",
+        r#"{"v":1.0,"userId":"a","interfaceId":"web","prompt":"","generationId":"m",
             "retries":3.0,"queuedAt":"2026-11-20T12:00:00Z","temperature":0.5,
             "outlet":{"service":"sse","target":{"count":1.0,"zero":-0.0,"items":[2.0]}}}"#,
     )
@@ -301,7 +301,7 @@ fn per_route_overrides_null_omissions_and_inline_compact_validate() {
 
     let mut body = json!({
         "v": 1,
-        "agentId": "a",
+        "userId": "a",
         "interfaceId": "web",
         "prompt": "hi",
         "generationId": "m-1",
@@ -318,7 +318,7 @@ fn per_route_overrides_null_omissions_and_inline_compact_validate() {
 fn system_message_validates_non_blank_and_preserves_verbatim_whitespace() {
     let mut body = json!({
         "v": 1,
-        "agentId": "a",
+        "userId": "a",
         "interfaceId": "web",
         "prompt": "hi",
         "generationId": "m-sysmsg",

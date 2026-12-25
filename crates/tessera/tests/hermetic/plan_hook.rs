@@ -37,7 +37,7 @@ async fn open_stream(
     registry
         .open_stream(
             StreamOpen {
-                agent_id: "agent-1".into(),
+                user_id: "agent-1".into(),
                 session_id: "web".into(),
                 interface_id: "web".into(),
                 attempt_id: "attempt-1".into(),
@@ -53,7 +53,7 @@ async fn open_stream(
 fn envelope(report_plan: Option<bool>) -> Envelope {
     let mut wire = json!({
         "v": 1,
-        "agentId": "agent-1",
+        "userId": "agent-1",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
         "prompt": "do the work",
@@ -69,7 +69,7 @@ fn envelope(report_plan: Option<bool>) -> Envelope {
 fn reporter_for(stream: &OutletStream, envelope: &Envelope) -> PlanReporter {
     PlanReporter::new(
         stream.emitter(),
-        envelope.agent_id(),
+        envelope.user_id(),
         envelope.interface_id(),
         envelope.generation_id(),
         "attempt-1",
@@ -140,7 +140,7 @@ async fn report_plan_envelope_yields_plan_posts_at_the_loopback_receiver() {
             "v": 1,
             "event": "working-lines",
             "ephemeral": true,
-            "agentId": "agent-1",
+            "userId": "agent-1",
             "interfaceId": "web",
             "generationId": "m-plan-1",
             "attemptId": "attempt-1",

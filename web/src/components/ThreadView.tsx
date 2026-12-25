@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Menu, PanelRight, Plus, Sparkles, Users } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
-import type { BotRecord, ThreadRecord, WorkspaceMe } from "../types/api";
+import type { AgentRecord, ThreadRecord, WorkspaceMe } from "../types/api";
 import { BotAvatar } from "./BotAvatar";
 import { BrandMark } from "./BrandMark";
 import { Composer } from "./Composer";
@@ -12,7 +12,7 @@ import { MessageListSkeleton } from "./Skeletons";
 interface ThreadViewProps {
   me: WorkspaceMe | null;
   thread: ThreadRecord | null;
-  bots: BotRecord[];
+  bots: AgentRecord[];
   bubbles: ThreadBubble[];
   loading: boolean;
   error: string | null;
@@ -56,12 +56,12 @@ export function ThreadView({
   hasAnyBots,
 }: ThreadViewProps) {
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
-  const botMap = new Map(bots.map((b) => [b.botId, b]));
+  const botMap = new Map(bots.map((b) => [b.agentId, b]));
 
   const participants = thread
-    ? thread.participantBotIds
+    ? thread.participantAgentIds
         .map((id) => botMap.get(id))
-        .filter((b): b is BotRecord => Boolean(b))
+        .filter((b): b is AgentRecord => Boolean(b))
     : [];
 
   const primaryBot = thread?.kind === "direct" ? participants[0] ?? null : null;
@@ -106,7 +106,7 @@ export function ThreadView({
               <div className="flex shrink-0 -space-x-1.5">
                 {participants.slice(0, 3).map((p) => (
                   <span
-                    key={p.botId}
+                    key={p.agentId}
                     className="inline-flex rounded-[10px] border-2"
                     style={{ borderColor: "var(--bg-canvas)" }}
                   >
@@ -282,10 +282,10 @@ export function ThreadView({
         ) : (
           <div className="mx-auto max-w-2xl space-y-5 px-4 py-6 sm:px-6">
             {bubbles.map((bubble) => {
-              const bot = bubble.botId
-                ? botMap.get(bubble.botId)
-                : bubble.botHandle
-                  ? bots.find((b) => b.handle === bubble.botHandle)
+              const bot = bubble.agentId
+                ? botMap.get(bubble.agentId)
+                : bubble.agentHandle
+                  ? bots.find((b) => b.handle === bubble.agentHandle)
                   : primaryBot ?? undefined;
               return (
                 <MessageBubble

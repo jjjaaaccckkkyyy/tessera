@@ -89,7 +89,7 @@ async fn a_delivered_attempt_traces_its_tool_round_and_terminal_spend() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
     let wire = json!({
-        "v": 1, "agentId": "agent-t1", "agentName": "Atlas", "interfaceId": "web",
+        "v": 1, "userId": "agent-t1", "userName": "Atlas", "interfaceId": "web",
         "prompt": "triage everything", "generationId": "m-t1-tools",
         "queuedAt": "2026-11-20T00:00:00.000Z",
         "inference": [{"service": "openrouter", "model": "mock/search-then-answer"}],
@@ -298,7 +298,7 @@ async fn a_tool_free_attempt_omits_tool_count_and_definition_bytes_on_legs() {
     let tracer = Tracer::with_exporter(exporter.clone(), true, None);
     let wire = json!({
         "v": 1,
-        "agentId": "agent-no-tools",
+        "userId": "agent-no-tools",
         "interfaceId": "web",
         "prompt": "just say hello",
         "generationId": "msg-no-tools-1",
@@ -382,7 +382,7 @@ async fn fallback_leg_preserves_monotonic_turn_indices_and_durable_usage() {
     let durable = tessera::usage::DurableUsageStore::memory(keys);
     let wire = json!({
         "v": 1,
-        "agentId": "agent-fallback-cost",
+        "userId": "agent-fallback-cost",
         "interfaceId": "web",
         "prompt": "find mars news",
         "generationId": "m-fallback-cost",
@@ -528,10 +528,10 @@ async fn agent_prompt_hydrates_in_order_anchors_breakpoint_2_and_emits_provenanc
 
     let wire = json!({
         "v": 1,
-        "agentId": "agent-bot",
-        "agentName": "Atlas",
+        "userId": "agent-bot",
+        "userName": "Atlas",
         "interfaceId": "web",
-        "botId": "bot-alpha",
+        "agentId": "bot-alpha",
         "systemMessage": "CALLER SYSTEM",
         "prompt": "Summarize status",
         "generationId": "m-t85-hydrated",
@@ -650,19 +650,19 @@ async fn missing_uninitialized_and_blank_agent_prompts_are_non_fatal_and_omit_pr
         .await
         .unwrap();
 
-    for bot_id in ["bot-missing", "bot-uninit", "bot-blank"] {
+    for agent_id in ["bot-missing", "bot-uninit", "bot-blank"] {
         let exporter = MemoryExporter::default();
         let tracer = Tracer::with_exporter(exporter.clone(), true, None);
         let wire = json!({
             "v": 1,
-            "agentId": "agent-empty",
-            "agentName": "Atlas",
+            "userId": "agent-empty",
+            "userName": "Atlas",
             "interfaceId": "web",
-            "botId": bot_id,
+            "agentId": agent_id,
             "allowAgentPromptSetup": false,
             "systemMessage": "CALLER SYSTEM",
             "prompt": "hi",
-            "generationId": format!("m-t85-{bot_id}"),
+            "generationId": format!("m-t85-{agent_id}"),
             "queuedAt": "2026-12-20T00:00:00.000Z",
             "inference": [{"service": "openrouter", "model": "anthropic/claude-sonnet-4.5"}],
         });
@@ -686,7 +686,7 @@ async fn missing_uninitialized_and_blank_agent_prompts_are_non_fatal_and_omit_pr
             CancellationToken::new(),
         )
         .await
-        .unwrap_or_else(|e| panic!("{bot_id} should be non-fatal, got {e:?}"));
+        .unwrap_or_else(|e| panic!("{agent_id} should be non-fatal, got {e:?}"));
 
         let (_, req_body) = server.recorded.last().await;
         let messages = req_body["messages"].as_array().unwrap();
@@ -717,14 +717,14 @@ async fn missing_uninitialized_and_blank_agent_prompts_are_non_fatal_and_omit_pr
             let name = format!("langfuse.observation.metadata.{key}");
             assert!(
                 attr(&roots[0], &name).is_none(),
-                "{bot_id}: {key} must be omitted"
+                "{agent_id}: {key} must be omitted"
             );
         }
     }
 }
 
 #[tokio::test]
-async fn agent_prompt_store_error_fails_retryably_and_absent_bot_id_skips_store() {
+async fn agent_prompt_store_error_fails_retryably_and_absent_agent_id_skips_store() {
     let server = mock_openai::start().await;
     let keys = tessera::keys::Keys::with_prefix("t85-err:");
     let failing_store = failing_agent_prompt_store(keys);
@@ -741,9 +741,9 @@ async fn agent_prompt_store_error_fails_retryably_and_absent_bot_id_skips_store(
     let with_bot = validate_envelope(
         &json!({
             "v": 1,
-            "agentId": "agent-err",
+            "userId": "agent-err",
             "interfaceId": "web",
-            "botId": "bot-1",
+            "agentId": "bot-1",
             "prompt": "hi",
             "generationId": "m-t85-err",
             "queuedAt": "2026-12-20T00:00:00.000Z",
@@ -770,7 +770,7 @@ async fn agent_prompt_store_error_fails_retryably_and_absent_bot_id_skips_store(
     let without_bot = validate_envelope(
         &json!({
             "v": 1,
-            "agentId": "agent-err",
+            "userId": "agent-err",
             "interfaceId": "web",
             "prompt": "hi",
             "generationId": "m-t85-no-bot",
@@ -789,5 +789,5 @@ async fn agent_prompt_store_error_fails_retryably_and_absent_bot_id_skips_store(
             CancellationToken::new(),
         )
         .await
-        .expect("absent botId skips agent prompt store");
+        .expect("absent agentId skips agent prompt store");
 }

@@ -8,8 +8,8 @@ import { getTokens, isTokenExpiringSoon, refreshTokens } from "../auth/tokenStor
 import type {
   AgentPromptConflictBody,
   AgentPromptResponse,
-  BotInput,
-  BotRecord,
+  AgentInput,
+  AgentRecord,
   GenerateBotPromptResponse,
   RoutineInput,
   RoutineRecord,
@@ -61,7 +61,7 @@ function isAgentPromptResponse(value: unknown): value is AgentPromptResponse {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   return (
-    typeof v.botId === "string" &&
+    typeof v.agentId === "string" &&
     (v.status === "uninitialized" || v.status === "set") &&
     typeof v.body === "string" &&
     (v.origin === "agent" || v.origin === "user" || v.origin === null) &&
@@ -164,48 +164,48 @@ export const workspaceApi = {
     return apiFetch<WorkspaceMe>("/v1/workspace/me");
   },
 
-  listBots(): Promise<{ bots: BotRecord[] }> {
-    return apiFetch<{ bots: BotRecord[] }>("/v1/workspace/bots");
+  listAgents(): Promise<{ agents: AgentRecord[] }> {
+    return apiFetch<{ agents: AgentRecord[] }>("/v1/workspace/agents");
   },
 
-  seedBots(): Promise<{ bots: BotRecord[]; seeded: boolean }> {
-    return apiFetch<{ bots: BotRecord[]; seeded: boolean }>("/v1/workspace/bots/seed", {
+  seedAgents(): Promise<{ agents: AgentRecord[]; seeded: boolean }> {
+    return apiFetch<{ agents: AgentRecord[]; seeded: boolean }>("/v1/workspace/agents/seed", {
       method: "POST",
     });
   },
 
-  createBot(input: BotInput): Promise<{ bot: BotRecord }> {
-    return apiFetch<{ bot: BotRecord }>("/v1/workspace/bots", {
+  createAgent(input: AgentInput): Promise<{ agent: AgentRecord }> {
+    return apiFetch<{ agent: AgentRecord }>("/v1/workspace/agents", {
       method: "POST",
       body: JSON.stringify(input),
     });
   },
 
-  updateBot(botId: string, input: Partial<BotInput>): Promise<{ bot: BotRecord }> {
-    return apiFetch<{ bot: BotRecord }>(`/v1/workspace/bots/${encodeURIComponent(botId)}`, {
+  updateAgent(agentId: string, input: Partial<AgentInput>): Promise<{ agent: AgentRecord }> {
+    return apiFetch<{ agent: AgentRecord }>(`/v1/workspace/agents/${encodeURIComponent(agentId)}`, {
       method: "PATCH",
       body: JSON.stringify(input),
     });
   },
 
-  deleteBot(botId: string): Promise<void> {
-    return apiFetch<void>(`/v1/workspace/bots/${encodeURIComponent(botId)}`, {
+  deleteAgent(agentId: string): Promise<void> {
+    return apiFetch<void>(`/v1/workspace/agents/${encodeURIComponent(agentId)}`, {
       method: "DELETE",
     });
   },
 
-  getBotPrompt(botId: string): Promise<AgentPromptResponse> {
+  getAgentPrompt(agentId: string): Promise<AgentPromptResponse> {
     return apiFetch<AgentPromptResponse>(
-      `/v1/workspace/bots/${encodeURIComponent(botId)}/prompt`,
+      `/v1/workspace/agents/${encodeURIComponent(agentId)}/prompt`,
     );
   },
 
-  updateBotPrompt(
-    botId: string,
+  updateAgentPrompt(
+    agentId: string,
     input: { body: string; expectedRevision: number },
   ): Promise<AgentPromptResponse> {
     return apiFetch<AgentPromptResponse>(
-      `/v1/workspace/bots/${encodeURIComponent(botId)}/prompt`,
+      `/v1/workspace/agents/${encodeURIComponent(agentId)}/prompt`,
       {
         method: "PUT",
         body: JSON.stringify(input),
@@ -213,12 +213,12 @@ export const workspaceApi = {
     );
   },
 
-  resetBotPrompt(
-    botId: string,
+  resetAgentPrompt(
+    agentId: string,
     input: { expectedRevision: number },
   ): Promise<AgentPromptResponse> {
     return apiFetch<AgentPromptResponse>(
-      `/v1/workspace/bots/${encodeURIComponent(botId)}/prompt/reset`,
+      `/v1/workspace/agents/${encodeURIComponent(agentId)}/prompt/reset`,
       {
         method: "POST",
         body: JSON.stringify(input),
@@ -226,12 +226,12 @@ export const workspaceApi = {
     );
   },
 
-  generateBotPrompt(
-    botId: string,
+  generateAgentPrompt(
+    agentId: string,
     body: { expectedRevision: number; guidance?: string },
   ): Promise<GenerateBotPromptResponse> {
     return apiFetch<GenerateBotPromptResponse>(
-      `/v1/workspace/bots/${encodeURIComponent(botId)}/prompt/generate`,
+      `/v1/workspace/agents/${encodeURIComponent(agentId)}/prompt/generate`,
       {
         method: "POST",
         body: JSON.stringify(body),
@@ -252,7 +252,7 @@ export const workspaceApi = {
 
   updateThread(
     threadId: string,
-    input: { title?: string; participantBotIds?: string[]; maxHandoffHops?: number },
+    input: { title?: string; participantAgentIds?: string[]; maxHandoffHops?: number },
   ): Promise<{ thread: ThreadRecord }> {
     return apiFetch<{ thread: ThreadRecord }>(
       `/v1/workspace/threads/${encodeURIComponent(threadId)}`,
@@ -279,7 +279,7 @@ export const workspaceApi = {
     threadId: string,
     input: {
       prompt: string;
-      botId?: string;
+      agentId?: string;
       generationId?: string;
       reportPlan?: boolean;
       effort?: string;

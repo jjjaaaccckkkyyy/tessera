@@ -100,14 +100,14 @@ async fn a_valid_prompt_is_queued_as_normalized_json_and_marked_seen() {
     let payload = tool_payload(&body);
     assert_eq!(payload["duplicate"], false);
     assert_eq!(payload["generationId"], "valid-1");
-    assert_eq!(payload["agentId"], "agent-it");
+    assert_eq!(payload["userId"], "agent-it");
     assert_eq!(payload["eventsUrl"], "/v1/events");
 
     let bodies = infra.queued_bodies().await;
     assert_eq!(bodies.len(), 1);
     let queued: Value = serde_json::from_str(&bodies[0]).unwrap();
     assert_eq!(queued["generationId"], "valid-1");
-    assert_eq!(queued["agentId"], "agent-it");
+    assert_eq!(queued["userId"], "agent-it");
     assert_eq!(queued["prompt"], "hello there");
     assert_eq!(queued["outlet"]["service"], "sse");
     assert_eq!(infra.seen("valid-1").await.as_deref(), Some("1"));
@@ -264,7 +264,7 @@ async fn an_oversize_prompt_uploads_to_s3_and_queues_a_claim_check_pointer() {
         pointer,
         json!({
             "v": 1, "claimCheck": true, "bucket": infra.bucket.clone().unwrap(),
-            "key": claim_check_key(id), "generationId": id, "agentId": "agent-it",
+            "key": claim_check_key(id), "generationId": id, "userId": "agent-it",
             "interfaceId": "web", "bytes": stored.len()
         })
     );

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tessera_auth::VerifiedIdentity;
 use tessera_core::effort::Effort;
 use tessera_core::envelope::{
-    AgentIdentity, InferenceSettingsDefaults, PrepareEnvelopeInput, RouteService,
+    InferenceSettingsDefaults, PrepareEnvelopeInput, RouteService, UserIdentity,
     incompatible_effort_for, missing_enabled_provider, prepare_envelope, resolve_route_settings,
 };
 use tessera_core::types::{
@@ -27,9 +27,9 @@ use tessera_core::types::{
     prompt_generation_session_id,
 };
 use tessera_core::workspace::{
-    BotRecord, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, MessageUsage, RoutineRecord,
+    AgentRecord, GenerationStatus, MAX_HANDOFF_DISPATCHES_PER_ROOT, MessageUsage, RoutineRecord,
     ThreadKind, ThreadMessageMeta, ThreadRecord, ToolCallSummary, clamp_handoff_hops,
-    derive_bot_handle, handoff_generation_id, normalize_bot_handle, resolve_group_mentions,
+    derive_agent_handle, handoff_generation_id, normalize_agent_handle, resolve_group_mentions,
     routine_generation_id, routine_tick_bucket, validate_group_participants,
     validate_routine_interval,
 };
@@ -60,13 +60,13 @@ const DEFAULT_AVATAR_COLORS: &[&str] = &[
 /// `RoutineRecord` does not store `sub` or `client_id`. Capturing them at
 /// create/update time ensures background routine ticks push onto the exact
 /// canonical outlet used by the creator's `GET /v1/events` stream. After a
-/// restart, the scheduler falls back to `sub = agent_id` (per ADR-0012) and
+/// restart, the scheduler falls back to `sub = user_id` (per ADR-0012) and
 /// `client_id = "tessera-web"`.
 #[derive(Clone, Debug)]
 pub struct RoutineDispatchTarget {
     pub sub: String,
     pub client_id: String,
-    pub agent_name: Option<String>,
+    pub user_name: Option<String>,
 }
 
 /// Workspace dependencies injected into `build_router_with_workspace`.
@@ -98,32 +98,32 @@ impl WorkspaceDeps {
         }
     }
 
-    fn record_routine_target(&self, agent_id: &str, routine_id: &str, identity: &VerifiedIdentity) {
-        let key = format!("{agent_id}#{routine_id}");
+    fn record_routine_target(&self, user_id: &str, routine_id: &str, identity: &VerifiedIdentity) {
+        let key = format!("{user_id}#{routine_id}");
         let mut guard = self.routine_targets.lock().expect("routine targets lock");
         guard.insert(
             key,
             RoutineDispatchTarget {
                 sub: identity.principal.sub.clone(),
                 client_id: identity.principal.client_id.clone(),
-                agent_name: identity.agent_name.clone(),
+                user_name: identity.user_name.clone(),
             },
         );
     }
 
-    fn remove_routine_target(&self, agent_id: &str, routine_id: &str) {
-        let key = format!("{agent_id}#{routine_id}");
+    fn remove_routine_target(&self, user_id: &str, routine_id: &str) {
+        let key = format!("{user_id}#{routine_id}");
         let mut guard = self.routine_targets.lock().expect("routine targets lock");
         guard.remove(&key);
     }
 
-    fn lookup_routine_target(&self, agent_id: &str, routine_id: &str) -> RoutineDispatchTarget {
-        let key = format!("{agent_id}#{routine_id}");
+    fn lookup_routine_target(&self, user_id: &str, routine_id: &str) -> RoutineDispatchTarget {
+        let key = format!("{user_id}#{routine_id}");
         let guard = self.routine_targets.lock().expect("routine targets lock");
         guard.get(&key).cloned().unwrap_or(RoutineDispatchTarget {
-            sub: agent_id.to_owned(),
+            sub: user_id.to_owned(),
             client_id: DEFAULT_ROUTINE_CLIENT_ID.to_owned(),
-            agent_name: None,
+            user_name: None,
         })
     }
 }
@@ -132,24 +132,24 @@ pub(crate) fn workspace_routes<I: Inlet>() -> Router<Arc<AppState<I>>> {
     Router::new()
         .route("/v1/workspace/me", get(get_me::<I>))
         .route(
-            "/v1/workspace/bots",
-            get(list_bots::<I>).post(create_bot::<I>),
+            "/v1/workspace/agents",
+            get(list_agents::<I>).post(create_bot::<I>),
         )
-        .route("/v1/workspace/bots/seed", post(seed_bots::<I>))
+        .route("/v1/workspace/agents/seed", post(seed_agents::<I>))
         .route(
-            "/v1/workspace/bots/{bot_id}",
-            patch(update_bot::<I>).delete(delete_bot::<I>),
+            "/v1/workspace/agents/{agent_id}",
+            patch(update_bot::<I>).delete(delete_agent::<I>),
         )
         .route(
-            "/v1/workspace/bots/{bot_id}/prompt",
+            "/v1/workspace/agents/{agent_id}/prompt",
             get(get_bot_prompt::<I>).put(put_bot_prompt::<I>),
         )
         .route(
-            "/v1/workspace/bots/{bot_id}/prompt/reset",
+            "/v1/workspace/agents/{agent_id}/prompt/reset",
             post(reset_bot_prompt::<I>),
         )
         .route(
-            "/v1/workspace/bots/{bot_id}/prompt/generate",
+            "/v1/workspace/agents/{agent_id}/prompt/generate",
             post(generate_bot_prompt::<I>),
         )
         .route(
@@ -392,9 +392,9 @@ fn validate_route_fields<I>(
     };
 
     if inference.is_some() || effort.is_some() {
-        let identity = AgentIdentity {
-            agent_id: "validation".to_owned(),
-            agent_name: None,
+        let identity = UserIdentity {
+            user_id: "validation".to_owned(),
+            user_name: None,
         };
         let env = prepare_envelope(
             &identity,
@@ -455,7 +455,7 @@ struct ResolvedBotRoute {
 
 fn resolve_bot_inference_and_validate<I>(
     state: &AppState<I>,
-    bot: &BotRecord,
+    bot: &AgentRecord,
     override_service: Option<RouteService>,
     override_model: Option<&str>,
     override_effort: Option<&str>,
@@ -506,9 +506,9 @@ fn resolve_bot_inference_and_validate<I>(
         None
     };
 
-    let identity = AgentIdentity {
-        agent_id: "validation".to_owned(),
-        agent_name: None,
+    let identity = UserIdentity {
+        user_id: "validation".to_owned(),
+        user_name: None,
     };
     let env = prepare_envelope(
         &identity,
@@ -546,8 +546,8 @@ async fn get_me<I: Inlet>(
     Ok((
         StatusCode::OK,
         Json(json!({
-            "agentId": identity.agent_id,
-            "agentName": identity.agent_name,
+            "userId": identity.user_id,
+            "userName": identity.user_name,
             "sub": identity.principal.sub,
             "clientId": identity.principal.client_id,
             "scopes": identity.principal.scopes,
@@ -601,13 +601,13 @@ struct UpdateBotRequest {
     avatar_color: Option<String>,
 }
 
-async fn list_bots<I: Inlet>(
+async fn list_agents<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
     headers: HeaderMap,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Read).await?;
-    let bots = ws.workspace.list_bots(&identity.agent_id).await?;
-    Ok((StatusCode::OK, Json(json!({ "bots": bots }))).into_response())
+    let bots = ws.workspace.list_agents(&identity.user_id).await?;
+    Ok((StatusCode::OK, Json(json!({ "agents": bots }))).into_response())
 }
 
 async fn create_bot<I: Inlet>(
@@ -623,10 +623,10 @@ async fn create_bot<I: Inlet>(
     validate_route_fields(&state, service, model.as_deref(), effort.as_deref())
         .map_err(WorkspaceError::BadRequest)?;
 
-    let existing = ws.workspace.list_bots(&identity.agent_id).await?;
+    let existing = ws.workspace.list_agents(&identity.user_id).await?;
     let handle = match req.handle {
         Some(raw) => {
-            let normalized = normalize_bot_handle(&raw).map_err(WorkspaceError::BadRequest)?;
+            let normalized = normalize_agent_handle(&raw).map_err(WorkspaceError::BadRequest)?;
             if existing.iter().any(|b| b.handle == normalized) {
                 return Err(WorkspaceError::Conflict(format!(
                     "bot handle '@{normalized}' already exists"
@@ -634,15 +634,15 @@ async fn create_bot<I: Inlet>(
             }
             normalized
         }
-        None => derive_bot_handle(name, existing.iter().map(|b| b.handle.as_str())),
+        None => derive_agent_handle(name, existing.iter().map(|b| b.handle.as_str())),
     };
 
     let now = now_ms();
     let avatar_color = trimmed_non_empty(req.avatar_color.as_deref()).unwrap_or_else(|| {
         DEFAULT_AVATAR_COLORS[existing.len() % DEFAULT_AVATAR_COLORS.len()].to_owned()
     });
-    let bot = BotRecord {
-        bot_id: format!("bot-{}", uuid::Uuid::new_v4().simple()),
+    let bot = AgentRecord {
+        agent_id: format!("agent-{}", uuid::Uuid::new_v4().simple()),
         handle,
         name: name.to_owned(),
         role: req.role.trim().to_owned(),
@@ -653,47 +653,51 @@ async fn create_bot<I: Inlet>(
         created_at_ms: now,
         updated_at_ms: now,
     };
-    ws.workspace.put_bot(&identity.agent_id, &bot).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "bot": bot }))).into_response())
+    ws.workspace.put_agent(&identity.user_id, &bot).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "agent": bot }))).into_response())
 }
 
-async fn seed_bots<I: Inlet>(
+async fn seed_agents<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
     headers: HeaderMap,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
-    let seeded = ws.workspace.list_bots(&identity.agent_id).await?.is_empty();
+    let seeded = ws
+        .workspace
+        .list_agents(&identity.user_id)
+        .await?
+        .is_empty();
     let bots = ws
         .workspace
-        .seed_starter_bots(&identity.agent_id, now_ms())
+        .seed_starter_bots(&identity.user_id, now_ms())
         .await?;
     Ok((
         StatusCode::OK,
-        Json(json!({ "bots": bots, "seeded": seeded })),
+        Json(json!({ "agents": bots, "seeded": seeded })),
     )
         .into_response())
 }
 
 async fn update_bot<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
-    Path(bot_id): Path<String>,
+    Path(agent_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<UpdateBotRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     let mut bot = ws
         .workspace
-        .get_bot(&identity.agent_id, &bot_id)
+        .get_agent(&identity.user_id, &agent_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
 
     if let Some(raw_handle) = req.handle {
-        let normalized = normalize_bot_handle(&raw_handle).map_err(WorkspaceError::BadRequest)?;
+        let normalized = normalize_agent_handle(&raw_handle).map_err(WorkspaceError::BadRequest)?;
         if normalized != bot.handle {
-            let all = ws.workspace.list_bots(&identity.agent_id).await?;
+            let all = ws.workspace.list_agents(&identity.user_id).await?;
             if all
                 .iter()
-                .any(|b| b.bot_id != bot.bot_id && b.handle == normalized)
+                .any(|b| b.agent_id != bot.agent_id && b.handle == normalized)
             {
                 return Err(WorkspaceError::Conflict(format!(
                     "bot handle '@{normalized}' already exists"
@@ -728,32 +732,34 @@ async fn update_bot<I: Inlet>(
         bot.avatar_color = color;
     }
     bot.updated_at_ms = now_ms();
-    ws.workspace.put_bot(&identity.agent_id, &bot).await?;
-    Ok((StatusCode::OK, Json(json!({ "bot": bot }))).into_response())
+    ws.workspace.put_agent(&identity.user_id, &bot).await?;
+    Ok((StatusCode::OK, Json(json!({ "agent": bot }))).into_response())
 }
 
-async fn delete_bot<I: Inlet>(
+async fn delete_agent<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
-    Path(bot_id): Path<String>,
+    Path(agent_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     ws.workspace
-        .get_bot(&identity.agent_id, &bot_id)
+        .get_agent(&identity.user_id, &agent_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
     ws.agent_prompts
-        .delete(&identity.agent_id, &bot_id)
+        .delete(&identity.user_id, &agent_id)
         .await
-        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
-    ws.workspace.delete_bot(&identity.agent_id, &bot_id).await?;
+        .map_err(|e| map_agent_prompt_err(agent_id.clone(), e))?;
+    ws.workspace
+        .delete_agent(&identity.user_id, &agent_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentPromptResponse {
-    bot_id: String,
+    agent_id: String,
     status: AgentPromptStatus,
     body: String,
     origin: Option<AgentPromptOrigin>,
@@ -767,9 +773,9 @@ struct AgentPromptResponse {
 }
 
 impl AgentPromptResponse {
-    fn from_record(bot_id: String, record: AgentPromptRecord) -> Self {
+    fn from_record(agent_id: String, record: AgentPromptRecord) -> Self {
         Self {
-            bot_id,
+            agent_id,
             status: record.status,
             body: record.body,
             origin: record.origin,
@@ -803,7 +809,7 @@ struct GenerateBotPromptRequest {
     guidance: Option<String>,
 }
 
-fn map_agent_prompt_err(bot_id: String, err: AgentPromptStoreError) -> WorkspaceError {
+fn map_agent_prompt_err(agent_id: String, err: AgentPromptStoreError) -> WorkspaceError {
     match err {
         AgentPromptStoreError::TooLarge(_)
         | AgentPromptStoreError::GuidanceTooLarge(_)
@@ -816,7 +822,7 @@ fn map_agent_prompt_err(bot_id: String, err: AgentPromptStoreError) -> Workspace
             let body = json!({
                 "error": "prompt generation already in progress",
                 "code": "generation_in_progress",
-                "current": AgentPromptResponse::from_record(bot_id, *current),
+                "current": AgentPromptResponse::from_record(agent_id, *current),
             });
             WorkspaceError::Response(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
         }
@@ -824,7 +830,7 @@ fn map_agent_prompt_err(bot_id: String, err: AgentPromptStoreError) -> Workspace
             let body = json!({
                 "error": "agent prompt revision conflict",
                 "code": "revision_conflict",
-                "current": AgentPromptResponse::from_record(bot_id, *current),
+                "current": AgentPromptResponse::from_record(agent_id, *current),
             });
             WorkspaceError::Response(Box::new((StatusCode::CONFLICT, Json(body)).into_response()))
         }
@@ -835,7 +841,7 @@ fn map_agent_prompt_err(bot_id: String, err: AgentPromptStoreError) -> Workspace
     }
 }
 
-fn build_bot_prompt_generation_system_message(bot: &BotRecord) -> String {
+fn build_bot_prompt_generation_system_message(bot: &AgentRecord) -> String {
     let mut parts = vec![format!("Teammate profile: {} (@{}).", bot.name, bot.handle)];
     if !bot.role.trim().is_empty() {
         parts.push(format!("Role: {}.", bot.role.trim()));
@@ -872,88 +878,93 @@ fn build_bot_prompt_generation_user_prompt(
 
 async fn get_bot_prompt<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
-    Path(bot_id): Path<String>,
+    Path(agent_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Read).await?;
     ws.workspace
-        .get_bot(&identity.agent_id, &bot_id)
+        .get_agent(&identity.user_id, &agent_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
     let record = ws
         .agent_prompts
-        .get(&identity.agent_id, &bot_id)
+        .get(&identity.user_id, &agent_id)
         .await
-        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+        .map_err(|e| map_agent_prompt_err(agent_id.clone(), e))?;
     Ok((
         StatusCode::OK,
-        Json(AgentPromptResponse::from_record(bot_id, record)),
+        Json(AgentPromptResponse::from_record(agent_id, record)),
     )
         .into_response())
 }
 
 async fn put_bot_prompt<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
-    Path(bot_id): Path<String>,
+    Path(agent_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<PutBotPromptRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     ws.workspace
-        .get_bot(&identity.agent_id, &bot_id)
+        .get_agent(&identity.user_id, &agent_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
     let record = ws
         .agent_prompts
         .set_by_user(
-            &identity.agent_id,
-            &bot_id,
+            &identity.user_id,
+            &agent_id,
             &req.body,
             req.expected_revision,
             now_ms(),
         )
         .await
-        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+        .map_err(|e| map_agent_prompt_err(agent_id.clone(), e))?;
     Ok((
         StatusCode::OK,
-        Json(AgentPromptResponse::from_record(bot_id, record)),
+        Json(AgentPromptResponse::from_record(agent_id, record)),
     )
         .into_response())
 }
 
 async fn reset_bot_prompt<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
-    Path(bot_id): Path<String>,
+    Path(agent_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<ResetBotPromptRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     ws.workspace
-        .get_bot(&identity.agent_id, &bot_id)
+        .get_agent(&identity.user_id, &agent_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
     let record = ws
         .agent_prompts
-        .reset(&identity.agent_id, &bot_id, req.expected_revision, now_ms())
+        .reset(
+            &identity.user_id,
+            &agent_id,
+            req.expected_revision,
+            now_ms(),
+        )
         .await
-        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+        .map_err(|e| map_agent_prompt_err(agent_id.clone(), e))?;
     Ok((
         StatusCode::OK,
-        Json(AgentPromptResponse::from_record(bot_id, record)),
+        Json(AgentPromptResponse::from_record(agent_id, record)),
     )
         .into_response())
 }
 
 async fn generate_bot_prompt<I: Inlet>(
     State(state): State<Arc<AppState<I>>>,
-    Path(bot_id): Path<String>,
+    Path(agent_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<GenerateBotPromptRequest>,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     let bot = ws
         .workspace
-        .get_bot(&identity.agent_id, &bot_id)
+        .get_agent(&identity.user_id, &agent_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
 
@@ -973,8 +984,8 @@ async fn generate_bot_prompt<I: Inlet>(
     let record = ws
         .agent_prompts
         .start_generation(
-            &identity.agent_id,
-            &bot_id,
+            &identity.user_id,
+            &agent_id,
             req.expected_revision,
             &generation_id,
             guidance.as_deref(),
@@ -982,36 +993,36 @@ async fn generate_bot_prompt<I: Inlet>(
             PROMPT_GENERATION_STALE_MS,
         )
         .await
-        .map_err(|e| map_agent_prompt_err(bot_id.clone(), e))?;
+        .map_err(|e| map_agent_prompt_err(agent_id.clone(), e))?;
 
     let rollback = |err_msg: String| {
         let store = ws.agent_prompts.clone();
-        let owner_id = identity.agent_id.clone();
-        let bot_id = bot_id.clone();
+        let owner_id = identity.user_id.clone();
+        let agent_id = agent_id.clone();
         let generation_id = generation_id.clone();
         async move {
             let _ = store
-                .clear_generation_failed(&owner_id, &bot_id, &generation_id, &err_msg, now_ms())
+                .clear_generation_failed(&owner_id, &agent_id, &generation_id, &err_msg, now_ms())
                 .await;
         }
     };
 
     let admission = &state.deps.inference;
-    let agent_identity = AgentIdentity {
-        agent_id: identity.agent_id.clone(),
-        agent_name: identity.agent_name.clone(),
+    let agent_identity = UserIdentity {
+        user_id: identity.user_id.clone(),
+        user_name: identity.user_name.clone(),
     };
     let mut envelope = match prepare_envelope(
         &agent_identity,
         PrepareEnvelopeInput {
             prompt: build_bot_prompt_generation_user_prompt(&record, guidance.as_deref()),
             generation_id: Some(generation_id.clone()),
-            session_id: Some(prompt_generation_session_id(&bot_id)),
+            session_id: Some(prompt_generation_session_id(&agent_id)),
             interface_id: Some(SYSTEM_INTERFACE_ID.to_owned()),
             report_plan: Some(false),
             inference: route.inference,
             effort: route.effort,
-            bot_id: Some(bot_id.clone()),
+            agent_id: Some(agent_id.clone()),
             system_task: Some(SystemTask::GenerateAgentPrompt),
             allow_agent_prompt_setup: None,
             search: Some(json!({ "provider": [] })),
@@ -1037,8 +1048,8 @@ async fn generate_bot_prompt<I: Inlet>(
     let outlet_id = match state
         .deps
         .streams
-        .ensure_for_agent(
-            &identity.agent_id,
+        .ensure_for_user(
+            &identity.user_id,
             &identity.principal.sub,
             &identity.principal.client_id,
         )
@@ -1046,7 +1057,7 @@ async fn generate_bot_prompt<I: Inlet>(
     {
         Ok(id) => id,
         Err(error) => {
-            log::warn!(error:%, agent_id:% = identity.agent_id; "failed to ensure canonical outlet");
+            log::warn!(error:%, user_id:% = identity.user_id; "failed to ensure canonical outlet");
             rollback("failed to ensure canonical outlet".to_owned()).await;
             return Err(WorkspaceError::Response(Box::new(service_unavailable())));
         }
@@ -1058,7 +1069,7 @@ async fn generate_bot_prompt<I: Inlet>(
         .bind_generation(
             &identity.principal.sub,
             &identity.principal.client_id,
-            &identity.agent_id,
+            &identity.user_id,
             &generation_id,
         )
         .await
@@ -1074,7 +1085,7 @@ async fn generate_bot_prompt<I: Inlet>(
             log::warn!(
                 error:%,
                 generation_id:% = generation_id,
-                agent_id:% = identity.agent_id;
+                user_id:% = identity.user_id;
                 "failed to bind generation ownership"
             );
             rollback("failed to bind generation ownership".to_owned()).await;
@@ -1086,7 +1097,7 @@ async fn generate_bot_prompt<I: Inlet>(
 
     let push = Push {
         generation_id: generation_id.clone(),
-        agent_id: identity.agent_id.clone(),
+        user_id: identity.user_id.clone(),
         interface_id: SYSTEM_INTERFACE_ID.to_owned(),
         envelope_json: envelope.to_json(),
     };
@@ -1102,7 +1113,7 @@ async fn generate_bot_prompt<I: Inlet>(
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({
-            "prompt": AgentPromptResponse::from_record(bot_id, record),
+            "prompt": AgentPromptResponse::from_record(agent_id, record),
             "generationId": generation_id,
             "outletId": outlet_id,
             "duplicate": duplicate,
@@ -1121,7 +1132,7 @@ struct CreateThreadRequest {
     #[serde(default)]
     title: Option<String>,
     kind: ThreadKind,
-    participant_bot_ids: Vec<String>,
+    participant_agent_ids: Vec<String>,
     #[serde(default)]
     max_handoff_hops: Option<u8>,
 }
@@ -1132,7 +1143,7 @@ struct UpdateThreadRequest {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
-    participant_bot_ids: Option<Vec<String>>,
+    participant_agent_ids: Option<Vec<String>>,
     #[serde(default)]
     max_handoff_hops: Option<u8>,
 }
@@ -1142,7 +1153,7 @@ struct UpdateThreadRequest {
 struct SendThreadMessageRequest {
     prompt: String,
     #[serde(default)]
-    bot_id: Option<String>,
+    agent_id: Option<String>,
     #[serde(default)]
     generation_id: Option<String>,
     #[serde(default)]
@@ -1157,10 +1168,10 @@ struct SendThreadMessageRequest {
 
 async fn validate_and_load_participants(
     ws: &WorkspaceDeps,
-    agent_id: &str,
+    user_id: &str,
     kind: ThreadKind,
     raw_ids: &[String],
-) -> Result<Vec<BotRecord>, Box<Response>> {
+) -> Result<Vec<AgentRecord>, Box<Response>> {
     let ids = match kind {
         ThreadKind::Direct => {
             if raw_ids.len() != 1 {
@@ -1182,7 +1193,7 @@ async fn validate_and_load_participants(
     };
     let mut bots = Vec::with_capacity(ids.len());
     for id in ids {
-        match ws.workspace.get_bot(agent_id, &id).await {
+        match ws.workspace.get_agent(user_id, &id).await {
             Ok(Some(bot)) => bots.push(bot),
             Ok(None) => return Err(Box::new(not_found_json(&format!("bot '{id}' not found")))),
             Err(err) => return Err(Box::new(map_ws_err(err))),
@@ -1196,7 +1207,7 @@ async fn list_threads<I: Inlet>(
     headers: HeaderMap,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Read).await?;
-    let threads = ws.workspace.list_threads(&identity.agent_id).await?;
+    let threads = ws.workspace.list_threads(&identity.user_id).await?;
     Ok((StatusCode::OK, Json(json!({ "threads": threads }))).into_response())
 }
 
@@ -1207,7 +1218,7 @@ async fn create_thread<I: Inlet>(
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     let bots =
-        validate_and_load_participants(ws, &identity.agent_id, req.kind, &req.participant_bot_ids)
+        validate_and_load_participants(ws, &identity.user_id, req.kind, &req.participant_agent_ids)
             .await?;
     let title = trimmed_non_empty(req.title.as_deref()).unwrap_or_else(|| {
         if req.kind == ThreadKind::Direct {
@@ -1225,14 +1236,14 @@ async fn create_thread<I: Inlet>(
         thread_id: format!("thr-{}", uuid::Uuid::new_v4().simple()),
         title,
         kind: req.kind,
-        participant_bot_ids: bots.into_iter().map(|b| b.bot_id).collect(),
+        participant_agent_ids: bots.into_iter().map(|b| b.agent_id).collect(),
         max_handoff_hops,
         created_at_ms: now,
         updated_at_ms: now,
         last_message_at_ms: None,
         last_preview: None,
     };
-    ws.workspace.put_thread(&identity.agent_id, &thread).await?;
+    ws.workspace.put_thread(&identity.user_id, &thread).await?;
     Ok((StatusCode::CREATED, Json(json!({ "thread": thread }))).into_response())
 }
 
@@ -1245,22 +1256,21 @@ async fn update_thread<I: Inlet>(
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     let mut thread = ws
         .workspace
-        .get_thread(&identity.agent_id, &thread_id)
+        .get_thread(&identity.user_id, &thread_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("thread not found".into()))?;
     if let Some(title) = req.title {
         thread.title = require_non_empty(&title, "title must not be empty")?.to_owned();
     }
-    if let Some(ids) = req.participant_bot_ids {
-        let bots =
-            validate_and_load_participants(ws, &identity.agent_id, thread.kind, &ids).await?;
-        thread.participant_bot_ids = bots.into_iter().map(|b| b.bot_id).collect();
+    if let Some(ids) = req.participant_agent_ids {
+        let bots = validate_and_load_participants(ws, &identity.user_id, thread.kind, &ids).await?;
+        thread.participant_agent_ids = bots.into_iter().map(|b| b.agent_id).collect();
     }
     if let Some(hops) = req.max_handoff_hops {
         thread.max_handoff_hops = clamp_handoff_hops(Some(hops));
     }
     thread.updated_at_ms = now_ms();
-    ws.workspace.put_thread(&identity.agent_id, &thread).await?;
+    ws.workspace.put_thread(&identity.user_id, &thread).await?;
     Ok((StatusCode::OK, Json(json!({ "thread": thread }))).into_response())
 }
 
@@ -1271,11 +1281,11 @@ async fn delete_thread<I: Inlet>(
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     ws.workspace
-        .get_thread(&identity.agent_id, &thread_id)
+        .get_thread(&identity.user_id, &thread_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("thread not found".into()))?;
     ws.workspace
-        .delete_thread(&identity.agent_id, &thread_id)
+        .delete_thread(&identity.user_id, &thread_id)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -1288,17 +1298,17 @@ async fn get_thread_messages<I: Inlet>(
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Read).await?;
     let thread = ws
         .workspace
-        .get_thread(&identity.agent_id, &thread_id)
+        .get_thread(&identity.user_id, &thread_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("thread not found".into()))?;
     let loaded = ws
         .context
-        .load(&ContextKey::new(&identity.agent_id, &thread_id))
+        .load(&ContextKey::new(&identity.user_id, &thread_id))
         .await
         .map_err(|err| {
             log::warn!(
                 error:% = err,
-                agent_id:% = identity.agent_id,
+                user_id:% = identity.user_id,
                 thread_id:% = thread_id;
                 "failed to load thread context"
             );
@@ -1306,7 +1316,7 @@ async fn get_thread_messages<I: Inlet>(
         })?;
     let generations = ws
         .workspace
-        .list_message_meta(&identity.agent_id, &thread_id)
+        .list_message_meta(&identity.user_id, &thread_id)
         .await?;
     Ok((
         StatusCode::OK,
@@ -1321,9 +1331,9 @@ async fn get_thread_messages<I: Inlet>(
 }
 
 fn build_bot_system_message(
-    bot: &BotRecord,
+    bot: &AgentRecord,
     thread: &ThreadRecord,
-    participants: &[BotRecord],
+    participants: &[AgentRecord],
 ) -> String {
     let mut parts = vec![format!("You are {} (@{}).", bot.name, bot.handle)];
     if !bot.role.trim().is_empty() {
@@ -1332,7 +1342,7 @@ fn build_bot_system_message(
     if thread.kind == ThreadKind::Group && participants.len() > 1 {
         let roster: Vec<String> = participants
             .iter()
-            .filter(|p| p.bot_id != bot.bot_id)
+            .filter(|p| p.agent_id != bot.agent_id)
             .map(|p| {
                 if p.role.trim().is_empty() {
                     format!("@{} ({})", p.handle, p.name)
@@ -1350,13 +1360,13 @@ fn build_bot_system_message(
 }
 
 struct DispatchRequest<'a> {
-    agent_id: &'a str,
-    agent_name: Option<&'a str>,
+    user_id: &'a str,
+    user_name: Option<&'a str>,
     sub: &'a str,
     client_id: &'a str,
     thread: &'a ThreadRecord,
-    participants: &'a [BotRecord],
-    bot: &'a BotRecord,
+    participants: &'a [AgentRecord],
+    bot: &'a AgentRecord,
     prompt: &'a str,
     display_prompt: &'a str,
     generation_id: String,
@@ -1392,9 +1402,9 @@ async fn dispatch_bot_turn<I: Inlet>(
     .map_err(|detail| Box::new(bad_request_json(&detail)))?;
 
     let system_message = build_bot_system_message(req.bot, req.thread, req.participants);
-    let agent_identity = AgentIdentity {
-        agent_id: req.agent_id.to_owned(),
-        agent_name: req.agent_name.map(str::to_owned),
+    let agent_identity = UserIdentity {
+        user_id: req.user_id.to_owned(),
+        user_name: req.user_name.map(str::to_owned),
     };
     let mut envelope = prepare_envelope(
         &agent_identity,
@@ -1406,7 +1416,7 @@ async fn dispatch_bot_turn<I: Inlet>(
             report_plan: Some(req.report_plan),
             inference: route.inference,
             effort: route.effort,
-            bot_id: Some(req.bot.bot_id.clone()),
+            agent_id: Some(req.bot.agent_id.clone()),
             allow_agent_prompt_setup: Some(req.allow_agent_prompt_setup),
             system_message: Some(system_message),
             ..PrepareEnvelopeInput::default()
@@ -1422,17 +1432,17 @@ async fn dispatch_bot_turn<I: Inlet>(
     let outlet_id = state
         .deps
         .streams
-        .ensure_for_agent(req.agent_id, req.sub, req.client_id)
+        .ensure_for_user(req.user_id, req.sub, req.client_id)
         .await
         .map_err(|error| {
-            log::warn!(error:%, agent_id:% = req.agent_id; "failed to ensure canonical outlet");
+            log::warn!(error:%, user_id:% = req.user_id; "failed to ensure canonical outlet");
             Box::new(service_unavailable())
         })?;
 
     match state
         .deps
         .owners
-        .bind_generation(req.sub, req.client_id, req.agent_id, &req.generation_id)
+        .bind_generation(req.sub, req.client_id, req.user_id, &req.generation_id)
         .await
     {
         Ok(true) => {}
@@ -1445,7 +1455,7 @@ async fn dispatch_bot_turn<I: Inlet>(
             log::warn!(
                 error:%,
                 generation_id:% = req.generation_id,
-                agent_id:% = req.agent_id;
+                user_id:% = req.user_id;
                 "failed to bind generation ownership"
             );
             return Err(Box::new(service_unavailable()));
@@ -1460,7 +1470,7 @@ async fn dispatch_bot_turn<I: Inlet>(
     let now = now_ms();
     let existing_meta = ws
         .workspace
-        .get_message_meta(req.agent_id, &req.thread.thread_id, &req.generation_id)
+        .get_message_meta(req.user_id, &req.thread.thread_id, &req.generation_id)
         .await
         .map_err(|e| Box::new(map_ws_err(e)))?;
     if existing_meta.is_none() {
@@ -1468,9 +1478,9 @@ async fn dispatch_bot_turn<I: Inlet>(
             generation_id: req.generation_id.clone(),
             root_generation_id: req.root_generation_id.clone(),
             thread_id: req.thread.thread_id.clone(),
-            bot_id: req.bot.bot_id.clone(),
-            bot_handle: req.bot.handle.clone(),
-            bot_name: req.bot.name.clone(),
+            agent_id: req.bot.agent_id.clone(),
+            agent_handle: req.bot.handle.clone(),
+            agent_name: req.bot.name.clone(),
             prompt: req.display_prompt.to_owned(),
             reply_text: None,
             status: GenerationStatus::Running,
@@ -1484,13 +1494,13 @@ async fn dispatch_bot_turn<I: Inlet>(
             settled_at_ms: None,
         };
         ws.workspace
-            .put_message_meta(req.agent_id, &meta)
+            .put_message_meta(req.user_id, &meta)
             .await
             .map_err(|e| Box::new(map_ws_err(e)))?;
         let _ = ws
             .workspace
             .touch_thread_preview(
-                req.agent_id,
+                req.user_id,
                 &req.thread.thread_id,
                 now,
                 Some(truncate_preview(req.display_prompt)),
@@ -1501,7 +1511,7 @@ async fn dispatch_bot_turn<I: Inlet>(
 
     let push = Push {
         generation_id: req.generation_id.clone(),
-        agent_id: req.agent_id.to_owned(),
+        user_id: req.user_id.to_owned(),
         interface_id: "web".to_owned(),
         envelope_json: envelope.to_json(),
     };
@@ -1513,7 +1523,7 @@ async fn dispatch_bot_turn<I: Inlet>(
                 let _ = ws
                     .workspace
                     .update_message_settled(
-                        req.agent_id,
+                        req.user_id,
                         &req.thread.thread_id,
                         &req.generation_id,
                         GenerationStatus::Failed,
@@ -1535,8 +1545,8 @@ async fn dispatch_bot_turn<I: Inlet>(
             state,
             ws,
             SettlementContext {
-                agent_id: req.agent_id.to_owned(),
-                agent_name: req.agent_name.map(str::to_owned),
+                user_id: req.user_id.to_owned(),
+                user_name: req.user_name.map(str::to_owned),
                 sub: req.sub.to_owned(),
                 client_id: req.client_id.to_owned(),
                 thread: req.thread.clone(),
@@ -1560,13 +1570,13 @@ async fn dispatch_bot_turn<I: Inlet>(
 }
 
 struct SettlementContext {
-    agent_id: String,
-    agent_name: Option<String>,
+    user_id: String,
+    user_name: Option<String>,
     sub: String,
     client_id: String,
     thread: ThreadRecord,
-    participants: Vec<BotRecord>,
-    bot: BotRecord,
+    participants: Vec<AgentRecord>,
+    bot: AgentRecord,
     outlet_id: String,
     generation_id: String,
     root_generation_id: String,
@@ -1666,7 +1676,7 @@ async fn watch_generation_settlement<I: Inlet>(
                     if let Err(err) = ws
                         .workspace
                         .update_message_settled(
-                            &ctx.agent_id,
+                            &ctx.user_id,
                             &ctx.thread.thread_id,
                             &ctx.generation_id,
                             status,
@@ -1695,7 +1705,7 @@ async fn watch_generation_settlement<I: Inlet>(
                         let _ = ws
                             .workspace
                             .touch_thread_preview(
-                                &ctx.agent_id,
+                                &ctx.user_id,
                                 &ctx.thread.thread_id,
                                 settled_at,
                                 Some(truncate_preview(preview_src)),
@@ -1772,7 +1782,7 @@ async fn dispatch_group_handoffs<I: Inlet>(
     let targets = resolve_group_mentions(
         reply_text,
         &ctx.participants,
-        Some(&ctx.bot.bot_id),
+        Some(&ctx.bot.agent_id),
         ctx.hop,
         ctx.thread.max_handoff_hops,
     );
@@ -1782,7 +1792,7 @@ async fn dispatch_group_handoffs<I: Inlet>(
 
     let existing_metas = match ws
         .workspace
-        .list_message_meta(&ctx.agent_id, &ctx.thread.thread_id)
+        .list_message_meta(&ctx.user_id, &ctx.thread.thread_id)
         .await
     {
         Ok(m) => m,
@@ -1796,7 +1806,7 @@ async fn dispatch_group_handoffs<I: Inlet>(
         .filter(|m| m.root_generation_id == ctx.root_generation_id && m.hop > 0)
         .count();
 
-    for target_bot_id in targets {
+    for target_agent_id in targets {
         if handoff_count >= MAX_HANDOFF_DISPATCHES_PER_ROOT {
             log::debug!(
                 root_generation_id:% = ctx.root_generation_id,
@@ -1805,11 +1815,15 @@ async fn dispatch_group_handoffs<I: Inlet>(
             );
             break;
         }
-        let Some(target_bot) = ctx.participants.iter().find(|b| b.bot_id == target_bot_id) else {
+        let Some(target_bot) = ctx
+            .participants
+            .iter()
+            .find(|b| b.agent_id == target_agent_id)
+        else {
             continue;
         };
         let next_hop = ctx.hop + 1;
-        let next_gen_id = handoff_generation_id(&ctx.generation_id, next_hop, &target_bot_id);
+        let next_gen_id = handoff_generation_id(&ctx.generation_id, next_hop, &target_agent_id);
         if existing_metas
             .iter()
             .any(|m| m.generation_id == next_gen_id)
@@ -1825,8 +1839,8 @@ async fn dispatch_group_handoffs<I: Inlet>(
             Arc::clone(state),
             ws.clone(),
             DispatchRequest {
-                agent_id: &ctx.agent_id,
-                agent_name: ctx.agent_name.as_deref(),
+                user_id: &ctx.user_id,
+                user_name: ctx.user_name.as_deref(),
                 sub: &ctx.sub,
                 client_id: &ctx.client_id,
                 thread: &ctx.thread,
@@ -1850,7 +1864,7 @@ async fn dispatch_group_handoffs<I: Inlet>(
             log::debug!(
                 status:% = resp.status(),
                 thread_id:% = ctx.thread.thread_id,
-                target_bot_id:% = target_bot_id;
+                target_agent_id:% = target_agent_id;
                 "group handoff dispatch skipped"
             );
         }
@@ -1868,13 +1882,13 @@ async fn send_thread_message<I: Inlet>(
     let prompt = require_non_empty(&req.prompt, "prompt must not be empty")?;
     let thread = ws
         .workspace
-        .get_thread(&identity.agent_id, &thread_id)
+        .get_thread(&identity.user_id, &thread_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("thread not found".into()))?;
 
-    let mut participants = Vec::with_capacity(thread.participant_bot_ids.len());
-    for bot_id in &thread.participant_bot_ids {
-        if let Ok(Some(bot)) = ws.workspace.get_bot(&identity.agent_id, bot_id).await {
+    let mut participants = Vec::with_capacity(thread.participant_agent_ids.len());
+    for agent_id in &thread.participant_agent_ids {
+        if let Ok(Some(bot)) = ws.workspace.get_agent(&identity.user_id, agent_id).await {
             participants.push(bot);
         }
     }
@@ -1885,14 +1899,17 @@ async fn send_thread_message<I: Inlet>(
     }
 
     let override_service = parse_optional_service(req.service.as_deref())?;
-    let asked_bot_id = trimmed_non_empty(req.bot_id.as_deref());
+    let asked_agent_id = trimmed_non_empty(req.agent_id.as_deref());
 
-    let target_bots: Vec<&BotRecord> = match thread.kind {
+    let target_bots: Vec<&AgentRecord> = match thread.kind {
         ThreadKind::Direct => {
             let bot = &participants[0];
-            if asked_bot_id.as_deref().is_some_and(|id| id != bot.bot_id) {
+            if asked_agent_id
+                .as_deref()
+                .is_some_and(|id| id != bot.agent_id)
+            {
                 return Err(WorkspaceError::BadRequest(
-                    "botId does not match direct thread participant".into(),
+                    "agentId does not match direct thread participant".into(),
                 ));
             }
             vec![bot]
@@ -1903,16 +1920,16 @@ async fn send_thread_message<I: Inlet>(
             if !mentioned.is_empty() {
                 mentioned
                     .into_iter()
-                    .filter_map(|id| participants.iter().find(|b| b.bot_id == id))
+                    .filter_map(|id| participants.iter().find(|b| b.agent_id == id))
                     .collect()
-            } else if let Some(asked_id) = asked_bot_id.as_deref() {
+            } else if let Some(asked_id) = asked_agent_id.as_deref() {
                 vec![
                     participants
                         .iter()
-                        .find(|b| b.bot_id == asked_id)
+                        .find(|b| b.agent_id == asked_id)
                         .ok_or_else(|| {
                             WorkspaceError::BadRequest(
-                                "botId is not a participant in this thread".into(),
+                                "agentId is not a participant in this thread".into(),
                             )
                         })?,
                 ]
@@ -1939,14 +1956,14 @@ async fn send_thread_message<I: Inlet>(
         let gen_id = if idx == 0 {
             root_generation_id.clone()
         } else {
-            handoff_generation_id(&root_generation_id, 0, &bot.bot_id)
+            handoff_generation_id(&root_generation_id, 0, &bot.agent_id)
         };
         let ok = dispatch_bot_turn(
             Arc::clone(&state),
             ws.clone(),
             DispatchRequest {
-                agent_id: &identity.agent_id,
-                agent_name: identity.agent_name.as_deref(),
+                user_id: &identity.user_id,
+                user_name: identity.user_name.as_deref(),
                 sub: &identity.principal.sub,
                 client_id: &identity.principal.client_id,
                 thread: &thread,
@@ -1969,9 +1986,9 @@ async fn send_thread_message<I: Inlet>(
         last_outlet_id = ok.outlet_id;
         dispatched.push(json!({
             "generationId": ok.generation_id,
-            "botId": bot.bot_id,
-            "botHandle": bot.handle,
-            "botName": bot.name,
+            "agentId": bot.agent_id,
+            "agentHandle": bot.handle,
+            "agentName": bot.name,
             "duplicate": ok.duplicate,
             "hop": 0,
         }));
@@ -2024,7 +2041,7 @@ async fn steer_generation<I: Inlet>(
             log::warn!(
                 error:%,
                 generation_id,
-                agent_id:% = identity.agent_id;
+                user_id:% = identity.user_id;
                 "failed to verify generation ownership for workspace steering"
             );
             WorkspaceError::Response(Box::new(service_unavailable()))
@@ -2073,7 +2090,7 @@ async fn steer_generation<I: Inlet>(
             log::warn!(
                 error:%,
                 generation_id,
-                agent_id:% = identity.agent_id;
+                user_id:% = identity.user_id;
                 "failed to append workspace steering entry"
             );
             Err(WorkspaceError::Response(Box::new(service_unavailable())))
@@ -2090,10 +2107,10 @@ async fn list_tasks<I: Inlet>(
         return Ok((StatusCode::OK, Json(json!({ "tasks": [] }))).into_response());
     };
     let mut items = lister
-        .list_live(identity.agent_id.clone())
+        .list_live(identity.user_id.clone())
         .await
         .map_err(|error| {
-            log::warn!(error:%, agent_id:% = identity.agent_id; "failed to list workspace tasks");
+            log::warn!(error:%, user_id:% = identity.user_id; "failed to list workspace tasks");
             WorkspaceError::Response(Box::new(service_unavailable()))
         })?;
     items.truncate(*max);
@@ -2108,7 +2125,7 @@ async fn list_tasks<I: Inlet>(
 #[serde(rename_all = "camelCase")]
 struct CreateRoutineRequest {
     name: String,
-    bot_id: String,
+    agent_id: String,
     thread_id: String,
     prompt: String,
     interval_secs: u64,
@@ -2122,7 +2139,7 @@ struct UpdateRoutineRequest {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
-    bot_id: Option<String>,
+    agent_id: Option<String>,
     #[serde(default)]
     thread_id: Option<String>,
     #[serde(default)]
@@ -2138,7 +2155,7 @@ async fn list_routines<I: Inlet>(
     headers: HeaderMap,
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Read).await?;
-    let routines = ws.workspace.list_routines(&identity.agent_id).await?;
+    let routines = ws.workspace.list_routines(&identity.user_id).await?;
     Ok((StatusCode::OK, Json(json!({ "routines": routines }))).into_response())
 }
 
@@ -2153,11 +2170,11 @@ async fn create_routine<I: Inlet>(
     let interval_secs = validate_routine_interval(req.interval_secs, ws.routine_min_interval_secs)
         .map_err(WorkspaceError::BadRequest)?;
     ws.workspace
-        .get_bot(&identity.agent_id, &req.bot_id)
+        .get_agent(&identity.user_id, &req.agent_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
     ws.workspace
-        .get_thread(&identity.agent_id, &req.thread_id)
+        .get_thread(&identity.user_id, &req.thread_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("thread not found".into()))?;
 
@@ -2165,7 +2182,7 @@ async fn create_routine<I: Inlet>(
     let routine = RoutineRecord {
         routine_id: format!("rt-{}", uuid::Uuid::new_v4().simple()),
         name: name.to_owned(),
-        bot_id: req.bot_id,
+        agent_id: req.agent_id,
         thread_id: req.thread_id,
         prompt: prompt.to_owned(),
         interval_secs,
@@ -2177,9 +2194,9 @@ async fn create_routine<I: Inlet>(
         updated_at_ms: now,
     };
     ws.workspace
-        .put_routine(&identity.agent_id, &routine)
+        .put_routine(&identity.user_id, &routine)
         .await?;
-    ws.record_routine_target(&identity.agent_id, &routine.routine_id, &identity);
+    ws.record_routine_target(&identity.user_id, &routine.routine_id, &identity);
     Ok((StatusCode::CREATED, Json(json!({ "routine": routine }))).into_response())
 }
 
@@ -2192,7 +2209,7 @@ async fn update_routine<I: Inlet>(
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     let mut routine = ws
         .workspace
-        .get_routine(&identity.agent_id, &routine_id)
+        .get_routine(&identity.user_id, &routine_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("routine not found".into()))?;
 
@@ -2202,16 +2219,16 @@ async fn update_routine<I: Inlet>(
     if let Some(prompt) = req.prompt {
         routine.prompt = require_non_empty(&prompt, "prompt must not be empty")?.to_owned();
     }
-    if let Some(bot_id) = req.bot_id {
+    if let Some(agent_id) = req.agent_id {
         ws.workspace
-            .get_bot(&identity.agent_id, &bot_id)
+            .get_agent(&identity.user_id, &agent_id)
             .await?
             .ok_or_else(|| WorkspaceError::NotFound("bot not found".into()))?;
-        routine.bot_id = bot_id;
+        routine.agent_id = agent_id;
     }
     if let Some(thread_id) = req.thread_id {
         ws.workspace
-            .get_thread(&identity.agent_id, &thread_id)
+            .get_thread(&identity.user_id, &thread_id)
             .await?
             .ok_or_else(|| WorkspaceError::NotFound("thread not found".into()))?;
         routine.thread_id = thread_id;
@@ -2237,9 +2254,9 @@ async fn update_routine<I: Inlet>(
     }
     routine.updated_at_ms = now;
     ws.workspace
-        .put_routine(&identity.agent_id, &routine)
+        .put_routine(&identity.user_id, &routine)
         .await?;
-    ws.record_routine_target(&identity.agent_id, &routine.routine_id, &identity);
+    ws.record_routine_target(&identity.user_id, &routine.routine_id, &identity);
     Ok((StatusCode::OK, Json(json!({ "routine": routine }))).into_response())
 }
 
@@ -2250,13 +2267,13 @@ async fn delete_routine<I: Inlet>(
 ) -> Result<Response, WorkspaceError> {
     let (identity, ws) = authorize_workspace(&state, &headers, WorkspaceScope::Write).await?;
     ws.workspace
-        .get_routine(&identity.agent_id, &routine_id)
+        .get_routine(&identity.user_id, &routine_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("routine not found".into()))?;
     ws.workspace
-        .delete_routine(&identity.agent_id, &routine_id)
+        .delete_routine(&identity.user_id, &routine_id)
         .await?;
-    ws.remove_routine_target(&identity.agent_id, &routine_id);
+    ws.remove_routine_target(&identity.user_id, &routine_id);
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -2269,27 +2286,27 @@ async fn run_routine_now<I: Inlet>(
     let ws = ws.clone();
     let mut routine = ws
         .workspace
-        .get_routine(&identity.agent_id, &routine_id)
+        .get_routine(&identity.user_id, &routine_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("routine not found".into()))?;
     let bot = ws
         .workspace
-        .get_bot(&identity.agent_id, &routine.bot_id)
+        .get_agent(&identity.user_id, &routine.agent_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("routine bot not found".into()))?;
     let thread = ws
         .workspace
-        .get_thread(&identity.agent_id, &routine.thread_id)
+        .get_thread(&identity.user_id, &routine.thread_id)
         .await?
         .ok_or_else(|| WorkspaceError::NotFound("routine thread not found".into()))?;
 
     let mut participants = Vec::new();
-    for id in &thread.participant_bot_ids {
-        if let Ok(Some(b)) = ws.workspace.get_bot(&identity.agent_id, id).await {
+    for id in &thread.participant_agent_ids {
+        if let Ok(Some(b)) = ws.workspace.get_agent(&identity.user_id, id).await {
             participants.push(b);
         }
     }
-    if !participants.iter().any(|b| b.bot_id == bot.bot_id) {
+    if !participants.iter().any(|b| b.agent_id == bot.agent_id) {
         participants.push(bot.clone());
     }
 
@@ -2301,8 +2318,8 @@ async fn run_routine_now<I: Inlet>(
         Arc::clone(&state),
         ws.clone(),
         DispatchRequest {
-            agent_id: &identity.agent_id,
-            agent_name: identity.agent_name.as_deref(),
+            user_id: &identity.user_id,
+            user_name: identity.user_name.as_deref(),
             sub: &identity.principal.sub,
             client_id: &identity.principal.client_id,
             thread: &thread,
@@ -2326,8 +2343,8 @@ async fn run_routine_now<I: Inlet>(
     routine.last_run_at_ms = Some(now);
     routine.last_generation_id = Some(generation_id.clone());
     routine.updated_at_ms = now;
-    let _ = ws.workspace.put_routine(&identity.agent_id, &routine).await;
-    ws.record_routine_target(&identity.agent_id, &routine.routine_id, &identity);
+    let _ = ws.workspace.put_routine(&identity.user_id, &routine).await;
+    ws.record_routine_target(&identity.user_id, &routine.routine_id, &identity);
 
     Ok((
         StatusCode::ACCEPTED,
@@ -2357,7 +2374,7 @@ pub(crate) async fn run_due_routines_once<I: Inlet>(
         }
     };
     let mut dispatched = 0usize;
-    for (agent_id, routine) in due {
+    for (user_id, routine) in due {
         let tick_bucket = routine_tick_bucket(now, routine.interval_secs);
         let generation_id = routine_generation_id(&routine.routine_id, tick_bucket);
         let new_next = now.saturating_add(routine.interval_secs.max(1).saturating_mul(1000));
@@ -2366,7 +2383,7 @@ pub(crate) async fn run_due_routines_once<I: Inlet>(
         match ws
             .workspace
             .advance_routine_tick(
-                &agent_id,
+                &user_id,
                 &routine.routine_id,
                 routine.next_run_at_ms,
                 new_next,
@@ -2385,42 +2402,42 @@ pub(crate) async fn run_due_routines_once<I: Inlet>(
 
         let Some(bot) = ws
             .workspace
-            .get_bot(&agent_id, &routine.bot_id)
+            .get_agent(&user_id, &routine.agent_id)
             .await
             .ok()
             .flatten()
         else {
-            log::debug!(agent_id:% = agent_id, routine_id:% = routine.routine_id; "routine bot missing; skipped");
+            log::debug!(user_id:% = user_id, routine_id:% = routine.routine_id; "routine bot missing; skipped");
             continue;
         };
         let Some(thread) = ws
             .workspace
-            .get_thread(&agent_id, &routine.thread_id)
+            .get_thread(&user_id, &routine.thread_id)
             .await
             .ok()
             .flatten()
         else {
-            log::debug!(agent_id:% = agent_id, routine_id:% = routine.routine_id; "routine thread missing; skipped");
+            log::debug!(user_id:% = user_id, routine_id:% = routine.routine_id; "routine thread missing; skipped");
             continue;
         };
 
         let mut participants = Vec::new();
-        for id in &thread.participant_bot_ids {
-            if let Ok(Some(b)) = ws.workspace.get_bot(&agent_id, id).await {
+        for id in &thread.participant_agent_ids {
+            if let Ok(Some(b)) = ws.workspace.get_agent(&user_id, id).await {
                 participants.push(b);
             }
         }
-        if !participants.iter().any(|b| b.bot_id == bot.bot_id) {
+        if !participants.iter().any(|b| b.agent_id == bot.agent_id) {
             participants.push(bot.clone());
         }
 
-        let target = ws.lookup_routine_target(&agent_id, &routine.routine_id);
+        let target = ws.lookup_routine_target(&user_id, &routine.routine_id);
         match dispatch_bot_turn(
             Arc::clone(state),
             ws.clone(),
             DispatchRequest {
-                agent_id: &agent_id,
-                agent_name: target.agent_name.as_deref(),
+                user_id: &user_id,
+                user_name: target.user_name.as_deref(),
                 sub: &target.sub,
                 client_id: &target.client_id,
                 thread: &thread,
@@ -2445,7 +2462,7 @@ pub(crate) async fn run_due_routines_once<I: Inlet>(
             Err(resp) => {
                 log::warn!(
                     status:% = resp.status(),
-                    agent_id:% = agent_id,
+                    user_id:% = user_id,
                     routine_id:% = routine.routine_id;
                     "scheduled routine dispatch failed"
                 );
@@ -2484,9 +2501,9 @@ pub(crate) fn spawn_routine_scheduler<I: Inlet>(
 mod tests {
     use super::*;
 
-    fn test_bot(id: &str, handle: &str, name: &str, role: &str) -> BotRecord {
-        BotRecord {
-            bot_id: id.to_owned(),
+    fn test_bot(id: &str, handle: &str, name: &str, role: &str) -> AgentRecord {
+        AgentRecord {
+            agent_id: id.to_owned(),
             handle: handle.to_owned(),
             name: name.to_owned(),
             role: role.to_owned(),
@@ -2499,12 +2516,15 @@ mod tests {
         }
     }
 
-    fn test_thread(kind: ThreadKind, participant_bot_ids: Vec<&str>) -> ThreadRecord {
+    fn test_thread(kind: ThreadKind, participant_agent_ids: Vec<&str>) -> ThreadRecord {
         ThreadRecord {
             thread_id: "t-1".to_owned(),
             title: "Main".to_owned(),
             kind,
-            participant_bot_ids: participant_bot_ids.into_iter().map(str::to_owned).collect(),
+            participant_agent_ids: participant_agent_ids
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             max_handoff_hops: 3,
             created_at_ms: 1,
             updated_at_ms: 1,

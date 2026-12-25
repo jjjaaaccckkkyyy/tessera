@@ -52,7 +52,7 @@ export function findActiveMention(text: string, caret: number): ActiveMention | 
   return { start, end: caret, query: query.toLowerCase() };
 }
 
-export const MAX_BOT_HANDLE_LEN = 32;
+export const MAX_AGENT_HANDLE_LEN = 32;
 const RESERVED_BOT_HANDLES = new Set(["everyone", "all"]);
 
 export function deriveBotHandle(name: string, existingHandles: Iterable<string> = []): string {
@@ -66,7 +66,7 @@ export function deriveBotHandle(name: string, existingHandles: Iterable<string> 
   }
   const trimmed = slug.replace(/^-+|-+$/g, "");
   const rawBase = trimmed.length === 0 ? "teammate" : trimmed;
-  let base = rawBase.slice(0, MAX_BOT_HANDLE_LEN).replace(/-+$/g, "");
+  let base = rawBase.slice(0, MAX_AGENT_HANDLE_LEN).replace(/-+$/g, "");
   if (base.length === 0) base = "teammate";
 
   const taken = new Set<string>();
@@ -80,7 +80,7 @@ export function deriveBotHandle(name: string, existingHandles: Iterable<string> 
 
   for (let n = 2; ; n += 1) {
     const suffix = `-${n}`;
-    const maxPrefix = Math.max(0, MAX_BOT_HANDLE_LEN - suffix.length);
+    const maxPrefix = Math.max(0, MAX_AGENT_HANDLE_LEN - suffix.length);
     let prefix = base.slice(0, maxPrefix).replace(/-+$/g, "");
     if (prefix.length === 0) prefix = "teammate";
     const candidate = `${prefix}${suffix}`;

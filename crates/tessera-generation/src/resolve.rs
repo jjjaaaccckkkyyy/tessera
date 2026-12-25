@@ -273,7 +273,7 @@ pub fn resolve(envelope: &Envelope, config: &GenerationConfig) -> Resolved {
 
     log::debug!(
         generation_id:% = envelope.generation_id(),
-        agent_id:% = envelope.agent_id(),
+        user_id:% = envelope.user_id(),
         route_count = routes.len(),
         primary_model = routes.first().map(|r| r.model.as_str()).unwrap_or(""),
         total_ms,

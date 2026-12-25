@@ -84,14 +84,14 @@ impl OutletService for SseService {
             };
             let delta_pub = self
                 .streams
-                .open_delta_publisher(outlet_id, &open.agent_id)
+                .open_delta_publisher(outlet_id, &open.user_id)
                 .await
                 .map_err(classify_transport_error)?;
             Ok(Box::new(SseSink {
                 streams: self.streams.clone(),
                 delta_pub,
                 outlet_id: outlet_id.to_owned(),
-                agent_id: open.agent_id.clone(),
+                user_id: open.user_id.clone(),
                 attempt_id: open.attempt_id.clone(),
                 coalesce_window: self.coalesce_window,
                 pending: None,
@@ -110,7 +110,7 @@ struct SseSink {
     streams: Streams,
     delta_pub: DeltaPublisher,
     outlet_id: String,
-    agent_id: String,
+    user_id: String,
     attempt_id: String,
     coalesce_window: Duration,
     pending: Option<PendingDelta>,
@@ -200,7 +200,7 @@ impl OutletSink for SseSink {
                     self.streams
                         .publish(
                             &self.outlet_id,
-                            &self.agent_id,
+                            &self.user_id,
                             &plan.generation_id,
                             "plan",
                             &payload,
@@ -257,7 +257,7 @@ async fn sse_publish_and_readback(
     let event_id = streams
         .publish(
             outlet_id,
-            &body.agent_id,
+            &body.user_id,
             &body.generation_id,
             "reply",
             &payload,

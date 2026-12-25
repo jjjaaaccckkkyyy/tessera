@@ -19,7 +19,7 @@ Run `cargo test -p tessera-auth` for local identity, OAuth, OIDC, and KMS tests 
 - `Auth::memory_with_kms(config: AuthConfig, kms: aws_sdk_kms::Client) -> anyhow::Result<Self>`: Hermetic in-memory backend with an AWS KMS client for `kmsKeyId` tests.
 - `Auth::router(&self) -> axum::Router`: State-resolved Axum router combining OAuth 2.1, discovery, JWKS, BFF session, and `identity::router` routes.
 - `Auth::authenticate(&self, headers: &axum::http::HeaderMap) -> Option<Principal>`: Authenticates `Authorization: Bearer <jwt>` statelessly (zero DynamoDB calls) or BFF session cookies with Origin/Referer and double-submit `X-CSRF-Token` validation.
-- `JwtVerifier::authenticate_identity(&self, headers: &axum::http::HeaderMap) -> Option<VerifiedIdentity>`: Verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>`, rejecting `typ: "at+jwt"` on `X-Id-Token` and enforcing `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, and `id_token.agent_id == access_token.sub`.
+- `JwtVerifier::authenticate_identity(&self, headers: &axum::http::HeaderMap) -> Option<VerifiedIdentity>`: Verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>`, rejecting `typ: "at+jwt"` on `X-Id-Token` and enforcing `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, and `id_token.user_id == access_token.sub`.
 - `Auth::rotate_signing_key(&self, kid, private_key_pem)`, `Auth::rotate_kms_signing_key(&self, kid, kms_key_id)`, and `Auth::retire_verifying_key(&self, kid)`: Live P-256 (`ES256`) signing key rotation (local PEM or AWS KMS) and verification key retirement.
 - `Principal`: `{ sub: String, client_id: String, exp: u64, scopes: Vec<String> }` with `Principal::has_scope(&self, scope: &str) -> bool`.
 - `AUTH_SUB_GSI_NAME`: Constant `"sub-pk-index"` naming the GSI used for per-user listing and revocation.
@@ -163,12 +163,12 @@ Omitting `scope` in authorization requests grants the client's `allowedScopes` e
 - Presenting any previously rotated-out refresh token revokes the entire `refresh_family#<family_id>` so even the latest token stops working (`invalid_grant`).
 - `POST /oauth/revoke` (`token`, `client_id`) revokes the token's family.
 - `grant_type=password` and `grant_type=client_credentials` are rejected with `400 unsupported_grant_type`.
-- `PATCH /identity/profile` updates the authenticated user's persisted `displayName`, surfaced as `agent_name` in subsequent OIDC `id_token` JWTs.
+- `PATCH /identity/profile` updates the authenticated user's persisted `displayName`, surfaced as `user_name` in subsequent OIDC `id_token` JWTs.
 
 ### OIDC `id_token` and dual-token verification
 
-- When `openid` is granted, `POST /oauth/token` also issues a short-lived `ES256` `id_token` (`typ: "JWT"`, TTL configured by `idTokenTtlSecs` / `id_token_ttl_secs`, default `900` seconds) carrying `agent_id` (`sub`) and optional `agent_name` (`display_name`).
-- `JwtVerifier::authenticate_identity` verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>`, rejecting `typ: "at+jwt"` on `X-Id-Token` to prevent token confusion, and enforcing `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, `id_token.agent_id == access_token.sub`, `now < exp`, and `nbf <= now`.
+- When `openid` is granted, `POST /oauth/token` also issues a short-lived `ES256` `id_token` (`typ: "JWT"`, TTL configured by `idTokenTtlSecs` / `id_token_ttl_secs`, default `900` seconds) carrying `user_id` (`sub`) and optional `user_name` (`display_name`).
+- `JwtVerifier::authenticate_identity` verifies both `Authorization: Bearer <access_token>` and `X-Id-Token: <id_token>`, rejecting `typ: "at+jwt"` on `X-Id-Token` to prevent token confusion, and enforcing `id_token.iss == issuer`, `id_token.sub == access_token.sub`, `id_token.aud == access_token.client_id`, `id_token.user_id == access_token.sub`, `now < exp`, and `nbf <= now`.
 
 ### BFF cookie sessions
 

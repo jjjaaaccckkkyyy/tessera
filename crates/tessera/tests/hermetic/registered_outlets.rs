@@ -217,7 +217,7 @@ async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
     let access = test_token("one", "tessera-web", SCOPES);
     let id_token = test_id_token("one", "tessera-web", Some("One"), None);
     let outlet_id = streams
-        .ensure_for_agent("one", "one", "tessera-web")
+        .ensure_for_user("one", "one", "tessera-web")
         .await
         .unwrap();
 

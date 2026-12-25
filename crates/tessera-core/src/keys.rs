@@ -37,22 +37,22 @@ impl Keys {
         format!("{}gen:{generation_id}", self.prefix)
     }
     /// The per-agent Task registry index (a set of generationIds).
-    pub fn task_index(&self, agent_id: &str) -> String {
-        format!("{}task:{agent_id}", self.prefix)
+    pub fn task_index(&self, user_id: &str) -> String {
+        format!("{}task:{user_id}", self.prefix)
     }
 
-    pub fn task_entry(&self, agent_id: &str, generation_id: &str) -> String {
-        format!("{}task:{agent_id}:{generation_id}", self.prefix)
+    pub fn task_entry(&self, user_id: &str, generation_id: &str) -> String {
+        format!("{}task:{user_id}:{generation_id}", self.prefix)
     }
 
     /// Server-owned Agent context: one epoch-isolated item group per
-    /// `agentId` + `sessionId`, with a 30-day idle TTL refreshed on write.
-    pub fn context(&self, agent_id: &str, session_id: &str) -> String {
-        format!("{}context:{agent_id}:{session_id}", self.prefix)
+    /// `userId` + `sessionId`, with a 30-day idle TTL refreshed on write.
+    pub fn context(&self, user_id: &str, session_id: &str) -> String {
+        format!("{}context:{user_id}:{session_id}", self.prefix)
     }
 
     /// Durable per-Bot Agent prompt partition key in the shared context table
-    /// (no TTL; sort key is `"BOT#{bot_id}"`).
+    /// (no TTL; sort key is `"AGENT#{agent_id}"`).
     pub fn agent_prompt(&self, owner_id: &str) -> String {
         format!("{}agent-prompt:{owner_id}", self.prefix)
     }

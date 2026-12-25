@@ -594,12 +594,12 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
         .with_ttls(Duration::from_secs(2), Duration::from_secs(60))
         .unwrap();
 
-    // Concurrent calls for the same (agent_id, sub, client_id) converge on one outletId.
+    // Concurrent calls for the same (user_id, sub, client_id) converge on one outletId.
     let mut joins = Vec::new();
     for _ in 0..16 {
         let s = streams.clone();
         joins.push(tokio::spawn(async move {
-            s.ensure_for_agent("agent-1", "sub-1", "client-a")
+            s.ensure_for_user("agent-1", "sub-1", "client-a")
                 .await
                 .unwrap()
         }));
@@ -619,15 +619,15 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
 
     // Cross-agent, cross-owner, and cross-client tuples never collide.
     let other_agent = streams
-        .ensure_for_agent("agent-2", "sub-1", "client-a")
+        .ensure_for_user("agent-2", "sub-1", "client-a")
         .await
         .unwrap();
     let other_sub = streams
-        .ensure_for_agent("agent-1", "sub-2", "client-a")
+        .ensure_for_user("agent-1", "sub-2", "client-a")
         .await
         .unwrap();
     let other_client = streams
-        .ensure_for_agent("agent-1", "sub-1", "client-b")
+        .ensure_for_user("agent-1", "sub-1", "client-b")
         .await
         .unwrap();
     let distinct: HashSet<_> = [&primary, &other_agent, &other_sub, &other_client]
@@ -657,7 +657,7 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(
         streams
-            .ensure_for_agent("agent-1", "sub-1", "client-a")
+            .ensure_for_user("agent-1", "sub-1", "client-a")
             .await
             .unwrap(),
         primary
@@ -667,7 +667,7 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(
         streams
-            .ensure_for_agent("agent-1", "sub-1", "client-a")
+            .ensure_for_user("agent-1", "sub-1", "client-a")
             .await
             .unwrap(),
         primary
@@ -688,7 +688,7 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
             .unwrap()
     );
     let refreshed = streams
-        .ensure_for_agent("agent-1", "sub-1", "client-a")
+        .ensure_for_user("agent-1", "sub-1", "client-a")
         .await
         .unwrap();
     assert_ne!(primary, refreshed);
@@ -702,11 +702,11 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
     // Input validation.
     assert!(
         streams
-            .ensure_for_agent("", "sub-1", "client-a")
+            .ensure_for_user("", "sub-1", "client-a")
             .await
             .is_err()
     );
-    assert!(streams.ensure_for_agent("agent-1", "", "").await.is_err());
+    assert!(streams.ensure_for_user("agent-1", "", "").await.is_err());
 
     h.teardown().await;
 }

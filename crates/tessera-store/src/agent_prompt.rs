@@ -3,7 +3,7 @@
 //!
 //! Item key:
 //! - `pk = keys.agent_prompt(owner_id)` (`{prefix}agent-prompt:{owner_id}`)
-//! - `sk = "BOT#{bot_id}"`
+//! - `sk = "AGENT#{agent_id}"`
 //!
 //! Top-level attributes (`status`, `body`, `origin`, `revision`, `updated_at_ms`)
 //! let conditional writes check `revision` and `status` directly without JSON
@@ -119,18 +119,18 @@ impl AgentPromptStore {
         self.keys.agent_prompt(owner_id)
     }
 
-    pub fn sk(bot_id: &str) -> String {
-        format!("BOT#{bot_id}")
+    pub fn sk(agent_id: &str) -> String {
+        format!("AGENT#{agent_id}")
     }
 
     /// Reads a Bot's Agent prompt; missing items return synthetic rev-0 `Uninitialized`.
     pub async fn get(
         &self,
         owner_id: &str,
-        bot_id: &str,
+        agent_id: &str,
     ) -> Result<AgentPromptRecord, AgentPromptStoreError> {
         let pk = self.pk(owner_id);
-        let sk = Self::sk(bot_id);
+        let sk = Self::sk(agent_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let guard = mem.lock().expect("agent prompt memory lock");
@@ -162,7 +162,7 @@ impl AgentPromptStore {
     pub async fn set_by_user(
         &self,
         owner_id: &str,
-        bot_id: &str,
+        agent_id: &str,
         body: &str,
         expected_revision: u64,
         now_ms: u64,
@@ -179,7 +179,7 @@ impl AgentPromptStore {
             last_generation_error: None,
         };
         let pk = self.pk(owner_id);
-        let sk = Self::sk(bot_id);
+        let sk = Self::sk(agent_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("agent prompt memory lock");
@@ -222,7 +222,7 @@ impl AgentPromptStore {
                 match res {
                     Ok(_) => Ok(record),
                     Err(err) if is_put_conditional_check_failed(&err) => {
-                        let current = self.get(owner_id, bot_id).await?;
+                        let current = self.get(owner_id, agent_id).await?;
                         Err(AgentPromptStoreError::Conflict(Box::new(current)))
                     }
                     Err(err) => Err(AgentPromptStoreError::Unavailable(err.to_string())),
@@ -236,7 +236,7 @@ impl AgentPromptStore {
     pub async fn set_by_agent(
         &self,
         owner_id: &str,
-        bot_id: &str,
+        agent_id: &str,
         body: &str,
         now_ms: u64,
     ) -> Result<AgentPromptRecord, AgentPromptStoreError> {
@@ -246,7 +246,7 @@ impl AgentPromptStore {
         validate_max_bytes(body)?;
         let stale_cutoff = now_ms.saturating_sub(PROMPT_GENERATION_STALE_MS);
         let pk = self.pk(owner_id);
-        let sk = Self::sk(bot_id);
+        let sk = Self::sk(agent_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("agent prompt memory lock");
@@ -324,7 +324,7 @@ impl AgentPromptStore {
                         decode_item(&attrs, &pk, &sk)
                     }
                     Err(err) if is_update_conditional_check_failed(&err) => {
-                        let current = self.get(owner_id, bot_id).await?;
+                        let current = self.get(owner_id, agent_id).await?;
                         if current.status != AgentPromptStatus::Uninitialized {
                             Err(AgentPromptStoreError::AlreadyInitialized)
                         } else if is_fresh_pending(&current, stale_cutoff) {
@@ -347,7 +347,7 @@ impl AgentPromptStore {
     pub async fn start_generation(
         &self,
         owner_id: &str,
-        bot_id: &str,
+        agent_id: &str,
         expected_revision: u64,
         generation_id: &str,
         guidance: Option<&str>,
@@ -362,7 +362,7 @@ impl AgentPromptStore {
             guidance: guidance.clone(),
         };
         let pk = self.pk(owner_id);
-        let sk = Self::sk(bot_id);
+        let sk = Self::sk(agent_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("agent prompt memory lock");
@@ -450,7 +450,7 @@ impl AgentPromptStore {
                         decode_item(&attrs, &pk, &sk)
                     }
                     Err(err) if is_update_conditional_check_failed(&err) => {
-                        let current = self.get(owner_id, bot_id).await?;
+                        let current = self.get(owner_id, agent_id).await?;
                         if current.revision != expected_revision {
                             Err(AgentPromptStoreError::Conflict(Box::new(current)))
                         } else if is_fresh_pending(&current, stale_cutoff) {
@@ -472,7 +472,7 @@ impl AgentPromptStore {
     pub async fn commit_generated(
         &self,
         owner_id: &str,
-        bot_id: &str,
+        agent_id: &str,
         generation_id: &str,
         body: &str,
         now_ms: u64,
@@ -482,7 +482,7 @@ impl AgentPromptStore {
         }
         validate_max_bytes(body)?;
         let pk = self.pk(owner_id);
-        let sk = Self::sk(bot_id);
+        let sk = Self::sk(agent_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("agent prompt memory lock");
@@ -563,14 +563,14 @@ impl AgentPromptStore {
     pub async fn clear_generation_failed(
         &self,
         owner_id: &str,
-        bot_id: &str,
+        agent_id: &str,
         generation_id: &str,
         error: &str,
         _now_ms: u64,
     ) -> Result<Option<AgentPromptRecord>, AgentPromptStoreError> {
         let truncated = truncate_utf8_bytes(error, LAST_GENERATION_ERROR_MAX_BYTES).to_owned();
         let pk = self.pk(owner_id);
-        let sk = Self::sk(bot_id);
+        let sk = Self::sk(agent_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("agent prompt memory lock");
@@ -631,7 +631,7 @@ impl AgentPromptStore {
     pub async fn reset(
         &self,
         owner_id: &str,
-        bot_id: &str,
+        agent_id: &str,
         expected_revision: u64,
         now_ms: u64,
     ) -> Result<AgentPromptRecord, AgentPromptStoreError> {
@@ -646,7 +646,7 @@ impl AgentPromptStore {
             last_generation_error: None,
         };
         let pk = self.pk(owner_id);
-        let sk = Self::sk(bot_id);
+        let sk = Self::sk(agent_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("agent prompt memory lock");
@@ -698,7 +698,7 @@ impl AgentPromptStore {
                 match res {
                     Ok(_) => Ok(record),
                     Err(err) if is_update_conditional_check_failed(&err) => {
-                        let current = self.get(owner_id, bot_id).await?;
+                        let current = self.get(owner_id, agent_id).await?;
                         Err(AgentPromptStoreError::Conflict(Box::new(current)))
                     }
                     Err(err) => Err(AgentPromptStoreError::Unavailable(err.to_string())),
@@ -708,9 +708,13 @@ impl AgentPromptStore {
     }
 
     /// Deletes a Bot's Agent prompt row (idempotent when missing).
-    pub async fn delete(&self, owner_id: &str, bot_id: &str) -> Result<(), AgentPromptStoreError> {
+    pub async fn delete(
+        &self,
+        owner_id: &str,
+        agent_id: &str,
+    ) -> Result<(), AgentPromptStoreError> {
         let pk = self.pk(owner_id);
-        let sk = Self::sk(bot_id);
+        let sk = Self::sk(agent_id);
         match &self.backend {
             Backend::Memory(mem) => {
                 let mut guard = mem.lock().expect("agent prompt memory lock");

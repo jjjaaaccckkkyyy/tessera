@@ -571,7 +571,7 @@ mod tests {
     fn test_body() -> CallbackBody {
         CallbackBody {
             v: 1,
-            agent_id: "a".into(),
+            user_id: "a".into(),
             interface_id: "i".into(),
             generation_id: "g".into(),
             outcome: Outcome::Delivered,

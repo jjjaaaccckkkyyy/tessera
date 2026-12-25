@@ -51,7 +51,7 @@ pub struct ClaimCheckPointer {
     pub bucket: String,
     pub key: String,
     pub generation_id: String,
-    pub agent_id: String,
+    pub user_id: String,
     pub interface_id: String,
     pub bytes: usize,
 }

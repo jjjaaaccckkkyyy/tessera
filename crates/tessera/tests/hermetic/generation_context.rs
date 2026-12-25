@@ -127,7 +127,7 @@ fn the_compaction_input_echoes_this_attempts_outcome() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].text, BUNDLED_COMPACTION_TEMPLATE);
     let user: Value = serde_json::from_str(&messages[1].text).unwrap();
-    assert_eq!(user["agentName"], "Atlas");
+    assert_eq!(user["userName"], "Atlas");
     assert_eq!(user["summary"], "talked about bridges");
     assert_eq!(
         user["exchanges"],
@@ -161,12 +161,12 @@ fn a_failed_attempt_echoes_its_error_without_a_reply() {
 #[test]
 fn an_anonymous_agent_omits_the_name_line() {
     let mut wire = base("m-anon");
-    wire.as_object_mut().unwrap().remove("agentName");
+    wire.as_object_mut().unwrap().remove("userName");
     let envelope = envelope(wire);
     let body = CallbackBody::delivered(&envelope, "hi".into(), Map::new());
     let messages = compaction_messages(&envelope, &AgentContext::empty(), &body, "template");
     let user: Value = serde_json::from_str(&messages[1].text).unwrap();
-    assert!(user.get("agentName").is_none());
+    assert!(user.get("userName").is_none());
     assert_eq!(user["exchanges"], json!([]));
 }
 
@@ -311,11 +311,11 @@ fn a_skipped_compaction_writes_its_outcome_span() {
         )
         .with_tracer(tracer.clone());
         let attempt = tracer.begin_attempt(&AttemptStart {
-            agent_id: "agent-t6",
+            user_id: "agent-t6",
             session_id: "web",
             interface_id: "web",
             outlet_service: "sse",
-            agent_name: Some("Atlas"),
+            user_name: Some("Atlas"),
             generation_id: "m-skip-span",
             prompt: "and then?",
             ambient: None,
@@ -429,11 +429,11 @@ fn under_cap_compaction_records_message_count_and_skip_reason() {
         )
         .with_tracer(tracer.clone());
         let attempt = tracer.begin_attempt(&AttemptStart {
-            agent_id: "agent-t6",
+            user_id: "agent-t6",
             session_id: "web",
             interface_id: "web",
             outlet_service: "sse",
-            agent_name: Some("Atlas"),
+            user_name: Some("Atlas"),
             generation_id: "m-under-cap",
             prompt: "hi",
             ambient: None,
@@ -538,7 +538,7 @@ fn compaction_persists_durable_usage_record() {
 
         let env = envelope(json!({
             "v": 1,
-            "agentId": "agent-t6",
+            "userId": "agent-t6",
             "interfaceId": "web",
             "prompt": "and then?",
             "generationId": "m-compact-usage",

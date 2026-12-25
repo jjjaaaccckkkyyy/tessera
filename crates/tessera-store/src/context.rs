@@ -1,5 +1,5 @@
 //! Server-owned Agent context backed by DynamoDB (ADR-0001, ADR-0008):
-//! one epoch-isolated item group per `agentId` + `sessionId`:
+//! one epoch-isolated item group per `userId` + `sessionId`:
 //! - `SK = "META"` holds `{summary, epoch, revision, head_seq, tail_seq, expires_at, min_item_ttl_at}`
 //! - `SK = "MSG#<20-digit-epoch>#<20-digit-seq>#<6-digit-chunk>"` holds `{role, text, chunk_idx, chunk_count, expires_at}`
 //!
@@ -124,14 +124,14 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Session-scoped partition key for server-owned Agent context.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ContextKey {
-    pub agent_id: String,
+    pub user_id: String,
     pub session_id: String,
 }
 
 impl ContextKey {
-    pub fn new(agent_id: impl Into<String>, session_id: impl Into<String>) -> Self {
+    pub fn new(user_id: impl Into<String>, session_id: impl Into<String>) -> Self {
         Self {
-            agent_id: agent_id.into(),
+            user_id: user_id.into(),
             session_id: session_id.into(),
         }
     }
@@ -561,7 +561,7 @@ impl ContextStore {
     }
 
     pub fn key_for(&self, key: &ContextKey) -> String {
-        self.keys.context(&key.agent_id, &key.session_id)
+        self.keys.context(&key.user_id, &key.session_id)
     }
 
     /// Loads the session-scoped conversation state with partition metadata.
@@ -1563,7 +1563,7 @@ pub async fn append_settled_pair(
         .await?;
     log::debug!(
         generation_id:% = envelope.generation_id(),
-        agent_id:% = key.agent_id,
+        user_id:% = key.user_id,
         session_id:% = key.session_id,
         interface_id:% = envelope.interface_id(),
         human_bytes = envelope.prompt().len(),
@@ -1583,7 +1583,7 @@ mod tests {
         validate_envelope(
             &serde_json::json!({
                 "v": 1,
-                "agentId": "agent-1",
+                "userId": "agent-1",
                 "interfaceId": "web",
                 "prompt": "hi",
                 "generationId": "m-1",
@@ -1655,7 +1655,7 @@ mod tests {
     async fn failed_settles_never_touch_the_context_store() {
         let store = ContextStore::unreachable("must not be called");
         let envelope = sample_envelope();
-        let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
+        let key = ContextKey::new(envelope.user_id(), envelope.session_id());
         let failed = CallbackBody::failed(&envelope, "stale-envelope-dropped");
         assert_eq!(
             append_settled_pair(&store, &key, &envelope, &failed)

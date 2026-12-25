@@ -11,7 +11,7 @@ use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use tessera::config::InferenceConfig;
 use tessera::envelope::{
-    AgentIdentity, InferenceRoute, PrepareEnvelopeInput, parse_inference_policy, prepare_envelope,
+    InferenceRoute, PrepareEnvelopeInput, UserIdentity, parse_inference_policy, prepare_envelope,
     validate_envelope,
 };
 use tessera::intake::{Inlet, InletOutcome, Owners, Push};
@@ -183,8 +183,8 @@ async fn send_prompt_prepares_and_pushes_a_normalized_envelope_once() {
     let pushes = h.inlet.pushes();
     assert_eq!(pushes.len(), 1);
     let pushed: Value = serde_json::from_str(&pushes[0].envelope_json).unwrap();
-    assert_eq!(pushed["agentId"], "agent-7");
-    assert_eq!(pushed["agentName"], "Atlas");
+    assert_eq!(pushed["userId"], "agent-7");
+    assert_eq!(pushed["userName"], "Atlas");
     assert_eq!(pushed["generationId"], "gen-door-1");
     assert_eq!(pushed["prompt"], "hello there");
     assert_eq!(pushed["interfaceId"], "web");
@@ -195,9 +195,9 @@ async fn send_prompt_prepares_and_pushes_a_normalized_envelope_once() {
 #[test]
 fn prepare_envelope_produces_a_valid_normalized_envelope() {
     let env = prepare_envelope(
-        &AgentIdentity {
-            agent_id: "agent-prep-1".into(),
-            agent_name: Some("Nova".into()),
+        &UserIdentity {
+            user_id: "agent-prep-1".into(),
+            user_name: Some("Nova".into()),
         },
         PrepareEnvelopeInput {
             prompt: "summarize notes".into(),
@@ -212,8 +212,8 @@ fn prepare_envelope_produces_a_valid_normalized_envelope() {
     )
     .unwrap();
     let wire: Value = serde_json::from_str(&env.to_json()).unwrap();
-    assert_eq!(wire["agentId"], "agent-prep-1");
-    assert_eq!(wire["agentName"], "Nova");
+    assert_eq!(wire["userId"], "agent-prep-1");
+    assert_eq!(wire["userName"], "Nova");
     assert_eq!(wire["generationId"], "gen-prep-1");
     assert_eq!(wire["sessionId"], "sess-1");
     assert_eq!(wire["prompt"], "summarize notes");

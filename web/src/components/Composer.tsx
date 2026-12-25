@@ -7,7 +7,7 @@ import {
 } from "react";
 import { ArrowUp, Compass, CornerDownLeft } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
-import type { BotRecord } from "../types/api";
+import type { AgentRecord } from "../types/api";
 import { findActiveMention } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
 
@@ -16,7 +16,7 @@ interface ComposerProps {
   onChange: (value: string) => void;
   onSend: (text: string) => Promise<void>;
   onSteer: (generationId: string, text: string) => Promise<void>;
-  bots: BotRecord[];
+  bots: AgentRecord[];
   isGroup: boolean;
   runningGenerations: ThreadBubble[];
   disabled?: boolean;
@@ -87,7 +87,7 @@ export function Composer({
           b.handle.toLowerCase().includes(q) || b.name.toLowerCase().includes(q),
       )
       .map((b) => ({
-        id: b.botId,
+        id: b.agentId,
         handle: b.handle,
         name: b.name,
         role: b.role,
@@ -238,7 +238,7 @@ export function Composer({
             <Compass className="h-4 w-4 shrink-0" />
             <span className="truncate">
               {effectiveSteering
-                ? `Guiding @${activeSteerTarget?.botHandle || "bot"}`
+                ? `Guiding @${activeSteerTarget?.agentHandle || "bot"}`
                 : "Reply in progress"}
             </span>
             {runningGenerations.length > 1 && effectiveSteering && (
@@ -255,7 +255,7 @@ export function Composer({
               >
                 {runningGenerations.map((g) => (
                   <option key={g.key} value={g.generationId ?? ""}>
-                    @{g.botHandle || "bot"}
+                    @{g.agentHandle || "bot"}
                   </option>
                 ))}
               </select>

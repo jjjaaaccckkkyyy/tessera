@@ -80,7 +80,7 @@ pub async fn test_stream(report_plan: bool) -> tessera::outlet::OutletStream {
     registry
         .open_stream(
             tessera::outlet::StreamOpen {
-                agent_id: "test-agent".into(),
+                user_id: "test-agent".into(),
                 session_id: "test-session".into(),
                 interface_id: "test".into(),
                 attempt_id: "test-attempt".into(),
@@ -117,11 +117,11 @@ pub fn generation_config() -> tessera::generation::GenerationConfig {
 }
 
 #[allow(dead_code)]
-pub fn envelope_wire(agent_id: &str, prompt: &str, generation_id: &str) -> serde_json::Value {
+pub fn envelope_wire(user_id: &str, prompt: &str, generation_id: &str) -> serde_json::Value {
     serde_json::json!({
         "v": 1,
-        "agentId": agent_id,
-        "agentName": "Atlas",
+        "userId": user_id,
+        "userName": "Atlas",
         "interfaceId": "web",
         "prompt": prompt,
         "generationId": generation_id,

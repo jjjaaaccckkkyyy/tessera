@@ -221,7 +221,7 @@ fn receive_attributes_parse_the_cap_and_age_authorities() {
 async fn the_stub_responder_answers_with_the_canned_reply() {
     let env = validate_envelope(
         &json!({
-            "v": 1, "agentId": "a", "interfaceId": "web", "prompt": "hi", "generationId": "m",
+            "v": 1, "userId": "a", "interfaceId": "web", "prompt": "hi", "generationId": "m",
             "queuedAt": "2026-11-20T00:00:00.000Z"
         }),
         &[InferenceRoute::openrouter("a/b")],

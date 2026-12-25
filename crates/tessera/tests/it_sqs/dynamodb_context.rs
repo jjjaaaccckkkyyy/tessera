@@ -113,7 +113,7 @@ impl Harness {
     ) -> Envelope {
         let mut wire = serde_json::json!({
             "v": 1,
-            "agentId": self.agent,
+            "userId": self.agent,
             "interfaceId": self.interface,
             "prompt": text,
             "generationId": generation_id,

@@ -21,7 +21,7 @@ const SECRET: &str = "configured-secret-0123456789";
 fn envelope() -> Envelope {
     let wire = json!({
         "v": 1,
-        "agentId": "agent-1",
+        "userId": "agent-1",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
         "prompt": "hi",
@@ -53,7 +53,7 @@ async fn open_callback(registry: &OutletRegistry) -> OutletStream {
     registry
         .open_stream(
             StreamOpen {
-                agent_id: "agent-1".into(),
+                user_id: "agent-1".into(),
                 session_id: "web".into(),
                 interface_id: "web".into(),
                 attempt_id: "attempt-1".into(),
@@ -76,7 +76,7 @@ fn callback_bodies_echo_the_ids_in_a_fixed_shape() {
     let body = CallbackBody::delivered(&env, "hello".into(), Map::new());
     assert_eq!(
         serde_json::to_string(&body).unwrap(),
-        r#"{"v":1,"agentId":"agent-1","interfaceId":"web","generationId":"m-1","outcome":"delivered","replyText":"hello"}"#
+        r#"{"v":1,"userId":"agent-1","interfaceId":"web","generationId":"m-1","outcome":"delivered","replyText":"hello"}"#
     );
     let mut extra = Map::new();
     extra.insert(
@@ -91,7 +91,7 @@ fn callback_bodies_echo_the_ids_in_a_fixed_shape() {
     let failed = CallbackBody::failed(&env, "delivery-cap-exceeded");
     assert_eq!(
         serde_json::to_string(&failed).unwrap(),
-        r#"{"v":1,"agentId":"agent-1","interfaceId":"web","generationId":"m-1","outcome":"failed-deterministic","error":"delivery-cap-exceeded"}"#
+        r#"{"v":1,"userId":"agent-1","interfaceId":"web","generationId":"m-1","outcome":"failed-deterministic","error":"delivery-cap-exceeded"}"#
     );
     let parsed: CallbackBody =
         serde_json::from_str(&serde_json::to_string(&failed).unwrap()).unwrap();
@@ -223,7 +223,7 @@ async fn callback_service_rejects_any_target_override() {
     let err = reg
         .open_stream(
             StreamOpen {
-                agent_id: "agent-1".into(),
+                user_id: "agent-1".into(),
                 session_id: "web".into(),
                 interface_id: "web".into(),
                 attempt_id: "attempt-1".into(),
@@ -404,7 +404,7 @@ async fn plan_events_post_digest_proofed_to_the_outcome_route() {
             "v": 1,
             "event": "working-lines",
             "ephemeral": true,
-            "agentId": "agent-1",
+            "userId": "agent-1",
             "interfaceId": "web",
             "generationId": "m-1",
             "attemptId": "attempt-1",

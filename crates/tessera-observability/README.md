@@ -5,7 +5,7 @@ This crate provides shared `.env` loading, environment-controlled `log` + `env_l
 ## Startup env and logging
 
 - [dotenv](./src/dotenv.rs) loads `.env` (or `TESSERA_ENV_FILE`, unless `TESSERA_NO_DOTENV` disables it) before CLI parsing without overwriting existing process environment variables.
-- [logging](./src/logging.rs) strictly validates `RUST_LOG`, parses `LOG_FORMAT` (`text`, `compact`, or `json`), and installs a stderr `env_logger::Logger`. Every log record merges active task-local correlation fields from [log_context](../tessera-core/src/log_context.rs) (`request_id`, `generation_id`, `agent_id`, `interface_id`, `outlet_id`, `loop_index`) with the call's `log::kv` fields. `text` emits compact single-line output with trailing `key=value` pairs; `json` emits one `serde_json` object per line (`timestamp`, `level`, `target`, `fields`) for `jq` correlation. `init_test_logging()` enables test-writer logs only when `RUST_LOG` is set.
+- [logging](./src/logging.rs) strictly validates `RUST_LOG`, parses `LOG_FORMAT` (`text`, `compact`, or `json`), and installs a stderr `env_logger::Logger`. Every log record merges active task-local correlation fields from [log_context](../tessera-core/src/log_context.rs) (`request_id`, `generation_id`, `user_id`, `interface_id`, `outlet_id`, `loop_index`) with the call's `log::kv` fields. `text` emits compact single-line output with trailing `key=value` pairs; `json` emits one `serde_json` object per line (`timestamp`, `level`, `target`, `fields`) for `jq` correlation. `init_test_logging()` enables test-writer logs only when `RUST_LOG` is set.
 
 ## Follow a trace
 

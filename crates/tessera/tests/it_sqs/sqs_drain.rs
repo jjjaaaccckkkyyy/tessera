@@ -27,7 +27,7 @@ const SETTLE_WITHIN: Duration = Duration::from_secs(20);
 fn delivered_body(generation_id: &str) -> Value {
     json!({
         "v": 1,
-        "agentId": "agent-it",
+        "userId": "agent-it",
         "interfaceId": "web",
         "generationId": generation_id,
         "outcome": "delivered",
@@ -38,7 +38,7 @@ fn delivered_body(generation_id: &str) -> Value {
 fn failed_body(generation_id: &str, error: &str) -> Value {
     json!({
         "v": 1,
-        "agentId": "agent-it",
+        "userId": "agent-it",
         "interfaceId": "web",
         "generationId": generation_id,
         "outcome": "failed-deterministic",
@@ -73,7 +73,7 @@ async fn a_queued_envelope_produces_exactly_one_verified_callback_through_the_in
         &inlet,
         tessera::intake::Push {
             generation_id: generation_id.clone(),
-            agent_id: "agent-it".into(),
+            user_id: "agent-it".into(),
             interface_id: "web".into(),
             envelope_json: normalized(&wire),
         },
@@ -621,7 +621,7 @@ impl DaemonFixture {
         let id_token = sign_jwt(
             "JWT",
             json!({
-                "iss":origin,"aud":"itest","sub":"it-user","agent_id":"it-user","iat":now,"exp":now+300,
+                "iss":origin,"aud":"itest","sub":"it-user","user_id":"it-user","iat":now,"exp":now+300,
                 "jti":uuid::Uuid::new_v4().to_string()
             }),
         );
@@ -671,7 +671,7 @@ impl DaemonFixture {
             "unexpected MCP response: {body}"
         );
         (
-            sc["agentId"].as_str().unwrap().to_owned(),
+            sc["userId"].as_str().unwrap().to_owned(),
             sc["outletId"].as_str().unwrap().to_owned(),
         )
     }
@@ -955,7 +955,7 @@ async fn tessera_run_replays_a_settled_reply_over_sse_and_stops_on_sigterm() {
     )
     .unwrap();
     let mut expected = delivered_body(&generation_id);
-    expected["agentId"] = json!(agent);
+    expected["userId"] = json!(agent);
     expected["replyText"] = serde_json::json!("Hello world");
     expected["usage"] = serde_json::json!({
         "inputTokens": 42,
@@ -1022,7 +1022,7 @@ async fn tessera_run_settles_an_in_flight_push_before_exiting_on_sigterm() {
     assert_eq!(events[0].kind, "reply");
     let reply = events.into_iter().next().unwrap().payload;
     let mut expected = delivered_body(&generation_id);
-    expected["agentId"] = json!(agent);
+    expected["userId"] = json!(agent);
     expected["replyText"] = serde_json::json!("abcdefgh");
     expected["usage"] = serde_json::json!({
         "inputTokens": 42,
@@ -1080,7 +1080,7 @@ async fn a_queued_envelope_generates_a_model_reply_end_to_end() {
         callback.body,
         json!({
             "v": 1,
-            "agentId": "agent-it",
+            "userId": "agent-it",
             "interfaceId": "web",
             "generationId": generation_id,
             "outcome": "delivered",
@@ -1126,7 +1126,7 @@ fn pointer(bucket: &str, key: &str, generation_id: &str, bytes: usize) -> Value 
         "bucket": bucket,
         "key": key,
         "generationId": generation_id,
-        "agentId": "agent-it",
+        "userId": "agent-it",
         "interfaceId": "web",
         "bytes": bytes,
     })

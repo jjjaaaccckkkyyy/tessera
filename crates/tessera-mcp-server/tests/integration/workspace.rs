@@ -175,7 +175,7 @@ async fn cors_preflight_allows_configured_and_loopback_and_rejects_unknown() {
     for origin in [WEB_ORIGIN, "http://localhost:5173", "http://127.0.0.1:4173"] {
         let req = Request::builder()
             .method("OPTIONS")
-            .uri("/v1/workspace/bots")
+            .uri("/v1/workspace/agents")
             .header(header::ORIGIN, origin)
             .body(Body::empty())
             .unwrap();
@@ -209,7 +209,7 @@ async fn cors_preflight_allows_configured_and_loopback_and_rejects_unknown() {
 
     let bad = Request::builder()
         .method("OPTIONS")
-        .uri("/v1/workspace/bots")
+        .uri("/v1/workspace/agents")
         .header(header::ORIGIN, "https://attacker.example")
         .body(Body::empty())
         .unwrap();
@@ -246,7 +246,7 @@ async fn auth_scope_and_cross_user_isolation() {
     let read_denied = send_authed(
         &h.app,
         "GET",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-a",
         "openid",
         None,
@@ -257,7 +257,7 @@ async fn auth_scope_and_cross_user_isolation() {
     let write_denied = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-a",
         "openid tasks:read",
         Some(json!({"handle": "alpha", "name": "Alpha"})),
@@ -299,7 +299,7 @@ async fn auth_scope_and_cross_user_isolation() {
     .await;
     assert_eq!(me.status(), StatusCode::OK);
     let me_json = body_json(me).await;
-    assert_eq!(me_json["agentId"], "agent-a");
+    assert_eq!(me_json["userId"], "agent-a");
     assert_eq!(me_json["sub"], "agent-a");
     assert_eq!(me_json["clientId"], "tessera-web");
     assert_eq!(me_json["openrouterEnabled"], true);
@@ -308,14 +308,14 @@ async fn auth_scope_and_cross_user_isolation() {
     let bot_resp = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-a",
         ALL_SCOPES,
         Some(json!({"handle": "alpha", "name": "Alpha"})),
     )
     .await;
     assert_eq!(bot_resp.status(), StatusCode::CREATED);
-    let bot_id = body_json(bot_resp).await["bot"]["botId"]
+    let agent_id = body_json(bot_resp).await["agent"]["agentId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -326,7 +326,7 @@ async fn auth_scope_and_cross_user_isolation() {
         "/v1/workspace/threads",
         "agent-a",
         ALL_SCOPES,
-        Some(json!({"kind": "direct", "participantBotIds": [bot_id]})),
+        Some(json!({"kind": "direct", "participantAgentIds": [agent_id]})),
     )
     .await;
     assert_eq!(thr_resp.status(), StatusCode::CREATED);
@@ -354,7 +354,7 @@ async fn auth_scope_and_cross_user_isolation() {
         ALL_SCOPES,
         Some(json!({
             "name": "Morning",
-            "botId": bot_id,
+            "agentId": agent_id,
             "threadId": thread_id,
             "prompt": "check in",
             "intervalSecs": 60
@@ -372,7 +372,7 @@ async fn auth_scope_and_cross_user_isolation() {
         send_authed(
             &h.app,
             "PATCH",
-            &format!("/v1/workspace/bots/{bot_id}"),
+            &format!("/v1/workspace/agents/{agent_id}"),
             "agent-b",
             ALL_SCOPES,
             Some(json!({"name": "Hijack"})),
@@ -385,7 +385,7 @@ async fn auth_scope_and_cross_user_isolation() {
         send_authed(
             &h.app,
             "DELETE",
-            &format!("/v1/workspace/bots/{bot_id}"),
+            &format!("/v1/workspace/agents/{agent_id}"),
             "agent-b",
             ALL_SCOPES,
             None,
@@ -469,7 +469,7 @@ async fn bot_crud_duplicate_handle_and_idempotent_seed() {
     let seed1 = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots/seed",
+        "/v1/workspace/agents/seed",
         "agent-seed",
         ALL_SCOPES,
         None,
@@ -478,12 +478,12 @@ async fn bot_crud_duplicate_handle_and_idempotent_seed() {
     assert_eq!(seed1.status(), StatusCode::OK);
     let j1 = body_json(seed1).await;
     assert_eq!(j1["seeded"], true);
-    assert_eq!(j1["bots"].as_array().unwrap().len(), 3);
+    assert_eq!(j1["agents"].as_array().unwrap().len(), 3);
 
     let seed2 = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots/seed",
+        "/v1/workspace/agents/seed",
         "agent-seed",
         ALL_SCOPES,
         None,
@@ -492,13 +492,13 @@ async fn bot_crud_duplicate_handle_and_idempotent_seed() {
     assert_eq!(seed2.status(), StatusCode::OK);
     let j2 = body_json(seed2).await;
     assert_eq!(j2["seeded"], false);
-    assert_eq!(j2["bots"].as_array().unwrap().len(), 3);
+    assert_eq!(j2["agents"].as_array().unwrap().len(), 3);
 
     // Duplicate handle -> 409
     let dup = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-seed",
         ALL_SCOPES,
         Some(json!({"handle": "@CHIEF", "name": "Dup Chief"})),
@@ -510,7 +510,7 @@ async fn bot_crud_duplicate_handle_and_idempotent_seed() {
     let created = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-seed",
         ALL_SCOPES,
         Some(json!({
@@ -523,7 +523,7 @@ async fn bot_crud_duplicate_handle_and_idempotent_seed() {
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let bot_id = body_json(created).await["bot"]["botId"]
+    let agent_id = body_json(created).await["agent"]["agentId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -531,7 +531,7 @@ async fn bot_crud_duplicate_handle_and_idempotent_seed() {
     let patched = send_authed(
         &h.app,
         "PATCH",
-        &format!("/v1/workspace/bots/{bot_id}"),
+        &format!("/v1/workspace/agents/{agent_id}"),
         "agent-seed",
         ALL_SCOPES,
         Some(json!({"name": "Platform Ops", "service": null, "model": null})),
@@ -539,14 +539,14 @@ async fn bot_crud_duplicate_handle_and_idempotent_seed() {
     .await;
     assert_eq!(patched.status(), StatusCode::OK);
     let pjson = body_json(patched).await;
-    assert_eq!(pjson["bot"]["name"], "Platform Ops");
-    assert!(pjson["bot"]["service"].is_null());
-    assert!(pjson["bot"]["model"].is_null());
+    assert_eq!(pjson["agent"]["name"], "Platform Ops");
+    assert!(pjson["agent"]["service"].is_null());
+    assert!(pjson["agent"]["model"].is_null());
 
     let deleted = send_authed(
         &h.app,
         "DELETE",
-        &format!("/v1/workspace/bots/{bot_id}"),
+        &format!("/v1/workspace/agents/{agent_id}"),
         "agent-seed",
         ALL_SCOPES,
         None,
@@ -562,7 +562,7 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     let first = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-auto",
         ALL_SCOPES,
         Some(json!({"name": "Field Notes", "role": "Summarizer"})),
@@ -570,50 +570,50 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     .await;
     assert_eq!(first.status(), StatusCode::CREATED);
     let first_json = body_json(first).await;
-    assert_eq!(first_json["bot"]["handle"], "field-notes");
-    assert_eq!(first_json["bot"]["role"], "Summarizer");
-    assert!(first_json["bot"].get("instructions").is_none());
+    assert_eq!(first_json["agent"]["handle"], "field-notes");
+    assert_eq!(first_json["agent"]["role"], "Summarizer");
+    assert!(first_json["agent"].get("instructions").is_none());
 
     let second = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-auto",
         ALL_SCOPES,
         Some(json!({"name": "Field Notes", "role": "Reviewer"})),
     )
     .await;
     assert_eq!(second.status(), StatusCode::CREATED);
-    assert_eq!(body_json(second).await["bot"]["handle"], "field-notes-2");
+    assert_eq!(body_json(second).await["agent"]["handle"], "field-notes-2");
 
     let third = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-auto",
         ALL_SCOPES,
         Some(json!({"name": "Field Notes", "role": "Archivist"})),
     )
     .await;
     assert_eq!(third.status(), StatusCode::CREATED);
-    assert_eq!(body_json(third).await["bot"]["handle"], "field-notes-3");
+    assert_eq!(body_json(third).await["agent"]["handle"], "field-notes-3");
 
     let unicode = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-auto",
         ALL_SCOPES,
         Some(json!({"name": "日本語", "role": "Translator"})),
     )
     .await;
     assert_eq!(unicode.status(), StatusCode::CREATED);
-    assert_eq!(body_json(unicode).await["bot"]["handle"], "teammate");
+    assert_eq!(body_json(unicode).await["agent"]["handle"], "teammate");
 
     let explicit = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-auto",
         ALL_SCOPES,
         Some(json!({"handle": "@Custom_Ops", "name": "Ops", "role": "On-call"})),
@@ -621,14 +621,17 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     .await;
     assert_eq!(explicit.status(), StatusCode::CREATED);
     let explicit_json = body_json(explicit).await;
-    assert_eq!(explicit_json["bot"]["handle"], "custom_ops");
-    let explicit_id = explicit_json["bot"]["botId"].as_str().unwrap().to_owned();
+    assert_eq!(explicit_json["agent"]["handle"], "custom_ops");
+    let explicit_id = explicit_json["agent"]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     for bad in ["", "   ", "bad!", "everyone"] {
         let resp = send_authed(
             &h.app,
             "POST",
-            "/v1/workspace/bots",
+            "/v1/workspace/agents",
             "agent-auto",
             ALL_SCOPES,
             Some(json!({"handle": bad, "name": "Invalid"})),
@@ -644,7 +647,7 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     let patched = send_authed(
         &h.app,
         "PATCH",
-        &format!("/v1/workspace/bots/{explicit_id}"),
+        &format!("/v1/workspace/agents/{explicit_id}"),
         "agent-auto",
         ALL_SCOPES,
         Some(json!({"role": "Reliability"})),
@@ -652,26 +655,26 @@ async fn create_bot_auto_derives_handle_and_validates_explicit_handle() {
     .await;
     assert_eq!(patched.status(), StatusCode::OK);
     let patched_json = body_json(patched).await;
-    assert_eq!(patched_json["bot"]["role"], "Reliability");
-    assert!(patched_json["bot"].get("instructions").is_none());
+    assert_eq!(patched_json["agent"]["role"], "Reliability");
+    assert!(patched_json["agent"].get("instructions").is_none());
 }
 
 #[tokio::test]
 async fn direct_thread_persists_pending_prompt_and_merges_context_on_reload() {
     let h = setup(60, false);
 
-    let bot_id = body_json(
+    let agent_id = body_json(
         send_authed(
             &h.app,
             "POST",
-            "/v1/workspace/bots",
+            "/v1/workspace/agents",
             "agent-d",
             ALL_SCOPES,
             Some(json!({"handle": "helper", "name": "Helper", "role": "Concise assistant"})),
         )
         .await,
     )
-    .await["bot"]["botId"]
+    .await["agent"]["agentId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -683,7 +686,7 @@ async fn direct_thread_persists_pending_prompt_and_merges_context_on_reload() {
             "/v1/workspace/threads",
             "agent-d",
             ALL_SCOPES,
-            Some(json!({"kind": "direct", "participantBotIds": [bot_id], "title": "Main"})),
+            Some(json!({"kind": "direct", "participantAgentIds": [agent_id], "title": "Main"})),
         )
         .await,
     )
@@ -722,7 +725,7 @@ async fn direct_thread_persists_pending_prompt_and_merges_context_on_reload() {
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0]["sessionId"], thread_id);
     assert_eq!(captured[0]["interfaceId"], "web");
-    assert_eq!(captured[0]["botId"], bot_id);
+    assert_eq!(captured[0]["agentId"], agent_id);
     assert_eq!(captured[0]["allowAgentPromptSetup"], true);
     let system_message = captured[0]["systemMessage"].as_str().unwrap();
     assert!(system_message.contains("You are Helper (@helper)."));
@@ -795,14 +798,14 @@ async fn group_thread_ping_pong_terminates_strictly_at_max_handoff_hops() {
         send_authed(
             &h.app,
             "POST",
-            "/v1/workspace/bots",
+            "/v1/workspace/agents",
             "agent-g",
             ALL_SCOPES,
             Some(json!({"handle": "bota", "name": "Bot A"})),
         )
         .await,
     )
-    .await["bot"]["botId"]
+    .await["agent"]["agentId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -811,14 +814,14 @@ async fn group_thread_ping_pong_terminates_strictly_at_max_handoff_hops() {
         send_authed(
             &h.app,
             "POST",
-            "/v1/workspace/bots",
+            "/v1/workspace/agents",
             "agent-g",
             ALL_SCOPES,
             Some(json!({"handle": "botb", "name": "Bot B"})),
         )
         .await,
     )
-    .await["bot"]["botId"]
+    .await["agent"]["agentId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -832,7 +835,7 @@ async fn group_thread_ping_pong_terminates_strictly_at_max_handoff_hops() {
             ALL_SCOPES,
             Some(json!({
                 "kind": "group",
-                "participantBotIds": [bot_a, bot_b],
+                "participantAgentIds": [bot_a, bot_b],
                 "maxHandoffHops": 3
             })),
         )
@@ -869,7 +872,7 @@ async fn group_thread_ping_pong_terminates_strictly_at_max_handoff_hops() {
         let mut progress = false;
         for meta in &metas {
             if !meta.status.is_terminal() && replied.insert(meta.generation_id.clone()) {
-                let other = if meta.bot_handle == "bota" {
+                let other = if meta.agent_handle == "bota" {
                     "@botb tag!"
                 } else {
                     "@bota tag!"
@@ -914,7 +917,7 @@ async fn group_thread_ping_pong_terminates_strictly_at_max_handoff_hops() {
     let group_captured = h.inlet.captured();
     assert_eq!(group_captured.len(), 4);
     for env in &group_captured {
-        assert!(env.get("botId").and_then(Value::as_str).is_some());
+        assert!(env.get("agentId").and_then(Value::as_str).is_some());
         assert_eq!(env["allowAgentPromptSetup"], false);
     }
 }
@@ -923,18 +926,18 @@ async fn group_thread_ping_pong_terminates_strictly_at_max_handoff_hops() {
 async fn routine_crud_min_interval_manual_dedup_and_scheduler_tick() {
     let h = setup(60, true);
 
-    let bot_id = body_json(
+    let agent_id = body_json(
         send_authed(
             &h.app,
             "POST",
-            "/v1/workspace/bots",
+            "/v1/workspace/agents",
             "agent-r",
             ALL_SCOPES,
             Some(json!({"handle": "cron", "name": "Cron Bot"})),
         )
         .await,
     )
-    .await["bot"]["botId"]
+    .await["agent"]["agentId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -946,7 +949,7 @@ async fn routine_crud_min_interval_manual_dedup_and_scheduler_tick() {
             "/v1/workspace/threads",
             "agent-r",
             ALL_SCOPES,
-            Some(json!({"kind": "direct", "participantBotIds": [bot_id]})),
+            Some(json!({"kind": "direct", "participantAgentIds": [agent_id]})),
         )
         .await,
     )
@@ -964,7 +967,7 @@ async fn routine_crud_min_interval_manual_dedup_and_scheduler_tick() {
         ALL_SCOPES,
         Some(json!({
             "name": "Too fast",
-            "botId": bot_id,
+            "agentId": agent_id,
             "threadId": thread_id,
             "prompt": "ping",
             "intervalSecs": 30
@@ -981,7 +984,7 @@ async fn routine_crud_min_interval_manual_dedup_and_scheduler_tick() {
         ALL_SCOPES,
         Some(json!({
             "name": "Digest",
-            "botId": bot_id,
+            "agentId": agent_id,
             "threadId": thread_id,
             "prompt": "daily digest",
             "intervalSecs": 300
@@ -1025,7 +1028,7 @@ async fn routine_crud_min_interval_manual_dedup_and_scheduler_tick() {
     assert_eq!(run1["generationId"], run2["generationId"]);
     let routine_captured = h.inlet.captured();
     assert_eq!(routine_captured.len(), 1);
-    assert_eq!(routine_captured[0]["botId"], bot_id);
+    assert_eq!(routine_captured[0]["agentId"], agent_id);
     assert_eq!(routine_captured[0]["allowAgentPromptSetup"], false);
 
     // Move next_run_at_ms into the past so the background scheduler fires it once via CAS.
@@ -1059,7 +1062,7 @@ async fn routine_crud_min_interval_manual_dedup_and_scheduler_tick() {
     let all_routine_captured = h.inlet.captured();
     assert!(!all_routine_captured.is_empty());
     for env in &all_routine_captured {
-        assert_eq!(env["botId"], bot_id);
+        assert_eq!(env["agentId"], agent_id);
         assert_eq!(env["allowAgentPromptSetup"], false);
     }
 
@@ -1128,7 +1131,7 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
         .oneshot(
             Request::builder()
                 .method("OPTIONS")
-                .uri("/v1/workspace/bots/bot-missing/prompt")
+                .uri("/v1/workspace/agents/bot-missing/prompt")
                 .header(header::ORIGIN, WEB_ORIGIN)
                 .body(Body::empty())
                 .unwrap(),
@@ -1147,30 +1150,30 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     let created = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-p",
         ALL_SCOPES,
         Some(json!({"handle": "analyst", "name": "Analyst", "role": "Research"})),
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let bot_id = body_json(created).await["bot"]["botId"]
+    let agent_id = body_json(created).await["agent"]["agentId"]
         .as_str()
         .unwrap()
         .to_owned();
-    let prompt_uri = format!("/v1/workspace/bots/{bot_id}/prompt");
-    let reset_uri = format!("/v1/workspace/bots/{bot_id}/prompt/reset");
+    let prompt_uri = format!("/v1/workspace/agents/{agent_id}/prompt");
+    let reset_uri = format!("/v1/workspace/agents/{agent_id}/prompt/reset");
 
     for (method, uri, body) in [
-        ("GET", "/v1/workspace/bots/no-such-bot/prompt", None),
+        ("GET", "/v1/workspace/agents/no-such-bot/prompt", None),
         (
             "PUT",
-            "/v1/workspace/bots/no-such-bot/prompt",
+            "/v1/workspace/agents/no-such-bot/prompt",
             Some(json!({"body": "x", "expectedRevision": 0})),
         ),
         (
             "POST",
-            "/v1/workspace/bots/no-such-bot/prompt/reset",
+            "/v1/workspace/agents/no-such-bot/prompt/reset",
             Some(json!({"expectedRevision": 0})),
         ),
         ("GET", prompt_uri.as_str(), None),
@@ -1187,7 +1190,7 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     let get_read = send_authed(&h.app, "GET", &prompt_uri, "agent-p", "tasks:read", None).await;
     assert_eq!(get_read.status(), StatusCode::OK);
     let initial = body_json(get_read).await;
-    assert_eq!(initial["botId"], bot_id);
+    assert_eq!(initial["agentId"], agent_id);
     assert_eq!(initial["status"], "uninitialized");
     assert_eq!(initial["body"], "");
     assert!(initial["origin"].is_null());
@@ -1289,7 +1292,7 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     .await;
     assert_eq!(reset.status(), StatusCode::OK);
     let reset_json = body_json(reset).await;
-    assert_eq!(reset_json["botId"], bot_id);
+    assert_eq!(reset_json["agentId"], agent_id);
     assert_eq!(reset_json["status"], "uninitialized");
     assert_eq!(reset_json["body"], "");
     assert!(reset_json["origin"].is_null());
@@ -1311,7 +1314,7 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     let del = send_authed(
         &h.app,
         "DELETE",
-        &format!("/v1/workspace/bots/{bot_id}"),
+        &format!("/v1/workspace/agents/{agent_id}"),
         "agent-p",
         ALL_SCOPES,
         None,
@@ -1319,7 +1322,7 @@ async fn bot_prompt_routes_cas_validation_scopes_cors_put_and_delete_cleanup() {
     .await;
     assert_eq!(del.status(), StatusCode::NO_CONTENT);
 
-    let after_del = h.agent_prompts.get("agent-p", &bot_id).await.unwrap();
+    let after_del = h.agent_prompts.get("agent-p", &agent_id).await.unwrap();
     assert_eq!(after_del.status, AgentPromptStatus::Uninitialized);
     assert_eq!(after_del.revision, 0);
     assert_eq!(after_del.updated_at_ms, 0);
@@ -1334,7 +1337,7 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
     let created = send_authed(
         &h.app,
         "POST",
-        "/v1/workspace/bots",
+        "/v1/workspace/agents",
         "agent-pg",
         ALL_SCOPES,
         Some(json!({
@@ -1345,7 +1348,7 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
     )
     .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let bot_id = body_json(created).await["bot"]["botId"]
+    let agent_id = body_json(created).await["agent"]["agentId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1357,7 +1360,7 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
         "/v1/workspace/threads",
         "agent-pg",
         ALL_SCOPES,
-        Some(json!({"kind": "direct", "participantBotIds": [bot_id]})),
+        Some(json!({"kind": "direct", "participantAgentIds": [agent_id]})),
     )
     .await;
     assert_eq!(thr_resp.status(), StatusCode::CREATED);
@@ -1366,8 +1369,8 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
         .unwrap()
         .to_owned();
 
-    let generate_uri = format!("/v1/workspace/bots/{bot_id}/prompt/generate");
-    let prompt_uri = format!("/v1/workspace/bots/{bot_id}/prompt");
+    let generate_uri = format!("/v1/workspace/agents/{agent_id}/prompt/generate");
+    let prompt_uri = format!("/v1/workspace/agents/{agent_id}/prompt");
 
     // Scope & cross-user guards
     let denied = send_authed(
@@ -1431,9 +1434,9 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
     assert_eq!(captured.len(), 1);
     let env1 = &captured[0];
     assert_eq!(env1["interfaceId"], "system");
-    assert_eq!(env1["sessionId"], prompt_generation_session_id(&bot_id));
+    assert_eq!(env1["sessionId"], prompt_generation_session_id(&agent_id));
     assert_eq!(env1["systemTask"], "generate_agent_prompt");
-    assert_eq!(env1["botId"], bot_id);
+    assert_eq!(env1["agentId"], agent_id);
     assert_eq!(env1["reportPlan"], false);
     assert_eq!(env1["search"], json!({ "provider": [] }));
     assert_eq!(env1["fetch"], json!({ "off": true }));
@@ -1550,7 +1553,7 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
     let reset = send_authed(
         &h.app,
         "POST",
-        &format!("/v1/workspace/bots/{bot_id}/prompt/reset"),
+        &format!("/v1/workspace/agents/{agent_id}/prompt/reset"),
         "agent-pg",
         ALL_SCOPES,
         Some(json!({"expectedRevision": 1})),
@@ -1571,7 +1574,7 @@ async fn bot_prompt_generate_envelope_conflicts_steering_and_rollback() {
     .await;
     assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    let after_fail = h.agent_prompts.get("agent-pg", &bot_id).await.unwrap();
+    let after_fail = h.agent_prompts.get("agent-pg", &agent_id).await.unwrap();
     assert!(after_fail.pending_generation.is_none());
     assert!(after_fail.last_generation_error.is_some());
     assert_eq!(after_fail.revision, 2);

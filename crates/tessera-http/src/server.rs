@@ -29,7 +29,7 @@ impl AgentOwnershipChecker for WorkspaceAgentOwnershipChecker {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
         Box::pin(async move {
             self.0
-                .get_bot(user_id, agent_id)
+                .get_agent(user_id, agent_id)
                 .await
                 .map(|bot| bot.is_some())
                 .map_err(anyhow::Error::from)
@@ -369,13 +369,13 @@ fn closing(status: StatusCode, body: Value) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tessera_core::workspace::BotRecord;
+    use tessera_core::workspace::AgentRecord;
 
     #[tokio::test]
     async fn workspace_agent_ownership_checker_enforces_user_isolation() {
         let store = WorkspaceStore::memory(Keys::with_prefix("test-http:"));
-        let bot = |id: &str| BotRecord {
-            bot_id: id.to_owned(),
+        let bot = |id: &str| AgentRecord {
+            agent_id: id.to_owned(),
             handle: id.to_owned(),
             name: id.to_owned(),
             role: "assistant".to_owned(),
@@ -387,10 +387,10 @@ mod tests {
             updated_at_ms: 1,
         };
         store
-            .put_bot("user-alice", &bot("bot-alpha"))
+            .put_agent("user-alice", &bot("bot-alpha"))
             .await
             .unwrap();
-        store.put_bot("user-bob", &bot("bot-bob")).await.unwrap();
+        store.put_agent("user-bob", &bot("bot-bob")).await.unwrap();
 
         let checker = WorkspaceAgentOwnershipChecker(store);
         assert!(checker.owns_agent("user-alice", "bot-alpha").await.unwrap());

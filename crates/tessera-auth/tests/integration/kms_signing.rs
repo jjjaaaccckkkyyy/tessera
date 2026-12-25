@@ -663,7 +663,7 @@ async fn kms_oauth_refresh_device_profile_and_live_rotation() {
     let app = kms_auth.router();
 
     // Enroll a real user via OTP and update displayName via PATCH /identity/profile
-    // so agent_name appears in KMS-signed id_tokens.
+    // so user_name appears in KMS-signed id_tokens.
     let (sub, session) = enroll_via_otp(&app, &mails, "kms-agent@example.com").await;
     let mut profile_headers = bff_headers(&session, kms_auth.origin());
     profile_headers.insert(
@@ -706,8 +706,8 @@ async fn kms_oauth_refresh_device_profile_and_live_rotation() {
         .authenticate_identity(&dual_headers(&access1, &id1))
         .await
         .expect("PKCE KMS identity should verify");
-    assert_eq!(ident1.agent_id, sub);
-    assert_eq!(ident1.agent_name.as_deref(), Some("Tessera KMS Agent"));
+    assert_eq!(ident1.user_id, sub);
+    assert_eq!(ident1.user_name.as_deref(), Some("Tessera KMS Agent"));
 
     // Refresh rotation.
     let (h, b) = form_body(&[
@@ -726,7 +726,7 @@ async fn kms_oauth_refresh_device_profile_and_live_rotation() {
         ))
         .await
         .expect("refreshed KMS identity should verify");
-    assert_eq!(ref_ident.agent_name.as_deref(), Some("Tessera KMS Agent"));
+    assert_eq!(ref_ident.user_name.as_deref(), Some("Tessera KMS Agent"));
 
     // Device authorization grant.
     let (dh, db) = form_body(&[("client_id", "tessera-cli"), ("scope", "openid tasks:read")]);
@@ -769,7 +769,7 @@ async fn kms_oauth_refresh_device_profile_and_live_rotation() {
         ))
         .await
         .expect("device KMS identity should verify");
-    assert_eq!(dev_ident.agent_name.as_deref(), Some("Tessera KMS Agent"));
+    assert_eq!(dev_ident.user_name.as_deref(), Some("Tessera KMS Agent"));
 
     // Live rotation to key-2.
     let key2_pem = gen_pem_from_seed(seed2);
@@ -1075,7 +1075,7 @@ async fn live_localstack_kms_p256_signing_and_jwks() {
         .authenticate_identity(&dual_headers(access, id))
         .await
         .expect("JwtVerifier should accept LocalStack KMS tokens");
-    assert_eq!(identity.agent_id, "user-localstack-kms");
+    assert_eq!(identity.user_id, "user-localstack-kms");
 
     let _ = ddb_client.delete_table().table_name(&table).send().await;
     let _ = kms_client

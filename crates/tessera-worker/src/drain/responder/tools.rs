@@ -168,12 +168,12 @@ pub(super) enum AgentPromptToolMode {
     },
 }
 
-/// `set_agent_prompt` executor scoped to `(owner_id, bot_id)`.
+/// `set_agent_prompt` executor scoped to `(owner_id, agent_id)`.
 #[derive(Clone)]
 pub(super) struct AgentPromptToolExecutor {
     pub(super) store: crate::agent_prompt::AgentPromptStore,
     pub(super) owner_id: String,
-    pub(super) bot_id: String,
+    pub(super) agent_id: String,
     pub(super) mode: AgentPromptToolMode,
 }
 
@@ -195,7 +195,7 @@ impl crate::generation::ToolExecutor for AgentPromptToolExecutor {
             AgentPromptToolMode::FirstChatSetup => {
                 match self
                     .store
-                    .set_by_agent(&self.owner_id, &self.bot_id, &prompt, now_ms)
+                    .set_by_agent(&self.owner_id, &self.agent_id, &prompt, now_ms)
                     .await
                 {
                     Ok(record) => {
@@ -229,7 +229,7 @@ impl crate::generation::ToolExecutor for AgentPromptToolExecutor {
                         log::warn!(
                             revision = err.revision,
                             owner_id = self.owner_id,
-                            bot_id = self.bot_id;
+                            agent_id = self.agent_id;
                             "unexpected conflict saving agent prompt"
                         );
                         crate::generation::ToolOutcome::error(
@@ -243,7 +243,7 @@ impl crate::generation::ToolExecutor for AgentPromptToolExecutor {
                         log::warn!(
                             error:% = err,
                             owner_id = self.owner_id,
-                            bot_id = self.bot_id;
+                            agent_id = self.agent_id;
                             "transient store error saving agent prompt; failing soft"
                         );
                         crate::generation::ToolOutcome::error(
@@ -258,7 +258,13 @@ impl crate::generation::ToolExecutor for AgentPromptToolExecutor {
             } => {
                 match self
                     .store
-                    .commit_generated(&self.owner_id, &self.bot_id, generation_id, &prompt, now_ms)
+                    .commit_generated(
+                        &self.owner_id,
+                        &self.agent_id,
+                        generation_id,
+                        &prompt,
+                        now_ms,
+                    )
                     .await
                 {
                     Ok(record) => {
@@ -291,7 +297,7 @@ impl crate::generation::ToolExecutor for AgentPromptToolExecutor {
                         log::warn!(
                             error:% = err,
                             owner_id = self.owner_id,
-                            bot_id = self.bot_id,
+                            agent_id = self.agent_id,
                             generation_id;
                             "transient store error committing generated agent prompt"
                         );
@@ -306,7 +312,7 @@ impl crate::generation::ToolExecutor for AgentPromptToolExecutor {
                     ) => {
                         log::warn!(
                             owner_id = self.owner_id,
-                            bot_id = self.bot_id,
+                            agent_id = self.agent_id,
                             generation_id;
                             "unexpected state error committing generated agent prompt"
                         );

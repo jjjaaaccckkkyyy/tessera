@@ -36,7 +36,7 @@ fn id(tag: &str) -> String {
 fn delivered_body(generation_id: &str, applied: &[&str]) -> Value {
     json!({
         "v": 1,
-        "agentId": "agent-it",
+        "userId": "agent-it",
         "interfaceId": "web",
         "generationId": generation_id,
         "outcome": "delivered",
@@ -102,7 +102,7 @@ async fn enqueue_callback(infra: &Infra, generation_id: &str) {
     let outcome = inlet
         .push(Push {
             generation_id: generation_id.to_owned(),
-            agent_id: "agent-it".into(),
+            user_id: "agent-it".into(),
             interface_id: "web".into(),
             envelope_json: normalized(&envelope(generation_id)),
         })

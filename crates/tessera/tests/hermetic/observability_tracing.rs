@@ -2,7 +2,7 @@
 //! exist yet.
 //!
 //! A hermetic Tracer over an in-memory exporter: one root span per attempt
-//! (`tessera.generation`, user id = agentId, interfaceId/agentName metadata),
+//! (`tessera.generation`, user id = userId, interfaceId/userName metadata),
 //! prompt provenance plus settlement metadata on it, an exporter outage that
 //! never fails a reply, and no tracer at all without the key pair.
 
@@ -83,11 +83,11 @@ fn own_meta(span: &SpanData, key: &str) -> Value {
 
 fn start(agent: &str) -> AttemptStart<'_> {
     AttemptStart {
-        agent_id: agent,
+        user_id: agent,
         session_id: "web",
         interface_id: "web",
         outlet_service: "sse",
-        agent_name: Some("Atlas"),
+        user_name: Some("Atlas"),
         generation_id: "m-1",
         prompt: "hello",
         ambient: None,
@@ -155,9 +155,9 @@ fn one_trace_per_attempt_with_user_identity_and_settlement_metadata() {
     );
     assert_eq!(attr(root, "user.id"), Some(Attr::String("agent-1".into())));
     assert_eq!(meta(root, "generationId"), json!("m-1"));
-    assert_eq!(meta(root, "agentId"), json!("agent-1"));
+    assert_eq!(meta(root, "userId"), json!("agent-1"));
     assert_eq!(meta(root, "interfaceId"), json!("web"));
-    assert_eq!(meta(root, "agentName"), json!("Atlas"));
+    assert_eq!(meta(root, "userName"), json!("Atlas"));
     assert_eq!(meta(root, "model"), json!("operator/default"));
     assert_eq!(meta(root, "attempt"), json!(1));
     let consumer = meta(root, "consumer");
@@ -882,7 +882,7 @@ fn a_parentless_compaction_write_roots_its_own_trace() {
     tracer.write_compaction(CompactionWrite {
         parent: None,
         trace_context: Some(CompactionTraceContext {
-            agent_id: "agent-12".into(),
+            user_id: "agent-12".into(),
             interface_id: "web".into(),
             generation_id: "m-12".into(),
         }),
@@ -905,7 +905,7 @@ fn a_parentless_compaction_write_roots_its_own_trace() {
         "a parentless write roots its own trace"
     );
     assert_eq!(
-        attr(&spans[0], "langfuse.trace.metadata.agentId"),
+        attr(&spans[0], "langfuse.trace.metadata.userId"),
         Some(opentelemetry::Value::String(
             "\"agent-12\"".to_owned().into()
         )),
@@ -955,7 +955,7 @@ fn compaction_reports_full_usage_and_cost_details() {
     tracer.write_compaction(CompactionWrite {
         parent: None,
         trace_context: Some(CompactionTraceContext {
-            agent_id: "agent-cmp-cost".into(),
+            user_id: "agent-cmp-cost".into(),
             interface_id: "web".into(),
             generation_id: "m-cmp-cost".into(),
         }),

@@ -1,7 +1,7 @@
 //! The v1 Envelope: ids only (agent, interface, generation) plus retry
 //! metadata, and optional selections. Validation mirrors the source daemon's
 //! `EnvelopeV1` field for field, with Tessera's identity changes (ADR-0001,
-//! 0002, 0006, 0007): `agentId` / `agentName?` / `interfaceId` replace the mind
+//! 0002, 0006, 0007): `userId` / `userName?` / `interfaceId` replace the mind
 //! and human ids, and a leftover `context` or `conversationId` gets a pointed
 //! 400 instead of being stripped.
 
@@ -28,13 +28,11 @@ pub use attachments::{
     decoded_base64_bytes, format_attachment_history_text, format_byte_size, is_bare_lowercase_mime,
     is_canonical_base64, is_text_mime_type, sniff_magic_mime, summarize_attachments,
 };
-pub use prepare::{
-    AgentIdentity, DEFAULT_MCP_INTERFACE_ID, PrepareEnvelopeInput, prepare_envelope,
-};
-pub const AGENT_ID_MAX: usize = 256;
-pub const BOT_ID_MAX: usize = 128;
+pub use prepare::{DEFAULT_MCP_INTERFACE_ID, PrepareEnvelopeInput, UserIdentity, prepare_envelope};
+pub const USER_ID_MAX: usize = 256;
+pub const AGENT_ID_MAX: usize = 128;
 pub const DEFAULT_SESSION_ID: &str = "default";
-pub const SESSION_ID_MAX: usize = AGENT_ID_MAX;
+pub const SESSION_ID_MAX: usize = USER_ID_MAX;
 pub const OUTLET_ID_MAX: usize = 256;
 pub const ACTOR_ASSERTION_CAP: usize = 8192;
 pub const MCP_SERVERS_CAP: usize = 16;
@@ -61,11 +59,11 @@ const REMOVED_ROOT_KEYS: [(&str, &str); 13] = [
     ),
     (
         "context",
-        "was removed; Tessera loads Agent context from its store by agentId + sessionId",
+        "was removed; Tessera loads Agent context from its store by userId + sessionId",
     ),
     (
         "conversationId",
-        "was removed; Agent context is keyed by agentId + sessionId",
+        "was removed; Agent context is keyed by userId + sessionId",
     ),
     (
         "outletId",
@@ -537,8 +535,8 @@ impl Envelope {
         self.str_field("generationId")
     }
 
-    pub fn agent_id(&self) -> &str {
-        self.str_field("agentId")
+    pub fn user_id(&self) -> &str {
+        self.str_field("userId")
     }
 
     pub fn interface_id(&self) -> &str {
@@ -554,8 +552,8 @@ impl Envelope {
         self.str_field("prompt")
     }
 
-    pub fn agent_name(&self) -> Option<&str> {
-        self.json.get("agentName").and_then(Value::as_str)
+    pub fn user_name(&self) -> Option<&str> {
+        self.json.get("userName").and_then(Value::as_str)
     }
 
     /// Agent-scoped session identifier stamped onto the normalized envelope,
@@ -692,12 +690,12 @@ impl Envelope {
     }
 
     /// Optional workspace Bot id whose durable Agent prompt Drain hydrates.
-    pub fn bot_id(&self) -> Option<&str> {
-        self.json.get("botId").and_then(Value::as_str)
+    pub fn agent_id(&self) -> Option<&str> {
+        self.json.get("agentId").and_then(Value::as_str)
     }
 
     /// Whether a turn on an uninitialized Bot may auto-setup its Agent prompt.
-    /// Defaults to `true` when omitted; inert when `botId` is absent.
+    /// Defaults to `true` when omitted; inert when `agentId` is absent.
     pub fn allow_agent_prompt_setup(&self) -> bool {
         self.json
             .get("allowAgentPromptSetup")
@@ -790,7 +788,7 @@ pub const PLAN_TEXT_MAX_WORDS: usize = 15;
 
 /// The working-lines plan event: the best-effort per-turn status the outlet
 /// POSTs to the outcome route while a push generates. Tessera names the push
-/// by `agentId` + `interfaceId` (there is no conversation id: context is
+/// by `userId` + `interfaceId` (there is no conversation id: context is
 /// keyed by agent + interface, ADR-0001); `attemptId` separates retried
 /// attempts of one push. The text and source rules mirror the source
 /// `PlanEventV1`: at most 15 words and 1024 UTF-8 bytes, one to four unique
@@ -801,7 +799,7 @@ pub struct PlanEvent {
     pub v: u8,
     pub event: PlanEventKind,
     pub ephemeral: bool,
-    pub agent_id: String,
+    pub user_id: String,
     pub interface_id: String,
     pub generation_id: String,
     pub attempt_id: String,
@@ -826,7 +824,7 @@ impl PlanEvent {
     /// line never fails generation).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        agent_id: impl Into<String>,
+        user_id: impl Into<String>,
         interface_id: impl Into<String>,
         generation_id: impl Into<String>,
         attempt_id: impl Into<String>,
@@ -870,7 +868,7 @@ impl PlanEvent {
             v: 1,
             event: PlanEventKind::WorkingLines,
             ephemeral: true,
-            agent_id: agent_id.into(),
+            user_id: user_id.into(),
             interface_id: interface_id.into(),
             generation_id: generation_id.into(),
             attempt_id: attempt_id.into(),
@@ -909,13 +907,13 @@ pub fn validate_envelope(
                         task.as_str()
                     ));
                 }
-                let has_bot_id = map
-                    .get("botId")
+                let has_agent_id = map
+                    .get("agentId")
                     .and_then(Value::as_str)
                     .is_some_and(not_blank);
-                if !has_bot_id {
+                if !has_agent_id {
                     return Err(format!(
-                        "botId: is required when systemTask is \"{}\"",
+                        "agentId: is required when systemTask is \"{}\"",
                         task.as_str()
                     ));
                 }
@@ -1562,9 +1560,9 @@ fn envelope_schema() -> Schema {
         ]),
     );
     let prompt_template = || strict(vec![req("name", non_empty()), opt("label", non_empty())]);
-    let bot_id = s(vec![
+    let agent_id = s(vec![
         StrCheck::Min(1, Some("must be a non-empty string")),
-        StrCheck::Max(BOT_ID_MAX, Some("must be at most 128 characters")),
+        StrCheck::Max(AGENT_ID_MAX, Some("must be at most 128 characters")),
         StrCheck::Custom(not_blank, "must not be empty or whitespace-only".into()),
     ]);
     let actor = strict(vec![req(
@@ -1577,13 +1575,13 @@ fn envelope_schema() -> Schema {
     let shape = vec![
         req("v", Schema::Literal(json!(1))),
         req(
-            "agentId",
+            "userId",
             s(vec![
                 StrCheck::Min(1, None),
-                StrCheck::Max(AGENT_ID_MAX, None),
+                StrCheck::Max(USER_ID_MAX, None),
             ]),
         ),
-        opt("agentName", non_empty()),
+        opt("userName", non_empty()),
         req("interfaceId", non_empty()),
         req("prompt", s(vec![])),
         req("generationId", non_empty()),
@@ -1602,7 +1600,7 @@ fn envelope_schema() -> Schema {
         opt("search", search()),
         opt("fetch", fetch()),
         opt("systemPromptTemplate", prompt_template()),
-        opt("botId", bot_id),
+        opt("agentId", agent_id),
         opt("allowAgentPromptSetup", Schema::Bool),
         opt("systemTask", Schema::Enum(&["generate_agent_prompt"])),
         opt(
@@ -1679,12 +1677,12 @@ mod tests {
     fn base_envelope() -> Value {
         json!({
             "v": 1,
-            "agentId": "agent-1",
+            "userId": "agent-1",
             "interfaceId": "system",
             "prompt": "regenerate prompt",
             "generationId": "gen-1",
             "queuedAt": "2026-12-24T12:00:00.000Z",
-            "botId": "bot-1",
+            "agentId": "bot-1",
             "systemTask": "generate_agent_prompt",
         })
     }
@@ -1718,9 +1716,9 @@ mod tests {
         assert!(err.starts_with("interfaceId:"), "unexpected error: {err}");
 
         let mut missing_bot = base_envelope();
-        missing_bot.as_object_mut().unwrap().remove("botId");
+        missing_bot.as_object_mut().unwrap().remove("agentId");
         let err = validate_envelope(&missing_bot, &default_route()).unwrap_err();
-        assert!(err.starts_with("botId:"), "unexpected error: {err}");
+        assert!(err.starts_with("agentId:"), "unexpected error: {err}");
 
         let mut setup_true = base_envelope();
         setup_true["allowAgentPromptSetup"] = json!(true);
@@ -1738,14 +1736,14 @@ mod tests {
     #[test]
     fn prepare_envelope_serializes_system_task() {
         let env = prepare_envelope(
-            &AgentIdentity {
-                agent_id: "agent-1".into(),
-                agent_name: None,
+            &UserIdentity {
+                user_id: "agent-1".into(),
+                user_name: None,
             },
             PrepareEnvelopeInput {
                 prompt: "regenerate".into(),
                 interface_id: Some(SYSTEM_INTERFACE_ID.into()),
-                bot_id: Some("bot-1".into()),
+                agent_id: Some("bot-1".into()),
                 allow_agent_prompt_setup: Some(false),
                 system_task: Some(SystemTask::GenerateAgentPrompt),
                 ..Default::default()
