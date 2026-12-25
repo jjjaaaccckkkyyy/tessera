@@ -7,22 +7,36 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use aws_sdk_dynamodb::types::{
+    AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType, TableStatus,
+};
 use axum::Router;
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use futures::StreamExt;
 use serde_json::json;
 use tessera_auth::{test_auth, test_id_token, test_token};
-use tessera_transport::Streams;
+use tessera_transport::{AllowedPushHosts, Http2BusConfig, Http2LiveBus, Streams};
 use tokio::sync::Notify;
 
 const BENCH_SCOPES: &str = "openid outlets:read outlets:write prompts:write";
 const BENCH_CLIENT_ID: &str = "sse-bench-client";
+const DEV_PUSH_SECRET: &str = "tessera-dev-live-push-secret";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum BenchMode {
+    #[default]
+    TrunkRedis,
+    SseGateway,
+}
 
 #[derive(Debug, Args)]
 pub struct SseBenchArgs {
+    /// Benchmark mode: legacy `tessera mcp` + Redis Pub/Sub or dedicated `tessera sse` + DynamoDB + HTTP/2 push.
+    #[arg(long, value_enum, default_value_t = BenchMode::TrunkRedis)]
+    pub mode: BenchMode,
     /// Number of concurrent SSE client connections to open.
     #[arg(long, default_value_t = 500)]
     pub connections: usize,
@@ -38,7 +52,13 @@ pub struct SseBenchArgs {
     /// Redis URI for trunk baseline (`tessera mcp` + Redis Streams/PubSub).
     #[arg(long, default_value = "redis://127.0.0.1:16382/31")]
     pub redis_uri: String,
-    /// Redis key prefix used for benchmark keys (cleaned up on exit).
+    /// DynamoDB endpoint override for `--mode sse-gateway` (LocalStack).
+    #[arg(long, default_value = "http://127.0.0.1:14566")]
+    pub dynamodb_endpoint: String,
+    /// Temporary DynamoDB table prefix for `--mode sse-gateway`.
+    #[arg(long, default_value = "bench-sse-")]
+    pub table_prefix: String,
+    /// Logical key prefix used for benchmark keys (cleaned up on exit).
     #[arg(long, default_value = "bench-sse:")]
     pub key_prefix: String,
     /// Path to prebuilt `tessera` binary (defaults to `target/debug/tessera`).
@@ -181,61 +201,181 @@ async fn run_async(root: &Path, args: SseBenchArgs) -> Result<()> {
         let _ = axum::serve(jwks_listener, jwks_router).await;
     });
 
-    let mcp_port = free_port()?;
-    let mcp_url = format!("http://127.0.0.1:{mcp_port}");
+    let server_port = free_port()?;
+    let server_url = format!("http://127.0.0.1:{server_port}");
     let jwks_url = format!("http://127.0.0.1:{jwks_port}/.well-known/jwks.json");
 
-    let mut cmd = Command::new(&bin);
-    cmd.args(["mcp"])
-        .env("MCP_SERVER_PORT", mcp_port.to_string())
-        .env("MCP_PUBLIC_URL", &mcp_url)
-        .env("OAUTH_ISSUER_URL", &issuer)
-        .env("OAUTH_AUDIENCE", &audience)
-        .env("OAUTH_JWKS_URL", &jwks_url)
-        .env(
-            "ENVELOPE_QUEUE_URL",
-            "http://127.0.0.1:14566/000000000000/bench-unused",
-        )
-        .env("RUN_SQS_S3_ENDPOINT_URL", "http://127.0.0.1:14566")
-        .env("AWS_REGION", "us-east-1")
-        .env("AWS_ACCESS_KEY_ID", "test")
-        .env("AWS_SECRET_ACCESS_KEY", "test")
-        .env("REDIS_URI", &args.redis_uri)
-        .env("REDIS_KEY_PREFIX", &args.key_prefix)
-        .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    let child = ChildDrop(cmd.spawn().context("spawning tessera mcp")?);
-    let server_pid = child.0.id();
+    let mut ddb_cleanup: Option<(aws_sdk_dynamodb::Client, String)> = None;
+    let mut bus_handle: Option<Http2LiveBus> = None;
+    let mut redis_con: Option<redis::aio::ConnectionManager> = None;
 
-    let http_client = reqwest::Client::builder()
-        .pool_max_idle_per_host(args.connections + 16)
-        .build()?;
+    let (child, server_pid, streams, mode_label) = match args.mode {
+        BenchMode::TrunkRedis => {
+            let mut cmd = Command::new(&bin);
+            cmd.args(["mcp"])
+                .env("MCP_SERVER_PORT", server_port.to_string())
+                .env("MCP_PUBLIC_URL", &server_url)
+                .env("OAUTH_ISSUER_URL", &issuer)
+                .env("OAUTH_AUDIENCE", &audience)
+                .env("OAUTH_JWKS_URL", &jwks_url)
+                .env(
+                    "ENVELOPE_QUEUE_URL",
+                    "http://127.0.0.1:14566/000000000000/bench-unused",
+                )
+                .env("RUN_SQS_S3_ENDPOINT_URL", &args.dynamodb_endpoint)
+                .env("AWS_REGION", "us-east-1")
+                .env("AWS_ACCESS_KEY_ID", "test")
+                .env("AWS_SECRET_ACCESS_KEY", "test")
+                .env("REDIS_URI", &args.redis_uri)
+                .env("REDIS_KEY_PREFIX", &args.key_prefix)
+                .env("RUST_LOG", "warn")
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit());
+            let child = ChildDrop(cmd.spawn().context("spawning tessera mcp")?);
+            let pid = child.0.id();
+            let redis_client =
+                redis::Client::open(args.redis_uri.as_str()).context("open redis client")?;
+            let con = redis_client
+                .get_connection_manager()
+                .await
+                .context("connect redis")?;
+            let streams = Streams::redis_with_pubsub(con.clone(), redis_client, &args.key_prefix);
+            redis_con = Some(con);
+            (child, pid, streams, "trunk-redis")
+        }
+        BenchMode::SseGateway => {
+            let table_name = format!(
+                "{}{}",
+                args.table_prefix,
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            );
+            let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .region("us-east-1")
+                .endpoint_url(&args.dynamodb_endpoint)
+                .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                    "test",
+                    "test",
+                    None,
+                    None,
+                    "sse-bench",
+                ))
+                .load()
+                .await;
+            let db = aws_sdk_dynamodb::Client::new(&sdk);
+            db.create_table()
+                .table_name(&table_name)
+                .billing_mode(BillingMode::PayPerRequest)
+                .attribute_definitions(
+                    AttributeDefinition::builder()
+                        .attribute_name("pk")
+                        .attribute_type(ScalarAttributeType::S)
+                        .build()?,
+                )
+                .attribute_definitions(
+                    AttributeDefinition::builder()
+                        .attribute_name("sk")
+                        .attribute_type(ScalarAttributeType::S)
+                        .build()?,
+                )
+                .key_schema(
+                    KeySchemaElement::builder()
+                        .attribute_name("pk")
+                        .key_type(KeyType::Hash)
+                        .build()?,
+                )
+                .key_schema(
+                    KeySchemaElement::builder()
+                        .attribute_name("sk")
+                        .key_type(KeyType::Range)
+                        .build()?,
+                )
+                .send()
+                .await
+                .with_context(|| format!("creating temp DynamoDB table {table_name}"))?;
+            ddb_cleanup = Some((db.clone(), table_name.clone()));
+
+            let wait_deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let status = db
+                    .describe_table()
+                    .table_name(&table_name)
+                    .send()
+                    .await?
+                    .table
+                    .and_then(|t| t.table_status);
+                if matches!(status, Some(TableStatus::Active)) {
+                    break;
+                }
+                if Instant::now() >= wait_deadline {
+                    bail!("timed out waiting for DynamoDB table {table_name} ACTIVE");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let push_port = free_port()?;
+            let mut cmd = Command::new(&bin);
+            cmd.args(["sse"])
+                .env("SSE_GATEWAY_PORT", server_port.to_string())
+                .env("LIVE_PUSH_PORT", push_port.to_string())
+                .env("SSE_PUBLIC_URL", &server_url)
+                .env("OAUTH_ISSUER_URL", &issuer)
+                .env("OAUTH_AUDIENCE", &audience)
+                .env("OAUTH_JWKS_URL", &jwks_url)
+                .env("CONTEXT_TABLE", &table_name)
+                .env("REDIS_KEY_PREFIX", &args.key_prefix)
+                .env("RUN_SQS_S3_ENDPOINT_URL", &args.dynamodb_endpoint)
+                .env("SSE_MAX_CONNECTIONS", "20000")
+                .env("SSE_DRAIN_WINDOW_MS", "0")
+                .env("AWS_REGION", "us-east-1")
+                .env("AWS_ACCESS_KEY_ID", "test")
+                .env("AWS_SECRET_ACCESS_KEY", "test")
+                .env("RUST_LOG", "warn")
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit());
+            let child = ChildDrop(cmd.spawn().context("spawning tessera sse")?);
+            let pid = child.0.id();
+
+            let bus_config = Http2BusConfig::new(DEV_PUSH_SECRET, AllowedPushHosts::loopback())?;
+            let (streams, bus) =
+                Streams::dynamodb_with_http2(db, &table_name, &args.key_prefix, bus_config)?;
+            bus_handle = Some(bus);
+            (child, pid, streams, "sse-gateway")
+        }
+    };
+
+    let run_result: Result<()> = async {
+        let http_client = reqwest::Client::builder()
+            .pool_max_idle_per_host(args.connections + 16)
+            .build()?;
     wait_ready(
         &http_client,
-        &format!("{mcp_url}/readyz"),
+        &format!("{server_url}/readyz"),
         Duration::from_secs(15),
     )
     .await?;
     let rss_idle_kib = sample_rss_kib(server_pid).unwrap_or(0);
 
-    let redis_client = redis::Client::open(args.redis_uri.as_str()).context("open redis client")?;
-    let mut con = redis_client
-        .get_connection_manager()
-        .await
-        .context("connect redis")?;
-    let streams = Streams::redis_with_pubsub(con.clone(), redis_client.clone(), &args.key_prefix);
-
+    let setup_sem = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut setup_tasks = Vec::with_capacity(args.connections);
+    for i in 0..args.connections {
+        let streams = streams.clone();
+        let sem = Arc::clone(&setup_sem);
+        setup_tasks.push(tokio::spawn(async move {
+            let _permit = sem.acquire().await.unwrap();
+            let user = format!("bench-u-{i}");
+            let outlet_id = streams
+                .ensure_for_user(&user, &user, BENCH_CLIENT_ID)
+                .await
+                .with_context(|| format!("ensure_for_user {user}"))?;
+            let access = test_token(&user, BENCH_CLIENT_ID, BENCH_SCOPES);
+            let id_tok = test_id_token(&user, BENCH_CLIENT_ID, Some(&user), None);
+            Ok::<_, anyhow::Error>((user, outlet_id, access, id_tok))
+        }));
+    }
     let mut outlets = Vec::with_capacity(args.connections);
     let mut tokens = Vec::with_capacity(args.connections);
-    for i in 0..args.connections {
-        let user = format!("bench-u-{i}");
-        let outlet_id = streams
-            .ensure_for_user(&user, &user, BENCH_CLIENT_ID)
-            .await
-            .with_context(|| format!("ensure_for_user {user}"))?;
-        let access = test_token(&user, BENCH_CLIENT_ID, BENCH_SCOPES);
-        let id_tok = test_id_token(&user, BENCH_CLIENT_ID, Some(&user), None);
+    for task in setup_tasks {
+        let (user, outlet_id, access, id_tok) = task.await??;
         outlets.push((user, outlet_id));
         tokens.push((access, id_tok));
     }
@@ -255,7 +395,7 @@ async fn run_async(root: &Path, args: SseBenchArgs) -> Result<()> {
     let mut readers = Vec::with_capacity(args.connections);
     for (access, id_tok) in tokens.iter().take(args.connections) {
         let client = http_client.clone();
-        let url = format!("{mcp_url}/v1/events");
+        let url = format!("{server_url}/v1/events");
         let (access, id_tok) = (access.clone(), id_tok.clone());
         let connect_sem = Arc::clone(&connect_sem);
         let connected = Arc::clone(&connected);
@@ -348,18 +488,24 @@ async fn run_async(root: &Path, args: SseBenchArgs) -> Result<()> {
     let failed_count = failed_connect.load(Ordering::Relaxed);
     let rss_conn_kib = sample_rss_kib(server_pid).unwrap_or(0);
 
-    let cmdstats_before: String = redis::cmd("INFO")
-        .arg("commandstats")
-        .query_async(&mut con)
-        .await
-        .unwrap_or_default();
-    let client_list: String = redis::cmd("CLIENT")
-        .arg("LIST")
-        .query_async(&mut con)
-        .await
-        .unwrap_or_default();
-    let pubsub_clients = count_pubsub_clients(&client_list);
-    let before_map = parse_commandstats(&cmdstats_before);
+    let (pubsub_clients, before_map) = if let Some(con) = redis_con.as_mut() {
+        let cmdstats_before: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(con)
+            .await
+            .unwrap_or_default();
+        let client_list: String = redis::cmd("CLIENT")
+            .arg("LIST")
+            .query_async(con)
+            .await
+            .unwrap_or_default();
+        (
+            count_pubsub_clients(&client_list),
+            parse_commandstats(&cmdstats_before),
+        )
+    } else {
+        (0, BTreeMap::new())
+    };
 
     let t_start = Instant::now();
     let deltas_sent = Arc::new(AtomicUsize::new(0));
@@ -406,18 +552,19 @@ async fn run_async(root: &Path, args: SseBenchArgs) -> Result<()> {
 
     let _ = tokio::time::timeout(Duration::from_secs(10), done_notify.notified()).await;
     let elapsed = t_start.elapsed();
-    let cmdstats_after: String = redis::cmd("INFO")
-        .arg("commandstats")
-        .query_async(&mut con)
-        .await
-        .unwrap_or_default();
-    let after_map = parse_commandstats(&cmdstats_after);
-
     let mut cmd_deltas = BTreeMap::new();
-    for (cmd, after_val) in after_map {
-        let before_val = before_map.get(&cmd).copied().unwrap_or(0);
-        if after_val > before_val {
-            cmd_deltas.insert(cmd, after_val - before_val);
+    if let Some(con) = redis_con.as_mut() {
+        let cmdstats_after: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async(con)
+            .await
+            .unwrap_or_default();
+        let after_map = parse_commandstats(&cmdstats_after);
+        for (cmd, after_val) in after_map {
+            let before_val = before_map.get(&cmd).copied().unwrap_or(0);
+            if after_val > before_val {
+                cmd_deltas.insert(cmd, after_val - before_val);
+            }
         }
     }
 
@@ -439,7 +586,7 @@ async fn run_async(root: &Path, args: SseBenchArgs) -> Result<()> {
     };
 
     let report = json!({
-        "mode": "trunk-redis",
+        "mode": mode_label,
         "connections_requested": args.connections,
         "connections_ok": connected_count,
         "connections_failed": failed_count,
@@ -464,28 +611,39 @@ async fn run_async(root: &Path, args: SseBenchArgs) -> Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
 
-    // Clean up benchmark keys.
-    let pattern = format!("{}*", args.key_prefix);
-    let keys: Vec<String> = redis::cmd("KEYS")
-        .arg(&pattern)
-        .query_async(&mut con)
-        .await
-        .unwrap_or_default();
-    if !keys.is_empty() {
-        let _: () = redis::cmd("DEL")
-            .arg(&keys)
-            .query_async(&mut con)
-            .await
-            .unwrap_or(());
-    }
-
-    drop(child);
-    jwks_task.abort();
-
     if failed_count > 0 || replies < expected_replies {
         bail!(
             "benchmark failed: failed_connect={failed_count}, replies={replies}/{expected_replies}"
         );
     }
     Ok(())
+    }
+    .await;
+
+    // Clean up benchmark resources even if the run errored.
+    if let Some(bus) = bus_handle {
+        bus.shutdown();
+    }
+    if let Some(con) = redis_con.as_mut() {
+        let pattern = format!("{}*", args.key_prefix);
+        let keys: Vec<String> = redis::cmd("KEYS")
+            .arg(&pattern)
+            .query_async(con)
+            .await
+            .unwrap_or_default();
+        if !keys.is_empty() {
+            let _: () = redis::cmd("DEL")
+                .arg(&keys)
+                .query_async(con)
+                .await
+                .unwrap_or(());
+        }
+    }
+    drop(child);
+    if let Some((db, table_name)) = ddb_cleanup {
+        let _ = db.delete_table().table_name(table_name).send().await;
+    }
+    jwks_task.abort();
+
+    run_result
 }

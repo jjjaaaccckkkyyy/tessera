@@ -1,0 +1,37 @@
+[package]
+name = "tessera-sse-gateway"
+description = "Dedicated HTTP/1.1 + HTTP/2 SSE gateway backed by DynamoDB replay and Direct Rust HTTP/2 live push"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-stream.workspace = true
+aws-config.workspace = true
+aws-sdk-dynamodb.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tessera-auth.workspace = true
+tessera-core.workspace = true
+tessera-observability.workspace = true
+tessera-transport.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+futures.workspace = true
+log.workspace = true
+p256.workspace = true
+reqwest.workspace = true
+tessera-auth = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true

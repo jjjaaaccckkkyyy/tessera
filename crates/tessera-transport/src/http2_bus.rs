@@ -30,7 +30,7 @@ pub const DEFAULT_ROUTE_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 360
 pub const DEFAULT_ROUTE_TTL_SECS: u64 = 24 * 3600;
 pub const DEFAULT_PUSH_QUEUE_CAPACITY: usize = 4096;
 
-const BROADCAST_CAPACITY: usize = 256;
+const BROADCAST_CAPACITY: usize = 64;
 const WAKE_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(150)];
 
 /// Wire payload accepted by `POST /internal/live/push`.

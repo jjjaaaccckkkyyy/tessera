@@ -1,4 +1,4 @@
-//! Stateless inbound MCP Streamable HTTP (`POST /mcp`) + canonical per-agent SSE routes.
+//! Stateless inbound MCP Streamable HTTP (`POST /mcp`) server.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use crate::config::InferenceAdmission;
 use crate::intake::{Inlet, InletOutcome, Owners, Push};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
@@ -121,10 +121,7 @@ fn build_router_inner<I: Inlet>(
     if start_scheduler && let Some(ws) = workspace {
         spawn_routine_scheduler(Arc::clone(&state), ws, shutdown);
     }
-    let router = Router::new()
-        .route("/mcp", post(mcp_post::<I>))
-        .route("/v1/events", get(canonical_events::<I>))
-        .route("/v1/outlets/{outlet_id}/events", get(outlet_events::<I>));
+    let router = Router::new().route("/mcp", post(mcp_post::<I>));
     let router = if state.workspace.is_some() {
         router.merge(workspace_routes::<I>())
     } else {
@@ -371,49 +368,6 @@ fn accepts_sse(headers: &HeaderMap) -> bool {
         })
 }
 
-fn parse_stream_cursor(headers: &HeaderMap) -> Result<String, Box<Response>> {
-    let mut ids = headers.get_all("last-event-id").iter();
-    let Some(raw) = ids.next() else {
-        return Ok("0-0".to_owned());
-    };
-    let Ok(raw) = raw.to_str() else {
-        return Err(Box::new(bad_request_json("invalid Last-Event-ID")));
-    };
-    let Some((ms, seq)) = raw.split_once('-') else {
-        return Err(Box::new(bad_request_json("invalid Last-Event-ID")));
-    };
-    if ids.next().is_some()
-        || [ms, seq]
-            .iter()
-            .any(|v| v.parse::<u64>().ok().is_none_or(|n| n.to_string() != *v))
-    {
-        return Err(Box::new(bad_request_json("invalid Last-Event-ID")));
-    }
-    Ok(raw.to_owned())
-}
-
-fn remaining_until_expiry(expires_epoch_secs: u64) -> Duration {
-    let now_ms = Utc::now().timestamp_millis();
-    let exp_ms = i128::from(expires_epoch_secs) * 1000;
-    let remaining_ms = exp_ms - i128::from(now_ms);
-    if remaining_ms <= 0 {
-        Duration::ZERO
-    } else {
-        Duration::from_millis(remaining_ms.min(i128::from(u64::MAX)) as u64)
-    }
-}
-
-async fn wait_for_expiry(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(ts) => tokio::time::sleep_until(ts).await,
-        None => std::future::pending::<()>().await,
-    }
-}
-
-fn is_expired(expires_epoch_secs: u64) -> bool {
-    Utc::now().timestamp() as u64 >= expires_epoch_secs
-}
-
 pub(crate) fn event_generation_id(payload: &Value) -> Option<&str> {
     payload.get("generationId").and_then(Value::as_str)
 }
@@ -617,107 +571,6 @@ async fn mcp_post<I: Inlet>(
     }
 }
 
-/// Canonical per-agent SSE endpoint: resolves/refreshes the owner's stable
-/// `Streams::ensure_for_user` outlet and streams deltas, `plan`, and `reply`
-/// events across generations, closing cleanly at `min(access_token.exp, id_token.exp)`.
-async fn canonical_events<I: Inlet>(
-    State(state): State<Arc<AppState<I>>>,
-    headers: HeaderMap,
-) -> Response {
-    let identity = match authenticate(&state, &headers).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
-    if !identity.principal.has_scope("outlets:read") {
-        return forbidden_json("missing scope outlets:read");
-    }
-    let after = match parse_stream_cursor(&headers) {
-        Ok(c) => c,
-        Err(resp) => return *resp,
-    };
-    let outlet_id = match state
-        .deps
-        .streams
-        .ensure_for_user(
-            &identity.user_id,
-            &identity.principal.sub,
-            &identity.principal.client_id,
-        )
-        .await
-    {
-        Ok(id) => id,
-        Err(error) => {
-            log::warn!(
-                error:%,
-                user_id:% = identity.user_id;
-                "failed to ensure canonical outlet stream"
-            );
-            return service_unavailable();
-        }
-    };
-    let mut resp = stream_outlet_sse(
-        state.deps.streams.clone(),
-        outlet_id.clone(),
-        after,
-        identity.effective_exp(),
-        state.deps.shutdown.clone(),
-    )
-    .await;
-    if let Ok(hv) = HeaderValue::from_str(&outlet_id) {
-        resp.headers_mut()
-            .insert(HeaderName::from_static("x-outlet-id"), hv);
-    }
-    resp
-}
-
-async fn outlet_events<I: Inlet>(
-    State(state): State<Arc<AppState<I>>>,
-    Path(outlet_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    let identity = match authenticate(&state, &headers).await {
-        Ok(id) => id,
-        Err(resp) => return *resp,
-    };
-    if !identity.principal.has_scope("outlets:read") {
-        return forbidden_json("missing scope outlets:read");
-    }
-    let after = match parse_stream_cursor(&headers) {
-        Ok(c) => c,
-        Err(resp) => return *resp,
-    };
-    match state
-        .deps
-        .streams
-        .agent(
-            &outlet_id,
-            &identity.principal.sub,
-            &identity.principal.client_id,
-        )
-        .await
-    {
-        Ok(Some(registered_agent)) if registered_agent == identity.user_id => {}
-        Ok(Some(_)) | Ok(None) => return forbidden_json("outlet not owned by principal"),
-        Err(error) => {
-            log::warn!(
-                error:%,
-                outlet_id:% = outlet_id,
-                user_id:% = identity.user_id;
-                "failed to check outlet ownership"
-            );
-            return service_unavailable();
-        }
-    }
-    stream_outlet_sse(
-        state.deps.streams.clone(),
-        outlet_id,
-        after,
-        identity.effective_exp(),
-        state.deps.shutdown.clone(),
-    )
-    .await
-}
-
 pub(crate) async fn subscribe_or_fallback(
     streams: &Streams,
     outlet_id: &str,
@@ -742,91 +595,6 @@ pub(crate) fn fallback_poll_delay(base_ms: u64, jitter_ms: u64) -> Duration {
         (uuid::Uuid::new_v4().as_u128() as u64) % jitter_ms
     };
     Duration::from_millis(base_ms + jitter)
-}
-
-async fn stream_outlet_sse(
-    streams: Streams,
-    outlet_id: String,
-    after: String,
-    expires: u64,
-    shutdown: CancellationToken,
-) -> Response {
-    // Subscribe BEFORE reading durable history so zero live signals or fast writes are missed.
-    let sub = subscribe_or_fallback(&streams, &outlet_id).await;
-    stream_outlet_sse_with_sub(streams, sub, outlet_id, after, expires, shutdown)
-}
-
-fn stream_outlet_sse_with_sub(
-    streams: Streams,
-    mut sub: tessera_transport::LiveSubscription,
-    outlet_id: String,
-    after: String,
-    expires: u64,
-    shutdown: CancellationToken,
-) -> Response {
-    let expiry_deadline = tokio::time::Instant::now().checked_add(remaining_until_expiry(expires));
-    let events = async_stream::stream! {
-        let mut after = after;
-        'outer: loop {
-            if shutdown.is_cancelled() || is_expired(expires) {
-                break;
-            }
-            loop {
-                let Ok(batch) = streams.read(&outlet_id, &after).await else {
-                    break 'outer;
-                };
-                if batch.is_empty() {
-                    break;
-                }
-                for event in batch {
-                    after = event.id;
-                    yield Ok::<_, Infallible>(
-                        Event::default()
-                            .id(&after)
-                            .event(event.kind)
-                            .data(event.payload.to_string()),
-                    );
-                }
-            }
-            loop {
-                if shutdown.is_cancelled() || is_expired(expires) {
-                    break 'outer;
-                }
-                if sub.is_live() {
-                    tokio::select! {
-                        biased;
-                        () = shutdown.cancelled() => break 'outer,
-                        () = wait_for_expiry(expiry_deadline) => break 'outer,
-                        sig = sub.recv() => match sig {
-                            Some(LiveSignal::DurableWake { .. }) | None => break,
-                            Some(LiveSignal::Delta { generation_id, kind, text }) => {
-                                yield Ok::<_, Infallible>(
-                                    Event::default()
-                                        .event(kind)
-                                        .data(json!({"generationId": generation_id, "text": text}).to_string()),
-                                );
-                            }
-                        },
-                    }
-                } else {
-                    tokio::select! {
-                        biased;
-                        () = shutdown.cancelled() => break 'outer,
-                        () = wait_for_expiry(expiry_deadline) => break 'outer,
-                        _ = tokio::time::sleep(fallback_poll_delay(250, 50)) => break,
-                    }
-                }
-            }
-        }
-    };
-    (
-        [
-            ("x-accel-buffering", "no"),
-            ("cache-control", "private, no-store"),
-        ],
-        Sse::new(events).keep_alive(KeepAlive::default()),
-    )
-        .into_response()
 }
 
 async fn handle_resource_list<I: Inlet>(
@@ -1656,60 +1424,4 @@ pub(crate) fn service_unavailable() -> Response {
         Json(json!({"error": "service unavailable"})),
     )
         .into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures::StreamExt as _;
-
-    #[tokio::test(start_paused = true)]
-    async fn stream_outlet_sse_with_non_live_sub_delivers_reply_via_bounded_polling() {
-        let streams = Streams::memory();
-        let outlet_id = streams
-            .register("alice", "alice", "mcp-client")
-            .await
-            .unwrap();
-        let expires = chrono::Utc::now().timestamp().max(0) as u64 + 300;
-        let shutdown = CancellationToken::new();
-
-        let resp = stream_outlet_sse_with_sub(
-            streams.clone(),
-            tessera_transport::LiveSubscription::none(),
-            outlet_id.clone(),
-            "0-0".to_owned(),
-            expires,
-            shutdown.clone(),
-        );
-        let mut body = resp.into_body().into_data_stream();
-        let mut next_fut = std::pin::pin!(body.next());
-
-        // Advance past the initial read and first jittered fallback poll window (250..=299ms).
-        tokio::task::yield_now().await;
-        tokio::select! {
-            item = &mut next_fut => panic!("unexpected SSE frame before reply: {item:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(320)) => {}
-        }
-
-        streams
-            .publish(
-                &outlet_id,
-                "alice",
-                "gen-fallback-1",
-                "reply",
-                &json!({"generationId": "gen-fallback-1", "outcome": "delivered", "replyText": "polled-ok"}),
-            )
-            .await
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(320)).await;
-        let chunk = next_fut
-            .await
-            .expect("expected polled SSE stream item")
-            .expect("SSE body error");
-        let text = std::str::from_utf8(&chunk).unwrap();
-        assert!(text.contains("event: reply"), "got: {text}");
-        assert!(text.contains("\"replyText\":\"polled-ok\""), "got: {text}");
-        shutdown.cancel();
-    }
 }

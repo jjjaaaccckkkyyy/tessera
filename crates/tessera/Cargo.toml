@@ -27,6 +27,7 @@ tessera-generation.workspace = true
 tessera-observability.workspace = true
 tessera-http.workspace = true
 tessera-mcp-server.workspace = true
+tessera-sse-gateway.workspace = true
 tessera-internal-mcp.workspace = true
 tessera-worker.workspace = true
 anyhow.workspace = true

@@ -8,6 +8,9 @@ mod migrations;
 mod rings;
 
 use std::fmt;
+use std::net::IpAddr;
+
+use tessera_transport::AllowedPushHosts;
 
 use crate::envelope::{
     InferencePolicy, https_or_loopback_http, missing_route_credential, openrouter_only,
@@ -33,6 +36,8 @@ use rings::{
 };
 
 pub const DEFAULT_WORKER_HEALTH_PORT: u16 = 8092;
+pub const DEFAULT_LIVE_PUSH_ALLOWED_HOSTS: &str = "127.0.0.1,::1,localhost";
+pub const DEFAULT_DEV_LIVE_PUSH_SECRET: &str = "tessera-dev-live-push-secret";
 /// Db 24 on the shared dev server; dbs 0..=23 belong to other projects.
 pub const DEV_REDIS_URI: &str = "redis://:password@localhost:6382/24";
 pub use tessera_core::types::{
@@ -162,6 +167,21 @@ pub struct RedisConfig {
     pub key_prefix: String,
 }
 
+#[derive(Clone)]
+pub struct LivePushConfig {
+    pub secret: String,
+    pub allowed_hosts: AllowedPushHosts,
+}
+
+impl fmt::Debug for LivePushConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LivePushConfig")
+            .field("secret", &"<redacted>")
+            .field("allowed_hosts", &self.allowed_hosts)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SqsConfig {
     pub queue_url: String,
@@ -191,6 +211,7 @@ pub struct WorkerConfig {
     pub health_port: u16,
     pub context_table: String,
     pub redis: RedisConfig,
+    pub live_push: LivePushConfig,
     pub sqs: SqsConfig,
     pub inference: InferenceConfig,
     pub search: crate::generation::SearchConfig,
@@ -468,12 +489,29 @@ impl WorkerConfig {
             }
             None => None,
         };
+        let live_push_allowed_hosts = AllowedPushHosts::parse_csv(&args.live_push_allowed_hosts)
+            .map_err(|err| invalid(format!("invalid LIVE_PUSH_ALLOWED_HOSTS: {err}")))?;
+        let live_push_secret = match present(&args.live_push_secret) {
+            Some(secret) => secret.trim().to_owned(),
+            None if allowlist_is_loopback_only(&args.live_push_allowed_hosts) => {
+                DEFAULT_DEV_LIVE_PUSH_SECRET.to_owned()
+            }
+            None => {
+                return Err(ConfigError::Missing(
+                    "LIVE_PUSH_SECRET is required when LIVE_PUSH_ALLOWED_HOSTS contains non-loopback entries".into(),
+                ));
+            }
+        };
         Ok(Self {
             health_port: args.health_port,
             context_table,
             redis: RedisConfig {
                 uri: args.redis_uri.clone(),
                 key_prefix: args.redis_key_prefix.clone(),
+            },
+            live_push: LivePushConfig {
+                secret: live_push_secret,
+                allowed_hosts: live_push_allowed_hosts,
             },
             sqs: SqsConfig {
                 queue_url,
@@ -527,6 +565,23 @@ impl WorkerConfig {
             mcp: parse_mcp(args)?,
         })
     }
+}
+
+fn allowlist_is_loopback_only(csv: &str) -> bool {
+    let mut saw_any = false;
+    for part in csv.split(',') {
+        let entry = part.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        let is_loopback =
+            entry == "localhost" || entry.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            return false;
+        }
+    }
+    saw_any
 }
 
 fn parse_callback(args: &WorkerArgs) -> Result<Option<CallbackServiceConfig>, ConfigError> {

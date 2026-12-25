@@ -1,5 +1,4 @@
-//! OAuth/OIDC-protected stateless inbound MCP Streamable HTTP server (`POST /mcp`)
-//! and canonical per-agent SSE gateway (`GET /v1/events`, `GET /v1/outlets/{outlet_id}/events`).
+//! OAuth/OIDC-protected stateless inbound MCP Streamable HTTP server (`POST /mcp`).
 //!
 //! Verifies Bearer access tokens and `X-Id-Token` OIDC identity tokens statelessly via
 //! public JWKS (`tessera_auth::JwtVerifier::authenticate_identity`), holds zero private

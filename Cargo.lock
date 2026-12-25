@@ -4221,6 +4221,7 @@ dependencies = [
  "tessera-mcp-server",
  "tessera-observability",
  "tessera-queue",
+ "tessera-sse-gateway",
  "tessera-store",
  "tessera-tools",
  "tessera-transport",
@@ -4466,6 +4467,35 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "tessera-sse-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "aws-config",
+ "aws-sdk-dynamodb",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures",
+ "log",
+ "p256 0.13.2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tessera-auth",
+ "tessera-core",
+ "tessera-observability",
+ "tessera-transport",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -5453,6 +5483,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-config",
+ "aws-sdk-dynamodb",
  "axum",
  "clap",
  "dotenvy",

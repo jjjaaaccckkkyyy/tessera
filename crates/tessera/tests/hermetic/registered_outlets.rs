@@ -16,6 +16,7 @@ use tessera::config::{WorkerConfig, inference_admission};
 use tessera::intake::{Inlet, InletOutcome, Owners, Push};
 use tessera_auth::{JwtVerifier, test_auth, test_id_token, test_token};
 use tessera_mcp_server::server::{McpServerDeps, build_router};
+use tessera_sse_gateway::{SseGatewayDeps, build_router as build_sse_router};
 use tessera_transport::Streams;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
@@ -41,7 +42,7 @@ impl Inlet for Queue {
     }
 }
 
-fn setup() -> (Router, Streams, CancellationToken) {
+fn setup() -> (Router, Router, Streams, CancellationToken) {
     let cli = Cli::parse_from([
         "tessera",
         "worker",
@@ -63,11 +64,11 @@ fn setup() -> (Router, Streams, CancellationToken) {
         &auth.jwks_json(),
     )
     .unwrap();
-    let app = build_router(McpServerDeps {
+    let mcp_app = build_router(McpServerDeps {
         public_url: auth.origin().to_owned(),
         oauth_issuer_url: auth.issuer().to_owned(),
         allowed_origins: vec![auth.origin().to_owned()],
-        verifier,
+        verifier: verifier.clone(),
         owners: Owners::memory(),
         streams: streams.clone(),
         inlet: Queue,
@@ -77,7 +78,17 @@ fn setup() -> (Router, Streams, CancellationToken) {
         readiness: None,
         shutdown: shutdown.clone(),
     });
-    (app, streams, shutdown)
+    let sse_app = build_sse_router(SseGatewayDeps {
+        public_url: auth.origin().to_owned(),
+        oauth_issuer_url: auth.issuer().to_owned(),
+        allowed_origins: vec![auth.origin().to_owned()],
+        verifier,
+        streams: streams.clone(),
+        max_connections: 64,
+        drain_window: Duration::ZERO,
+        shutdown: shutdown.clone(),
+    });
+    (mcp_app, sse_app, streams, shutdown)
 }
 
 async fn call_tool(
@@ -108,13 +119,13 @@ async fn call_tool(
 
 #[tokio::test]
 async fn mcp_enforces_subject_and_client_ownership_on_generation_and_outlets() {
-    let (app, _, _) = setup();
+    let (mcp_app, sse_app, _, _) = setup();
     let owner_access = test_token("one", "tessera-web", SCOPES);
     let owner_id = test_id_token("one", "tessera-web", Some("Owner"), None);
 
     // Owner submits generation "sample" via send_prompt.
     let resp = call_tool(
-        &app,
+        &mcp_app,
         &owner_access,
         &owner_id,
         "send_prompt",
@@ -140,7 +151,7 @@ async fn mcp_enforces_subject_and_client_ownership_on_generation_and_outlets() {
         let other_access = test_token(sub, client, SCOPES);
         let other_id = test_id_token(sub, client, Some("Other"), None);
         let hijack = call_tool(
-            &app,
+            &mcp_app,
             &other_access,
             &other_id,
             "send_prompt",
@@ -154,7 +165,7 @@ async fn mcp_enforces_subject_and_client_ownership_on_generation_and_outlets() {
         assert_eq!(hijack.status(), StatusCode::FORBIDDEN, "{sub}/{client}");
 
         let steer = call_tool(
-            &app,
+            &mcp_app,
             &other_access,
             &other_id,
             "steer_generation",
@@ -163,7 +174,7 @@ async fn mcp_enforces_subject_and_client_ownership_on_generation_and_outlets() {
         .await;
         assert_eq!(steer.status(), StatusCode::FORBIDDEN, "{sub}/{client}");
 
-        let outlet_resp = app
+        let outlet_resp = sse_app
             .clone()
             .oneshot(
                 Request::get(&outlet_events)
@@ -184,7 +195,8 @@ async fn mcp_enforces_subject_and_client_ownership_on_generation_and_outlets() {
     // Limited scope cannot read outlets or send prompts.
     let limited_access = test_token("one", "tessera-web", "openid tasks:read");
     assert_eq!(
-        app.clone()
+        sse_app
+            .clone()
             .oneshot(
                 Request::get("/v1/events")
                     .header(header::AUTHORIZATION, format!("Bearer {limited_access}"))
@@ -199,7 +211,7 @@ async fn mcp_enforces_subject_and_client_ownership_on_generation_and_outlets() {
     );
     assert_eq!(
         call_tool(
-            &app,
+            &mcp_app,
             &limited_access,
             &owner_id,
             "send_prompt",
@@ -213,7 +225,7 @@ async fn mcp_enforces_subject_and_client_ownership_on_generation_and_outlets() {
 
 #[tokio::test]
 async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
-    let (app, streams, shutdown) = setup();
+    let (_mcp_app, sse_app, streams, shutdown) = setup();
     let access = test_token("one", "tessera-web", SCOPES);
     let id_token = test_id_token("one", "tessera-web", Some("One"), None);
     let outlet_id = streams
@@ -228,7 +240,7 @@ async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
             .header("last-event-id", cursor)
             .body(Body::empty())
             .unwrap();
-        app.clone().oneshot(req)
+        sse_app.clone().oneshot(req)
     };
     assert_eq!(open("bad").await.unwrap().status(), StatusCode::BAD_REQUEST);
 
@@ -286,6 +298,16 @@ async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
     );
 
     shutdown.cancel();
+    let drain_frame = tokio::time::timeout(Duration::from_secs(1), resumed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let drain_text = std::str::from_utf8(&drain_frame).unwrap();
+    assert!(
+        drain_text.contains("retry:"),
+        "expected graceful drain retry frame, got: {drain_text}"
+    );
     assert!(
         tokio::time::timeout(Duration::from_secs(1), resumed.next())
             .await
@@ -296,12 +318,12 @@ async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
 
 #[tokio::test]
 async fn no_shared_key_or_query_token_can_open_an_outlet() {
-    let (app, _, _) = setup();
+    let (_mcp_app, sse_app, _, _) = setup();
     let req = Request::get("/v1/events?access_token=bad")
         .header("x-api-key", "retired")
         .body(Body::empty())
         .unwrap();
-    let response = app.clone().oneshot(req).await.unwrap();
+    let response = sse_app.clone().oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(response.headers()["connection"], "close");
 }

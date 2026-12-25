@@ -425,17 +425,11 @@ async fn dual_token_rejection_matrix_applies_to_mcp_and_sse_routes() {
         cookie,
     } in cases
     {
-        let routes = [
-            Request::post("/mcp")
-                .body(Body::from(
-                    json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
-                ))
-                .unwrap(),
-            Request::get("/v1/events").body(Body::empty()).unwrap(),
-            Request::get("/v1/outlets/some-outlet/events")
-                .body(Body::empty())
-                .unwrap(),
-        ];
+        let routes = [Request::post("/mcp")
+            .body(Body::from(
+                json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+            ))
+            .unwrap()];
         for mut req in routes {
             let uri = req.uri().path().to_owned();
             if let Some(a) = &authz {
@@ -456,19 +450,36 @@ async fn dual_token_rejection_matrix_applies_to_mcp_and_sse_routes() {
     // Also verify `test_expired_id_token` helper rejects against `test_auth()` verifier.
     let (default_app, _, _, _, _) = setup();
     let expired_resp = default_app
+        .clone()
         .oneshot(
-            Request::get("/v1/events")
+            Request::post("/mcp")
                 .header(
                     header::AUTHORIZATION,
                     format!("Bearer {}", test_token("alice", "mcp-client", SCOPES)),
                 )
                 .header("x-id-token", test_expired_id_token("alice", "mcp-client"))
-                .body(Body::empty())
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_unauthorized_with_www_auth(&expired_resp, "test_expired_id_token");
+
+    // SSE routes moved to dedicated `tessera-sse-gateway`.
+    for path in ["/v1/events", "/v1/outlets/some-outlet/events"] {
+        let resp = default_app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{path} must be 404 on MCP server"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1245,36 +1256,14 @@ async fn steer_generation_enforces_ownership_and_list_tasks_uses_verified_agent(
 }
 
 #[tokio::test]
-async fn canonical_events_receives_send_prompt_replies_and_replays_last_event_id() {
+async fn send_prompt_resolves_canonical_and_explicit_outlets_and_enforces_ownership() {
     let (app, streams, _owners, _captured, _auth) = setup();
-    // Only outlets:read is required for GET /v1/events (not outlets:write).
-    let read_only_access = test_token("alice", "mcp-client", "openid outlets:read");
     let full_access = test_token("alice", "mcp-client", SCOPES);
     let id_tok = test_id_token("alice", "mcp-client", Some("Alice"), None);
-
-    let sse_resp = app
-        .clone()
-        .oneshot(
-            Request::get("/v1/events")
-                .header(header::AUTHORIZATION, format!("Bearer {read_only_access}"))
-                .header("x-id-token", &id_tok)
-                .body(Body::empty())
-                .unwrap(),
-        )
+    let outlet_id = streams
+        .ensure_for_user("alice", "alice", "mcp-client")
         .await
         .unwrap();
-    assert_eq!(sse_resp.status(), StatusCode::OK);
-    let outlet_id = sse_resp.headers()["x-outlet-id"]
-        .to_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        outlet_id,
-        streams
-            .ensure_for_user("alice", "alice", "mcp-client")
-            .await
-            .unwrap()
-    );
 
     // Trigger send_prompt WITHOUT passing outletId.
     let send = app
@@ -1312,87 +1301,6 @@ async fn canonical_events_receives_send_prompt_replies_and_replays_last_event_id
         send_json["result"]["structuredContent"]["eventsUrl"],
         "/v1/events"
     );
-
-    let mut sse = sse_resp.into_body().into_data_stream();
-    let mut collected = String::new();
-    while let Ok(Some(Ok(chunk))) = tokio::time::timeout(Duration::from_secs(2), sse.next()).await {
-        collected.push_str(std::str::from_utf8(&chunk).unwrap());
-        if collected.contains("\"replyText\":\"chunk-1 chunk-2\"") {
-            break;
-        }
-    }
-    assert!(
-        collected.contains("\"generationId\":\"gen-canon-1\"")
-            && collected.contains("chunk-1 ")
-            && collected.contains("thinking step")
-            && collected.contains("chunk-1 chunk-2"),
-        "expected delta, plan, and reply on GET /v1/events, got: {collected}"
-    );
-
-    // Publish a second generation reply, then reconnect with Last-Event-ID of the first durable reply.
-    // The ephemeral plan event must not be persisted or replayed.
-    let first_events = streams.read(&outlet_id, "0-0").await.unwrap();
-    assert_eq!(first_events.len(), 1);
-    assert_eq!(first_events[0].kind, "reply");
-    let first_reply_id = first_events[0].id.clone();
-    streams
-        .publish(
-            &outlet_id,
-            "alice",
-            "gen-canon-2",
-            "reply",
-            &json!({"generationId": "gen-canon-2", "outcome": "delivered", "replyText": "second"}),
-        )
-        .await
-        .unwrap();
-
-    let replay_resp = app
-        .clone()
-        .oneshot(
-            Request::get("/v1/events")
-                .header(header::AUTHORIZATION, format!("Bearer {read_only_access}"))
-                .header("x-id-token", &id_tok)
-                .header("last-event-id", &first_reply_id)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(replay_resp.status(), StatusCode::OK);
-    let mut replay_stream = replay_resp.into_body().into_data_stream();
-    let mut replayed = String::new();
-    while let Ok(Some(Ok(chunk))) =
-        tokio::time::timeout(Duration::from_millis(500), replay_stream.next()).await
-    {
-        replayed.push_str(std::str::from_utf8(&chunk).unwrap());
-        if replayed.contains("gen-canon-2") {
-            break;
-        }
-    }
-    assert!(
-        !replayed.contains("thinking step") && !replayed.contains("gen-canon-1"),
-        "Last-Event-ID replay must skip ephemeral plans and earlier replies, got: {replayed}"
-    );
-    assert!(
-        replayed.contains("gen-canon-2"),
-        "expected replay of gen-canon-2 reply, got: {replayed}"
-    );
-
-    // Explicit GET /v1/outlets/{outlet_id}/events rejects another user with 403.
-    let bob_access = test_token("bob", "mcp-client", "openid outlets:read");
-    let bob_id = test_id_token("bob", "mcp-client", Some("Bob"), None);
-    let bob_probe = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/v1/outlets/{outlet_id}/events"))
-                .header(header::AUTHORIZATION, format!("Bearer {bob_access}"))
-                .header("x-id-token", &bob_id)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(bob_probe.status(), StatusCode::FORBIDDEN);
 
     // Explicit outletId owned by Alice works and returns /v1/outlets/{outlet_id}/events.
     let custom_outlet = streams
@@ -1466,13 +1374,12 @@ async fn canonical_events_receives_send_prompt_replies_and_replays_last_event_id
 }
 
 #[tokio::test]
-async fn send_prompt_omits_agent_name_when_id_token_has_none_and_outlet_checks_agent_id() {
-    let (app, streams, _owners, captured, _auth) = setup();
+async fn send_prompt_omits_agent_name_when_id_token_has_none() {
+    let (app, _streams, _owners, captured, _auth) = setup();
     let access = test_token("alice", "mcp-client", SCOPES);
     let id_no_name = test_id_token("alice", "mcp-client", None, None);
 
     let send = app
-        .clone()
         .oneshot(
             Request::post("/mcp")
                 .header(header::AUTHORIZATION, format!("Bearer {access}"))
@@ -1497,98 +1404,10 @@ async fn send_prompt_omits_agent_name_when_id_token_has_none_and_outlet_checks_a
         .await
         .unwrap();
     assert_eq!(send.status(), StatusCode::OK);
-    {
-        let cap = captured.lock().unwrap();
-        assert_eq!(cap.len(), 1);
-        assert_eq!(cap[0]["userId"], "alice");
-        assert!(cap[0].get("userName").is_none());
-    }
-
-    // Same (sub, client_id) but different registered user_id must be rejected on explicit outlet route.
-    let mismatched_agent_outlet = streams
-        .register("other-agent", "alice", "mcp-client")
-        .await
-        .unwrap();
-    let read_access = test_token("alice", "mcp-client", "openid outlets:read");
-    let probe = app
-        .oneshot(
-            Request::get(format!("/v1/outlets/{mismatched_agent_outlet}/events"))
-                .header(header::AUTHORIZATION, format!("Bearer {read_access}"))
-                .header("x-id-token", &id_no_name)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(probe.status(), StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn sse_streams_close_cleanly_at_effective_exp() {
-    let streams = Streams::memory();
-    let app = build_router(make_deps(
-        custom_verifier(),
-        Owners::memory(),
-        streams.clone(),
-        WorkerSimInlet::new(streams.clone()),
-        InferenceAdmission::default(),
-        None,
-    ));
-
-    // Case 1: id_token expires before access_token.
-    let now = now_epoch_secs();
-    let long_access = mint_access("alice", "mcp-client", "openid outlets:read", now + 300);
-    let short_id = mint_id(ISSUER, "alice", "mcp-client", "alice", None, now + 2, "JWT");
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::get("/v1/events")
-                .header(header::AUTHORIZATION, format!("Bearer {long_access}"))
-                .header("x-id-token", &short_id)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let outlet_id = resp.headers()["x-outlet-id"].to_str().unwrap().to_owned();
-    let mut body = resp.into_body().into_data_stream();
-    let ended = tokio::time::timeout(Duration::from_secs(4), body.next()).await;
-    assert!(
-        matches!(ended, Ok(None)),
-        "expected /v1/events to close cleanly at id_token.exp, got: {ended:?}"
-    );
-
-    // Case 2: access_token expires before id_token on explicit /v1/outlets/{id}/events.
-    let now = now_epoch_secs();
-    let short_access = mint_access("alice", "mcp-client", "openid outlets:read", now + 2);
-    let long_id = mint_id(
-        ISSUER,
-        "alice",
-        "mcp-client",
-        "alice",
-        None,
-        now + 300,
-        "JWT",
-    );
-    let resp2 = app
-        .oneshot(
-            Request::get(format!("/v1/outlets/{outlet_id}/events"))
-                .header(header::AUTHORIZATION, format!("Bearer {short_access}"))
-                .header("x-id-token", &long_id)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp2.status(), StatusCode::OK);
-    let mut body2 = resp2.into_body().into_data_stream();
-    let ended2 = tokio::time::timeout(Duration::from_secs(4), body2.next()).await;
-    assert!(
-        matches!(ended2, Ok(None)),
-        "expected /v1/outlets/{{id}}/events to close cleanly at access_token.exp, got: {ended2:?}"
-    );
+    let cap = captured.lock().unwrap();
+    assert_eq!(cap.len(), 1);
+    assert_eq!(cap[0]["userId"], "alice");
+    assert!(cap[0].get("userName").is_none());
 }
 
 pub(crate) struct ReadCounterLogger {
@@ -1668,133 +1487,6 @@ impl Inlet for SilentInlet {
         InletOutcome::Accepted {
             promote_failed: false,
         }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn live_sse_endpoints_replay_history_skip_idle_polls_and_wake_on_publish() {
-    let logger = install_read_counter();
-    let (app, streams, _owners, _captured, _auth) = setup();
-    let read_access = test_token("alice-idle", "mcp-client", "openid outlets:read");
-    let id_tok = test_id_token("alice-idle", "mcp-client", Some("Alice"), None);
-
-    // Pre-populate both canonical and explicit outlets.
-    let canon_outlet = streams
-        .ensure_for_user("alice-idle", "alice-idle", "mcp-client")
-        .await
-        .unwrap();
-    let explicit_outlet = streams
-        .register("alice-idle", "alice-idle", "mcp-client")
-        .await
-        .unwrap();
-    streams
-        .publish(
-            &canon_outlet,
-            "alice-idle",
-            "gen-pre-1",
-            "reply",
-            &json!({"generationId": "gen-pre-1", "outcome": "delivered", "replyText": "pre-canon"}),
-        )
-        .await
-        .unwrap();
-    streams
-        .publish(
-            &explicit_outlet,
-            "alice-idle",
-            "gen-pre-2",
-            "reply",
-            &json!({"generationId": "gen-pre-2", "outcome": "delivered", "replyText": "pre-explicit"}),
-        )
-        .await
-        .unwrap();
-
-    for (path, outlet_id, expected_pre, wake_gen) in [
-        (
-            "/v1/events".to_owned(),
-            canon_outlet,
-            "pre-canon",
-            "gen-wake-1",
-        ),
-        (
-            format!("/v1/outlets/{explicit_outlet}/events"),
-            explicit_outlet,
-            "pre-explicit",
-            "gen-wake-2",
-        ),
-    ] {
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::get(&path)
-                    .header(header::AUTHORIZATION, format!("Bearer {read_access}"))
-                    .header("x-id-token", &id_tok)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let mut body = resp.into_body().into_data_stream();
-
-        // Pre-existing durable event replays immediately without waiting for a wake.
-        let chunk = body.next().await.unwrap().unwrap();
-        let text = std::str::from_utf8(&chunk).unwrap();
-        assert!(
-            text.contains(expected_pre),
-            "{path}: expected initial replay {expected_pre}, got: {text}"
-        );
-
-        // Drive the stream through its empty drain into the idle wait, then advance past 2x the old 5s poll timer.
-        let mut next_fut = std::pin::pin!(body.next());
-        tokio::select! {
-            _ = &mut next_fut => panic!("{path}: unexpected SSE item before idle"),
-            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
-        }
-        let reads_before_idle = outlet_read_count(logger, &outlet_id);
-        assert!(
-            reads_before_idle >= 1,
-            "{path}: expected at least one initial Streams::read before idle (log format guard)"
-        );
-        for _ in 0..3 {
-            tokio::select! {
-                _ = &mut next_fut => panic!("{path}: unexpected SSE item while idle"),
-                _ = tokio::time::sleep(Duration::from_secs(4)) => {}
-            }
-        }
-        let reads_after_idle = outlet_read_count(logger, &outlet_id);
-        assert_eq!(
-            reads_after_idle, reads_before_idle,
-            "{path}: healthy live SSE must not execute periodic idle Streams::read polls"
-        );
-
-        // Publish a live delta and a durable reply while parked; both must arrive immediately.
-        streams
-            .publish_delta(&outlet_id, "alice-idle", wake_gen, "delta", "hi ")
-            .await
-            .unwrap();
-        let delta_chunk = next_fut.await.unwrap().unwrap();
-        assert!(
-            std::str::from_utf8(&delta_chunk).unwrap().contains("hi "),
-            "{path}: expected immediate live delta"
-        );
-
-        streams
-            .publish(
-                &outlet_id,
-                "alice-idle",
-                wake_gen,
-                "reply",
-                &json!({"generationId": wake_gen, "outcome": "delivered", "replyText": "woken"}),
-            )
-            .await
-            .unwrap();
-        let reply_chunk = body.next().await.unwrap().unwrap();
-        assert!(
-            std::str::from_utf8(&reply_chunk)
-                .unwrap()
-                .contains("\"replyText\":\"woken\""),
-            "{path}: expected immediate DurableWake reply delivery"
-        );
     }
 }
 
