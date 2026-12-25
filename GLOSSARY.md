@@ -73,6 +73,34 @@ The worker-side map of operator-registered **Outlet services** that opens per-at
 **Outlet catalog**:
 The secret-free **Intake**-side declaration of admitted **Outlet service** names and target validation rules.
 
+**Outlet event**:
+One frame delivered through an **Outlet** for a single **Generation id**, either an ephemeral live update (**Output delta**, **Reasoning**, **Tool event**, or **Working line**) or the durable terminal **Reply**.
+_Avoid_: Stream chunk, SSE packet, status frame
+
+**Output delta**:
+An ephemeral fragment of assistant reply text (`delta`) streamed live through an **Outlet** before the terminal **Reply** settles. Never replayed after disconnect; superseded by the final **Reply**.
+_Avoid_: Token chunk, text event, partial reply
+
+**Reasoning**:
+An ephemeral fragment of model chain-of-thought (`reasoning`) streamed live through an **Outlet** during generation, separate from **Output delta** and **Working line**. Never persisted to **Agent context** or replayed on reconnect.
+_Avoid_: Thinking line, thought chunk, CoT
+
+**Working line**:
+A short, ephemeral, user-facing status line (`plan`) emitted per tool round before assistant output begins, sourced from a registered **Task**, web search, web fetch, or an explicit plan update. Cleared once **Output delta** starts and never replayed.
+_Avoid_: Thinking line, progress ticker, plan toast
+
+**Tool event**:
+An ephemeral live notification (`tool`) reporting a substantive tool invocation during a generation round, excluding internal bookkeeping tools. Distinct from the final tool report attached to a delivered **Reply**.
+_Avoid_: Tool log, thinking line, tool call delta
+
+**Reply**:
+The single durable, idempotent terminal **Outlet event** (`reply`) closing a **Generation id** with either a delivered answer or a deterministic failure. Retained for 24-hour **Outlet** replay and authoritative over any prior **Output delta**.
+_Avoid_: Final chunk, completion event, callback response
+
+**System task**:
+An internal background job carried on an **Envelope** under the reserved `system` **Interface** (such as generating an **Agent prompt**), isolated from chat **Agent context** and delivered back to the **User** as a tagged terminal **Reply** on the canonical **Outlet**.
+_Avoid_: System event, system message, background webhook
+
 **Digest proof**:
 The `x-timestamp` and `x-digest` headers authenticating a private loopback outcome POST in tests. They do not authorize daemon requests.
 _Avoid_: Salted hash, API-key hash
