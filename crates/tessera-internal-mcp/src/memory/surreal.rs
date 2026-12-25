@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use surrealdb::Surreal;
 use surrealdb::engine::remote::ws::{Client, Ws, Wss};
 use surrealdb::opt::auth::Root;
@@ -15,8 +15,8 @@ use crate::InternalCaller;
 use super::schema::SCHEMA_SURQL;
 use super::types::{
     EntityRecord, EntitySlug, FactRecord, ForgetRequest, ForgetResult, MAX_HOPS, MAX_LIMIT,
-    MIN_LIMIT, MemoryError, RecallRequest, RecallResult, RecallScope, StoreRequest, StoreResult,
-    Visibility,
+    MIN_LIMIT, MemoryError, MemoryScope, MemoryTier, RecallRequest, RecallResult, RecallScope,
+    RecallTier, StoreRequest, StoreResult,
 };
 use super::{BoxFuture, MemoryBackend};
 
@@ -115,12 +115,12 @@ fn validate_namespace_ident(ns: &str) -> Result<&str, MemoryError> {
     Ok(ns)
 }
 
-fn shared_entity_record_id(user_id: &str, slug: &str) -> RecordId {
-    RecordId::new("entity", format!("{user_id}::{slug}"))
+fn user_entity_record_id(user_id: &str, slug: &str) -> RecordId {
+    RecordId::new("entity", format!("{user_id}::user::{slug}"))
 }
 
-fn private_entity_record_id(user_id: &str, agent_id: &str, slug: &str) -> RecordId {
-    RecordId::new("entity", format!("{user_id}::private::{agent_id}::{slug}"))
+fn agent_entity_record_id(user_id: &str, agent_id: &str, slug: &str) -> RecordId {
+    RecordId::new("entity", format!("{user_id}::agent::{agent_id}::{slug}"))
 }
 
 fn format_fact_id(id: &RecordId) -> String {
@@ -143,8 +143,12 @@ fn strip_user_prefix(id: &RecordId, user_id: &str) -> String {
     };
     let user_prefix = format!("{user_id}::");
     let after_user = raw_key.strip_prefix(&user_prefix).unwrap_or(&raw_key);
-    // Private entities use `<user_id>::private::<agent_id>::<slug>`; slugs never contain `:`.
-    if let Some(rest) = after_user.strip_prefix("private::")
+    // User entities use `<user_id>::user::<slug>`; agent entities use
+    // `<user_id>::agent::<agent_id>::<slug>`. Slugs never contain `:`.
+    if let Some(slug) = after_user.strip_prefix("user::") {
+        return slug.to_owned();
+    }
+    if let Some(rest) = after_user.strip_prefix("agent::")
         && let Some((_, slug)) = rest.split_once("::")
     {
         return slug.to_owned();
@@ -152,33 +156,55 @@ fn strip_user_prefix(id: &RecordId, user_id: &str) -> String {
     after_user.to_owned()
 }
 
-fn parse_visibility(raw: &str) -> Result<Visibility, MemoryError> {
+fn parse_scope(raw: &str) -> Result<MemoryScope, MemoryError> {
     match raw {
-        "shared" => Ok(Visibility::Shared),
-        "private" => Ok(Visibility::Private),
+        "user" => Ok(MemoryScope::User),
+        "agent" => Ok(MemoryScope::Agent),
         other => Err(MemoryError::Backend(format!(
-            "unexpected visibility value in memory store: {other}"
+            "unexpected scope value in memory store: {other}"
         ))),
     }
 }
 
-fn visibility_clause(scope: RecallScope) -> &'static str {
-    match scope {
-        RecallScope::All => {
-            "user_id = $user_id AND (visibility = 'shared' OR agent_id = $agent_id)"
-        }
-        RecallScope::Shared => "user_id = $user_id AND visibility = 'shared'",
-        RecallScope::Private => {
-            "user_id = $user_id AND visibility = 'private' AND agent_id = $agent_id"
-        }
+fn parse_tier(raw: &str) -> Result<MemoryTier, MemoryError> {
+    match raw {
+        "long_term" => Ok(MemoryTier::LongTerm),
+        "short_term" => Ok(MemoryTier::ShortTerm),
+        other => Err(MemoryError::Backend(format!(
+            "unexpected tier value in memory store: {other}"
+        ))),
     }
 }
 
-fn temporal_clause(has_as_of: bool) -> &'static str {
+fn scope_clause(scope: RecallScope) -> &'static str {
+    match scope {
+        RecallScope::All => "user_id = $user_id AND (scope = 'user' OR agent_id = $agent_id)",
+        RecallScope::User => "user_id = $user_id AND scope = 'user'",
+        RecallScope::Agent => "user_id = $user_id AND scope = 'agent' AND agent_id = $agent_id",
+    }
+}
+
+fn tier_clause(tier: RecallTier) -> &'static str {
+    match tier {
+        RecallTier::All => "",
+        RecallTier::LongTerm => " AND tier = 'long_term'",
+        RecallTier::ShortTerm => " AND tier = 'short_term'",
+    }
+}
+
+fn fact_temporal_clause(has_as_of: bool) -> &'static str {
     if has_as_of {
-        "valid_from <= $as_of AND (invalid_at IS NONE OR invalid_at > $as_of)"
+        "valid_from <= $as_of AND (invalid_at IS NONE OR invalid_at > $as_of) AND (expires_at IS NONE OR expires_at > $as_of)"
     } else {
-        "invalid_at IS NONE"
+        "invalid_at IS NONE AND (expires_at IS NONE OR expires_at > $now)"
+    }
+}
+
+fn entity_temporal_clause(has_as_of: bool) -> &'static str {
+    if has_as_of {
+        "(expires_at IS NONE OR expires_at > $as_of)"
+    } else {
+        "(expires_at IS NONE OR expires_at > $now)"
     }
 }
 
@@ -187,11 +213,12 @@ fn temporal_clause(has_as_of: bool) -> &'static str {
 struct EntityRow {
     #[allow(dead_code)]
     id: RecordId,
-    visibility: String,
+    scope: String,
     slug: String,
     name: String,
     kind: String,
     summary: String,
+    expires_at: Option<Datetime>,
 }
 
 #[derive(Clone, Debug, SurrealValue)]
@@ -202,11 +229,13 @@ struct FactRow {
     from_id: RecordId,
     #[surreal(rename = "out")]
     to_id: RecordId,
-    visibility: String,
+    scope: String,
+    tier: String,
     predicate: String,
     statement: String,
     valid_from: Datetime,
     invalid_at: Option<Datetime>,
+    expires_at: Option<Datetime>,
 }
 
 #[derive(Clone, Debug, SurrealValue)]
@@ -311,54 +340,91 @@ impl SurrealMemoryBackend {
             .map_err(|e| MemoryError::InvalidInput(format!("invalid subject name slug: {e}")))?
             .as_str()
             .to_owned();
-        let obj_slug = EntitySlug::slugify(&req.object.name)
-            .map_err(|e| MemoryError::InvalidInput(format!("invalid object name slug: {e}")))?
-            .as_str()
-            .to_owned();
         let predicate = EntitySlug::slugify(&req.predicate)
             .map_err(|e| MemoryError::InvalidInput(format!("invalid predicate: {e}")))?
             .as_str()
             .to_owned();
 
-        let from_shared_id = shared_entity_record_id(&caller.user_id, &subj_slug);
-        let from_private_id =
-            private_entity_record_id(&caller.user_id, &caller.agent_id, &subj_slug);
-        let to_shared_id = shared_entity_record_id(&caller.user_id, &obj_slug);
-        let to_private_id = private_entity_record_id(&caller.user_id, &caller.agent_id, &obj_slug);
-        let from_ids = vec![from_shared_id.clone(), from_private_id.clone()];
-        let is_private = req.visibility == Visibility::Private;
-        let now = Utc::now();
-        let now_dt = Datetime::from(now);
-        let valid_from_dt = Datetime::from(req.valid_from.unwrap_or(now));
+        let (has_object, obj_slug, obj_name, obj_kind, obj_summary) = match req.object {
+            Some(obj) => {
+                let slug = EntitySlug::slugify(&obj.name)
+                    .map_err(|e| {
+                        MemoryError::InvalidInput(format!("invalid object name slug: {e}"))
+                    })?
+                    .as_str()
+                    .to_owned();
+                (true, slug, obj.name, obj.kind, obj.summary)
+            }
+            None => (
+                false,
+                subj_slug.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
 
-        // Separate shared (`<user>::<slug>`) and private (`<user>::private::<agent>::<slug>`)
-        // record IDs so another agent can never promote or overwrite a private entity.
+        let from_user_id = user_entity_record_id(&caller.user_id, &subj_slug);
+        let from_agent_id = agent_entity_record_id(&caller.user_id, &caller.agent_id, &subj_slug);
+        let to_user_id = user_entity_record_id(&caller.user_id, &obj_slug);
+        let to_agent_id = agent_entity_record_id(&caller.user_id, &caller.agent_id, &obj_slug);
+        let from_ids = vec![from_user_id.clone(), from_agent_id.clone()];
+
+        let scope = req.placement.scope();
+        let tier = req.placement.tier();
+        let is_agent_scope = scope == MemoryScope::Agent;
+
+        let now = Utc::now();
+        let valid_from = req.valid_from.unwrap_or(now);
+        let expires_at_chrono = req
+            .placement
+            .ttl_seconds()
+            .map(|s| valid_from + Duration::seconds(s as i64));
+        let now_dt = Datetime::from(now);
+        let valid_from_dt = Datetime::from(valid_from);
+        let expires_at_dt: Option<Datetime> = expires_at_chrono.map(Datetime::from);
+
+        // Separate user (`<user>::user::<slug>`) and agent (`<user>::agent::<agent>::<slug>`)
+        // record IDs so another agent can never promote or overwrite an agent-scoped entity.
         let surql = r#"
 BEGIN TRANSACTION;
-LET $from_has_shared = array::len(SELECT VALUE id FROM $from_shared_id LIMIT 1) > 0;
-LET $from_id = IF $is_private AND !$from_has_shared { $from_private_id } ELSE { $from_shared_id };
-IF !$is_private OR !$from_has_shared {
+LET $from_has_user = array::len(SELECT VALUE id FROM $from_user_id LIMIT 1) > 0;
+LET $from_exists_agent = array::len(SELECT VALUE id FROM $from_agent_id LIMIT 1) > 0;
+LET $from_id = IF $is_agent_scope AND !$from_has_user { $from_agent_id } ELSE { $from_user_id };
+IF !$is_agent_scope OR !$from_has_user {
     UPSERT $from_id SET
         user_id    = $user_id,
         agent_id   = agent_id ?? $agent_id,
-        visibility = $visibility,
+        scope      = $scope,
         slug       = $subj_slug,
         name       = $subj_name,
         kind       = $subj_kind,
         summary    = IF $subj_summary != '' THEN $subj_summary ELSE summary ?? '' END,
+        expires_at = IF $expires_at IS NONE THEN NONE
+            ELSE IF !$from_exists_agent THEN $expires_at
+            ELSE IF expires_at IS NONE THEN NONE
+            ELSE IF expires_at > $expires_at THEN expires_at
+            ELSE $expires_at END,
         updated_at = $now;
 };
-LET $to_has_shared = array::len(SELECT VALUE id FROM $to_shared_id LIMIT 1) > 0;
-LET $to_id = IF $is_private AND !$to_has_shared { $to_private_id } ELSE { $to_shared_id };
-IF !$is_private OR !$to_has_shared {
+LET $to_has_user = IF $has_object { array::len(SELECT VALUE id FROM $to_user_id LIMIT 1) > 0 } ELSE { false };
+LET $to_exists_agent = IF $has_object { array::len(SELECT VALUE id FROM $to_agent_id LIMIT 1) > 0 } ELSE { false };
+LET $to_candidate_id = IF $is_agent_scope AND !$to_has_user { $to_agent_id } ELSE { $to_user_id };
+LET $to_id = IF $has_object { $to_candidate_id } ELSE { $from_id };
+IF $has_object AND (!$is_agent_scope OR !$to_has_user) {
     UPSERT $to_id SET
         user_id    = $user_id,
         agent_id   = agent_id ?? $agent_id,
-        visibility = $visibility,
+        scope      = $scope,
         slug       = $obj_slug,
         name       = $obj_name,
         kind       = $obj_kind,
         summary    = IF $obj_summary != '' THEN $obj_summary ELSE summary ?? '' END,
+        expires_at = IF $expires_at IS NONE THEN NONE
+            ELSE IF !$to_exists_agent THEN $expires_at
+            ELSE IF expires_at IS NONE THEN NONE
+            ELSE IF expires_at > $expires_at THEN expires_at
+            ELSE $expires_at END,
         updated_at = $now;
 };
 LET $superseded = IF $supersedes {
@@ -366,8 +432,11 @@ LET $superseded = IF $supersedes {
      WHERE user_id = $user_id
        AND `in` IN $from_ids
        AND predicate = $predicate
+       AND scope = $scope
+       AND tier = $tier
        AND invalid_at IS NONE
-       AND (visibility = 'shared' OR agent_id = $agent_id)
+       AND (expires_at IS NONE OR expires_at > $now)
+       AND (scope = 'user' OR agent_id = $agent_id)
      RETURN id)
 } ELSE {
     []
@@ -375,11 +444,13 @@ LET $superseded = IF $supersedes {
 LET $edge = (RELATE $from_id->fact->$to_id SET
     user_id    = $user_id,
     agent_id   = $agent_id,
-    visibility = $visibility,
+    scope      = $scope,
+    tier       = $tier,
     predicate  = $predicate,
     statement  = $statement,
     valid_from = $valid_from,
     invalid_at = NONE,
+    expires_at = $expires_at,
     created_at = $now
 );
 COMMIT TRANSACTION;
@@ -392,27 +463,30 @@ RETURN {
         let mut resp = self
             .db
             .query(surql)
-            .bind(("from_shared_id", from_shared_id))
-            .bind(("from_private_id", from_private_id))
-            .bind(("to_shared_id", to_shared_id))
-            .bind(("to_private_id", to_private_id))
+            .bind(("from_user_id", from_user_id))
+            .bind(("from_agent_id", from_agent_id))
+            .bind(("to_user_id", to_user_id))
+            .bind(("to_agent_id", to_agent_id))
             .bind(("from_ids", from_ids))
-            .bind(("is_private", is_private))
+            .bind(("is_agent_scope", is_agent_scope))
+            .bind(("has_object", has_object))
             .bind(("user_id", caller.user_id.clone()))
             .bind(("agent_id", caller.agent_id.clone()))
-            .bind(("visibility", req.visibility.as_str().to_owned()))
+            .bind(("scope", scope.as_str().to_owned()))
+            .bind(("tier", tier.as_str().to_owned()))
             .bind(("subj_slug", subj_slug.clone()))
             .bind(("subj_name", req.subject.name))
             .bind(("subj_kind", req.subject.kind))
             .bind(("subj_summary", req.subject.summary))
             .bind(("obj_slug", obj_slug.clone()))
-            .bind(("obj_name", req.object.name))
-            .bind(("obj_kind", req.object.kind))
-            .bind(("obj_summary", req.object.summary))
+            .bind(("obj_name", obj_name))
+            .bind(("obj_kind", obj_kind))
+            .bind(("obj_summary", obj_summary))
             .bind(("supersedes", req.supersedes_predicate))
             .bind(("predicate", predicate.clone()))
             .bind(("statement", req.statement))
             .bind(("valid_from", valid_from_dt))
+            .bind(("expires_at", expires_at_dt))
             .bind(("now", now_dt))
             .await
             .map_err(|e| MemoryError::Backend(format!("memory_store query failed: {e}")))?
@@ -435,7 +509,9 @@ RETURN {
             subject_slug: subj_slug,
             object_slug: obj_slug,
             predicate,
-            visibility: req.visibility,
+            scope,
+            tier,
+            expires_at: expires_at_chrono.map(|dt| dt.to_rfc3339()),
             superseded_count: outcome.superseded.len(),
         })
     }
@@ -460,10 +536,18 @@ RETURN {
                 "memory_recall requires at least one of 'query' or 'entity'".to_owned(),
             ));
         }
+        if req.scope == RecallScope::User && req.tier == RecallTier::ShortTerm {
+            return Err(MemoryError::InvalidInput(
+                "short_term tier only exists in scope 'agent' or 'all'".to_owned(),
+            ));
+        }
 
-        let vis = visibility_clause(req.scope);
+        let scope_sql = scope_clause(req.scope);
+        let tier_sql = tier_clause(req.tier);
         let as_of = req.as_of.map(Datetime::from);
-        let temp = temporal_clause(as_of.is_some());
+        let now_dt = Datetime::from(Utc::now());
+        let fact_temp = fact_temporal_clause(as_of.is_some());
+        let ent_temp = entity_temporal_clause(as_of.is_some());
 
         let mut seed_entities: BTreeMap<String, RecordId> = BTreeMap::new();
         let mut collected_facts: BTreeMap<String, RankedFact> = BTreeMap::new();
@@ -472,15 +556,21 @@ RETURN {
         if let Some(ref ent) = req.entity {
             let q = format!(
                 "SELECT id, NONE AS `in`, NONE AS `out`, 1.0 AS score FROM entity \
-                 WHERE {vis} AND slug = $slug ORDER BY id ASC LIMIT $limit;"
+                 WHERE {scope_sql} AND {ent_temp} AND slug = $slug ORDER BY id ASC LIMIT $limit;"
             );
-            let mut resp = self
+            let mut query = self
                 .db
                 .query(q)
                 .bind(("user_id", caller.user_id.clone()))
                 .bind(("agent_id", caller.agent_id.clone()))
                 .bind(("slug", ent.as_str().to_owned()))
-                .bind(("limit", req.limit))
+                .bind(("limit", req.limit));
+            if let Some(ref dt) = as_of {
+                query = query.bind(("as_of", *dt));
+            } else {
+                query = query.bind(("now", now_dt));
+            }
+            let mut resp = query
                 .await
                 .map_err(|e| MemoryError::Backend(format!("recall entity lookup failed: {e}")))?
                 .check()
@@ -500,16 +590,22 @@ RETURN {
                 "SELECT id, NONE AS `in`, NONE AS `out`, \
                  (search::score(0) + search::score(1)) AS score \
                  FROM entity \
-                 WHERE {vis} AND (name @0@ $q OR summary @1@ $q) \
+                 WHERE {scope_sql} AND {ent_temp} AND (name @0@ $q OR summary @1@ $q) \
                  ORDER BY score DESC, id ASC LIMIT $limit;"
             );
-            let mut eresp = self
+            let mut equery = self
                 .db
                 .query(eq)
                 .bind(("user_id", caller.user_id.clone()))
                 .bind(("agent_id", caller.agent_id.clone()))
                 .bind(("q", query_text.clone()))
-                .bind(("limit", req.limit))
+                .bind(("limit", req.limit));
+            if let Some(ref dt) = as_of {
+                equery = equery.bind(("as_of", *dt));
+            } else {
+                equery = equery.bind(("now", now_dt));
+            }
+            let mut eresp = equery
                 .await
                 .map_err(|e| MemoryError::Backend(format!("recall entity BM25 failed: {e}")))?
                 .check()
@@ -527,7 +623,7 @@ RETURN {
                 "SELECT id, `in`, `out`, \
                  (search::score(0) + search::score(1)) AS score \
                  FROM fact \
-                 WHERE {vis} AND {temp} AND (statement @0@ $q OR predicate @1@ $q) \
+                 WHERE {scope_sql}{tier_sql} AND {fact_temp} AND (statement @0@ $q OR predicate @1@ $q) \
                  ORDER BY score DESC, id ASC LIMIT $limit;"
             );
             let mut fquery = self
@@ -539,6 +635,8 @@ RETURN {
                 .bind(("limit", req.limit));
             if let Some(ref dt) = as_of {
                 fquery = fquery.bind(("as_of", *dt));
+            } else {
+                fquery = fquery.bind(("now", now_dt));
             }
             let mut fresp = fquery
                 .await
@@ -564,8 +662,8 @@ RETURN {
 
             if !matched_fact_ids.is_empty() {
                 let fetch_q = format!(
-                    "SELECT id, `in`, `out`, visibility, predicate, statement, valid_from, invalid_at \
-                     FROM $ids WHERE {vis} AND {temp} ORDER BY valid_from DESC, id ASC;"
+                    "SELECT id, `in`, `out`, scope, tier, predicate, statement, valid_from, invalid_at, expires_at \
+                     FROM $ids WHERE {scope_sql}{tier_sql} AND {fact_temp} ORDER BY valid_from DESC, id ASC;"
                 );
                 let mut fq2 = self
                     .db
@@ -575,6 +673,8 @@ RETURN {
                     .bind(("agent_id", caller.agent_id.clone()));
                 if let Some(ref dt) = as_of {
                     fq2 = fq2.bind(("as_of", *dt));
+                } else {
+                    fq2 = fq2.bind(("now", now_dt));
                 }
                 let mut resp2 = fq2
                     .await
@@ -592,7 +692,7 @@ RETURN {
             }
         }
 
-        // Apply identical visibility and temporal filters at every hop.
+        // Apply identical scope, tier, and temporal filters at every hop.
         let mut frontier: Vec<RecordId> = seed_entities.values().cloned().collect();
         let mut visited_entities: BTreeSet<String> = seed_entities.keys().cloned().collect();
         let hop_limit = req.limit.saturating_mul(4);
@@ -602,9 +702,9 @@ RETURN {
                 break;
             }
             let hq = format!(
-                "SELECT id, `in`, `out`, visibility, predicate, statement, valid_from, invalid_at \
+                "SELECT id, `in`, `out`, scope, tier, predicate, statement, valid_from, invalid_at, expires_at \
                  FROM fact \
-                 WHERE {vis} AND {temp} AND (`in` IN $frontier OR `out` IN $frontier) \
+                 WHERE {scope_sql}{tier_sql} AND {fact_temp} AND (`in` IN $frontier OR `out` IN $frontier) \
                  ORDER BY valid_from DESC, id ASC LIMIT $limit;"
             );
             let mut q = self
@@ -616,6 +716,8 @@ RETURN {
                 .bind(("limit", hop_limit));
             if let Some(ref dt) = as_of {
                 q = q.bind(("as_of", *dt));
+            } else {
+                q = q.bind(("now", now_dt));
             }
             let mut resp = q
                 .await
@@ -644,20 +746,26 @@ RETURN {
             frontier = next_frontier;
         }
 
-        // Hydrate visible entities only so a shared edge cannot expose a private endpoint.
+        // Hydrate visible, unexpired entities only so a user edge cannot expose an agent endpoint.
         let mut entities = Vec::new();
         if !seed_entities.is_empty() {
             let ids: Vec<RecordId> = seed_entities.values().cloned().collect();
             let eq = format!(
-                "SELECT id, visibility, slug, name, kind, summary \
-                 FROM $ids WHERE {vis} ORDER BY slug ASC, id ASC;"
+                "SELECT id, scope, slug, name, kind, summary, expires_at \
+                 FROM $ids WHERE {scope_sql} AND {ent_temp} ORDER BY slug ASC, id ASC;"
             );
-            let mut resp = self
+            let mut equery = self
                 .db
                 .query(eq)
                 .bind(("ids", ids))
                 .bind(("user_id", caller.user_id.clone()))
-                .bind(("agent_id", caller.agent_id.clone()))
+                .bind(("agent_id", caller.agent_id.clone()));
+            if let Some(ref dt) = as_of {
+                equery = equery.bind(("as_of", *dt));
+            } else {
+                equery = equery.bind(("now", now_dt));
+            }
+            let mut resp = equery
                 .await
                 .map_err(|e| MemoryError::Backend(format!("recall entity hydrate failed: {e}")))?
                 .check()
@@ -673,7 +781,10 @@ RETURN {
                     name: row.name,
                     kind: row.kind,
                     summary: row.summary,
-                    visibility: parse_visibility(&row.visibility)?,
+                    scope: parse_scope(&row.scope)?,
+                    expires_at: row
+                        .expires_at
+                        .map(|dt| DateTime::<Utc>::from(dt).to_rfc3339()),
                 });
             }
         }
@@ -696,39 +807,66 @@ RETURN {
         caller: &InternalCaller,
         req: ForgetRequest,
     ) -> Result<ForgetResult, MemoryError> {
-        if req.fact_id.is_none()
-            && req.subject.is_none()
-            && req.predicate.is_none()
-            && req.object.is_none()
-        {
+        if req.scope == Some(RecallScope::User) && req.tier == Some(RecallTier::ShortTerm) {
             return Err(MemoryError::InvalidInput(
-                "memory_forget requires fact_id or at least one of subject, predicate, object"
-                    .to_owned(),
+                "short_term tier only exists in scope 'agent' or 'all'".to_owned(),
             ));
         }
 
         if req.fact_id.is_some()
-            && (req.subject.is_some() || req.predicate.is_some() || req.object.is_some())
+            && (req.subject.is_some()
+                || req.predicate.is_some()
+                || req.object.is_some()
+                || req.scope.is_some()
+                || req.tier.is_some())
         {
             return Err(MemoryError::InvalidInput(
-                "memory_forget does not accept fact_id together with subject, predicate, or object"
+                "memory_forget does not accept fact_id together with subject, predicate, object, scope, or tier"
                     .to_owned(),
             ));
         }
 
-        let where_extra = if req.fact_id.is_some() {
-            "id = $fid"
+        let clears_agent_short_term =
+            req.scope == Some(RecallScope::Agent) && req.tier == Some(RecallTier::ShortTerm);
+
+        if req.fact_id.is_none()
+            && req.subject.is_none()
+            && req.predicate.is_none()
+            && req.object.is_none()
+            && !clears_agent_short_term
+        {
+            return Err(MemoryError::InvalidInput(
+                "memory_forget requires fact_id, at least one of subject/predicate/object, or scope 'agent' with tier 'short_term'"
+                    .to_owned(),
+            ));
+        }
+
+        let base_scope = "user_id = $user_id AND (scope = 'user' OR agent_id = $agent_id)";
+        let scope_filter = match req.scope {
+            Some(RecallScope::User) => " AND scope = 'user'",
+            Some(RecallScope::Agent) => " AND scope = 'agent' AND agent_id = $agent_id",
+            None | Some(RecallScope::All) => "",
+        };
+        let tier_filter = tier_clause(req.tier.unwrap_or(RecallTier::All));
+
+        let has_entity_or_pred =
+            req.subject.is_some() || req.predicate.is_some() || req.object.is_some();
+
+        let where_clause = if req.fact_id.is_some() {
+            format!("{base_scope} AND id = $fid")
+        } else if has_entity_or_pred {
+            format!(
+                "{base_scope}{scope_filter}{tier_filter} AND (`in` IN $from_ids OR $from_ids IS NONE) AND (predicate = $pred OR $pred IS NONE) AND (`out` IN $to_ids OR $to_ids IS NONE)"
+            )
         } else {
-            "(`in` IN $from_ids OR $from_ids IS NONE) AND (predicate = $pred OR $pred IS NONE) AND (`out` IN $to_ids OR $to_ids IS NONE)"
+            format!("{base_scope}{scope_filter}{tier_filter}")
         };
 
         let surql = if req.hard {
-            format!(
-                "DELETE fact WHERE user_id = $user_id AND (visibility = 'shared' OR agent_id = $agent_id) AND {where_extra} RETURN BEFORE;"
-            )
+            format!("DELETE fact WHERE {where_clause} RETURN BEFORE;")
         } else {
             format!(
-                "UPDATE fact SET invalid_at = $now WHERE user_id = $user_id AND (visibility = 'shared' OR agent_id = $agent_id) AND invalid_at IS NONE AND {where_extra} RETURN AFTER;"
+                "UPDATE fact SET invalid_at = $now WHERE {where_clause} AND invalid_at IS NONE RETURN AFTER;"
             )
         };
 
@@ -745,17 +883,17 @@ RETURN {
             let rid = RecordId::parse_simple(fid)
                 .map_err(|_| MemoryError::InvalidInput(format!("invalid fact_id: {fid}")))?;
             q = q.bind(("fid", rid));
-        } else {
+        } else if has_entity_or_pred {
             let from_ids = req.subject.as_ref().map(|s| {
                 vec![
-                    shared_entity_record_id(&caller.user_id, s.as_str()),
-                    private_entity_record_id(&caller.user_id, &caller.agent_id, s.as_str()),
+                    user_entity_record_id(&caller.user_id, s.as_str()),
+                    agent_entity_record_id(&caller.user_id, &caller.agent_id, s.as_str()),
                 ]
             });
             let to_ids = req.object.as_ref().map(|s| {
                 vec![
-                    shared_entity_record_id(&caller.user_id, s.as_str()),
-                    private_entity_record_id(&caller.user_id, &caller.agent_id, s.as_str()),
+                    user_entity_record_id(&caller.user_id, s.as_str()),
+                    agent_entity_record_id(&caller.user_id, &caller.agent_id, s.as_str()),
                 ]
             });
             let pred = match req.predicate.as_deref() {
@@ -799,15 +937,20 @@ fn insert_fact_row(
     let invalid_at = row
         .invalid_at
         .map(|dt| DateTime::<Utc>::from(dt).to_rfc3339());
+    let expires_at = row
+        .expires_at
+        .map(|dt| DateTime::<Utc>::from(dt).to_rfc3339());
     let record = FactRecord {
         fact_id: fact_id.clone(),
         subject_slug: strip_user_prefix(&row.from_id, user_id),
         predicate: row.predicate,
         object_slug: strip_user_prefix(&row.to_id, user_id),
         statement: row.statement,
-        visibility: parse_visibility(&row.visibility)?,
+        scope: parse_scope(&row.scope)?,
+        tier: parse_tier(&row.tier)?,
         valid_from: valid_from_dt.to_rfc3339(),
         invalid_at,
+        expires_at,
     };
     out.insert(
         fact_id,
@@ -915,16 +1058,20 @@ mod tests {
         let formatted_spaced = format_fact_id(&spaced);
         assert_eq!(RecordId::parse_simple(&formatted_spaced).unwrap(), spaced);
 
-        let shared_ent = shared_entity_record_id("user-alice", "surrealdb");
-        assert_eq!(strip_user_prefix(&shared_ent, "user-alice"), "surrealdb");
+        let user_ent = user_entity_record_id("user-alice", "surrealdb");
+        assert_eq!(strip_user_prefix(&user_ent, "user-alice"), "surrealdb");
         assert_eq!(
-            strip_user_prefix(&shared_ent, "user-bob"),
-            "user-alice::surrealdb"
+            strip_user_prefix(&user_ent, "user-bob"),
+            "user-alice::user::surrealdb"
         );
-        let private_ent = private_entity_record_id("user-alice", "agent-1", "personal-diary");
+        let agent_ent = agent_entity_record_id("user-alice", "agent-1", "personal-diary");
         assert_eq!(
-            strip_user_prefix(&private_ent, "user-alice"),
+            strip_user_prefix(&agent_ent, "user-alice"),
             "personal-diary"
+        );
+        assert_eq!(
+            strip_user_prefix(&agent_ent, "user-bob"),
+            "user-alice::agent::agent-1::personal-diary"
         );
     }
 

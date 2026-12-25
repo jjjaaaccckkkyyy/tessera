@@ -11,9 +11,10 @@ use crate::InternalCaller;
 
 pub use surreal::{SurrealConfig, SurrealMemoryBackend};
 pub use types::{
-    EntityInput, EntityRecord, EntitySlug, FactRecord, ForgetRequest, ForgetResult, MemoryError,
-    RecallRequest, RecallResult, RecallScope, StoreRequest, StoreResult, Visibility,
-    memory_tool_schemas,
+    DEFAULT_SHORT_TERM_TTL_SECONDS, EntityInput, EntityRecord, EntitySlug, FactRecord,
+    ForgetRequest, ForgetResult, MAX_SHORT_TERM_TTL_SECONDS, MIN_SHORT_TERM_TTL_SECONDS,
+    MemoryError, MemoryPlacement, MemoryScope, MemoryTier, RecallRequest, RecallResult,
+    RecallScope, RecallTier, StoreRequest, StoreResult, memory_tool_schemas,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

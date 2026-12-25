@@ -595,11 +595,14 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Method, Request};
+    use chrono::{Duration, Utc};
     use tessera_auth::{Auth, test_auth_config, test_token_with_claims};
     use tower::ServiceExt;
 
     use crate::memory::{
-        BoxFuture, EntityRecord, FactRecord, ForgetResult, RecallResult, StoreResult, Visibility,
+        BoxFuture, EntityInput, EntityRecord, EntitySlug, FactRecord, ForgetResult,
+        MemoryPlacement, MemoryScope, MemoryTier, RecallResult, RecallScope, RecallTier,
+        StoreResult,
     };
 
     const RESOURCE_BASE: &str = "http://127.0.0.1:18093";
@@ -644,12 +647,33 @@ mod tests {
                 if let Some(msg) = err {
                     return Err(MemoryError::Backend(msg));
                 }
+                let subject_slug = EntitySlug::slugify(&req.subject.name)?.as_str().to_owned();
+                let object_entity: Option<EntityInput> = req.object;
+                let object_slug = match object_entity {
+                    Some(obj) => EntitySlug::slugify(&obj.name)?.as_str().to_owned(),
+                    None => subject_slug.clone(),
+                };
+                let (scope, tier, expires_at) = match req.placement {
+                    MemoryPlacement::UserLongTerm => {
+                        (MemoryScope::User, MemoryTier::LongTerm, None)
+                    }
+                    MemoryPlacement::AgentLongTerm => {
+                        (MemoryScope::Agent, MemoryTier::LongTerm, None)
+                    }
+                    MemoryPlacement::AgentShortTerm { ttl_seconds } => (
+                        MemoryScope::Agent,
+                        MemoryTier::ShortTerm,
+                        Some((Utc::now() + Duration::seconds(ttl_seconds as i64)).to_rfc3339()),
+                    ),
+                };
                 Ok(StoreResult {
                     fact_id: "fact:stub1".to_owned(),
-                    subject_slug: "jack".to_owned(),
-                    object_slug: "tessera".to_owned(),
+                    subject_slug,
+                    object_slug,
                     predicate: req.predicate,
-                    visibility: req.visibility,
+                    scope,
+                    tier,
+                    expires_at,
                     superseded_count: 0,
                 })
             })
@@ -658,7 +682,7 @@ mod tests {
         fn recall<'a>(
             &'a self,
             caller: &'a InternalCaller,
-            _req: RecallRequest,
+            req: RecallRequest,
         ) -> BoxFuture<'a, Result<RecallResult, MemoryError>> {
             let mut st = self.state.lock().unwrap();
             st.last_caller = Some(caller.clone());
@@ -667,13 +691,23 @@ mod tests {
                 if let Some(msg) = err {
                     return Err(MemoryError::Backend(msg));
                 }
+                let (scope, tier, expires_at) = match (req.scope, req.tier) {
+                    (RecallScope::Agent, RecallTier::ShortTerm) => (
+                        MemoryScope::Agent,
+                        MemoryTier::ShortTerm,
+                        Some("2026-01-02T00:00:00+00:00".to_owned()),
+                    ),
+                    (RecallScope::Agent, _) => (MemoryScope::Agent, MemoryTier::LongTerm, None),
+                    _ => (MemoryScope::User, MemoryTier::LongTerm, None),
+                };
                 Ok(RecallResult {
                     entities: vec![EntityRecord {
                         slug: "tessera".to_owned(),
                         name: "Tessera".to_owned(),
                         kind: "project".to_owned(),
                         summary: "Agent platform".to_owned(),
-                        visibility: Visibility::Shared,
+                        scope,
+                        expires_at: expires_at.clone(),
                     }],
                     facts: vec![FactRecord {
                         fact_id: "fact:stub1".to_owned(),
@@ -681,9 +715,11 @@ mod tests {
                         predicate: "builds".to_owned(),
                         object_slug: "tessera".to_owned(),
                         statement: "Jack builds Tessera".to_owned(),
-                        visibility: Visibility::Shared,
+                        scope,
+                        tier,
                         valid_from: "2026-01-01T00:00:00+00:00".to_owned(),
                         invalid_at: None,
+                        expires_at,
                     }],
                 })
             })
@@ -929,6 +965,12 @@ mod tests {
                 store_resp["result"]["structuredContent"]["fact_id"],
                 "fact:stub1"
             );
+            assert_eq!(store_resp["result"]["structuredContent"]["scope"], "user");
+            assert_eq!(
+                store_resp["result"]["structuredContent"]["tier"],
+                "long_term"
+            );
+            assert!(store_resp["result"]["structuredContent"]["expires_at"].is_null());
             let caller = stub.last_caller().expect("caller recorded");
             assert_eq!(caller.user_id, "user-alice");
             assert_eq!(caller.agent_id, "bot-123");
@@ -954,6 +996,18 @@ mod tests {
             assert_eq!(
                 recall_resp["result"]["structuredContent"]["entities"][0]["slug"],
                 "tessera"
+            );
+            assert_eq!(
+                recall_resp["result"]["structuredContent"]["entities"][0]["scope"],
+                "user"
+            );
+            assert_eq!(
+                recall_resp["result"]["structuredContent"]["facts"][0]["scope"],
+                "user"
+            );
+            assert_eq!(
+                recall_resp["result"]["structuredContent"]["facts"][0]["tier"],
+                "long_term"
             );
             let caller = stub.last_caller().expect("caller recorded");
             assert_eq!(caller.user_id, "user-alice");
@@ -1034,5 +1088,88 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(backend_resp["result"]["isError"], true);
         assert_eq!(backend_resp["result"]["content"][0]["text"], "db down");
+    }
+
+    #[tokio::test]
+    async fn memory_store_agent_short_term_notepad_defaults_predicate_and_self_edge() {
+        let (app, token) = test_app(Some(Arc::new(StubMemoryBackend::default())));
+        let (status, resp) = call_mcp(
+            &app,
+            &token,
+            "2026-07-28",
+            "tools/call",
+            Some("memory_store"),
+            json!({
+                "name": "memory_store",
+                "arguments": {
+                    "subject": { "name": "Scratch Pad", "kind": "note" },
+                    "statement": "Remember to check deploy logs",
+                    "scope": "agent",
+                    "tier": "short_term",
+                    "ttl_seconds": 3600
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp["result"]["isError"], false);
+        let body = &resp["result"]["structuredContent"];
+        assert_eq!(body["scope"], "agent");
+        assert_eq!(body["tier"], "short_term");
+        assert_eq!(body["predicate"], "note");
+        assert_eq!(body["subject_slug"], "scratch-pad");
+        assert_eq!(body["object_slug"], body["subject_slug"]);
+        let expires_at = body["expires_at"]
+            .as_str()
+            .expect("expires_at should be present for short_term");
+        assert!(chrono::DateTime::parse_from_rfc3339(expires_at).is_ok());
+    }
+
+    #[tokio::test]
+    async fn memory_store_rejects_user_short_term_and_legacy_visibility() {
+        let (app, token) = test_app(Some(Arc::new(StubMemoryBackend::default())));
+
+        let (status, user_short_resp) = call_mcp(
+            &app,
+            &token,
+            "2026-07-28",
+            "tools/call",
+            Some("memory_store"),
+            json!({
+                "name": "memory_store",
+                "arguments": {
+                    "subject": { "name": "Jack", "kind": "person" },
+                    "predicate": "prefers",
+                    "object": { "name": "Tea", "kind": "preference" },
+                    "statement": "Jack prefers tea",
+                    "scope": "user",
+                    "tier": "short_term"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(user_short_resp["error"]["code"], -32602);
+
+        let (status, legacy_vis_resp) = call_mcp(
+            &app,
+            &token,
+            "2026-07-28",
+            "tools/call",
+            Some("memory_store"),
+            json!({
+                "name": "memory_store",
+                "arguments": {
+                    "subject": { "name": "Jack", "kind": "person" },
+                    "predicate": "builds",
+                    "object": { "name": "Tessera", "kind": "project" },
+                    "statement": "Jack builds Tessera",
+                    "visibility": "shared"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(legacy_vis_resp["error"]["code"], -32602);
     }
 }

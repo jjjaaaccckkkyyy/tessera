@@ -16,6 +16,9 @@ pub const DEFAULT_HOPS: u8 = 1;
 pub const MIN_LIMIT: usize = 1;
 pub const MAX_LIMIT: usize = 50;
 pub const DEFAULT_LIMIT: usize = 10;
+pub const DEFAULT_SHORT_TERM_TTL_SECONDS: u64 = 86_400; // 24h
+pub const MIN_SHORT_TERM_TTL_SECONDS: u64 = 60; // 1m
+pub const MAX_SHORT_TERM_TTL_SECONDS: u64 = 2_592_000; // 30d
 
 /// Identity fields ignored at the boundary so caller identity comes solely from `InternalCaller`.
 const SPOOFED_IDENTITY_KEYS: &[&str] = &["user_id", "sub", "agent_id", "client_id"];
@@ -30,17 +33,64 @@ pub enum MemoryError {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Visibility {
+pub enum MemoryScope {
     #[default]
-    Shared,
-    Private,
+    User,
+    Agent,
 }
 
-impl Visibility {
+impl MemoryScope {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Shared => "shared",
-            Self::Private => "private",
+            Self::User => "user",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryTier {
+    #[default]
+    LongTerm,
+    ShortTerm,
+}
+
+impl MemoryTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LongTerm => "long_term",
+            Self::ShortTerm => "short_term",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryPlacement {
+    UserLongTerm,
+    AgentLongTerm,
+    AgentShortTerm { ttl_seconds: u64 },
+}
+
+impl MemoryPlacement {
+    pub fn scope(&self) -> MemoryScope {
+        match self {
+            Self::UserLongTerm => MemoryScope::User,
+            Self::AgentLongTerm | Self::AgentShortTerm { .. } => MemoryScope::Agent,
+        }
+    }
+
+    pub fn tier(&self) -> MemoryTier {
+        match self {
+            Self::UserLongTerm | Self::AgentLongTerm => MemoryTier::LongTerm,
+            Self::AgentShortTerm { .. } => MemoryTier::ShortTerm,
+        }
+    }
+
+    pub fn ttl_seconds(&self) -> Option<u64> {
+        match self {
+            Self::UserLongTerm | Self::AgentLongTerm => None,
+            Self::AgentShortTerm { ttl_seconds } => Some(*ttl_seconds),
         }
     }
 }
@@ -50,8 +100,17 @@ impl Visibility {
 pub enum RecallScope {
     #[default]
     All,
-    Shared,
-    Private,
+    User,
+    Agent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallTier {
+    #[default]
+    All,
+    LongTerm,
+    ShortTerm,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -104,9 +163,9 @@ pub struct EntityInput {
 pub struct StoreRequest {
     pub subject: EntityInput,
     pub predicate: String,
-    pub object: EntityInput,
+    pub object: Option<EntityInput>,
     pub statement: String,
-    pub visibility: Visibility,
+    pub placement: MemoryPlacement,
     pub supersedes_predicate: bool,
     pub valid_from: Option<DateTime<Utc>>,
 }
@@ -118,6 +177,7 @@ pub struct RecallRequest {
     pub hops: u8,
     pub as_of: Option<DateTime<Utc>>,
     pub scope: RecallScope,
+    pub tier: RecallTier,
     pub limit: usize,
 }
 
@@ -127,6 +187,8 @@ pub struct ForgetRequest {
     pub subject: Option<EntitySlug>,
     pub predicate: Option<String>,
     pub object: Option<EntitySlug>,
+    pub scope: Option<RecallScope>,
+    pub tier: Option<RecallTier>,
     pub hard: bool,
 }
 
@@ -136,7 +198,9 @@ pub struct StoreResult {
     pub subject_slug: String,
     pub object_slug: String,
     pub predicate: String,
-    pub visibility: Visibility,
+    pub scope: MemoryScope,
+    pub tier: MemoryTier,
+    pub expires_at: Option<String>,
     pub superseded_count: usize,
 }
 
@@ -146,7 +210,8 @@ pub struct EntityRecord {
     pub name: String,
     pub kind: String,
     pub summary: String,
-    pub visibility: Visibility,
+    pub scope: MemoryScope,
+    pub expires_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -156,9 +221,11 @@ pub struct FactRecord {
     pub predicate: String,
     pub object_slug: String,
     pub statement: String,
-    pub visibility: Visibility,
+    pub scope: MemoryScope,
+    pub tier: MemoryTier,
     pub valid_from: String,
     pub invalid_at: Option<String>,
+    pub expires_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -183,7 +250,9 @@ impl StoreRequest {
                 "predicate",
                 "object",
                 "statement",
-                "visibility",
+                "scope",
+                "tier",
+                "ttl_seconds",
                 "supersedes_predicate",
                 "valid_from",
             ],
@@ -195,7 +264,16 @@ impl StoreRequest {
         })?;
         let subject = parse_entity_input(subject_val, "subject")?;
 
-        let raw_predicate = parse_required_string(obj, "predicate", MAX_PREDICATE_BYTES)?;
+        let object = match obj.get("object") {
+            None => None,
+            Some(v) => Some(parse_entity_input(v, "object")?),
+        };
+
+        let raw_predicate = if object.is_none() && !obj.contains_key("predicate") {
+            "note".to_owned()
+        } else {
+            parse_required_string(obj, "predicate", MAX_PREDICATE_BYTES)?
+        };
         let predicate = EntitySlug::slugify(&raw_predicate)
             .map_err(|e| MemoryError::InvalidInput(format!("invalid predicate: {e}")))?
             .as_str()
@@ -206,24 +284,69 @@ impl StoreRequest {
             )));
         }
 
-        let object_val = obj.get("object").ok_or_else(|| {
-            MemoryError::InvalidInput("missing required field: object".to_owned())
-        })?;
-        let object = parse_entity_input(object_val, "object")?;
-
         let statement = parse_required_string(obj, "statement", MAX_STATEMENT_BYTES)?;
 
-        let visibility = match obj.get("visibility") {
-            None => Visibility::Shared,
+        let scope = match obj.get("scope") {
+            None => MemoryScope::User,
             Some(v) => match v.as_str() {
-                Some("shared") => Visibility::Shared,
-                Some("private") => Visibility::Private,
+                Some("user") => MemoryScope::User,
+                Some("agent") => MemoryScope::Agent,
                 _ => {
                     return Err(MemoryError::InvalidInput(
-                        "visibility must be 'shared' or 'private'".to_owned(),
+                        "scope must be 'user' or 'agent'".to_owned(),
                     ));
                 }
             },
+        };
+
+        let tier = match obj.get("tier") {
+            None => MemoryTier::LongTerm,
+            Some(v) => match v.as_str() {
+                Some("long_term") => MemoryTier::LongTerm,
+                Some("short_term") => MemoryTier::ShortTerm,
+                _ => {
+                    return Err(MemoryError::InvalidInput(
+                        "tier must be 'long_term' or 'short_term'".to_owned(),
+                    ));
+                }
+            },
+        };
+
+        if scope == MemoryScope::User && tier == MemoryTier::ShortTerm {
+            return Err(MemoryError::InvalidInput(
+                "short_term tier is only supported for scope 'agent'".to_owned(),
+            ));
+        }
+
+        if tier != MemoryTier::ShortTerm && obj.contains_key("ttl_seconds") {
+            return Err(MemoryError::InvalidInput(
+                "ttl_seconds is only valid when tier is 'short_term'".to_owned(),
+            ));
+        }
+
+        let placement = match (scope, tier) {
+            (MemoryScope::User, MemoryTier::LongTerm) => MemoryPlacement::UserLongTerm,
+            (MemoryScope::Agent, MemoryTier::LongTerm) => MemoryPlacement::AgentLongTerm,
+            (MemoryScope::Agent, MemoryTier::ShortTerm) => {
+                let ttl_seconds = match obj.get("ttl_seconds") {
+                    None => DEFAULT_SHORT_TERM_TTL_SECONDS,
+                    Some(v) => {
+                        let n = v.as_u64().ok_or_else(|| {
+                            MemoryError::InvalidInput(format!(
+                                "ttl_seconds must be an integer between {MIN_SHORT_TERM_TTL_SECONDS} and {MAX_SHORT_TERM_TTL_SECONDS}"
+                            ))
+                        })?;
+                        if !(MIN_SHORT_TERM_TTL_SECONDS..=MAX_SHORT_TERM_TTL_SECONDS).contains(&n) {
+                            return Err(MemoryError::InvalidInput(format!(
+                                "ttl_seconds must be between {MIN_SHORT_TERM_TTL_SECONDS} and {MAX_SHORT_TERM_TTL_SECONDS}"
+                            )));
+                        }
+                        n
+                    }
+                };
+                MemoryPlacement::AgentShortTerm { ttl_seconds }
+            }
+            (MemoryScope::User, MemoryTier::ShortTerm) => unreachable!(),
         };
 
         let supersedes_predicate = match obj.get("supersedes_predicate") {
@@ -240,7 +363,7 @@ impl StoreRequest {
             predicate,
             object,
             statement,
-            visibility,
+            placement,
             supersedes_predicate,
             valid_from,
         })
@@ -252,7 +375,7 @@ impl RecallRequest {
         let obj = expect_object(raw, "arguments")?;
         reject_unknown_keys(
             obj,
-            &["query", "entity", "hops", "as_of", "scope", "limit"],
+            &["query", "entity", "hops", "as_of", "scope", "tier", "limit"],
             true,
         )?;
 
@@ -283,19 +406,14 @@ impl RecallRequest {
 
         let as_of = parse_optional_rfc3339(obj, "as_of")?;
 
-        let scope = match obj.get("scope") {
-            None => RecallScope::All,
-            Some(v) => match v.as_str() {
-                Some("all") => RecallScope::All,
-                Some("shared") => RecallScope::Shared,
-                Some("private") => RecallScope::Private,
-                _ => {
-                    return Err(MemoryError::InvalidInput(
-                        "scope must be 'all', 'shared', or 'private'".to_owned(),
-                    ));
-                }
-            },
-        };
+        let scope = parse_optional_recall_scope(obj)?.unwrap_or(RecallScope::All);
+        let tier = parse_optional_recall_tier(obj)?.unwrap_or(RecallTier::All);
+
+        if scope == RecallScope::User && tier == RecallTier::ShortTerm {
+            return Err(MemoryError::InvalidInput(
+                "short_term tier only exists in scope 'agent' or 'all'".to_owned(),
+            ));
+        }
 
         let limit = match obj.get("limit") {
             None => DEFAULT_LIMIT,
@@ -320,6 +438,7 @@ impl RecallRequest {
             hops,
             as_of,
             scope,
+            tier,
             limit,
         })
     }
@@ -330,7 +449,15 @@ impl ForgetRequest {
         let obj = expect_object(raw, "arguments")?;
         reject_unknown_keys(
             obj,
-            &["fact_id", "subject", "predicate", "object", "hard"],
+            &[
+                "fact_id",
+                "subject",
+                "predicate",
+                "object",
+                "scope",
+                "tier",
+                "hard",
+            ],
             true,
         )?;
 
@@ -339,17 +466,39 @@ impl ForgetRequest {
         let predicate = parse_optional_slug(obj, "predicate", MAX_PREDICATE_BYTES)?
             .map(|s| s.as_str().to_owned());
         let object = parse_optional_slug(obj, "object", MAX_ENTITY_SLUG_BYTES)?;
+        let scope = parse_optional_recall_scope(obj)?;
+        let tier = parse_optional_recall_tier(obj)?;
 
-        if fact_id.is_some() && (subject.is_some() || predicate.is_some() || object.is_some()) {
+        if fact_id.is_some()
+            && (subject.is_some()
+                || predicate.is_some()
+                || object.is_some()
+                || scope.is_some()
+                || tier.is_some())
+        {
             return Err(MemoryError::InvalidInput(
-                "memory_forget does not accept fact_id together with subject, predicate, or object"
+                "memory_forget does not accept fact_id together with subject, predicate, object, scope, or tier"
                     .to_owned(),
             ));
         }
 
-        if fact_id.is_none() && subject.is_none() && predicate.is_none() && object.is_none() {
+        if scope == Some(RecallScope::User) && tier == Some(RecallTier::ShortTerm) {
             return Err(MemoryError::InvalidInput(
-                "memory_forget requires fact_id or at least one of subject, predicate, object"
+                "short_term tier only exists in scope 'agent' or 'all'".to_owned(),
+            ));
+        }
+
+        let clears_agent_short_term =
+            scope == Some(RecallScope::Agent) && tier == Some(RecallTier::ShortTerm);
+
+        if fact_id.is_none()
+            && subject.is_none()
+            && predicate.is_none()
+            && object.is_none()
+            && !clears_agent_short_term
+        {
+            return Err(MemoryError::InvalidInput(
+                "memory_forget requires fact_id, at least one of subject/predicate/object, or scope 'agent' with tier 'short_term'"
                     .to_owned(),
             ));
         }
@@ -366,6 +515,8 @@ impl ForgetRequest {
             subject,
             predicate,
             object,
+            scope,
+            tier,
             hard,
         })
     }
@@ -400,17 +551,17 @@ pub fn memory_tool_schemas() -> Vec<Value> {
     vec![
         json!({
             "name": "memory_store",
-            "description": "Atomically upsert subject and object entities and record a bi-temporal fact edge scoped to the verified caller.",
+            "description": "Atomically upsert subject (and optional object) entities and record a bi-temporal fact edge scoped to the verified caller. When object is omitted, stores a self-edge note on subject with predicate defaulting to 'note'.",
             "inputSchema": {
                 "type": "object",
-                "required": ["subject", "predicate", "object", "statement"],
+                "required": ["subject", "statement"],
                 "properties": {
                     "subject": entity_schema,
                     "predicate": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_PREDICATE_BYTES,
-                        "description": "Relationship label normalized to a lowercase hyphenated slug."
+                        "description": "Relationship label normalized to a lowercase hyphenated slug. Required when object is provided; defaults to 'note' when object is omitted."
                     },
                     "object": entity_schema,
                     "statement": {
@@ -419,16 +570,28 @@ pub fn memory_tool_schemas() -> Vec<Value> {
                         "maxLength": MAX_STATEMENT_BYTES,
                         "description": "Human-readable sentence describing the fact."
                     },
-                    "visibility": {
+                    "scope": {
                         "type": "string",
-                        "enum": ["shared", "private"],
-                        "default": "shared",
-                        "description": "Shared across the user's agents or private to the calling agent."
+                        "enum": ["user", "agent"],
+                        "default": "user",
+                        "description": "Shared across the user's teammates ('user') or isolated to the calling agent's notepad ('agent')."
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["long_term", "short_term"],
+                        "default": "long_term",
+                        "description": "Retention tier. 'short_term' is only valid when scope is 'agent'."
+                    },
+                    "ttl_seconds": {
+                        "type": "integer",
+                        "minimum": MIN_SHORT_TERM_TTL_SECONDS,
+                        "maximum": MAX_SHORT_TERM_TTL_SECONDS,
+                        "description": "Time-to-live in seconds for agent short_term memory (defaults to 86400). Rejected unless scope is 'agent' and tier is 'short_term'."
                     },
                     "supersedes_predicate": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, soft-invalidates existing active facts with the same subject and predicate."
+                        "description": "When true, soft-invalidates existing active facts with the same subject, predicate, scope, and tier."
                     },
                     "valid_from": {
                         "type": "string",
@@ -441,7 +604,7 @@ pub fn memory_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "memory_recall",
-            "description": "Search graph memory by BM25 text or entity slug with optional 0-2 hop expansion and point-in-time as_of.",
+            "description": "Search graph memory by BM25 text or entity slug with optional 0-2 hop expansion, scope/tier filters, and point-in-time as_of.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -471,9 +634,15 @@ pub fn memory_tool_schemas() -> Vec<Value> {
                     },
                     "scope": {
                         "type": "string",
-                        "enum": ["all", "shared", "private"],
+                        "enum": ["all", "user", "agent"],
                         "default": "all",
-                        "description": "Visibility filter scoped to the verified caller."
+                        "description": "Scope filter scoped to the verified caller."
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["all", "long_term", "short_term"],
+                        "default": "all",
+                        "description": "Retention tier filter on facts. 'short_term' is invalid when scope is 'user'."
                     },
                     "limit": {
                         "type": "integer",
@@ -488,7 +657,7 @@ pub fn memory_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "memory_forget",
-            "description": "Soft-invalidate (default) or hard-delete fact edges matching fact_id or any provided subject, predicate, and object selector.",
+            "description": "Soft-invalidate (default) or hard-delete fact edges matching fact_id, any provided subject/predicate/object selector (optionally narrowed by scope/tier), or scope='agent' with tier='short_term' to clear the agent's scratchpad.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -515,6 +684,16 @@ pub fn memory_tool_schemas() -> Vec<Value> {
                         "minLength": 1,
                         "maxLength": MAX_ENTITY_SLUG_BYTES,
                         "description": "Object entity name or slug selector."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["all", "user", "agent"],
+                        "description": "Optional scope filter when deleting by selector (cannot be combined with fact_id)."
+                    },
+                    "tier": {
+                        "type": "string",
+                        "enum": ["all", "long_term", "short_term"],
+                        "description": "Optional retention tier filter when deleting by selector (cannot be combined with fact_id; 'short_term' is invalid when scope is 'user')."
                     },
                     "hard": {
                         "type": "boolean",
@@ -550,6 +729,36 @@ fn reject_unknown_keys(
         )));
     }
     Ok(())
+}
+
+fn parse_optional_recall_scope(
+    obj: &Map<String, Value>,
+) -> Result<Option<RecallScope>, MemoryError> {
+    let Some(v) = obj.get("scope") else {
+        return Ok(None);
+    };
+    match v.as_str() {
+        Some("all") => Ok(Some(RecallScope::All)),
+        Some("user") => Ok(Some(RecallScope::User)),
+        Some("agent") => Ok(Some(RecallScope::Agent)),
+        _ => Err(MemoryError::InvalidInput(
+            "scope must be 'all', 'user', or 'agent'".to_owned(),
+        )),
+    }
+}
+
+fn parse_optional_recall_tier(obj: &Map<String, Value>) -> Result<Option<RecallTier>, MemoryError> {
+    let Some(v) = obj.get("tier") else {
+        return Ok(None);
+    };
+    match v.as_str() {
+        Some("all") => Ok(Some(RecallTier::All)),
+        Some("long_term") => Ok(Some(RecallTier::LongTerm)),
+        Some("short_term") => Ok(Some(RecallTier::ShortTerm)),
+        _ => Err(MemoryError::InvalidInput(
+            "tier must be 'all', 'long_term', or 'short_term'".to_owned(),
+        )),
+    }
 }
 
 fn parse_entity_input(raw: &Value, field: &str) -> Result<EntityInput, MemoryError> {
@@ -694,6 +903,24 @@ mod tests {
     }
 
     #[test]
+    fn memory_placement_accessors_match_variants() {
+        let user_lt = MemoryPlacement::UserLongTerm;
+        assert_eq!(user_lt.scope(), MemoryScope::User);
+        assert_eq!(user_lt.tier(), MemoryTier::LongTerm);
+        assert_eq!(user_lt.ttl_seconds(), None);
+
+        let agent_lt = MemoryPlacement::AgentLongTerm;
+        assert_eq!(agent_lt.scope(), MemoryScope::Agent);
+        assert_eq!(agent_lt.tier(), MemoryTier::LongTerm);
+        assert_eq!(agent_lt.ttl_seconds(), None);
+
+        let agent_st = MemoryPlacement::AgentShortTerm { ttl_seconds: 300 };
+        assert_eq!(agent_st.scope(), MemoryScope::Agent);
+        assert_eq!(agent_st.tier(), MemoryTier::ShortTerm);
+        assert_eq!(agent_st.ttl_seconds(), Some(300));
+    }
+
+    #[test]
     fn slugify_normalizes_and_rejects_empty_or_oversized() {
         assert_eq!(
             EntitySlug::slugify("  Works_On / V2! ").unwrap().as_str(),
@@ -716,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn store_enforces_exact_bounds_and_normalizes_predicate() {
+    fn store_enforces_exact_bounds_placement_and_self_edge_defaults() {
         let mut at_max = valid_store_json();
         at_max["subject"]["name"] = json!("n".repeat(MAX_ENTITY_NAME_BYTES));
         at_max["subject"]["kind"] = json!("k".repeat(MAX_ENTITY_KIND_BYTES));
@@ -728,7 +955,9 @@ mod tests {
         at_max["statement"] = json!("t".repeat(MAX_STATEMENT_BYTES));
         at_max["valid_from"] = json!("2026-01-02T03:04:05Z");
         at_max["supersedes_predicate"] = json!(true);
-        at_max["visibility"] = json!("private");
+        at_max["scope"] = json!("agent");
+        at_max["tier"] = json!("short_term");
+        at_max["ttl_seconds"] = json!(MAX_SHORT_TERM_TTL_SECONDS);
 
         let parsed = StoreRequest::parse(&at_max).expect("exact bounds must pass");
         assert_eq!(parsed.subject.name.len(), MAX_ENTITY_NAME_BYTES);
@@ -736,9 +965,56 @@ mod tests {
         assert_eq!(parsed.subject.summary.len(), MAX_ENTITY_SUMMARY_BYTES);
         assert_eq!(parsed.predicate.len(), MAX_PREDICATE_BYTES);
         assert_eq!(parsed.statement.len(), MAX_STATEMENT_BYTES);
-        assert_eq!(parsed.visibility, Visibility::Private);
+        assert_eq!(
+            parsed.placement,
+            MemoryPlacement::AgentShortTerm {
+                ttl_seconds: MAX_SHORT_TERM_TTL_SECONDS
+            }
+        );
         assert!(parsed.supersedes_predicate);
         assert!(parsed.valid_from.is_some());
+
+        // Agent short-term defaults ttl_seconds to DEFAULT_SHORT_TERM_TTL_SECONDS.
+        let mut default_ttl = valid_store_json();
+        default_ttl["scope"] = json!("agent");
+        default_ttl["tier"] = json!("short_term");
+        assert_eq!(
+            StoreRequest::parse(&default_ttl).unwrap().placement,
+            MemoryPlacement::AgentShortTerm {
+                ttl_seconds: DEFAULT_SHORT_TERM_TTL_SECONDS
+            }
+        );
+
+        // Agent short-term accepts MIN_SHORT_TERM_TTL_SECONDS.
+        default_ttl["ttl_seconds"] = json!(MIN_SHORT_TERM_TTL_SECONDS);
+        assert_eq!(
+            StoreRequest::parse(&default_ttl).unwrap().placement,
+            MemoryPlacement::AgentShortTerm {
+                ttl_seconds: MIN_SHORT_TERM_TTL_SECONDS
+            }
+        );
+
+        // Omitting object defaults predicate to "note".
+        let note = json!({
+            "subject": { "name": "Scratchpad", "kind": "note" },
+            "statement": "Remember to check deploy logs",
+            "scope": "agent"
+        });
+        let parsed_note = StoreRequest::parse(&note).unwrap();
+        assert!(parsed_note.object.is_none());
+        assert_eq!(parsed_note.predicate, "note");
+        assert_eq!(parsed_note.placement, MemoryPlacement::AgentLongTerm);
+
+        // Omitting object still allows custom predicate.
+        let custom_note = json!({
+            "subject": { "name": "Scratchpad", "kind": "note" },
+            "predicate": "todo_item",
+            "statement": "Re-run migration"
+        });
+        let parsed_custom_note = StoreRequest::parse(&custom_note).unwrap();
+        assert!(parsed_custom_note.object.is_none());
+        assert_eq!(parsed_custom_note.predicate, "todo-item");
+        assert_eq!(parsed_custom_note.placement, MemoryPlacement::UserLongTerm);
 
         let cases: &[(&str, Value)] = &[
             ("subject.name", {
@@ -776,6 +1052,11 @@ mod tests {
                 v["predicate"] = json!("p".repeat(MAX_PREDICATE_BYTES + 1));
                 v
             }),
+            ("object without predicate", {
+                let mut v = valid_store_json();
+                v.as_object_mut().unwrap().remove("predicate");
+                v
+            }),
             ("statement", {
                 let mut v = valid_store_json();
                 v["statement"] = json!("t".repeat(MAX_STATEMENT_BYTES + 1));
@@ -786,9 +1067,70 @@ mod tests {
                 v["valid_from"] = json!("not-a-timestamp");
                 v
             }),
-            ("invalid visibility", {
+            ("legacy visibility rejected", {
                 let mut v = valid_store_json();
-                v["visibility"] = json!("internal");
+                v["visibility"] = json!("shared");
+                v
+            }),
+            ("invalid scope", {
+                let mut v = valid_store_json();
+                v["scope"] = json!("shared");
+                v
+            }),
+            ("invalid tier", {
+                let mut v = valid_store_json();
+                v["tier"] = json!("ephemeral");
+                v
+            }),
+            ("user short_term rejected", {
+                let mut v = valid_store_json();
+                v["scope"] = json!("user");
+                v["tier"] = json!("short_term");
+                v
+            }),
+            ("default user short_term rejected", {
+                let mut v = valid_store_json();
+                v["tier"] = json!("short_term");
+                v
+            }),
+            ("ttl_seconds on user long_term", {
+                let mut v = valid_store_json();
+                v["ttl_seconds"] = json!(600);
+                v
+            }),
+            ("ttl_seconds on agent long_term", {
+                let mut v = valid_store_json();
+                v["scope"] = json!("agent");
+                v["tier"] = json!("long_term");
+                v["ttl_seconds"] = json!(600);
+                v
+            }),
+            ("ttl_seconds below min", {
+                let mut v = valid_store_json();
+                v["scope"] = json!("agent");
+                v["tier"] = json!("short_term");
+                v["ttl_seconds"] = json!(MIN_SHORT_TERM_TTL_SECONDS - 1);
+                v
+            }),
+            ("ttl_seconds above max", {
+                let mut v = valid_store_json();
+                v["scope"] = json!("agent");
+                v["tier"] = json!("short_term");
+                v["ttl_seconds"] = json!(MAX_SHORT_TERM_TTL_SECONDS + 1);
+                v
+            }),
+            ("ttl_seconds non-integer float", {
+                let mut v = valid_store_json();
+                v["scope"] = json!("agent");
+                v["tier"] = json!("short_term");
+                v["ttl_seconds"] = json!(120.5);
+                v
+            }),
+            ("ttl_seconds string", {
+                let mut v = valid_store_json();
+                v["scope"] = json!("agent");
+                v["tier"] = json!("short_term");
+                v["ttl_seconds"] = json!("120");
                 v
             }),
             ("wrong supersedes_predicate type", {
@@ -826,8 +1168,8 @@ mod tests {
 
         let norm = StoreRequest::parse(&valid_store_json()).unwrap();
         assert_eq!(norm.predicate, "works-on");
-        assert_eq!(norm.object.summary, "");
-        assert_eq!(norm.visibility, Visibility::Shared);
+        assert_eq!(norm.object.as_ref().unwrap().summary, "");
+        assert_eq!(norm.placement, MemoryPlacement::UserLongTerm);
         assert!(!norm.supersedes_predicate);
         assert!(norm.valid_from.is_none());
     }
@@ -867,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn recall_validates_selector_bounds_and_enums() {
+    fn recall_validates_selector_bounds_scope_and_tier() {
         assert!(RecallRequest::parse(&json!({})).is_err());
         assert!(RecallRequest::parse(&json!({ "query": "   " })).is_err());
         assert!(RecallRequest::parse(&json!({ "entity": "!!!" })).is_err());
@@ -877,7 +1219,8 @@ mod tests {
             "entity": "e".repeat(MAX_ENTITY_SLUG_BYTES),
             "hops": MAX_HOPS,
             "limit": MAX_LIMIT,
-            "scope": "private",
+            "scope": "agent",
+            "tier": "short_term",
             "as_of": "2026-06-01T00:00:00Z"
         }))
         .unwrap();
@@ -888,18 +1231,30 @@ mod tests {
         );
         assert_eq!(at_max.hops, MAX_HOPS);
         assert_eq!(at_max.limit, MAX_LIMIT);
-        assert_eq!(at_max.scope, RecallScope::Private);
+        assert_eq!(at_max.scope, RecallScope::Agent);
+        assert_eq!(at_max.tier, RecallTier::ShortTerm);
 
         let at_min = RecallRequest::parse(&json!({
             "entity": "Jack",
             "hops": 0,
             "limit": MIN_LIMIT,
-            "scope": "shared"
+            "scope": "user",
+            "tier": "long_term"
         }))
         .unwrap();
         assert_eq!(at_min.hops, 0);
         assert_eq!(at_min.limit, MIN_LIMIT);
-        assert_eq!(at_min.scope, RecallScope::Shared);
+        assert_eq!(at_min.scope, RecallScope::User);
+        assert_eq!(at_min.tier, RecallTier::LongTerm);
+
+        let all_st = RecallRequest::parse(&json!({
+            "query": "temp",
+            "scope": "all",
+            "tier": "short_term"
+        }))
+        .unwrap();
+        assert_eq!(all_st.scope, RecallScope::All);
+        assert_eq!(all_st.tier, RecallTier::ShortTerm);
 
         for bad in [
             json!({ "query": "q".repeat(MAX_QUERY_BYTES + 1) }),
@@ -912,7 +1267,10 @@ mod tests {
             json!({ "query": "ok", "limit": "10" }),
             json!({ "query": "ok", "as_of": "yesterday" }),
             json!({ "query": "ok", "as_of": "" }),
-            json!({ "query": "ok", "scope": "global" }),
+            json!({ "query": "ok", "scope": "shared" }),
+            json!({ "query": "ok", "scope": "private" }),
+            json!({ "query": "ok", "tier": "ephemeral" }),
+            json!({ "query": "ok", "scope": "user", "tier": "short_term" }),
             json!({ "query": "ok", "query_extra": 1 }),
         ] {
             assert!(
@@ -923,9 +1281,12 @@ mod tests {
     }
 
     #[test]
-    fn forget_rejects_empty_and_invalid_types() {
+    fn forget_validates_selectors_scope_tier_and_scratchpad_clear() {
         assert!(ForgetRequest::parse(&json!({})).is_err());
         assert!(ForgetRequest::parse(&json!({ "hard": true })).is_err());
+        assert!(ForgetRequest::parse(&json!({ "scope": "agent" })).is_err());
+        assert!(ForgetRequest::parse(&json!({ "tier": "short_term" })).is_err());
+        assert!(ForgetRequest::parse(&json!({ "scope": "user", "tier": "short_term" })).is_err());
         assert!(ForgetRequest::parse(&json!({ "fact_id": "   " })).is_err());
         assert!(ForgetRequest::parse(&json!({ "fact_id": "fact:1", "hard": "yes" })).is_err());
         assert!(
@@ -945,6 +1306,20 @@ mod tests {
             ForgetRequest::parse(&json!({ "fact_id": "fact:1", "predicate": "prefers" })).is_err()
         );
         assert!(ForgetRequest::parse(&json!({ "fact_id": "fact:1", "object": "rust" })).is_err());
+        assert!(ForgetRequest::parse(&json!({ "fact_id": "fact:1", "scope": "agent" })).is_err());
+        assert!(
+            ForgetRequest::parse(&json!({ "fact_id": "fact:1", "tier": "short_term" })).is_err()
+        );
+
+        let clear_st = ForgetRequest::parse(&json!({
+            "scope": "agent",
+            "tier": "short_term",
+            "hard": true
+        }))
+        .unwrap();
+        assert_eq!(clear_st.scope, Some(RecallScope::Agent));
+        assert_eq!(clear_st.tier, Some(RecallTier::ShortTerm));
+        assert!(clear_st.hard);
 
         let by_id =
             ForgetRequest::parse(&json!({ "fact_id": "fact:abc123", "hard": true })).unwrap();
@@ -954,17 +1329,21 @@ mod tests {
         let by_selector = ForgetRequest::parse(&json!({
             "subject": "Jack",
             "predicate": "uses_db",
-            "object": "SurrealDB"
+            "object": "SurrealDB",
+            "scope": "user",
+            "tier": "long_term"
         }))
         .unwrap();
         assert_eq!(by_selector.subject.as_ref().unwrap().as_str(), "jack");
         assert_eq!(by_selector.predicate.as_deref(), Some("uses-db"));
         assert_eq!(by_selector.object.as_ref().unwrap().as_str(), "surrealdb");
+        assert_eq!(by_selector.scope, Some(RecallScope::User));
+        assert_eq!(by_selector.tier, Some(RecallTier::LongTerm));
         assert!(!by_selector.hard);
     }
 
     #[test]
-    fn memory_tool_schemas_emit_three_strict_tools() {
+    fn memory_tool_schemas_emit_scope_tier_ttl_without_visibility() {
         let schemas = memory_tool_schemas();
         assert_eq!(schemas.len(), 3);
         let names: Vec<&str> = schemas
@@ -978,26 +1357,59 @@ mod tests {
         for tool in &schemas {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            assert!(
+                tool["inputSchema"]["properties"]
+                    .get("visibility")
+                    .is_none(),
+                "legacy visibility field must not appear in schema"
+            );
         }
+
+        let store_props = &schemas[0]["inputSchema"]["properties"];
         assert_eq!(
-            schemas[0]["inputSchema"]["properties"]["subject"]["additionalProperties"],
-            false
+            schemas[0]["inputSchema"]["required"],
+            json!(["subject", "statement"])
+        );
+        assert_eq!(store_props["subject"]["additionalProperties"], false);
+        assert_eq!(store_props["object"]["additionalProperties"], false);
+        assert_eq!(store_props["scope"]["enum"], json!(["user", "agent"]));
+        assert_eq!(store_props["scope"]["default"], "user");
+        assert_eq!(
+            store_props["tier"]["enum"],
+            json!(["long_term", "short_term"])
+        );
+        assert_eq!(store_props["tier"]["default"], "long_term");
+        assert_eq!(
+            store_props["ttl_seconds"]["minimum"],
+            MIN_SHORT_TERM_TTL_SECONDS
         );
         assert_eq!(
-            schemas[0]["inputSchema"]["properties"]["object"]["additionalProperties"],
-            false
+            store_props["ttl_seconds"]["maximum"],
+            MAX_SHORT_TERM_TTL_SECONDS
+        );
+        assert!(store_props["ttl_seconds"].get("default").is_none());
+
+        let recall_props = &schemas[1]["inputSchema"]["properties"];
+        assert_eq!(recall_props["hops"]["maximum"], MAX_HOPS);
+        assert_eq!(recall_props["limit"]["minimum"], MIN_LIMIT);
+        assert_eq!(recall_props["limit"]["maximum"], MAX_LIMIT);
+        assert_eq!(
+            recall_props["scope"]["enum"],
+            json!(["all", "user", "agent"])
         );
         assert_eq!(
-            schemas[1]["inputSchema"]["properties"]["hops"]["maximum"],
-            MAX_HOPS
+            recall_props["tier"]["enum"],
+            json!(["all", "long_term", "short_term"])
+        );
+
+        let forget_props = &schemas[2]["inputSchema"]["properties"];
+        assert_eq!(
+            forget_props["scope"]["enum"],
+            json!(["all", "user", "agent"])
         );
         assert_eq!(
-            schemas[1]["inputSchema"]["properties"]["limit"]["minimum"],
-            MIN_LIMIT
-        );
-        assert_eq!(
-            schemas[1]["inputSchema"]["properties"]["limit"]["maximum"],
-            MAX_LIMIT
+            forget_props["tier"]["enum"],
+            json!(["all", "long_term", "short_term"])
         );
     }
 }

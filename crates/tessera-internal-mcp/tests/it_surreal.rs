@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use tessera_auth::{Auth, JwtVerifier, test_auth_config, test_token_with_claims};
 use tessera_core::mcp_protocol::build_request_meta;
 use tessera_internal_mcp::memory::{
-    EntityInput, EntitySlug, ForgetRequest, MemoryBackend, RecallRequest, RecallScope,
-    StoreRequest, SurrealConfig, SurrealMemoryBackend, Visibility,
+    EntityInput, EntitySlug, ForgetRequest, MemoryBackend, MemoryPlacement, MemoryScope,
+    MemoryTier, RecallRequest, RecallScope, RecallTier, StoreRequest, SurrealConfig,
+    SurrealMemoryBackend,
 };
 use tessera_internal_mcp::{DEFAULT_REQUIRED_SCOPE, InternalCaller, InternalMcpDeps, build_router};
 use tokio_util::sync::CancellationToken;
@@ -92,9 +93,9 @@ fn entity(name: &str, kind: &str, summary: &str) -> EntityInput {
 fn store_req(
     subject: EntityInput,
     predicate: &str,
-    object: EntityInput,
+    object: Option<EntityInput>,
     statement: &str,
-    visibility: Visibility,
+    placement: MemoryPlacement,
     supersedes_predicate: bool,
 ) -> StoreRequest {
     StoreRequest {
@@ -102,7 +103,7 @@ fn store_req(
         predicate: predicate.to_owned(),
         object,
         statement: statement.to_owned(),
-        visibility,
+        placement,
         supersedes_predicate,
         valid_from: None,
     }
@@ -166,9 +167,9 @@ async fn store_supersede_and_bitemporal_recall() {
                 store_req(
                     entity("Jack", "person", "Builder"),
                     "works_on",
-                    entity("Tessera", "project", "Agent platform"),
+                    Some(entity("Tessera", "project", "Agent platform")),
                     "Jack works on Tessera",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     false,
                 ),
             )
@@ -180,9 +181,9 @@ async fn store_supersede_and_bitemporal_recall() {
                 store_req(
                     entity("Tessera", "project", ""),
                     "uses_database",
-                    entity("FalkorDB", "database", "Graph database"),
+                    Some(entity("FalkorDB", "database", "Graph database")),
                     "Tessera uses database FalkorDB",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     false,
                 ),
             )
@@ -194,9 +195,9 @@ async fn store_supersede_and_bitemporal_recall() {
                 store_req(
                     entity("Jack", "person", ""),
                     "prefers",
-                    entity("Rust", "language", "Systems programming language"),
+                    Some(entity("Rust", "language", "Systems programming language")),
                     "Jack prefers Rust",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     false,
                 ),
             )
@@ -213,9 +214,9 @@ async fn store_supersede_and_bitemporal_recall() {
                 store_req(
                     entity("Tessera", "project", ""),
                     "uses_database",
-                    entity("SurrealDB", "database", "Multi-model database"),
+                    Some(entity("SurrealDB", "database", "Multi-model database")),
                     "Tessera uses database SurrealDB",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     true,
                 ),
             )
@@ -232,6 +233,7 @@ async fn store_supersede_and_bitemporal_recall() {
                     hops: 0,
                     as_of: None,
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -261,6 +263,7 @@ async fn store_supersede_and_bitemporal_recall() {
                     hops: 0,
                     as_of: Some(t_before_switch),
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -295,9 +298,9 @@ async fn multihop_graph_recall_reaches_two_hops() {
                 store_req(
                     entity("Jack", "person", "Builder"),
                     "works_on",
-                    entity("Tessera", "project", "Agent platform"),
+                    Some(entity("Tessera", "project", "Agent platform")),
                     "Jack works on Tessera",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     false,
                 ),
             )
@@ -309,9 +312,9 @@ async fn multihop_graph_recall_reaches_two_hops() {
                 store_req(
                     entity("Tessera", "project", ""),
                     "uses_database",
-                    entity("SurrealDB", "database", "Multi-model database"),
+                    Some(entity("SurrealDB", "database", "Multi-model database")),
                     "Tessera uses database SurrealDB",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     false,
                 ),
             )
@@ -327,6 +330,7 @@ async fn multihop_graph_recall_reaches_two_hops() {
                     hops: 2,
                     as_of: None,
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -343,6 +347,7 @@ async fn multihop_graph_recall_reaches_two_hops() {
                     hops: 2,
                     as_of: None,
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -366,9 +371,9 @@ async fn cross_user_and_cross_agent_isolation() {
                 store_req(
                     entity("Jack", "person", "Builder"),
                     "works_on",
-                    entity("Tessera", "project", "Agent platform"),
+                    Some(entity("Tessera", "project", "Agent platform")),
                     "Jack works on Tessera",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     false,
                 ),
             )
@@ -380,9 +385,9 @@ async fn cross_user_and_cross_agent_isolation() {
                 store_req(
                     entity("Tessera", "project", ""),
                     "uses_database",
-                    entity("SurrealDB", "database", "Multi-model database"),
+                    Some(entity("SurrealDB", "database", "Multi-model database")),
                     "Tessera uses database SurrealDB",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     false,
                 ),
             )
@@ -394,9 +399,9 @@ async fn cross_user_and_cross_agent_isolation() {
                 store_req(
                     entity("Jack", "person", ""),
                     "secret_note",
-                    entity("PersonalDiary", "note", "Private diary entry"),
+                    Some(entity("PersonalDiary", "note", "Private diary entry")),
                     "Jack keeps a secret note in PersonalDiary",
-                    Visibility::Private,
+                    MemoryPlacement::AgentLongTerm,
                     false,
                 ),
             )
@@ -412,6 +417,7 @@ async fn cross_user_and_cross_agent_isolation() {
                     hops: 1,
                     as_of: None,
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -428,6 +434,7 @@ async fn cross_user_and_cross_agent_isolation() {
                     hops: 1,
                     as_of: None,
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -445,6 +452,7 @@ async fn cross_user_and_cross_agent_isolation() {
                     hops: 2,
                     as_of: None,
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -462,17 +470,17 @@ async fn cross_user_and_cross_agent_isolation() {
                 || f.statement.contains("PersonalDiary")
         }));
 
-        // Another agent writing the same entity slug as shared must not promote or expose
-        // agent-1's private entity summary.
+        // Another agent writing the same entity slug as user-scoped must not promote or expose
+        // agent-1's agent-scoped entity summary.
         backend
             .store(
                 &alice_agent2,
                 store_req(
                     entity("PersonalDiary", "note", ""),
                     "public_tag",
-                    entity("PublicBoard", "board", "Shared board"),
+                    Some(entity("PublicBoard", "board", "Shared board")),
                     "Public tag on PersonalDiary",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     false,
                 ),
             )
@@ -487,6 +495,7 @@ async fn cross_user_and_cross_agent_isolation() {
                     hops: 0,
                     as_of: None,
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -497,10 +506,10 @@ async fn cross_user_and_cross_agent_isolation() {
                 .entities
                 .iter()
                 .all(|e| !e.summary.contains("Private diary entry")),
-            "agent-2 leaked agent-1's private entity summary: {:?}",
+            "agent-2 leaked agent-1's agent-scoped entity summary: {:?}",
             agent2_after.entities
         );
-        let agent1_still_private = backend
+        let agent1_still_agent = backend
             .recall(
                 &alice_agent1,
                 RecallRequest {
@@ -508,19 +517,20 @@ async fn cross_user_and_cross_agent_isolation() {
                     entity: Some(EntitySlug::slugify("personaldiary").unwrap()),
                     hops: 0,
                     as_of: None,
-                    scope: RecallScope::Private,
+                    scope: RecallScope::Agent,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
             .await
             .unwrap();
         assert!(
-            agent1_still_private
+            agent1_still_agent
                 .entities
                 .iter()
                 .any(|e| e.summary == "Private diary entry"),
-            "agent-1 lost its private entity summary: {:?}",
-            agent1_still_private.entities
+            "agent-1 lost its agent-scoped entity summary: {:?}",
+            agent1_still_agent.entities
         );
 
         let spoofed_req = RecallRequest::parse(&json!({
@@ -549,9 +559,9 @@ async fn soft_and_hard_forget_respect_ownership_and_history() {
                 store_req(
                     entity("Jack", "person", "Builder"),
                     "secret_note",
-                    entity("PersonalDiary", "note", "Private diary entry"),
+                    Some(entity("PersonalDiary", "note", "Private diary entry")),
                     "Jack keeps a secret note in PersonalDiary",
-                    Visibility::Private,
+                    MemoryPlacement::AgentLongTerm,
                     false,
                 ),
             )
@@ -563,9 +573,9 @@ async fn soft_and_hard_forget_respect_ownership_and_history() {
                 store_req(
                     entity("Jack", "person", ""),
                     "prefers",
-                    entity("Rust", "language", "Systems programming language"),
+                    Some(entity("Rust", "language", "Systems programming language")),
                     "Jack prefers Rust",
-                    Visibility::Shared,
+                    MemoryPlacement::UserLongTerm,
                     false,
                 ),
             )
@@ -580,6 +590,8 @@ async fn soft_and_hard_forget_respect_ownership_and_history() {
                     subject: None,
                     predicate: None,
                     object: None,
+                    scope: None,
+                    tier: None,
                     hard: false,
                 },
             )
@@ -599,6 +611,8 @@ async fn soft_and_hard_forget_respect_ownership_and_history() {
                     subject: Some(EntitySlug::slugify("Jack").unwrap()),
                     predicate: Some("prefers".to_owned()),
                     object: Some(EntitySlug::slugify("Rust").unwrap()),
+                    scope: None,
+                    tier: None,
                     hard: false,
                 },
             )
@@ -615,6 +629,7 @@ async fn soft_and_hard_forget_respect_ownership_and_history() {
                     hops: 0,
                     as_of: None,
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -631,6 +646,7 @@ async fn soft_and_hard_forget_respect_ownership_and_history() {
                     hops: 0,
                     as_of: Some(t_before_forget),
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -646,6 +662,8 @@ async fn soft_and_hard_forget_respect_ownership_and_history() {
                     subject: None,
                     predicate: None,
                     object: None,
+                    scope: None,
+                    tier: None,
                     hard: true,
                 },
             )
@@ -662,6 +680,7 @@ async fn soft_and_hard_forget_respect_ownership_and_history() {
                     hops: 0,
                     as_of: Some(t_before_forget),
                     scope: RecallScope::All,
+                    tier: RecallTier::All,
                     limit: 10,
                 },
             )
@@ -739,7 +758,8 @@ async fn end_to_end_mcp_http_tools_call_with_oauth() {
                         "predicate": "uses_database",
                         "object": { "name": "SurrealDB", "kind": "database", "summary": "Graph store" },
                         "statement": "Jack uses SurrealDB for graph memory",
-                        "visibility": "shared",
+                        "scope": "user",
+                        "tier": "long_term",
                         "supersedes_predicate": false
                     }
                 }),
@@ -815,6 +835,429 @@ async fn end_to_end_mcp_http_tools_call_with_oauth() {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(headers.contains_key(header::WWW_AUTHENTICATE));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_notepad_short_term_ttl_and_self_notes() {
+    with_isolated_backend(|backend| async move {
+        let alice_agent1 = caller("user-alice", "agent-1");
+        let alice_agent2 = caller("user-alice", "agent-2");
+
+        let backdated = chrono::Utc::now() - chrono::Duration::seconds(120);
+        let expired_stored = backend
+            .store(
+                &alice_agent1,
+                StoreRequest {
+                    subject: entity("TempNote", "note", "Ephemeral thought"),
+                    predicate: "note".to_owned(),
+                    object: None,
+                    statement: "Remember this briefly".to_owned(),
+                    placement: MemoryPlacement::AgentShortTerm { ttl_seconds: 60 },
+                    supersedes_predicate: false,
+                    valid_from: Some(backdated),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired_stored.subject_slug, expired_stored.object_slug);
+        assert_eq!(expired_stored.scope, MemoryScope::Agent);
+        assert_eq!(expired_stored.tier, MemoryTier::ShortTerm);
+        assert!(expired_stored.expires_at.is_some());
+
+        let current_by_query = backend
+            .recall(
+                &alice_agent1,
+                RecallRequest {
+                    query: Some("TempNote briefly".to_owned()),
+                    entity: None,
+                    hops: 0,
+                    as_of: None,
+                    scope: RecallScope::All,
+                    tier: RecallTier::All,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(current_by_query.facts.is_empty());
+        assert!(current_by_query.entities.is_empty());
+
+        let current_by_entity = backend
+            .recall(
+                &alice_agent1,
+                RecallRequest {
+                    query: None,
+                    entity: Some(EntitySlug::slugify("TempNote").unwrap()),
+                    hops: 1,
+                    as_of: None,
+                    scope: RecallScope::All,
+                    tier: RecallTier::All,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(current_by_entity.facts.is_empty());
+        assert!(current_by_entity.entities.is_empty());
+
+        let historical = backend
+            .recall(
+                &alice_agent1,
+                RecallRequest {
+                    query: None,
+                    entity: Some(EntitySlug::slugify("TempNote").unwrap()),
+                    hops: 1,
+                    as_of: Some(backdated + chrono::Duration::seconds(30)),
+                    scope: RecallScope::Agent,
+                    tier: RecallTier::ShortTerm,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            historical
+                .entities
+                .iter()
+                .any(|e| e.slug == "tempnote" && e.scope == MemoryScope::Agent)
+        );
+        assert!(
+            historical.facts.iter().any(|f| {
+                f.fact_id == expired_stored.fact_id && f.subject_slug == f.object_slug
+            })
+        );
+
+        let active_short = backend
+            .store(
+                &alice_agent1,
+                store_req(
+                    entity("Scratchpad", "note", "Working notes"),
+                    "note",
+                    None,
+                    "Temporary scratchpad item",
+                    MemoryPlacement::AgentShortTerm { ttl_seconds: 3600 },
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(active_short.subject_slug, active_short.object_slug);
+        assert!(active_short.expires_at.is_some());
+
+        let recall_short = backend
+            .recall(
+                &alice_agent1,
+                RecallRequest {
+                    query: None,
+                    entity: Some(EntitySlug::slugify("Scratchpad").unwrap()),
+                    hops: 1,
+                    as_of: None,
+                    scope: RecallScope::Agent,
+                    tier: RecallTier::ShortTerm,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        let short_fact = recall_short
+            .facts
+            .iter()
+            .find(|f| f.fact_id == active_short.fact_id)
+            .expect("expected active short-term note");
+        assert!(short_fact.expires_at.is_some());
+        assert_eq!(short_fact.tier, MemoryTier::ShortTerm);
+        assert!(
+            recall_short
+                .entities
+                .iter()
+                .any(|e| e.slug == "scratchpad" && e.expires_at.is_some())
+        );
+
+        let recall_long = backend
+            .recall(
+                &alice_agent1,
+                RecallRequest {
+                    query: None,
+                    entity: Some(EntitySlug::slugify("Scratchpad").unwrap()),
+                    hops: 1,
+                    as_of: None,
+                    scope: RecallScope::Agent,
+                    tier: RecallTier::LongTerm,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            recall_long
+                .facts
+                .iter()
+                .all(|f| f.fact_id != active_short.fact_id)
+        );
+
+        let other_agent = backend
+            .recall(
+                &alice_agent2,
+                RecallRequest {
+                    query: Some("Scratchpad".to_owned()),
+                    entity: Some(EntitySlug::slugify("Scratchpad").unwrap()),
+                    hops: 1,
+                    as_of: None,
+                    scope: RecallScope::All,
+                    tier: RecallTier::All,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(other_agent.entities.is_empty());
+        assert!(other_agent.facts.is_empty());
+
+        let promoted_fact = backend
+            .store(
+                &alice_agent1,
+                store_req(
+                    entity("Scratchpad", "note", ""),
+                    "summary",
+                    None,
+                    "Promoted long-term scratchpad note",
+                    MemoryPlacement::AgentLongTerm,
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        let after_promote = backend
+            .recall(
+                &alice_agent1,
+                RecallRequest {
+                    query: None,
+                    entity: Some(EntitySlug::slugify("Scratchpad").unwrap()),
+                    hops: 0,
+                    as_of: None,
+                    scope: RecallScope::Agent,
+                    tier: RecallTier::All,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        let promoted_entity = after_promote
+            .entities
+            .iter()
+            .find(|e| e.slug == "scratchpad")
+            .expect("expected Scratchpad entity");
+        assert_eq!(promoted_entity.expires_at, None);
+
+        let cleared = backend
+            .forget(
+                &alice_agent1,
+                ForgetRequest {
+                    fact_id: None,
+                    subject: None,
+                    predicate: None,
+                    object: None,
+                    scope: Some(RecallScope::Agent),
+                    tier: Some(RecallTier::ShortTerm),
+                    hard: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.affected, 2);
+
+        let short_after_clear = backend
+            .recall(
+                &alice_agent1,
+                RecallRequest {
+                    query: None,
+                    entity: Some(EntitySlug::slugify("Scratchpad").unwrap()),
+                    hops: 1,
+                    as_of: None,
+                    scope: RecallScope::Agent,
+                    tier: RecallTier::ShortTerm,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(short_after_clear.facts.is_empty());
+
+        let long_after_clear = backend
+            .recall(
+                &alice_agent1,
+                RecallRequest {
+                    query: None,
+                    entity: Some(EntitySlug::slugify("Scratchpad").unwrap()),
+                    hops: 1,
+                    as_of: None,
+                    scope: RecallScope::Agent,
+                    tier: RecallTier::LongTerm,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            long_after_clear
+                .facts
+                .iter()
+                .any(|f| f.fact_id == promoted_fact.fact_id)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn user_scope_rejects_short_term_and_supersede_respects_scope_and_tier() {
+    with_isolated_backend(|backend| async move {
+        let auth = Auth::memory(test_auth_config()).unwrap();
+        let resource_base = "http://127.0.0.1:18094";
+        let resource_url = format!("{resource_base}/mcp");
+        let verifier = JwtVerifier::from_jwks_value(
+            "https://tessera.test",
+            vec![resource_base.to_owned(), resource_url.clone()],
+            &auth.jwks_json(),
+        )
+        .unwrap();
+        let memory: Arc<dyn MemoryBackend> = Arc::new(backend.clone());
+        let app = build_router(InternalMcpDeps {
+            public_url: resource_base.to_owned(),
+            oauth_issuer_url: "https://tessera.test".to_owned(),
+            required_scope: DEFAULT_REQUIRED_SCOPE.to_owned(),
+            allowed_origins: Vec::new(),
+            verifier,
+            memory: Some(memory),
+            shutdown: CancellationToken::new(),
+        });
+
+        let token = test_token_with_claims(
+            "user-alice",
+            "tessera-worker",
+            &resource_url,
+            DEFAULT_REQUIRED_SCOPE,
+            Some("tessera-worker"),
+            Some("agent-1"),
+            120,
+        );
+
+        let (status, _, err_payload) = send_mcp(
+            app,
+            mcp_request(
+                &token,
+                1,
+                "tools/call",
+                Some("memory_store"),
+                json!({
+                    "name": "memory_store",
+                    "arguments": {
+                        "subject": { "name": "Tessera", "kind": "project" },
+                        "statement": "Invalid user short-term fact",
+                        "scope": "user",
+                        "tier": "short_term"
+                    }
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(err_payload["error"]["code"], -32602);
+
+        let alice = caller("user-alice", "agent-1");
+
+        backend
+            .store(
+                &alice,
+                store_req(
+                    entity("Tessera", "project", "Agent platform"),
+                    "status",
+                    None,
+                    "User active",
+                    MemoryPlacement::UserLongTerm,
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        backend
+            .store(
+                &alice,
+                store_req(
+                    entity("Tessera", "project", ""),
+                    "status",
+                    None,
+                    "Agent long",
+                    MemoryPlacement::AgentLongTerm,
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        backend
+            .store(
+                &alice,
+                store_req(
+                    entity("Tessera", "project", ""),
+                    "status",
+                    None,
+                    "Agent temp v1",
+                    MemoryPlacement::AgentShortTerm { ttl_seconds: 3600 },
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+
+        let superseded = backend
+            .store(
+                &alice,
+                store_req(
+                    entity("Tessera", "project", ""),
+                    "status",
+                    None,
+                    "Agent temp v2",
+                    MemoryPlacement::AgentShortTerm { ttl_seconds: 3600 },
+                    true,
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(superseded.superseded_count, 1);
+
+        let current = backend
+            .recall(
+                &alice,
+                RecallRequest {
+                    query: None,
+                    entity: Some(EntitySlug::slugify("Tessera").unwrap()),
+                    hops: 1,
+                    as_of: None,
+                    scope: RecallScope::All,
+                    tier: RecallTier::All,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        let statements: Vec<&str> = current.facts.iter().map(|f| f.statement.as_str()).collect();
+        assert!(
+            statements.contains(&"User active"),
+            "missing User active in {statements:?}"
+        );
+        assert!(
+            statements.contains(&"Agent long"),
+            "missing Agent long in {statements:?}"
+        );
+        assert!(
+            statements.contains(&"Agent temp v2"),
+            "missing Agent temp v2 in {statements:?}"
+        );
+        assert!(
+            !statements.contains(&"Agent temp v1"),
+            "superseded Agent temp v1 still active in {statements:?}"
+        );
     })
     .await;
 }
