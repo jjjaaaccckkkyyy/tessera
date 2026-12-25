@@ -561,13 +561,15 @@ async fn conformance_1_strict_fifo_ordering_across_all_backends() {
                     vec!["delta", "reasoning", "tool", "plan", "reply"]
                 );
                 // Intermediate ephemeral deltas correlate by attempt_id (#37).
-                assert_eq!(delta_corr, vec!["att-fifo", "att-fifo", "att-fifo"]);
+                assert_eq!(
+                    delta_corr,
+                    vec!["att-fifo", "att-fifo", "att-fifo", "att-fifo"]
+                );
 
                 let stored = h.streams.read(&h.outlet_id, "0-0").await.unwrap();
-                assert_eq!(stored.len(), 2);
-                assert_eq!(stored[0].kind, "plan");
-                assert_eq!(stored[1].kind, "reply");
-                assert_eq!(stored[1].payload["generationId"], json!("msg-fifo"));
+                assert_eq!(stored.len(), 1);
+                assert_eq!(stored[0].kind, "reply");
+                assert_eq!(stored[0].payload["generationId"], json!("msg-fifo"));
             }
             ConformanceBackend::Push => {
                 assert_eq!(receipt.canonical, None);
@@ -1560,9 +1562,8 @@ async fn conformance_13_sse_sink_uses_lean_delta_publisher_without_refreshing_tt
     }
     assert_eq!(seen, vec!["delta", "reasoning", "tool", "plan", "reply"]);
     let stored = streams.read(&fresh, "0-0").await.unwrap();
-    assert_eq!(stored.len(), 2);
-    assert_eq!(stored[0].kind, "plan");
-    assert_eq!(stored[1].kind, "reply");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].kind, "reply");
 }
 
 #[tokio::test]

@@ -4,8 +4,10 @@
  * Invariants:
  * - Every bubble is keyed deterministically by `{role}:{generationId}` (or
  *   `history:{index}:{role}` for legacy context rows without metadata).
- * - Durable `plan` / `reply` frames carry canonical `<ms>-<seq>` IDs tracked in
+ * - Durable `reply` frames carry canonical `<ms>-<seq>` IDs tracked in
  *   `seenDurableIds` with monotonic BigInt cursor `lastDurableEventId`.
+ * - Ephemeral `plan` frames drive only the live pre-output ticker and clear
+ *   once output `delta` text starts, `reply` arrives, or send fails.
  * - Terminal generations (`delivered` / `failed`) ignore late durable and
  *   ephemeral frames.
  * - `reply.replyText` is authoritative to heal any ephemeral delta lost during
@@ -19,20 +21,11 @@ import type {
   ContextMessage,
   GenerationStatus,
   SseEphemeralPayload,
-  SsePlanPayload,
   SseReplyPayload,
   ThreadMessageMeta,
   ToolCallSummary,
 } from "../types/api";
 import type { SseFrame } from "./sseParser";
-
-export interface PlanStep {
-  stepKey: string;
-  iteration: number;
-  text: string;
-  eventId: string | null;
-  emittedAt: string | null;
-}
 
 export interface TimelineTool {
   seq: number;
@@ -55,7 +48,7 @@ export interface ThreadBubble {
   text: string;
   status: "sent" | GenerationStatus;
   hop: number;
-  planSteps: PlanStep[];
+  planLines: string[];
   reasoning: string;
   tools: TimelineTool[];
   toolReport: ToolCallSummary[];
@@ -162,7 +155,7 @@ function cloneState(state: ThreadStreamState): ThreadStreamState {
   return {
     messages: state.messages.map((m) => ({
       ...m,
-      planSteps: m.planSteps.map((p) => ({ ...p })),
+      planLines: [...m.planLines],
       tools: m.tools.map((t) => ({ ...t })),
       toolReport: m.toolReport.map((tr) => ({ ...tr })),
     })),
@@ -217,7 +210,7 @@ function ensureAiBubble(
     text: "",
     status: "running",
     hop: meta?.hop ?? 0,
-    planSteps: [],
+    planLines: [],
     reasoning: "",
     tools: [],
     toolReport: [],
@@ -299,16 +292,7 @@ function hydrateFromBackend(
       text: cm.text,
       status: role === "human" ? "sent" : (matched?.status ?? "delivered"),
       hop: matched?.hop ?? 0,
-      planSteps:
-        role === "ai" && matched
-          ? matched.planSteps.map((step, idx) => ({
-              stepKey: `meta:${matched.generationId}:${idx + 1}`,
-              iteration: idx + 1,
-              text: step,
-              eventId: null,
-              emittedAt: null,
-            }))
-          : [],
+      planLines: [],
       reasoning: "",
       tools:
         role === "ai" && matched
@@ -365,7 +349,7 @@ function hydrateFromBackend(
           text: meta.prompt,
           status: "sent",
           hop: 0,
-          planSteps: [],
+          planLines: [],
           reasoning: "",
           tools: [],
           toolReport: [],
@@ -397,13 +381,7 @@ function hydrateFromBackend(
         text: meta.replyText ?? prevAi?.text ?? "",
         status: meta.status,
         hop: meta.hop,
-        planSteps: meta.planSteps.map((step, idx) => ({
-          stepKey: `meta:${meta.generationId}:${idx + 1}`,
-          iteration: idx + 1,
-          text: step,
-          eventId: null,
-          emittedAt: null,
-        })),
+        planLines: !(meta.replyText ?? prevAi?.text ?? "") ? [...(prevAi?.planLines ?? [])] : [],
         reasoning: prevAi?.reasoning ?? "",
         tools: meta.toolCalls.map((tc, idx) => ({
           seq: idx + 1,
@@ -452,7 +430,7 @@ export function reduceThreadStream(
         text: action.text,
         status: "sent",
         hop: 0,
-        planSteps: [],
+        planLines: [],
         reasoning: "",
         tools: [],
         toolReport: [],
@@ -519,6 +497,7 @@ export function reduceThreadStream(
       const ai = next.messages[aiIdx];
       ai.status = "failed";
       ai.error = action.error;
+      ai.planLines = [];
       ai.settledAtMs = Date.now();
     }
     return next;
@@ -527,60 +506,6 @@ export function reduceThreadStream(
   if (action.type === "SSE_FRAME") {
     const { event, id, data } = action.frame;
     const canonicalId = sanitizeLastEventId(id);
-
-    if (event === "plan") {
-      const payload = parseJsonSafe<SsePlanPayload>(data);
-      if (!payload?.generationId) return state;
-      if (action.activeThreadId && payload.threadId && payload.threadId !== action.activeThreadId) {
-        return state;
-      }
-
-      const next = cloneState(state);
-      if (canonicalId && next.seenDurableIds[canonicalId]) {
-        next.stats.durableDuplicatesIgnored += 1;
-        return next;
-      }
-      if (canonicalId) {
-        next.seenDurableIds[canonicalId] = true;
-        if (compareStreamIds(canonicalId, next.lastDurableEventId) > 0) {
-          next.lastDurableEventId = canonicalId;
-        }
-      }
-
-      const bubble = ensureAiBubble(next, payload.generationId, {
-        threadId: payload.threadId,
-        agentId: payload.agentId,
-        agentHandle: payload.agentHandle,
-        agentName: payload.agentName,
-      });
-
-      if (isTerminal(bubble.status)) {
-        next.stats.durableDuplicatesIgnored += 1;
-        return next;
-      }
-
-      const iteration = payload.iteration ?? bubble.planSteps.length + 1;
-      const stepKey = `${payload.attemptId ?? "0"}:${iteration}`;
-      const existingIdx = bubble.planSteps.findIndex((s) => s.stepKey === stepKey);
-      const entry: PlanStep = {
-        stepKey,
-        iteration,
-        text: payload.text || "",
-        eventId: canonicalId,
-        emittedAt: payload.emittedAt ?? null,
-      };
-      if (existingIdx !== -1) {
-        bubble.planSteps[existingIdx] = entry;
-      } else {
-        bubble.planSteps.push(entry);
-        bubble.planSteps.sort(
-          (a, b) => a.iteration - b.iteration || compareStreamIds(a.eventId, b.eventId),
-        );
-      }
-      if (canonicalId) bubble.lastEventId = canonicalId;
-      next.stats.durableFramesApplied += 1;
-      return next;
-    }
 
     if (event === "reply") {
       const payload = parseJsonSafe<SseReplyPayload>(data);
@@ -635,13 +560,14 @@ export function reduceThreadStream(
         }));
       }
 
+      bubble.planLines = [];
       bubble.settledAtMs = Date.now();
       if (canonicalId) bubble.lastEventId = canonicalId;
       next.stats.durableFramesApplied += 1;
       return next;
     }
 
-    if (event === "delta" || event === "reasoning" || event === "tool") {
+    if (event === "delta" || event === "reasoning" || event === "tool" || event === "plan") {
       const payload = parseJsonSafe<SseEphemeralPayload>(data);
       if (!payload?.generationId) return state;
       if (action.activeThreadId && payload.threadId && payload.threadId !== action.activeThreadId) {
@@ -663,6 +589,22 @@ export function reduceThreadStream(
 
       if (event === "delta") {
         bubble.text += payload.text || "";
+        if (bubble.text.length > 0) {
+          bubble.planLines = [];
+        }
+      } else if (event === "plan") {
+        if (!bubble.text) {
+          const line = (payload.text || "").trim();
+          const normalized = line.toLowerCase().replace(/\s+/g, " ");
+          if (
+            line &&
+            !bubble.planLines.some(
+              (existing) => existing.trim().toLowerCase().replace(/\s+/g, " ") === normalized,
+            )
+          ) {
+            bubble.planLines.push(line);
+          }
+        }
       } else if (event === "reasoning") {
         bubble.reasoning += payload.text || "";
       } else if (event === "tool") {

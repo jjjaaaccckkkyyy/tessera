@@ -15,11 +15,12 @@
 //! - **Cross-agent isolation**: [`Streams::publish`] rejects any call whose
 //!   `user_id` does not match the registered owner of `id`, preventing
 //!   cross-agent event delivery.
-//! - **Atomic idempotent publication**: `"reply"` is terminal and idempotent
-//!   per `(id, generation_id)` — concurrent or retried publications return the
-//!   original event ID without appending a duplicate event, and subsequent
-//!   `"plan"` publications for that `generation_id` are rejected. `"plan"` events
-//!   are transient and may be published multiple times per `generation_id`.
+//! - **Atomic idempotent publication**: `"reply"` is the sole durable stream
+//!   event kind and is terminal and idempotent per `(id, generation_id)` —
+//!   concurrent or retried publications return the original event ID without
+//!   appending a duplicate event. Ephemeral `"plan"`, `"delta"`, `"reasoning"`,
+//!   and `"tool"` events travel exclusively over live Pub/Sub via
+//!   [`LiveSignal::Delta`].
 //! - **Exact rolling 24h retention**: Both backends enforce an exact rolling
 //!   24-hour (`86_400s`) event retention window even on active streams whose
 //!   key TTL is continuously refreshed. Redis trims via `XADD ... MINID =` on
@@ -58,7 +59,7 @@ pub const DEFAULT_READ_LIMIT: usize = 100;
 pub struct Event {
     /// Canonical Redis stream event ID (`"<ms>-<seq>"`).
     pub id: String,
-    /// Event kind (`"plan"` or `"reply"`).
+    /// Event kind (`"reply"`).
     pub kind: String,
     /// JSON event payload.
     pub payload: Value,
@@ -66,10 +67,10 @@ pub struct Event {
 
 /// Real-time notification emitted on an outlet's live channel.
 ///
-/// Durable `"plan"` and `"reply"` events emit [`LiveSignal::DurableWake`] so
-/// SSE consumers immediately read from the 24-hour replay stream without polling.
-/// Ephemeral agent tokens and status chunks travel as [`LiveSignal::Delta`]
-/// without bloating 24-hour stream retention.
+/// Durable `"reply"` events emit [`LiveSignal::DurableWake`] so SSE consumers
+/// immediately read from the 24-hour replay stream without polling.
+/// Ephemeral agent tokens, status chunks, and pre-output `"plan"` ticker lines
+/// travel as [`LiveSignal::Delta`] without bloating 24-hour stream retention.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum LiveSignal {
@@ -177,7 +178,7 @@ pub enum TransportError {
     AgentMismatch,
     /// A terminal `"reply"` event was already published for this `generation_id`.
     ReplyAlreadyPublished,
-    /// Event `kind` was neither `"plan"` nor `"reply"`.
+    /// Event `kind` was not `"reply"`.
     InvalidKind { kind: String },
     /// Cursor `after` was neither `"0-0"` nor a canonical `<ms>-<seq>` ID.
     InvalidStreamId { id: String },
@@ -194,10 +195,7 @@ impl fmt::Display for TransportError {
                 write!(f, "terminal reply already published for generation_id")
             }
             Self::InvalidKind { kind } => {
-                write!(
-                    f,
-                    "invalid event kind {kind:?}; expected \"plan\" or \"reply\""
-                )
+                write!(f, "invalid event kind {kind:?}; expected \"reply\"")
             }
             Self::InvalidStreamId { id } => {
                 write!(f, "invalid stream id {id:?}; expected canonical <ms>-<seq>")
@@ -211,14 +209,12 @@ impl std::error::Error for TransportError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventKind {
-    Plan,
     Reply,
 }
 
 impl EventKind {
     pub(crate) fn parse(raw: &str) -> Result<Self, TransportError> {
         match raw {
-            "plan" => Ok(Self::Plan),
             "reply" => Ok(Self::Reply),
             _ => Err(TransportError::InvalidKind {
                 kind: raw.to_owned(),
@@ -228,7 +224,6 @@ impl EventKind {
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Plan => "plan",
             Self::Reply => "reply",
         }
     }
@@ -343,7 +338,7 @@ impl fmt::Debug for DeltaPublisher {
 }
 
 impl DeltaPublisher {
-    /// Publishes an ephemeral live delta (`"delta"`, `"reasoning"`, or `"tool"`)
+    /// Publishes an ephemeral live delta (`"delta"`, `"reasoning"`, `"tool"`, or `"plan"`)
     /// to connected SSE listeners without writing to the 24-hour replay stream.
     ///
     /// Empty `text` is ignored as a no-op after validating `generation_id` and `kind`.
@@ -587,9 +582,9 @@ impl Streams {
         Ok(DeltaPublisher { backend })
     }
 
-    /// Publishes an ephemeral live agent delta (`"delta"`, `"reasoning"`, or
-    /// `"tool"`) to connected SSE listeners without writing to the 24-hour
-    /// replay stream.
+    /// Publishes an ephemeral live agent delta (`"delta"`, `"reasoning"`,
+    /// `"tool"`, or `"plan"`) to connected SSE listeners without writing to
+    /// the 24-hour replay stream.
     pub async fn publish_delta(
         &self,
         id: &str,
@@ -711,11 +706,9 @@ impl Streams {
     /// Redis event ID (`"<ms>-<seq>"`).
     ///
     /// Rejects unregistered/expired outlets (`StreamNotFound`), cross-agent
-    /// deliveries (`AgentMismatch`), unknown event kinds (`InvalidKind`), and
-    /// `"plan"` events arriving after a terminal `"reply"` for the same
-    /// `generation_id` (`ReplyAlreadyPublished`). Retrying `"reply"` with the same
-    /// `(id, generation_id)` returns the original event ID idempotently without
-    /// appending a duplicate event.
+    /// deliveries (`AgentMismatch`), and unknown event kinds (`InvalidKind`).
+    /// Retrying `"reply"` with the same `(id, generation_id)` returns the
+    /// original event ID idempotently without appending a duplicate event.
     ///
     /// Refreshes the registration TTL and trims events older than the rolling
     /// retention window.
@@ -807,10 +800,10 @@ fn validate_stream_target(id: &str, user_id: &str) -> anyhow::Result<()> {
 
 fn validate_delta_kind(kind: &str) -> Result<(), TransportError> {
     match kind {
-        "delta" | "reasoning" | "tool" => Ok(()),
+        "delta" | "reasoning" | "tool" | "plan" => Ok(()),
         _ => Err(TransportError::InvalidInput {
             message: format!(
-                "invalid delta kind {kind:?}; expected \"delta\", \"reasoning\", or \"tool\""
+                "invalid delta kind {kind:?}; expected \"delta\", \"reasoning\", \"tool\", or \"plan\""
             ),
         }),
     }
@@ -912,14 +905,14 @@ mod tests {
             .await
             .unwrap();
         let e1 = streams
-            .publish(&id, "agent-1", "m1", "plan", &json!({"step": 1}))
+            .publish(&id, "agent-1", "m1", "reply", &json!({"step": 1}))
             .await
             .unwrap();
 
         // Advance 12h and publish another event to keep the stream active.
         clock.store(t0 + 12 * 3_600_000, Ordering::SeqCst);
         let e2 = streams
-            .publish(&id, "agent-1", "m2", "plan", &json!({"step": 2}))
+            .publish(&id, "agent-1", "m2", "reply", &json!({"step": 2}))
             .await
             .unwrap();
 
@@ -942,7 +935,7 @@ mod tests {
 
         // Active publish at t0 + 24h + 1ms trims e1 physically and keeps e2 + e3.
         let e3 = streams
-            .publish(&id, "agent-1", "m2", "reply", &json!({"done": true}))
+            .publish(&id, "agent-1", "m3", "reply", &json!({"done": true}))
             .await
             .unwrap();
         let after_publish = streams.read(&id, "0-0").await.unwrap();
@@ -1033,7 +1026,7 @@ mod tests {
                 .is_none()
         );
         let err = streams
-            .publish(&id, "agent-1", "m2", "plan", &json!({}))
+            .publish(&id, "agent-1", "m2", "reply", &json!({}))
             .await
             .unwrap_err();
         assert_eq!(

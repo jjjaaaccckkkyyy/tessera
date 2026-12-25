@@ -103,18 +103,11 @@ impl PlanReporter {
 }
 
 /// Extracts a concise user-facing detail string for built-in tools whose
-/// arguments carry human-readable status. Arbitrary MCP tool arguments are
-/// never forwarded.
+/// arguments carry human-readable status. Bookkeeping tools (`register_task`,
+/// `report_plan`) and arbitrary MCP tool arguments never emit tool details.
 pub fn tool_call_detail(call: &RoundCall<'_>) -> Option<String> {
     let args = call.arguments?;
     match call.name {
-        "register_task" => args
-            .get("description")
-            .and_then(serde_json::Value::as_str)
-            .map(collapse_whitespace)
-            .filter(|desc| !desc.is_empty())
-            .map(|desc| bounded_preview(&desc)),
-        REPORT_PLAN_TOOL_NAME => report_plan_text(args),
         "web_search" => args
             .get("query")
             .and_then(serde_json::Value::as_str)
@@ -131,13 +124,20 @@ pub fn tool_call_detail(call: &RoundCall<'_>) -> Option<String> {
 }
 
 /// Emits one [`OutletEvent::Tool`] frame per call in `round`, in call order.
-/// Not gated by `reportPlan` so tool progress streams even when plan reporting is off.
+/// `register_task` and `report_plan` never emit tool events; they drive
+/// ephemeral `OutletEvent::Plan` frames instead. Not gated by `reportPlan` so
+/// substantive tool progress streams even when plan reporting is off.
 pub fn emit_tool_round(emitter: &OutletEmitter, round: &ToolRound<'_>) {
     if round.iteration == 0 {
         return;
     }
     let status = if round.blocked { "blocked" } else { "started" };
     for call in round.calls {
+        if call.name == tessera_core::tools::REGISTER_TASK_TOOL_NAME
+            || call.name == REPORT_PLAN_TOOL_NAME
+        {
+            continue;
+        }
         let detail = (!round.blocked).then(|| tool_call_detail(call)).flatten();
         emitter.emit(OutletEvent::Tool(ToolEvent {
             name: call.name.to_owned(),
@@ -396,7 +396,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn tool_call_detail_extracts_builtin_summaries_and_omits_unknown_tools() {
+    fn tool_call_detail_extracts_builtin_summaries_and_omits_bookkeeping_and_unknown_tools() {
         let reg_args =
             json!({"description": "  Investigate   CI   flakiness  ", "estimatedTurns": 3});
         assert_eq!(
@@ -404,7 +404,7 @@ mod tests {
                 name: "register_task",
                 arguments: Some(&reg_args),
             }),
-            Some("Investigate CI flakiness".to_owned())
+            None
         );
 
         let plan_args = json!({"text": "  Comparing   recent   logs  "});
@@ -413,7 +413,7 @@ mod tests {
                 name: REPORT_PLAN_TOOL_NAME,
                 arguments: Some(&plan_args),
             }),
-            Some("Comparing recent logs".to_owned())
+            None
         );
 
         let search_args = json!({"query": "  rust  async   cancellation  "});
@@ -439,24 +439,6 @@ mod tests {
             tool_call_detail(&RoundCall {
                 name: "mcp_custom_tool",
                 arguments: Some(&mcp_args),
-            }),
-            None
-        );
-
-        let blank_reg = json!({"description": "   ", "estimatedTurns": 1});
-        assert_eq!(
-            tool_call_detail(&RoundCall {
-                name: "register_task",
-                arguments: Some(&blank_reg),
-            }),
-            None
-        );
-
-        let bad_plan = json!({"text": "ok", "extra": true});
-        assert_eq!(
-            tool_call_detail(&RoundCall {
-                name: REPORT_PLAN_TOOL_NAME,
-                arguments: Some(&bad_plan),
             }),
             None
         );

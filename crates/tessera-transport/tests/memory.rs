@@ -122,16 +122,25 @@ async fn cross_agent_delivery_is_rejected_without_side_effects() {
         .await
         .unwrap();
 
-    for kind in ["plan", "reply"] {
+    for kind in ["plan", "unknown"] {
         let err = streams
             .publish(&id, "agent-b", "msg-1", kind, &json!({"hijack": true}))
             .await
             .unwrap_err();
         assert_eq!(
             err.downcast_ref::<TransportError>(),
-            Some(&TransportError::AgentMismatch)
+            Some(&TransportError::InvalidKind { kind: kind.into() })
         );
     }
+
+    let err = streams
+        .publish(&id, "agent-b", "msg-1", "reply", &json!({"hijack": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<TransportError>(),
+        Some(&TransportError::AgentMismatch)
+    );
 
     assert!(streams.read(&id, "0-0").await.unwrap().is_empty());
 
@@ -152,14 +161,14 @@ async fn cross_agent_delivery_is_rejected_without_side_effects() {
 }
 
 #[tokio::test]
-async fn plan_allows_multiple_and_reply_is_terminal_and_idempotent_by_generation_id() {
+async fn plan_is_rejected_durably_and_reply_is_terminal_and_idempotent_by_generation_id() {
     let streams = Streams::memory();
     let id = streams
         .register("agent-1", "sub-1", "client-1")
         .await
         .unwrap();
 
-    let p1 = streams
+    let plan_err = streams
         .publish(
             &id,
             "agent-1",
@@ -168,18 +177,13 @@ async fn plan_allows_multiple_and_reply_is_terminal_and_idempotent_by_generation
             &json!({"line": "searching"}),
         )
         .await
-        .unwrap();
-    let p2 = streams
-        .publish(
-            &id,
-            "agent-1",
-            "msg-1",
-            "plan",
-            &json!({"line": "drafting"}),
-        )
-        .await
-        .unwrap();
-    assert_ne!(p1, p2);
+        .unwrap_err();
+    assert_eq!(
+        plan_err.downcast_ref::<TransportError>(),
+        Some(&TransportError::InvalidKind {
+            kind: "plan".into(),
+        })
+    );
 
     // Concurrent + sequential duplicate reply publications converge on one event.
     let mut joins = Vec::new();
@@ -212,38 +216,18 @@ async fn plan_allows_multiple_and_reply_is_terminal_and_idempotent_by_generation
         .unwrap();
     assert_eq!(retry_id, reply_id);
 
-    // A late plan for the already-replied generation_id is rejected.
-    let late_plan_err = streams
-        .publish(&id, "agent-1", "msg-1", "plan", &json!({"line": "stale"}))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        late_plan_err.downcast_ref::<TransportError>(),
-        Some(&TransportError::ReplyAlreadyPublished)
-    );
-
     // A second generation_id on the same stream operates independently.
-    let p3 = streams
-        .publish(&id, "agent-1", "msg-2", "plan", &json!({"line": "next"}))
-        .await
-        .unwrap();
     let r2 = streams
         .publish(&id, "agent-1", "msg-2", "reply", &json!({"text": "done-2"}))
         .await
         .unwrap();
 
     let events = streams.read(&id, "0-0").await.unwrap();
-    assert_eq!(events.len(), 5);
-    assert_eq!(events[0].id, p1);
-    assert_eq!(events[0].kind, "plan");
-    assert_eq!(events[1].id, p2);
-    assert_eq!(events[1].kind, "plan");
-    assert_eq!(events[2].id, reply_id);
-    assert_eq!(events[2].kind, "reply");
-    assert_eq!(events[3].id, p3);
-    assert_eq!(events[3].kind, "plan");
-    assert_eq!(events[4].id, r2);
-    assert_eq!(events[4].kind, "reply");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].id, reply_id);
+    assert_eq!(events[0].kind, "reply");
+    assert_eq!(events[1].id, r2);
+    assert_eq!(events[1].kind, "reply");
 }
 
 #[tokio::test]
@@ -266,7 +250,7 @@ async fn publish_validates_kind_and_stream_existence() {
     );
 
     let err = streams
-        .publish("missing-id", "agent-1", "msg-1", "plan", &json!({}))
+        .publish("missing-id", "agent-1", "msg-1", "reply", &json!({}))
         .await
         .unwrap_err();
     assert_eq!(
@@ -294,7 +278,7 @@ async fn read_is_nonblocking_paged_exclusive_and_bounded() {
                 &id,
                 "agent-1",
                 &format!("msg-{i}"),
-                "plan",
+                "reply",
                 &json!({"seq": i}),
             )
             .await
@@ -377,18 +361,18 @@ async fn with_ttls_rejects_zero_and_enforces_rolling_retention() {
         .unwrap();
 
     let e1 = streams
-        .publish(&id, "agent-1", "m1", "plan", &json!({"n": 1}))
+        .publish(&id, "agent-1", "m1", "reply", &json!({"n": 1}))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(90)).await;
     let e2 = streams
-        .publish(&id, "agent-1", "m2", "plan", &json!({"n": 2}))
+        .publish(&id, "agent-1", "m2", "reply", &json!({"n": 2}))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(90)).await;
     // e1 is now ~180ms old (> 150ms retention), e2 is ~90ms old (< 150ms).
     let e3 = streams
-        .publish(&id, "agent-1", "m2", "reply", &json!({"n": 3}))
+        .publish(&id, "agent-1", "m3", "reply", &json!({"n": 3}))
         .await
         .unwrap();
 
@@ -679,7 +663,7 @@ async fn open_delta_publisher_validates_owner_streams_deltas_without_durable_wri
         Some(TransportError::InvalidInput { .. })
     ));
     let err = publisher
-        .publish_delta("gen-1", "plan", "not-a-delta-kind")
+        .publish_delta("gen-1", "reply", "not-a-delta-kind")
         .await
         .unwrap_err();
     assert!(matches!(
@@ -694,6 +678,7 @@ async fn open_delta_publisher_validates_owner_streams_deltas_without_durable_wri
         ("delta", "hello "),
         ("reasoning", "thinking"),
         ("tool", r#"{"name":"search"}"#),
+        ("plan", "Searching the web: tessera"),
     ] {
         publisher_clone
             .publish_delta("gen-1", kind, text)

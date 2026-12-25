@@ -1318,12 +1318,12 @@ async function main() {
     assert.ok(activityText.includes("generationId"), "Activity drawer missing generationId provenance");
     assert.ok(activityText.includes("delivered"), "Activity drawer missing delivered status");
     assert.ok(
-      activityText.includes("register_task") || activityText.includes("report_plan") || activityText.includes("Tool calls"),
-      `Activity drawer missing tool section: ${activityText.slice(0, 400)}`,
+      !activityText.includes("Plan steps"),
+      `Activity drawer should not persist ephemeral Plan steps: ${activityText.slice(0, 400)}`,
     );
     assert.ok(
-      activityText.includes("Plan steps") || activityText.includes("Inspecting workspace latency"),
-      `Activity drawer missing plan section: ${activityText.slice(0, 400)}`,
+      !activityText.includes("register_task") && !activityText.includes("report_plan"),
+      `Activity drawer should not show bookkeeping tools after reload: ${activityText.slice(0, 400)}`,
     );
     const hasReasoningInDrawerOrBubble =
       activityText.includes("Reasoning") || mainTextAfterReload.includes("Step 3:");

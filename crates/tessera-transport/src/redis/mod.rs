@@ -107,16 +107,12 @@ end
 local kind = ARGV[3]
 local existing_reply = redis.call('GET', KEYS[3])
 if existing_reply then
-  if kind == 'reply' then
-    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[7]))
-    redis.call('EXPIRE', KEYS[3], tonumber(ARGV[8]))
-    if redis.call('EXISTS', KEYS[2]) == 1 then
-      redis.call('EXPIRE', KEYS[2], tonumber(ARGV[6]))
-    end
-    return {'OK', existing_reply}
-  else
-    return {'ERR', 'ALREADY_TERMINATED'}
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[7]))
+  redis.call('EXPIRE', KEYS[3], tonumber(ARGV[8]))
+  if redis.call('EXISTS', KEYS[2]) == 1 then
+    redis.call('EXPIRE', KEYS[2], tonumber(ARGV[6]))
   end
+  return {'OK', existing_reply}
 end
 
 local t = redis.call('TIME')

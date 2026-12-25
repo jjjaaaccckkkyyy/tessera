@@ -228,7 +228,7 @@ export class TesseraSseClient {
 
   private deliverFrames(frames: SseFrame[], connId: number): void {
     for (const frame of frames) {
-      const isDurable = frame.event === "plan" || frame.event === "reply";
+      const isDurable = frame.event === "reply";
       // Durable frames are idempotent by stream ID across overlap windows;
       // ephemeral frames come ONLY from the currently promoted stream to avoid
       // duplicate adjacent chunks during proactive token rollover.

@@ -749,14 +749,14 @@ async fn direct_thread_persists_pending_prompt_and_merges_context_on_reload() {
     assert_eq!(reload["generations"][0]["status"], "running");
     assert_eq!(reload["generations"][0]["prompt"], "Pending turn prompt");
 
-    // Publish plan + terminal reply and wait for watcher to settle metadata
+    // Publish ephemeral plan + terminal reply and wait for watcher to settle metadata
     h.streams
-        .publish(
+        .publish_delta(
             &outlet_id,
             "agent-d",
             "gen-pending-1",
             "plan",
-            &json!({"generationId": "gen-pending-1", "text": "Checking notes"}),
+            "Checking notes",
         )
         .await
         .unwrap();
@@ -781,7 +781,6 @@ async fn direct_thread_persists_pending_prompt_and_merges_context_on_reload() {
             && meta.status.is_terminal()
         {
             assert_eq!(meta.reply_text.as_deref(), Some("All settled!"));
-            assert_eq!(meta.plan_steps, vec!["Checking notes"]);
             settled = true;
             break;
         }

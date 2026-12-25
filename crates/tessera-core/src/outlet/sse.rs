@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use serde_json::Value;
 use tessera_transport::{DeltaPublisher, Streams, TransportError};
 use tokio::time::Instant;
 
@@ -91,7 +90,6 @@ impl OutletService for SseService {
                 streams: self.streams.clone(),
                 delta_pub,
                 outlet_id: outlet_id.to_owned(),
-                user_id: open.user_id.clone(),
                 attempt_id: open.attempt_id.clone(),
                 coalesce_window: self.coalesce_window,
                 pending: None,
@@ -110,7 +108,6 @@ struct SseSink {
     streams: Streams,
     delta_pub: DeltaPublisher,
     outlet_id: String,
-    user_id: String,
     attempt_id: String,
     coalesce_window: Duration,
     pending: Option<PendingDelta>,
@@ -195,16 +192,8 @@ impl OutletSink for SseSink {
                 }
                 OutletEvent::Plan(plan) => {
                     self.flush_pending_before("plan").await;
-                    let payload: Value =
-                        serde_json::to_value(&plan).expect("a plan event serializes");
-                    self.streams
-                        .publish(
-                            &self.outlet_id,
-                            &self.user_id,
-                            &plan.generation_id,
-                            "plan",
-                            &payload,
-                        )
+                    self.delta_pub
+                        .publish_delta(&self.attempt_id, "plan", &plan.text)
                         .await
                         .map_err(classify_transport_error)?;
                 }

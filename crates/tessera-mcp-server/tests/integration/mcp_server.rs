@@ -145,15 +145,12 @@ impl Inlet for WorkerSimInlet {
                 .await;
             if emit_plan {
                 let _ = streams
-                    .publish(
+                    .publish_delta(
                         &outlet_id,
                         &user_id,
                         &generation_id,
                         "plan",
-                        &json!({
-                            "generationId": generation_id,
-                            "text": "thinking step"
-                        }),
+                        "thinking step",
                     )
                     .await;
             }
@@ -1332,9 +1329,12 @@ async fn canonical_events_receives_send_prompt_replies_and_replays_last_event_id
         "expected delta, plan, and reply on GET /v1/events, got: {collected}"
     );
 
-    // Publish a second generation reply, then reconnect with Last-Event-ID of the first plan event.
+    // Publish a second generation reply, then reconnect with Last-Event-ID of the first durable reply.
+    // The ephemeral plan event must not be persisted or replayed.
     let first_events = streams.read(&outlet_id, "0-0").await.unwrap();
-    let first_plan_id = first_events[0].id.clone();
+    assert_eq!(first_events.len(), 1);
+    assert_eq!(first_events[0].kind, "reply");
+    let first_reply_id = first_events[0].id.clone();
     streams
         .publish(
             &outlet_id,
@@ -1352,7 +1352,7 @@ async fn canonical_events_receives_send_prompt_replies_and_replays_last_event_id
             Request::get("/v1/events")
                 .header(header::AUTHORIZATION, format!("Bearer {read_only_access}"))
                 .header("x-id-token", &id_tok)
-                .header("last-event-id", &first_plan_id)
+                .header("last-event-id", &first_reply_id)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1370,12 +1370,12 @@ async fn canonical_events_receives_send_prompt_replies_and_replays_last_event_id
         }
     }
     assert!(
-        !replayed.contains("thinking step"),
-        "Last-Event-ID replay must skip earlier events, got: {replayed}"
+        !replayed.contains("thinking step") && !replayed.contains("gen-canon-1"),
+        "Last-Event-ID replay must skip ephemeral plans and earlier replies, got: {replayed}"
     );
     assert!(
-        replayed.contains("gen-canon-1") && replayed.contains("gen-canon-2"),
-        "expected replay of gen-canon-1 reply and gen-canon-2 reply, got: {replayed}"
+        replayed.contains("gen-canon-2"),
+        "expected replay of gen-canon-2 reply, got: {replayed}"
     );
 
     // Explicit GET /v1/outlets/{outlet_id}/events rejects another user with 403.

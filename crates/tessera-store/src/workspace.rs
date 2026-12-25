@@ -488,7 +488,6 @@ impl WorkspaceStore {
         reply_text: Option<String>,
         error: Option<String>,
         tool_calls: Vec<ToolCallSummary>,
-        plan_steps: Vec<String>,
         usage: Option<MessageUsage>,
         settled_at_ms: u64,
     ) -> Result<(), WorkspaceStoreError> {
@@ -507,7 +506,6 @@ impl WorkspaceStore {
                 meta.reply_text = reply_text;
                 meta.error = error;
                 meta.tool_calls = tool_calls;
-                meta.plan_steps = plan_steps;
                 meta.usage = usage;
                 meta.settled_at_ms = Some(settled_at_ms);
                 Ok(())
@@ -526,7 +524,6 @@ impl WorkspaceStore {
                     meta.reply_text = reply_text.clone();
                     meta.error = error.clone();
                     meta.tool_calls = tool_calls.clone();
-                    meta.plan_steps = plan_steps.clone();
                     meta.usage = usage.clone();
                     meta.settled_at_ms = Some(settled_at_ms);
                     let new_payload = encode_json(&meta)?;
@@ -1185,7 +1182,6 @@ mod tests {
             hop: 0,
             parent_generation_id: None,
             tool_calls: Vec::new(),
-            plan_steps: Vec::new(),
             usage: None,
             created_at_ms,
             settled_at_ms: None,
@@ -1367,7 +1363,6 @@ mod tests {
                 status: "ok".to_owned(),
                 detail: Some("3 hits".to_owned()),
             }],
-            vec!["Step 1".to_owned()],
             Some(expected_usage.clone()),
             350,
         )
@@ -1382,7 +1377,6 @@ mod tests {
         assert_eq!(settled.status, GenerationStatus::Delivered);
         assert_eq!(settled.reply_text.as_deref(), Some("done!"));
         assert_eq!(settled.tool_calls.len(), 1);
-        assert_eq!(settled.plan_steps, vec!["Step 1"]);
         assert_eq!(settled.usage, Some(expected_usage));
         assert_eq!(settled.settled_at_ms, Some(350));
 
@@ -1394,7 +1388,6 @@ mod tests {
                 GenerationStatus::Failed,
                 None,
                 Some("nope".to_owned()),
-                Vec::new(),
                 Vec::new(),
                 None,
                 400,

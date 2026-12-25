@@ -58,7 +58,7 @@ describe("web UI components", () => {
           text: "Hi @chief, check `status` and <script>alert(1)</script>",
           status: "delivered",
           hop: 0,
-          planSteps: [],
+          planLines: [],
           reasoning: "",
           tools: [],
           toolReport: [],
