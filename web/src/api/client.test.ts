@@ -33,7 +33,7 @@ function makePrompt(overrides: Partial<AgentPromptResponse> = {}): AgentPromptRe
   };
 }
 
-describe("workspaceApi bot prompt methods", () => {
+describe("workspaceApi agent prompt methods", () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {

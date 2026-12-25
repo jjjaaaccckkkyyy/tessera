@@ -19,7 +19,7 @@ import { AuthScreen } from "./components/AuthScreen";
 import { BrandMark } from "./components/BrandMark";
 import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
 import {
-  BotFormModal,
+  AgentFormModal,
   GroupFormModal,
   ProfileModal,
   RoutineFormModal,
@@ -56,7 +56,7 @@ export function App() {
 
   const [me, setMe] = useState<WorkspaceMe | null>(null);
   const [displayNameOverride, setDisplayNameOverride] = useState<string | null>(null);
-  const [bots, setBots] = useState<AgentRecord[]>([]);
+  const [agents, setAgents] = useState<AgentRecord[]>([]);
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
   const [routines, setRoutines] = useState<RoutineRecord[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -78,7 +78,7 @@ export function App() {
   const [streamError, setStreamError] = useState<string | null>(null);
 
   // Track globally running agentIds across threads for sidebar dots.
-  const [globalRunningBots, setGlobalRunningBots] = useState<Set<string>>(() => new Set());
+  const [globalRunningAgents, setGlobalRunningAgents] = useState<Set<string>>(() => new Set());
 
   // Layout / drawers / modals
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -86,27 +86,27 @@ export function App() {
   const [activityOpen, setActivityOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [botModal, setBotModal] = useState<{
+  const [agentModal, setAgentModal] = useState<{
     open: boolean;
-    bot: AgentRecord | null;
+    agent: AgentRecord | null;
     initialTab?: "details" | "prompt";
     initialPromptDraft?: string;
     initialPromptError?: string | null;
   }>({
     open: false,
-    bot: null,
+    agent: null,
   });
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [routineModalOpen, setRoutineModalOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
-  const [promptRefreshByBot, setPromptRefreshByBot] = useState<Record<string, number>>({});
+  const [promptRefreshByAgent, setPromptRefreshByAgent] = useState<Record<string, number>>({});
   const [toast, setToast] = useState<string | null>(null);
 
   const lastCursorRef = useRef<string>("0-0");
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
-  const botsRef = useRef<AgentRecord[]>(bots);
-  botsRef.current = bots;
+  const agentsRef = useRef<AgentRecord[]>(agents);
+  agentsRef.current = agents;
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showToast = useCallback((message: string) => {
@@ -171,7 +171,7 @@ export function App() {
   const refreshWorkspace = useCallback(async () => {
     setWorkspaceError(null);
     try {
-      const [meRes, botsRes, threadsRes, routinesRes, tasksRes] = await Promise.all([
+      const [meRes, agentsRes, threadsRes, routinesRes, tasksRes] = await Promise.all([
         workspaceApi.getMe(),
         workspaceApi.listAgents(),
         workspaceApi.listThreads(),
@@ -179,7 +179,7 @@ export function App() {
         workspaceApi.listTasks().catch(() => ({ tasks: [] as TaskItem[] })),
       ]);
       setMe(meRes);
-      setBots(botsRes.agents);
+      setAgents(agentsRes.agents);
       setThreads(threadsRes.threads);
       setRoutines(routinesRes.routines);
       setTasks(tasksRes.tasks);
@@ -273,7 +273,7 @@ export function App() {
       let frameGenId: string | undefined;
       let frameThreadId: string | undefined;
 
-      // Update global running bot indicator dots from frame payloads, and
+      // Update global running agent indicator dots from frame payloads, and
       // intercept background system-session frames before thread routing.
       try {
         const parsed = JSON.parse(frame.data) as {
@@ -295,13 +295,13 @@ export function App() {
           }
           if (frame.event === "reply" && parsed.agentId) {
             const agentId = parsed.agentId;
-            setPromptRefreshByBot((prev) => ({
+            setPromptRefreshByAgent((prev) => ({
               ...prev,
               [agentId]: (prev[agentId] ?? 0) + 1,
             }));
             if (parsed.superseded !== true) {
               const agentName =
-                botsRef.current.find((b) => b.agentId === agentId)?.name ?? "teammate";
+                agentsRef.current.find((b) => b.agentId === agentId)?.name ?? "teammate";
               showToast(
                 parsed.outcome === "delivered"
                   ? `Updated ${agentName}'s prompt`
@@ -316,14 +316,14 @@ export function App() {
         if (parsed.agentId) {
           const agentId = parsed.agentId;
           if (frame.event === "reply") {
-            setGlobalRunningBots((prev) => {
+            setGlobalRunningAgents((prev) => {
               if (!prev.has(agentId)) return prev;
               const next = new Set(prev);
               next.delete(agentId);
               return next;
             });
           } else if (frame.event === "plan" || frame.event === "delta" || frame.event === "tool" || frame.event === "reasoning") {
-            setGlobalRunningBots((prev) => {
+            setGlobalRunningAgents((prev) => {
               if (prev.has(agentId)) return prev;
               const next = new Set(prev);
               next.add(agentId);
@@ -421,13 +421,13 @@ export function App() {
     [threadState],
   );
 
-  const runningBotIds = useMemo(() => {
-    const set = new Set(globalRunningBots);
+  const runningAgentIds = useMemo(() => {
+    const set = new Set(globalRunningAgents);
     for (const g of runningGenerations) {
       if (g.agentId) set.add(g.agentId);
     }
     return set;
-  }, [globalRunningBots, runningGenerations]);
+  }, [globalRunningAgents, runningGenerations]);
 
   const focusedBubble = useMemo(() => {
     if (selectedGenerationId) {
@@ -443,10 +443,10 @@ export function App() {
   }, [selectedGenerationId, threadState]);
 
   // Handlers
-  const handleSelectBot = useCallback(
-    async (bot: AgentRecord) => {
+  const handleSelectAgent = useCallback(
+    async (agent: AgentRecord) => {
       const existing = threads.find(
-        (t) => t.kind === "direct" && t.participantAgentIds.includes(bot.agentId),
+        (t) => t.kind === "direct" && t.participantAgentIds.includes(agent.agentId),
       );
       if (existing) {
         setActiveThreadId(existing.threadId);
@@ -454,9 +454,9 @@ export function App() {
       }
       try {
         const res = await workspaceApi.createThread({
-          title: bot.name,
+          title: agent.name,
           kind: "direct",
-          participantAgentIds: [bot.agentId],
+          participantAgentIds: [agent.agentId],
         });
         setThreads((prev) => [res.thread, ...prev]);
         setActiveThreadId(res.thread.threadId);
@@ -467,21 +467,21 @@ export function App() {
     [threads],
   );
 
-  const handleSeedBots = useCallback(async () => {
+  const handleSeedAgents = useCallback(async () => {
     try {
       const res = await workspaceApi.seedAgents();
-      setBots(res.agents);
+      setAgents(res.agents);
       showToast(res.seeded ? "Added starter teammates" : "Starter teammates ready");
       if (res.agents.length > 0 && !activeThreadId) {
-        await handleSelectBot(res.agents[0]);
+        await handleSelectAgent(res.agents[0]);
       }
       await refreshWorkspace();
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : "Failed to seed starter teammates.");
     }
-  }, [activeThreadId, handleSelectBot, refreshWorkspace, showToast]);
+  }, [activeThreadId, handleSelectAgent, refreshWorkspace, showToast]);
 
-  const handleSaveBot = useCallback(
+  const handleSaveAgent = useCallback(
     async (
       input: AgentInput,
       agentId?: string,
@@ -489,12 +489,12 @@ export function App() {
     ): Promise<boolean | void> => {
       if (agentId) {
         const res = await workspaceApi.updateAgent(agentId, input);
-        setBots((prev) => prev.map((b) => (b.agentId === agentId ? res.agent : b)));
+        setAgents((prev) => prev.map((b) => (b.agentId === agentId ? res.agent : b)));
         showToast(`Updated ${res.agent.name}`);
       } else {
         const res = await workspaceApi.createAgent(input);
-        setBots((prev) => [...prev, res.agent]);
-        void handleSelectBot(res.agent);
+        setAgents((prev) => [...prev, res.agent]);
+        void handleSelectAgent(res.agent);
         if (initialPrompt && initialPrompt.trim().length > 0) {
           try {
             await workspaceApi.updateAgentPrompt(res.agent.agentId, {
@@ -505,9 +505,9 @@ export function App() {
             const msg =
               err instanceof Error ? err.message : "Failed to save initial prompt.";
             showToast(`Created ${res.agent.name}, prompt save failed`);
-            setBotModal({
+            setAgentModal({
               open: true,
-              bot: res.agent,
+              agent: res.agent,
               initialTab: "prompt",
               initialPromptDraft: initialPrompt,
               initialPromptError: `Created ${res.agent.name}, but saving the initial prompt failed: ${msg}`,
@@ -518,13 +518,13 @@ export function App() {
         showToast(`Created ${res.agent.name}`);
       }
     },
-    [handleSelectBot, showToast],
+    [handleSelectAgent, showToast],
   );
 
-  const handleDeleteBot = useCallback(
+  const handleDeleteAgent = useCallback(
     async (agentId: string) => {
       await workspaceApi.deleteAgent(agentId);
-      setBots((prev) => prev.filter((b) => b.agentId !== agentId));
+      setAgents((prev) => prev.filter((b) => b.agentId !== agentId));
       await refreshWorkspace();
       showToast("Teammate removed");
     },
@@ -620,9 +620,9 @@ export function App() {
           ? `web-${crypto.randomUUID()}`
           : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
-      const primaryBot =
+      const primaryAgent =
         activeThread.kind === "direct"
-          ? bots.find((b) => b.agentId === activeThread.participantAgentIds[0])
+          ? agents.find((b) => b.agentId === activeThread.participantAgentIds[0])
           : undefined;
 
       setThreadError(null);
@@ -634,9 +634,9 @@ export function App() {
           generationId: clientGenId,
           threadId: activeThread.threadId,
           text,
-          agentId: primaryBot?.agentId ?? null,
-          agentHandle: primaryBot?.handle ?? null,
-          agentName: primaryBot?.name ?? null,
+          agentId: primaryAgent?.agentId ?? null,
+          agentHandle: primaryAgent?.handle ?? null,
+          agentName: primaryAgent?.name ?? null,
           createdAtMs: Date.now(),
         }),
       );
@@ -644,7 +644,7 @@ export function App() {
       try {
         const res = await workspaceApi.sendMessage(activeThread.threadId, {
           prompt: text,
-          agentId: primaryBot?.agentId,
+          agentId: primaryAgent?.agentId,
           generationId: clientGenId,
           reportPlan: true,
         });
@@ -676,7 +676,7 @@ export function App() {
         setThreadError(msg);
       }
     },
-    [activeThread, bots],
+    [activeThread, agents],
   );
 
   const handleSteer = useCallback(
@@ -703,7 +703,7 @@ export function App() {
   const resetWorkspaceState = useCallback(() => {
     setAuthPhase("signed-out");
     setMe(null);
-    setBots([]);
+    setAgents([]);
     setThreads([]);
     setRoutines([]);
     setTasks([]);
@@ -739,7 +739,7 @@ export function App() {
       if (e.key === "Escape") {
         setPaletteOpen(false);
         setShortcutsOpen(false);
-        setBotModal({ open: false, bot: null });
+        setAgentModal({ open: false, agent: null });
         setGroupModalOpen(false);
         setRoutineModalOpen(false);
         setProfileModalOpen(false);
@@ -766,12 +766,12 @@ export function App() {
   const paletteItems = useMemo<PaletteItem[]>(() => {
     const items: PaletteItem[] = [
       {
-        id: "act-new-bot",
+        id: "act-new-agent",
         group: "Actions",
-        label: "New teammate (bot)",
-        onSelect: () => setBotModal({ open: true, bot: null }),
+        label: "New teammate",
+        onSelect: () => setAgentModal({ open: true, agent: null }),
       },
-      ...(bots.length >= 2
+      ...(agents.length >= 2
         ? [
             {
               id: "act-new-group",
@@ -781,7 +781,7 @@ export function App() {
             },
           ]
         : []),
-      ...(bots.length > 0 && threads.length > 0
+      ...(agents.length > 0 && threads.length > 0
         ? [
             {
               id: "act-new-routine",
@@ -807,13 +807,13 @@ export function App() {
       },
     ];
 
-    for (const bot of bots) {
+    for (const agent of agents) {
       items.push({
-        id: `bot-${bot.agentId}`,
+        id: `agent-${agent.agentId}`,
         group: "Teammates",
-        label: bot.name,
-        hint: `@${bot.handle}`,
-        onSelect: () => void handleSelectBot(bot),
+        label: agent.name,
+        hint: `@${agent.handle}`,
+        onSelect: () => void handleSelectAgent(agent),
       });
     }
     for (const thread of threads.filter((t) => t.kind === "group")) {
@@ -821,7 +821,7 @@ export function App() {
         id: `grp-${thread.threadId}`,
         group: "Group Chats",
         label: thread.title,
-        hint: `${thread.participantAgentIds.length} bots`,
+        hint: `${thread.participantAgentIds.length} agents`,
         onSelect: () => setActiveThreadId(thread.threadId),
       });
     }
@@ -837,9 +837,9 @@ export function App() {
     return items;
   }, [
     activityOpen,
-    bots,
+    agents,
     handleRunRoutine,
-    handleSelectBot,
+    handleSelectAgent,
     routines,
     threads,
   ]);
@@ -865,11 +865,11 @@ export function App() {
       <Sidebar
         me={me}
         displayNameOverride={displayNameOverride}
-        bots={bots}
+        agents={agents}
         threads={threads}
         routines={routines}
         activeThreadId={activeThreadId}
-        runningBotIds={runningBotIds}
+        runningAgentIds={runningAgentIds}
         sseState={sseState}
         loading={workspaceLoading}
         collapsed={sidebarCollapsed}
@@ -877,10 +877,10 @@ export function App() {
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         onCloseMobile={() => setMobileSidebarOpen(false)}
         onOpenPalette={() => setPaletteOpen(true)}
-        onSelectBot={(bot) => void handleSelectBot(bot)}
-        onEditBot={(bot) => setBotModal({ open: true, bot })}
-        onNewBot={() => setBotModal({ open: true, bot: null })}
-        onSeedBots={() => void handleSeedBots()}
+        onSelectAgent={(agent) => void handleSelectAgent(agent)}
+        onEditAgent={(agent) => setAgentModal({ open: true, agent })}
+        onNewAgent={() => setAgentModal({ open: true, agent: null })}
+        onSeedAgents={() => void handleSeedAgents()}
         onSelectThread={(threadId) => setActiveThreadId(threadId)}
         onNewGroup={() => setGroupModalOpen(true)}
         onDeleteThread={(thread) => void handleDeleteThread(thread)}
@@ -895,7 +895,7 @@ export function App() {
       <ThreadView
         me={me}
         thread={activeThread}
-        bots={bots}
+        agents={agents}
         bubbles={threadState.messages}
         loading={threadLoading}
         error={threadError || workspaceError || streamError}
@@ -918,9 +918,9 @@ export function App() {
           setWorkspaceError(null);
           setStreamError(null);
         }}
-        onSeedBots={() => void handleSeedBots()}
-        onNewBot={() => setBotModal({ open: true, bot: null })}
-        hasAnyBots={bots.length > 0}
+        onSeedAgents={() => void handleSeedAgents()}
+        onNewAgent={() => setAgentModal({ open: true, agent: null })}
+        hasAnyAgents={agents.length > 0}
       />
 
       <ActivityDrawer
@@ -944,27 +944,27 @@ export function App() {
       />
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
-      {botModal.open && (
-        <BotFormModal
-          key={botModal.bot?.agentId ?? "new"}
-          bot={botModal.bot}
-          existingBots={bots}
+      {agentModal.open && (
+        <AgentFormModal
+          key={agentModal.agent?.agentId ?? "new"}
+          agent={agentModal.agent}
+          existingAgents={agents}
           me={me}
-          initialTab={botModal.initialTab}
-          initialPromptDraft={botModal.initialPromptDraft}
-          initialPromptError={botModal.initialPromptError}
+          initialTab={agentModal.initialTab}
+          initialPromptDraft={agentModal.initialPromptDraft}
+          initialPromptError={agentModal.initialPromptError}
           promptRefreshToken={
-            botModal.bot ? (promptRefreshByBot[botModal.bot.agentId] ?? 0) : 0
+            agentModal.agent ? (promptRefreshByAgent[agentModal.agent.agentId] ?? 0) : 0
           }
-          onSave={handleSaveBot}
-          onDelete={botModal.bot ? handleDeleteBot : undefined}
-          onClose={() => setBotModal({ open: false, bot: null })}
+          onSave={handleSaveAgent}
+          onDelete={agentModal.agent ? handleDeleteAgent : undefined}
+          onClose={() => setAgentModal({ open: false, agent: null })}
         />
       )}
 
       {groupModalOpen && (
         <GroupFormModal
-          bots={bots}
+          agents={agents}
           onCreate={handleCreateGroup}
           onClose={() => setGroupModalOpen(false)}
         />
@@ -972,9 +972,9 @@ export function App() {
 
       {routineModalOpen && (
         <RoutineFormModal
-          bots={bots}
+          agents={agents}
           threads={threads}
-          defaultBotId={activeThread?.participantAgentIds[0]}
+          defaultAgentId={activeThread?.participantAgentIds[0]}
           defaultThreadId={activeThread?.threadId}
           onCreate={handleCreateRoutine}
           onClose={() => setRoutineModalOpen(false)}

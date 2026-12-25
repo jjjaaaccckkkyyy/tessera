@@ -434,7 +434,7 @@ export function PromptGenerationCard({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <label
-          htmlFor="bot-prompt-guidance"
+          htmlFor="agent-prompt-guidance"
           className="inline-flex items-center gap-1.5 text-[12.5px] font-bold"
           style={{
             color: isGenerating ? "var(--pastel-sky-ink)" : "var(--text-secondary)",
@@ -458,7 +458,7 @@ export function PromptGenerationCard({
       </div>
 
       <textarea
-        id="bot-prompt-guidance"
+        id="agent-prompt-guidance"
         rows={2}
         value={guidance}
         disabled={busy || loading || generating || steeringBusy}
@@ -667,7 +667,7 @@ export function InitialPromptDisclosure({
         {open && (
           <div className="mt-2 space-y-2">
             <textarea
-              id="bot-initial-prompt"
+              id="agent-initial-prompt"
               rows={4}
               value={value}
               onChange={(e) => onChange(e.target.value)}
@@ -687,7 +687,7 @@ export function InitialPromptDisclosure({
   );
 }
 
-export function BotPromptTab({
+export function AgentPromptTab({
   role,
   prompt,
   draft,
@@ -841,14 +841,14 @@ export function BotPromptTab({
 
       <div className="space-y-1.5">
         <label
-          htmlFor="bot-prompt-textarea"
+          htmlFor="agent-prompt-textarea"
           className="block text-[13px] font-bold"
           style={{ color: "var(--text-secondary)" }}
         >
           Teammate prompt
         </label>
         <textarea
-          id="bot-prompt-textarea"
+          id="agent-prompt-textarea"
           rows={9}
           value={draft}
           disabled={busy}

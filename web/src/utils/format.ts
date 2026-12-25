@@ -30,9 +30,9 @@ export function shortId(id: string | null | undefined, len = 10): string {
   return id.length <= len ? id : `${id.slice(0, len)}…`;
 }
 
-export function botInitials(name: string): string {
+export function agentInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "B";
+  if (parts.length === 0) return "A";
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return (parts[0][0] + parts[1][0]).toUpperCase();
 }
@@ -53,9 +53,9 @@ export function findActiveMention(text: string, caret: number): ActiveMention | 
 }
 
 export const MAX_AGENT_HANDLE_LEN = 32;
-const RESERVED_BOT_HANDLES = new Set(["everyone", "all"]);
+const RESERVED_AGENT_HANDLES = new Set(["everyone", "all"]);
 
-export function deriveBotHandle(name: string, existingHandles: Iterable<string> = []): string {
+export function deriveAgentHandle(name: string, existingHandles: Iterable<string> = []): string {
   let slug = "";
   for (const ch of name) {
     if (/[a-zA-Z0-9]/.test(ch)) {
@@ -74,7 +74,7 @@ export function deriveBotHandle(name: string, existingHandles: Iterable<string> 
     taken.add(h.trim().replace(/^@/, "").toLowerCase());
   }
 
-  if (!RESERVED_BOT_HANDLES.has(base) && !taken.has(base)) {
+  if (!RESERVED_AGENT_HANDLES.has(base) && !taken.has(base)) {
     return base;
   }
 
@@ -84,13 +84,13 @@ export function deriveBotHandle(name: string, existingHandles: Iterable<string> 
     let prefix = base.slice(0, maxPrefix).replace(/-+$/g, "");
     if (prefix.length === 0) prefix = "teammate";
     const candidate = `${prefix}${suffix}`;
-    if (!RESERVED_BOT_HANDLES.has(candidate) && !taken.has(candidate)) {
+    if (!RESERVED_AGENT_HANDLES.has(candidate) && !taken.has(candidate)) {
       return candidate;
     }
   }
 }
 
-export const BOT_COLOR_SWATCHES = [
+export const AGENT_COLOR_SWATCHES = [
   "#F06E5B",
   "#3C8CE7",
   "#2FB085",

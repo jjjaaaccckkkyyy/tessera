@@ -1,6 +1,6 @@
-import { botInitials } from "../utils/format";
+import { agentInitials } from "../utils/format";
 
-interface BotAvatarProps {
+interface AgentAvatarProps {
   name: string;
   color?: string;
   size?: "2xs" | "xs" | "sm" | "md" | "lg";
@@ -8,7 +8,7 @@ interface BotAvatarProps {
   className?: string;
 }
 
-const SIZE_CLASSES: Record<NonNullable<BotAvatarProps["size"]>, string> = {
+const SIZE_CLASSES: Record<NonNullable<AgentAvatarProps["size"]>, string> = {
   "2xs": "w-6 h-6 text-[10px] rounded-[30%]",
   xs: "w-7 h-7 text-[11px] rounded-[30%]",
   sm: "w-8 h-8 text-[12px] rounded-[30%]",
@@ -37,13 +37,13 @@ function shadeHex(hex: string, amount: number): string {
   return `#${[r, g, b].map((c) => c.toString(16).padStart(2, "0")).join("")}`;
 }
 
-export function BotAvatar({
+export function AgentAvatar({
   name,
   color = "#3C8CE7",
   size = "md",
   running = false,
   className = "",
-}: BotAvatarProps) {
+}: AgentAvatarProps) {
   const baseColor = color || "#3C8CE7";
   const bottomColor = shadeHex(baseColor, 0.24);
   const textColor = darkInkForHex(baseColor);
@@ -59,7 +59,7 @@ export function BotAvatar({
       }}
       aria-hidden="true"
     >
-      {botInitials(name)}
+      {agentInitials(name)}
       {running && (
         <span
           className="absolute -right-1 -bottom-1 h-3 w-3 rounded-full border-2"

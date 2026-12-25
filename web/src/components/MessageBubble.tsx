@@ -14,7 +14,7 @@ import {
 import type { ThreadBubble } from "../stream/reducer";
 import type { AgentRecord } from "../types/api";
 import { formatTime } from "../utils/format";
-import { BotAvatar } from "./BotAvatar";
+import { AgentAvatar } from "./AgentAvatar";
 import {
   PLAN_TICKER_INTERVAL_MS,
   clampTickerIndex,
@@ -393,12 +393,12 @@ function SafeMarkdown({ text, streaming = false }: { text: string; streaming?: b
 
 interface MessageBubbleProps {
   bubble: ThreadBubble;
-  bot?: AgentRecord;
+  agent?: AgentRecord;
   selected?: boolean;
   onSelect?: () => void;
 }
 
-export function MessageBubble({ bubble, bot, selected = false, onSelect }: MessageBubbleProps) {
+export function MessageBubble({ bubble, agent, selected = false, onSelect }: MessageBubbleProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -428,8 +428,8 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
     );
   }
 
-  const displayName = bot?.name || bubble.agentName || (bubble.agentHandle ? `@${bubble.agentHandle}` : "Assistant");
-  const color = bot?.avatarColor || "#3C8CE7";
+  const displayName = agent?.name || bubble.agentName || (bubble.agentHandle ? `@${bubble.agentHandle}` : "Assistant");
+  const color = agent?.avatarColor || "#3C8CE7";
   const isRunning = bubble.status === "running" || bubble.status === "queued";
   const isFailed = bubble.status === "failed";
 
@@ -461,12 +461,12 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
       onClick={onSelect}
     >
       <div className="mt-0.5 hidden shrink-0 sm:block">
-        <BotAvatar name={displayName} color={color} size="md" running={isRunning} />
+        <AgentAvatar name={displayName} color={color} size="md" running={isRunning} />
       </div>
       <div className="min-w-0 flex-1 space-y-1.5">
         <header className="flex items-center gap-2">
           <span className="shrink-0 sm:hidden">
-            <BotAvatar name={displayName} color={color} size="xs" running={isRunning} />
+            <AgentAvatar name={displayName} color={color} size="xs" running={isRunning} />
           </span>
           <span className="font-display text-[15px] font-semibold" style={{ color: "var(--text-primary)" }}>
             {displayName}
