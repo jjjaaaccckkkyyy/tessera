@@ -59,10 +59,11 @@ output "kms_key_alias" {
 }
 
 output "iam_policy_arns" {
-  description = "Least-privilege IAM policy ARNs for http, mcp, and worker services."
+  description = "Least-privilege IAM policy ARNs for http, mcp, sse, and worker services."
   value = var.create_iam_policies ? {
     http   = aws_iam_policy.tessera_http[0].arn
     mcp    = aws_iam_policy.tessera_mcp[0].arn
+    sse    = aws_iam_policy.tessera_sse[0].arn
     worker = aws_iam_policy.tessera_worker[0].arn
   } : {}
 }

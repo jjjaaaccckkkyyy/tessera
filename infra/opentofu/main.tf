@@ -272,6 +272,34 @@ resource "aws_iam_policy" "tessera_mcp" {
   policy      = data.aws_iam_policy_document.tessera_mcp[0].json
 }
 
+data "aws_iam_policy_document" "tessera_sse" {
+  count = var.create_iam_policies ? 1 : 0
+
+  statement {
+    sid = "ContextTableSseAccess"
+    actions = [
+      "dynamodb:GetItem",
+      "dynamodb:PutItem",
+      "dynamodb:UpdateItem",
+      "dynamodb:DeleteItem",
+      "dynamodb:Query",
+      "dynamodb:ConditionCheckItem",
+      "dynamodb:TransactWriteItems",
+    ]
+    resources = [
+      aws_dynamodb_table.context.arn,
+    ]
+  }
+}
+
+resource "aws_iam_policy" "tessera_sse" {
+  count = var.create_iam_policies ? 1 : 0
+
+  name        = "${var.name_prefix}-sse"
+  description = "Least-privilege policy for tessera sse (context table only for 24h replay and HTTP/2 live push routes)."
+  policy      = data.aws_iam_policy_document.tessera_sse[0].json
+}
+
 data "aws_iam_policy_document" "tessera_worker" {
   count = var.create_iam_policies ? 1 : 0
 
@@ -308,6 +336,8 @@ data "aws_iam_policy_document" "tessera_worker" {
       "dynamodb:UpdateItem",
       "dynamodb:DeleteItem",
       "dynamodb:Query",
+      "dynamodb:ConditionCheckItem",
+      "dynamodb:TransactWriteItems",
     ]
     resources = [
       aws_dynamodb_table.context.arn,

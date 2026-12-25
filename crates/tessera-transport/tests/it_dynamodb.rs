@@ -21,7 +21,10 @@ use uuid::Uuid;
 const SECRET: &str = "it-dynamodb-live-push-secret";
 
 fn endpoint_url() -> String {
-    std::env::var("RUN_SQS_S3_ENDPOINT_URL").unwrap_or_else(|_| "http://127.0.0.1:14566".to_owned())
+    std::env::var("TEST_DYNAMODB_ENDPOINT_URL")
+        .or_else(|_| std::env::var("TEST_SQS_ENDPOINT_URL"))
+        .or_else(|_| std::env::var("RUN_SQS_S3_ENDPOINT_URL"))
+        .unwrap_or_else(|_| "http://127.0.0.1:14566".to_owned())
 }
 
 fn now_ns() -> u64 {
