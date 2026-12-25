@@ -76,5 +76,23 @@ services:
       timeout: 2s
       retries: 20
 
+  surrealdb:
+    image: surrealdb/surrealdb:v4.1.5
+    command:
+      - start
+      - --user=root
+      - --pass=root
+      - surrealkv:/data/database.db
+    ports:
+      - "127.0.0.1:${TESSERA_SURREALDB_PORT:-18000}:8000"
+    volumes:
+      - surrealdb-data:/data
+    healthcheck:
+      test: ["CMD", "/surreal", "isready", "--endpoint", "http://127.0.0.1:8000"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
 volumes:
   redis-data:
+  surrealdb-data:

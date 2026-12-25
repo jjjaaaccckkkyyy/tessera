@@ -30,7 +30,7 @@ enum Cmd {
         #[arg(long)]
         no_web: bool,
     },
-    /// Spawn ephemeral Redis & LocalStack containers and run integration tests.
+    /// Spawn ephemeral Redis, LocalStack & SurrealDB containers and run integration tests.
     TestIt {
         /// Arguments forwarded to cargo nextest / cargo test and test binaries.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -68,7 +68,7 @@ fn run_ci_check(root: &Path, args: &[String]) -> anyhow::Result<()> {
             "--workspace",
             "--all-targets",
             "--features",
-            "tessera/it-sqs",
+            "tessera/it-sqs,tessera-internal-mcp/it-surreal",
             "--",
             "-D",
             "warnings",

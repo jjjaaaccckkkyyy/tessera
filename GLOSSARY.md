@@ -207,3 +207,15 @@ A scheduled recurring prompt (`RoutineRecord`) bound to one **Agent** and one **
 
 **WorkspaceStore**:
 The DynamoDB-backed (plus matching in-memory) metadata store (`crates/tessera-store/src/workspace.rs`) persisting **Agents**, **Threads**, `ThreadMessageMeta` (including pending human prompts for mid-stream reload recovery), and **Routines** inside the shared `CONTEXT_TABLE` under `{prefix}ws:*` partition keys with zero extra tables. See [ADR-0014](docs/adr/0014-grokbot-workspace-and-web-frontend.md) and [ADR-0016](docs/adr/0016-user-id-and-agent-id-domain-identity.md).
+
+**Graph memory**:
+Per-**User** bi-temporal entity-and-fact graph served through `tessera-internal-mcp` and backed by SurrealDB, partitioned by `user_id` and `shared`/`private` **Agent** visibility.
+_Avoid_: Vector memory, knowledge base, chat history
+
+**Memory entity**:
+A node in **Graph memory** representing a person, project, tool, or concept, keyed deterministically by `(user_id, slug)`.
+_Avoid_: Node, concept record, profile
+
+**Memory fact**:
+A directed bi-temporal relation edge in **Graph memory** linking two **Memory entities** with `predicate`, `statement`, `visibility`, `valid_from`, and optional `invalid_at`.
+_Avoid_: Edge, triple, memory blob

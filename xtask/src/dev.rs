@@ -79,6 +79,7 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     );
     let web_origin = env_or(&env_map, "DEV_WEB_ORIGIN", "http://localhost:5173");
     let mail_bridge_port = env_or(&env_map, "TESSERA_MAIL_BRIDGE_PORT", "8026");
+    let surrealdb_port = env_first_or(&env_map, &["TESSERA_SURREALDB_PORT"], "18000");
 
     set_default(
         &mut env_map,
@@ -143,6 +144,15 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     set_default(&mut env_map, "REDIS_KEY_PREFIX", "tessera:".to_string());
     set_default(&mut env_map, "AUTH_TABLE_NAME", "tessera-auth".to_string());
     set_default(&mut env_map, "CONTEXT_TABLE", "tessera-context".to_string());
+    set_default(
+        &mut env_map,
+        "SURREALDB_URL",
+        format!("ws://127.0.0.1:{surrealdb_port}"),
+    );
+    set_default(&mut env_map, "SURREALDB_NS", "tessera".to_string());
+    set_default(&mut env_map, "SURREALDB_DB", "memory".to_string());
+    set_default(&mut env_map, "SURREALDB_USER", "root".to_string());
+    set_default(&mut env_map, "SURREALDB_PASS", "root".to_string());
 
     set_default(&mut env_map, "PUBLIC_HTTP_ORIGIN", web_origin.clone());
     set_default(&mut env_map, "PUBLIC_RP_ID", "localhost".to_string());
@@ -298,6 +308,21 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
             "[dev-stack] Redis is not reachable at {redis_uri}; run: docker compose up -d --wait && cargo xtask setup"
         )
     })?;
+
+    let surreal_url = env_map["SURREALDB_URL"].clone();
+    if let Some((surreal_host, surreal_port)) = parse_ws_host_port(&surreal_url)? {
+        http_get_body(
+            &surreal_host,
+            surreal_port,
+            "/health",
+            Duration::from_secs(2),
+        )
+        .with_context(|| {
+            format!(
+                "[dev-stack] SurrealDB is not reachable at {surreal_url}; run: docker compose up -d --wait && cargo xtask setup"
+            )
+        })?;
+    }
 
     let tessera_bin = match env_map
         .get("TESSERA_BIN")
@@ -515,6 +540,38 @@ fn resolve_dev_delegation_keys(
     Ok(worker_priv)
 }
 
+fn parse_ws_host_port(url: &str) -> Result<Option<(String, u16)>> {
+    let (is_tls, stripped) = if let Some(rest) = url.strip_prefix("ws://") {
+        (false, rest)
+    } else if let Some(rest) = url.strip_prefix("wss://") {
+        (true, rest)
+    } else {
+        bail!("only ws:// or wss:// URLs supported for SURREALDB_URL");
+    };
+    let authority = stripped.split(['/', '?', '#']).next().unwrap_or(stripped);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let default_port = if is_tls { 443 } else { 80 };
+    let (host, port) = if let Some((h, port_s)) = host_port.rsplit_once(':') {
+        let port = port_s
+            .parse::<u16>()
+            .context("invalid port in SURREALDB_URL")?;
+        (h, port)
+    } else {
+        (host_port, default_port)
+    };
+    if host.is_empty() {
+        bail!("missing host in SURREALDB_URL");
+    }
+    if is_tls {
+        Ok(None)
+    } else {
+        Ok(Some((host.to_string(), port)))
+    }
+}
+
 fn wait_for_service_health(
     name: &str,
     port: u16,
@@ -606,5 +663,29 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "expected fast failure, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn parse_ws_host_port_handles_ws_wss_and_invalid_urls() {
+        assert_eq!(
+            parse_ws_host_port("ws://127.0.0.1:18000").unwrap(),
+            Some(("127.0.0.1".to_string(), 18000))
+        );
+        assert_eq!(
+            parse_ws_host_port("ws://localhost/rpc?foo=1").unwrap(),
+            Some(("localhost".to_string(), 80))
+        );
+        assert_eq!(
+            parse_ws_host_port("ws://user:pass@127.0.0.1:18000/rpc").unwrap(),
+            Some(("127.0.0.1".to_string(), 18000))
+        );
+        assert_eq!(
+            parse_ws_host_port("wss://cloud.surrealdb.example/rpc").unwrap(),
+            None
+        );
+        assert!(parse_ws_host_port("http://127.0.0.1:18000").is_err());
+        assert!(parse_ws_host_port("ws://127.0.0.1:notaport").is_err());
+        assert!(parse_ws_host_port("wss://cloud.example:notaport").is_err());
+        assert!(parse_ws_host_port("ws:///rpc").is_err());
     }
 }
