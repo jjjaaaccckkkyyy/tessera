@@ -5445,12 +5445,20 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "dotenvy",
  "ed25519-dalek",
+ "futures",
  "getrandom 0.3.4",
+ "redis",
+ "reqwest",
  "serde",
  "serde_json",
+ "tessera-auth",
+ "tessera-transport",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
