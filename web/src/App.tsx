@@ -617,8 +617,11 @@ export function App() {
       if (!activeThread) return;
       const clientGenId =
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? `web-${crypto.randomUUID()}`
-          : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          ? crypto.randomUUID().replace(/-/g, "")
+          : `${Date.now().toString(16).padStart(16, "0")}${Math.random().toString(16).slice(2, 18).padEnd(16, "0")}`.slice(
+              0,
+              32,
+            );
 
       const primaryAgent =
         activeThread.kind === "direct"

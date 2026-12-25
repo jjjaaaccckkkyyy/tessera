@@ -29,4 +29,5 @@ pub use tracing::{
     CompactionWrite, GenerationAttribution, GenerationSpan, INFERENCE_SPAN_NAME, InferenceLeg,
     LegOutcome, MaskingProcessor, PromptProvenance, PromptSourceKind, SERVICE_NAME, SPAN_NAME,
     SettledOutcome, TOOL_ROUND_SPAN_NAME, TOOL_SPAN_NAME, TRACE_TAG, ToolRound, Tracer,
+    trace_id_for_generation,
 };

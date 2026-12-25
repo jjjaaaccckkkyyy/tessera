@@ -12,17 +12,21 @@ use super::mask::{
     mask_attribute_value, quote_system_reminder_attribute, redact_data_url_attribute,
 };
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use base64::Engine as _;
-use opentelemetry::trace::{Span as _, SpanContext, TraceContextExt, Tracer as _};
+use opentelemetry::trace::{Span as _, SpanContext, SpanId, TraceContextExt, TraceId, Tracer as _};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanExporter, SpanProcessor};
+use opentelemetry_sdk::trace::{
+    IdGenerator, RandomIdGenerator, SdkTracer, SdkTracerProvider, Span, SpanExporter, SpanProcessor,
+};
 use serde_json::Value;
+use sha2::Digest as _;
 
 use tessera_core::types::{
     CostDetails, InferenceTurnReport, LangfuseConfig, ToolCallReport, Usage,
@@ -45,6 +49,59 @@ pub const COMPACTION_SPAN_NAME: &str = "tessera.compaction";
 pub const TRACE_TAG: &str = "tessera";
 /// The Langfuse service name these spans export under.
 pub const SERVICE_NAME: &str = "tessera";
+
+/// Derive a deterministic, non-zero OpenTelemetry `TraceId` from a
+/// `generationId`. Valid non-nil UUID strings (32-hex or hyphenated) map
+/// directly to their 16 bytes so Langfuse `traceId` equals the lowercase
+/// 32-hex `generationId`; any other string is hashed with SHA-256.
+pub fn trace_id_for_generation(generation_id: &str) -> TraceId {
+    if let Ok(parsed) = uuid::Uuid::parse_str(generation_id) {
+        let bytes = *parsed.as_bytes();
+        if bytes != [0u8; 16] {
+            return TraceId::from_bytes(bytes);
+        }
+    }
+    let digest = sha2::Sha256::digest(generation_id.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    if bytes == [0u8; 16] {
+        bytes[15] = 1;
+    }
+    TraceId::from_bytes(bytes)
+}
+
+thread_local! {
+    static NEXT_TRACE_ID: Cell<Option<TraceId>> = const { Cell::new(None) };
+}
+
+struct TraceIdGuard(Option<TraceId>);
+
+impl Drop for TraceIdGuard {
+    fn drop(&mut self) {
+        NEXT_TRACE_ID.with(|slot| slot.set(self.0));
+    }
+}
+
+fn with_next_trace_id<R>(trace_id: TraceId, f: impl FnOnce() -> R) -> R {
+    let prev = NEXT_TRACE_ID.with(|slot| slot.replace(Some(trace_id)));
+    let _guard = TraceIdGuard(prev);
+    f()
+}
+
+#[derive(Debug, Default)]
+struct GenerationIdGenerator(RandomIdGenerator);
+
+impl IdGenerator for GenerationIdGenerator {
+    fn new_trace_id(&self) -> TraceId {
+        NEXT_TRACE_ID
+            .with(|slot| slot.take())
+            .unwrap_or_else(|| self.0.new_trace_id())
+    }
+
+    fn new_span_id(&self) -> SpanId {
+        self.0.new_span_id()
+    }
+}
 
 const INPUT: &str = "langfuse.observation.input";
 const OUTPUT: &str = "langfuse.observation.output";
@@ -370,6 +427,7 @@ impl Tracer {
         };
         let processor = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter).build();
         let provider = SdkTracerProvider::builder()
+            .with_id_generator(GenerationIdGenerator::default())
             .with_span_processor(MaskingProcessor::new(processor, config.mask_ambient))
             .with_resource(resource(config))
             .build();
@@ -386,6 +444,7 @@ impl Tracer {
     ) -> Self {
         use opentelemetry_sdk::trace::SimpleSpanProcessor;
         let provider = SdkTracerProvider::builder()
+            .with_id_generator(GenerationIdGenerator::default())
             .with_span_processor(MaskingProcessor::new(
                 SimpleSpanProcessor::new(exporter),
                 mask_ambient,
@@ -508,7 +567,12 @@ impl Tracer {
                 let parent_cx = Context::current().with_remote_span_context(parent.clone());
                 Context::current_with_span(inner.tracer.build_with_context(builder, &parent_cx))
             }
-            _ => Context::current_with_span(builder.start(&inner.tracer)),
+            _ => {
+                let span = with_next_trace_id(trace_id_for_generation(start.generation_id), || {
+                    inner.tracer.build_with_context(builder, &Context::new())
+                });
+                Context::current_with_span(span)
+            }
         };
         Attempt {
             inner: Some(AttemptInner {
@@ -552,15 +616,22 @@ impl Tracer {
         };
         // Without a parent the span starts a parentless root trace; the
         // trace context attributes below still tie it to the push.
-        let parent_cx = match write.parent {
-            Some(parent) => Context::current().with_remote_span_context(parent.clone()),
-            None => Context::current(),
-        };
         let builder = inner
             .tracer
             .span_builder(COMPACTION_SPAN_NAME)
             .with_start_time(SystemTime::now());
-        let mut span = inner.tracer.build_with_context(builder, &parent_cx);
+        let mut span = match (write.parent, &write.trace_context) {
+            (Some(parent), _) => {
+                let parent_cx = Context::current().with_remote_span_context(parent.clone());
+                inner.tracer.build_with_context(builder, &parent_cx)
+            }
+            (None, Some(context)) => {
+                with_next_trace_id(trace_id_for_generation(&context.generation_id), || {
+                    inner.tracer.build_with_context(builder, &Context::new())
+                })
+            }
+            (None, None) => inner.tracer.build_with_context(builder, &Context::new()),
+        };
         if write.model.is_some() || write.usage.is_some() {
             span.set_attribute(KeyValue::new(OBSERVATION_TYPE, "generation"));
         }
