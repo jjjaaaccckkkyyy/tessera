@@ -130,7 +130,7 @@ async fn wire_attaches_cache_control_and_session_id_only_when_route_supports_the
         validate_envelope(
             &json!({
                 "v": 1,
-                "agentId": "agent-cache",
+                "userId": "agent-cache",
                 "interfaceId": "web",
                 "prompt": "hi",
                 "generationId": "m-cache-1",

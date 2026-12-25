@@ -32,7 +32,7 @@ fn sse_wire(outlet_id: Option<&str>) -> Value {
     }
     json!({
         "v": 1,
-        "agentId": "agent-sse",
+        "userId": "agent-sse",
         "interfaceId": "web",
         "outlet": outlet,
         "prompt": "hello",
@@ -67,7 +67,7 @@ async fn open_sse(registry: &OutletRegistry, env: &Envelope) -> Result<OutletStr
     registry
         .open_stream(
             StreamOpen {
-                agent_id: env.agent_id().to_owned(),
+                user_id: env.user_id().to_owned(),
                 session_id: env.session_id().to_owned(),
                 interface_id: env.interface_id().to_owned(),
                 attempt_id: "attempt-1".into(),
@@ -80,27 +80,6 @@ async fn open_sse(registry: &OutletRegistry, env: &Envelope) -> Result<OutletStr
             CancellationToken::new(),
         )
         .await
-}
-
-async fn wait_for_events(
-    streams: &Streams,
-    outlet_id: &str,
-    expected: usize,
-    within: Duration,
-) -> Vec<tessera_transport::Event> {
-    let deadline = tokio::time::Instant::now() + within;
-    loop {
-        let events = streams.read(outlet_id, "0-0").await.unwrap();
-        if events.len() >= expected {
-            return events;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for {expected} stream events, got {}",
-            events.len()
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
 }
 
 #[test]
@@ -162,11 +141,12 @@ async fn streaming_outlet_sends_plans_and_reply_without_ever_calling_http_callba
 
     let env = validate(&sse_wire(Some(&outlet_id))).unwrap();
     let reg = sse_registry(streams.clone(), 3, 1_000, 10);
+    let mut sub = streams.subscribe(&outlet_id).await.unwrap();
     let stream = open_sse(&reg, &env).await.unwrap();
 
     let reporter = PlanReporter::new(
         stream.emitter(),
-        env.agent_id(),
+        env.user_id(),
         env.interface_id(),
         env.generation_id(),
         "attempt-1",
@@ -186,20 +166,28 @@ async fn streaming_outlet_sends_plans_and_reply_without_ever_calling_http_callba
         mcp_only: false,
     });
 
-    wait_for_events(&streams, &outlet_id, 1, Duration::from_secs(2)).await;
+    let plan_sig = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("plan delta arrives")
+        .expect("subscription open");
+    assert_eq!(
+        plan_sig,
+        tessera_transport::LiveSignal::Delta {
+            generation_id: "attempt-1".into(),
+            kind: "plan".into(),
+            text: "indexing workspace".into(),
+        }
+    );
 
     let body = CallbackBody::delivered(&env, "final sse reply".into(), Map::new());
     let receipt = stream.finish(body.clone()).await.unwrap();
     assert_eq!(receipt.canonical, Some(body));
 
     let events = streams.read(&outlet_id, "0-0").await.unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].kind, "plan");
-    assert_eq!(events[0].payload["text"], json!("indexing workspace"));
-    assert_eq!(events[0].payload["generationId"], json!("m-sse-1"));
-    assert_eq!(events[1].kind, "reply");
-    assert_eq!(events[1].payload["outcome"], json!("delivered"));
-    assert_eq!(events[1].payload["replyText"], json!("final sse reply"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, "reply");
+    assert_eq!(events[0].payload["outcome"], json!("delivered"));
+    assert_eq!(events[0].payload["replyText"], json!("final sse reply"));
 
     let http_callbacks = receiver.settle_quietly(Duration::from_millis(150)).await;
     assert!(
@@ -227,7 +215,7 @@ async fn tool_round_emits_tool_events_even_when_report_plan_is_disabled() {
     let stream = open_sse(&reg, &env).await.unwrap();
     let reporter = PlanReporter::new(
         stream.emitter(),
-        env.agent_id(),
+        env.user_id(),
         env.interface_id(),
         env.generation_id(),
         "attempt-1",
@@ -294,7 +282,7 @@ async fn tool_round_populates_builtin_details_and_omits_mcp_and_blocked_details(
     let stream = open_sse(&reg, &env).await.unwrap();
     let reporter = PlanReporter::new(
         stream.emitter(),
-        env.agent_id(),
+        env.user_id(),
         env.interface_id(),
         env.generation_id(),
         "attempt-details",
@@ -326,35 +314,57 @@ async fn tool_round_populates_builtin_details_and_omits_mcp_and_blocked_details(
         mcp_only: false,
     });
 
-    async fn next_tool_delta(sub: &mut tessera_transport::LiveSubscription) -> Value {
+    async fn next_delta(sub: &mut tessera_transport::LiveSubscription) -> (String, String) {
         loop {
             let signal = tokio::time::timeout(Duration::from_secs(2), sub.recv())
                 .await
-                .expect("tool event should arrive")
+                .expect("delta event should arrive")
                 .expect("subscription should stay open");
             match signal {
                 tessera_transport::LiveSignal::Delta { kind, text, .. } => {
-                    assert_eq!(kind, "tool");
-                    return serde_json::from_str::<Value>(&text).unwrap();
+                    return (kind, text);
                 }
                 tessera_transport::LiveSignal::DurableWake { .. } => continue,
             }
         }
     }
 
-    let mut received = Vec::new();
-    for _ in 0..3 {
-        received.push(next_tool_delta(&mut sub).await);
-    }
-    assert_eq!(received[0]["name"], json!("register_task"));
-    assert_eq!(received[0]["status"], json!("started"));
-    assert_eq!(received[0]["detail"], json!("Look up release dates"));
-    assert_eq!(received[1]["name"], json!("web_search"));
-    assert_eq!(received[1]["status"], json!("started"));
-    assert_eq!(received[1]["detail"], json!("tessera release date"));
-    assert_eq!(received[2]["name"], json!("mcp_private"));
-    assert_eq!(received[2]["status"], json!("started"));
-    assert!(received[2]["detail"].is_null());
+    // `register_task` never emits `event: tool`; substantive calls do, followed by ephemeral `event: plan`.
+    let (kind0, text0) = next_delta(&mut sub).await;
+    assert_eq!(kind0, "tool");
+    let tool0: Value = serde_json::from_str(&text0).unwrap();
+    assert_eq!(tool0["name"], json!("web_search"));
+    assert_eq!(tool0["status"], json!("started"));
+    assert_eq!(tool0["detail"], json!("tessera release date"));
+
+    let (kind1, text1) = next_delta(&mut sub).await;
+    assert_eq!(kind1, "tool");
+    let tool1: Value = serde_json::from_str(&text1).unwrap();
+    assert_eq!(tool1["name"], json!("mcp_private"));
+    assert_eq!(tool1["status"], json!("started"));
+    assert!(tool1["detail"].is_null());
+
+    let (plan_kind, plan_text) = next_delta(&mut sub).await;
+    assert_eq!(plan_kind, "plan");
+    assert_eq!(plan_text, "Look up release dates");
+
+    // `report_plan` also never emits `event: tool`; it emits only ephemeral `event: plan`.
+    let report_args = json!({"text": "Drafting summary"});
+    let report_calls = [RoundCall {
+        name: "report_plan",
+        arguments: Some(&report_args),
+    }];
+    reporter.on_tool_round(&ToolRound {
+        iteration: 2,
+        calls: &report_calls,
+        blocked: false,
+        registered: true,
+        registered_now: false,
+        mcp_only: true,
+    });
+    let (report_kind, report_text) = next_delta(&mut sub).await;
+    assert_eq!(report_kind, "plan");
+    assert_eq!(report_text, "Drafting summary");
 
     // Blocked round must never leak unvalidated arguments.
     let blocked_calls = [RoundCall {
@@ -362,36 +372,22 @@ async fn tool_round_populates_builtin_details_and_omits_mcp_and_blocked_details(
         arguments: Some(&search_args),
     }];
     reporter.on_tool_round(&ToolRound {
-        iteration: 2,
+        iteration: 3,
         calls: &blocked_calls,
         blocked: true,
         registered: false,
         registered_now: false,
         mcp_only: false,
     });
-    let blocked = next_tool_delta(&mut sub).await;
+    let (blocked_kind, blocked_text) = next_delta(&mut sub).await;
+    assert_eq!(blocked_kind, "tool");
+    let blocked: Value = serde_json::from_str(&blocked_text).unwrap();
     assert_eq!(blocked["name"], json!("web_search"));
     assert_eq!(blocked["status"], json!("blocked"));
     assert!(blocked["detail"].is_null());
 
-    // Valid report_plan call emits its validated text in detail.
-    let plan_args = json!({"text": "Synthesizing findings"});
-    let plan_calls = [RoundCall {
-        name: "report_plan",
-        arguments: Some(&plan_args),
-    }];
-    reporter.on_tool_round(&ToolRound {
-        iteration: 3,
-        calls: &plan_calls,
-        blocked: false,
-        registered: true,
-        registered_now: false,
-        mcp_only: true,
-    });
-    let plan = next_tool_delta(&mut sub).await;
-    assert_eq!(plan["name"], json!("report_plan"));
-    assert_eq!(plan["status"], json!("started"));
-    assert_eq!(plan["detail"], json!("Synthesizing findings"));
+    // Ephemeral plan and tool frames never write to the durable replay stream.
+    assert!(streams.read(&outlet_id, "0-0").await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -510,8 +506,8 @@ async fn streaming_outlet_recovers_original_reply_across_read_pages() {
             .publish(
                 &outlet_id,
                 "agent-sse",
-                "m-sse-1",
-                "plan",
+                &format!("m-prior-{i}"),
+                "reply",
                 &json!({"iteration": i, "text": format!("step {i}")}),
             )
             .await
@@ -608,7 +604,7 @@ async fn callback_outlet_continues_working_for_callback_paths() {
 
     let wire = json!({
         "v": 1,
-        "agentId": "agent-sse",
+        "userId": "agent-sse",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
         "prompt": "hello",
@@ -619,7 +615,7 @@ async fn callback_outlet_continues_working_for_callback_paths() {
     let stream = reg
         .open_stream(
             StreamOpen {
-                agent_id: env.agent_id().to_owned(),
+                user_id: env.user_id().to_owned(),
                 session_id: env.session_id().to_owned(),
                 interface_id: env.interface_id().to_owned(),
                 attempt_id: "attempt-1".into(),
@@ -636,7 +632,7 @@ async fn callback_outlet_continues_working_for_callback_paths() {
 
     let reporter = PlanReporter::new(
         stream.emitter(),
-        env.agent_id(),
+        env.user_id(),
         env.interface_id(),
         env.generation_id(),
         "attempt-1",

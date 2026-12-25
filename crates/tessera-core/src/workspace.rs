@@ -10,11 +10,11 @@ use sha2::{Digest, Sha256};
 use crate::envelope::RouteService;
 
 /// Maximum byte length of a normalized bot handle.
-pub const MAX_BOT_HANDLE_LEN: usize = 32;
+pub const MAX_AGENT_HANDLE_LEN: usize = 32;
 /// Minimum number of bots in a group thread.
-pub const MIN_GROUP_BOTS: usize = 2;
+pub const MIN_GROUP_AGENTS: usize = 2;
 /// Maximum number of bots in a group thread.
-pub const MAX_GROUP_BOTS: usize = 6;
+pub const MAX_GROUP_AGENTS: usize = 6;
 /// Default bot-to-bot handoff hop limit for a thread.
 pub const DEFAULT_HANDOFF_HOPS: u8 = 3;
 /// Hard ceiling on bot-to-bot handoff hops.
@@ -59,8 +59,8 @@ mod opt_route_service {
 /// User-scoped bot persona and optional route override.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BotRecord {
-    pub bot_id: String,
+pub struct AgentRecord {
+    pub agent_id: String,
     pub handle: String,
     pub name: String,
     pub role: String,
@@ -88,7 +88,7 @@ pub struct ThreadRecord {
     pub thread_id: String,
     pub title: String,
     pub kind: ThreadKind,
-    pub participant_bot_ids: Vec<String>,
+    pub participant_agent_ids: Vec<String>,
     pub max_handoff_hops: u8,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -153,9 +153,9 @@ pub struct ThreadMessageMeta {
     pub generation_id: String,
     pub root_generation_id: String,
     pub thread_id: String,
-    pub bot_id: String,
-    pub bot_handle: String,
-    pub bot_name: String,
+    pub agent_id: String,
+    pub agent_handle: String,
+    pub agent_name: String,
     pub prompt: String,
     pub reply_text: Option<String>,
     pub status: GenerationStatus,
@@ -163,7 +163,6 @@ pub struct ThreadMessageMeta {
     pub hop: u8,
     pub parent_generation_id: Option<String>,
     pub tool_calls: Vec<ToolCallSummary>,
-    pub plan_steps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<MessageUsage>,
     pub created_at_ms: u64,
@@ -176,7 +175,7 @@ pub struct ThreadMessageMeta {
 pub struct RoutineRecord {
     pub routine_id: String,
     pub name: String,
-    pub bot_id: String,
+    pub agent_id: String,
     pub thread_id: String,
     pub prompt: String,
     pub interval_secs: u64,
@@ -188,7 +187,7 @@ pub struct RoutineRecord {
     pub updated_at_ms: u64,
 }
 
-fn is_reserved_bot_handle(handle: &str) -> bool {
+fn is_reserved_agent_handle(handle: &str) -> bool {
     matches!(handle, "everyone" | "all")
 }
 
@@ -197,14 +196,14 @@ fn is_reserved_bot_handle(handle: &str) -> bool {
 /// Strips one optional leading `@`, ASCII-lowercases the remainder, enforces
 /// `[a-z0-9][a-z0-9_-]{0,31}`, and rejects reserved group handles (`everyone`,
 /// `all`).
-pub fn normalize_bot_handle(raw: &str) -> Result<String, String> {
+pub fn normalize_agent_handle(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let normalized = stripped.to_ascii_lowercase();
 
-    if normalized.is_empty() || normalized.len() > MAX_BOT_HANDLE_LEN {
+    if normalized.is_empty() || normalized.len() > MAX_AGENT_HANDLE_LEN {
         return Err(format!(
-            "handle must be 1 to {MAX_BOT_HANDLE_LEN} characters long"
+            "handle must be 1 to {MAX_AGENT_HANDLE_LEN} characters long"
         ));
     }
 
@@ -221,7 +220,7 @@ pub fn normalize_bot_handle(raw: &str) -> Result<String, String> {
         ));
     }
 
-    if is_reserved_bot_handle(&normalized) {
+    if is_reserved_agent_handle(&normalized) {
         return Err(format!("handle '{normalized}' is reserved"));
     }
 
@@ -232,13 +231,13 @@ pub fn normalize_bot_handle(raw: &str) -> Result<String, String> {
 ///
 /// Slugifies ASCII alphanumeric runs separated by `-`, falls back to
 /// `"teammate"` when `name` contains no ASCII letters or digits, respects
-/// [`MAX_BOT_HANDLE_LEN`] even after appending collision suffixes (`-2`, `-3`,
+/// [`MAX_AGENT_HANDLE_LEN`] even after appending collision suffixes (`-2`, `-3`,
 /// ...), and avoids reserved handles (`everyone`, `all`).
-pub fn derive_bot_handle<'a>(
+pub fn derive_agent_handle<'a>(
     name: &str,
     existing_handles: impl IntoIterator<Item = &'a str>,
 ) -> String {
-    let mut slug = String::with_capacity(name.len().min(MAX_BOT_HANDLE_LEN));
+    let mut slug = String::with_capacity(name.len().min(MAX_AGENT_HANDLE_LEN));
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
@@ -252,7 +251,7 @@ pub fn derive_bot_handle<'a>(
     } else {
         trimmed
     };
-    let max_len = raw_base.len().min(MAX_BOT_HANDLE_LEN);
+    let max_len = raw_base.len().min(MAX_AGENT_HANDLE_LEN);
     let base = raw_base[..max_len].trim_end_matches('-');
     let base = if base.is_empty() { "teammate" } else { base };
 
@@ -267,14 +266,14 @@ pub fn derive_bot_handle<'a>(
         })
         .collect();
 
-    if !is_reserved_bot_handle(base) && !taken.contains(base) {
+    if !is_reserved_agent_handle(base) && !taken.contains(base) {
         return base.to_owned();
     }
 
     let mut suffix_num = 2u64;
     loop {
         let suffix = format!("-{suffix_num}");
-        let max_prefix = MAX_BOT_HANDLE_LEN.saturating_sub(suffix.len());
+        let max_prefix = MAX_AGENT_HANDLE_LEN.saturating_sub(suffix.len());
         let prefix = base[..base.len().min(max_prefix)].trim_end_matches('-');
         let prefix = if prefix.is_empty() {
             "teammate"
@@ -282,19 +281,19 @@ pub fn derive_bot_handle<'a>(
             prefix
         };
         let candidate = format!("{prefix}{suffix}");
-        if !is_reserved_bot_handle(&candidate) && !taken.contains(&candidate) {
+        if !is_reserved_agent_handle(&candidate) && !taken.contains(&candidate) {
             return candidate;
         }
         suffix_num += 1;
     }
 }
 
-/// Validates group thread participants: `MIN_GROUP_BOTS..=MAX_GROUP_BOTS`
+/// Validates group thread participants: `MIN_GROUP_AGENTS..=MAX_GROUP_AGENTS`
 /// non-empty unique bot IDs, preserving order.
 pub fn validate_group_participants(ids: &[String]) -> Result<Vec<String>, String> {
-    if ids.len() < MIN_GROUP_BOTS || ids.len() > MAX_GROUP_BOTS {
+    if ids.len() < MIN_GROUP_AGENTS || ids.len() > MAX_GROUP_AGENTS {
         return Err(format!(
-            "group threads require between {MIN_GROUP_BOTS} and {MAX_GROUP_BOTS} participants (got {})",
+            "group threads require between {MIN_GROUP_AGENTS} and {MAX_GROUP_AGENTS} participants (got {})",
             ids.len()
         ));
     }
@@ -341,19 +340,19 @@ pub fn validate_routine_interval(
     Ok(interval_secs)
 }
 
-/// Resolves mentioned participant `bot_id`s from a group message.
+/// Resolves mentioned participant `agent_id`s from a group message.
 ///
 /// Enforces:
 /// - empty result once `current_hop >= max_hops`
 /// - ignores fenced code blocks (`` ``` `` and `~~~`) and inline code spans
 /// - ignores URLs (`http://`, `https://`, `www.`) and email addresses
 /// - matches `@handle` case-insensitively with punctuation/possessive boundaries
-/// - expands `@everyone` only when `sender_bot_id.is_none()` (human sender)
-/// - excludes `sender_bot_id` and deduplicates preserving first-seen order
+/// - expands `@everyone` only when `sender_agent_id.is_none()` (human sender)
+/// - excludes `sender_agent_id` and deduplicates preserving first-seen order
 pub fn resolve_group_mentions(
     text: &str,
-    participants: &[BotRecord],
-    sender_bot_id: Option<&str>,
+    participants: &[AgentRecord],
+    sender_agent_id: Option<&str>,
     current_hop: u8,
     max_hops: u8,
 ) -> Vec<String> {
@@ -367,18 +366,18 @@ pub fn resolve_group_mentions(
 
     let mut by_handle: HashMap<String, &str> = HashMap::with_capacity(participants.len());
     for bot in participants {
-        by_handle.insert(bot.handle.to_ascii_lowercase(), bot.bot_id.as_str());
+        by_handle.insert(bot.handle.to_ascii_lowercase(), bot.agent_id.as_str());
     }
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut resolved: Vec<String> = Vec::new();
 
-    let push_bot = |bot_id: &str, seen: &mut HashSet<String>, out: &mut Vec<String>| {
-        if Some(bot_id) == sender_bot_id {
+    let push_bot = |agent_id: &str, seen: &mut HashSet<String>, out: &mut Vec<String>| {
+        if Some(agent_id) == sender_agent_id {
             return;
         }
-        if seen.insert(bot_id.to_owned()) {
-            out.push(bot_id.to_owned());
+        if seen.insert(agent_id.to_owned()) {
+            out.push(agent_id.to_owned());
         }
     };
 
@@ -416,13 +415,13 @@ pub fn resolve_group_mentions(
         if token == "everyone" {
             // Only human senders may fan out with `@everyone`, preventing
             // bot-triggered `O(N^H)` broadcast storms.
-            if sender_bot_id.is_none() {
+            if sender_agent_id.is_none() {
                 for bot in participants {
-                    push_bot(&bot.bot_id, &mut seen, &mut resolved);
+                    push_bot(&bot.agent_id, &mut seen, &mut resolved);
                 }
             }
-        } else if let Some(&bot_id) = by_handle.get(&token) {
-            push_bot(bot_id, &mut seen, &mut resolved);
+        } else if let Some(&agent_id) = by_handle.get(&token) {
+            push_bot(agent_id, &mut seen, &mut resolved);
         }
 
         i = end;
@@ -567,9 +566,9 @@ fn sha256_prefix_32(input: &str) -> String {
 }
 
 /// Deterministic generation ID for a bot-to-bot handoff turn.
-pub fn handoff_generation_id(parent_generation_id: &str, hop: u8, target_bot_id: &str) -> String {
+pub fn handoff_generation_id(parent_generation_id: &str, hop: u8, target_agent_id: &str) -> String {
     let hash = sha256_prefix_32(&format!(
-        "handoff:{parent_generation_id}:{hop}:{target_bot_id}"
+        "handoff:{parent_generation_id}:{hop}:{target_agent_id}"
     ));
     format!("hoff-{hash}")
 }
@@ -589,10 +588,10 @@ pub fn routine_tick_bucket(now_ms: u64, interval_secs: u64) -> u64 {
 ///
 /// Route overrides stay unset (`None`) so they inherit the gateway's active
 /// default route.
-pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
+pub fn starter_agents(now_ms: u64) -> Vec<AgentRecord> {
     vec![
-        BotRecord {
-            bot_id: "bot-chief".to_owned(),
+        AgentRecord {
+            agent_id: "agent-chief".to_owned(),
             handle: "chief".to_owned(),
             name: "Chief of Staff".to_owned(),
             role: "Coordinator & Strategist".to_owned(),
@@ -603,8 +602,8 @@ pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         },
-        BotRecord {
-            bot_id: "bot-researcher".to_owned(),
+        AgentRecord {
+            agent_id: "agent-researcher".to_owned(),
             handle: "researcher".to_owned(),
             name: "Research Analyst".to_owned(),
             role: "Evidence & Synthesis".to_owned(),
@@ -615,8 +614,8 @@ pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         },
-        BotRecord {
-            bot_id: "bot-builder".to_owned(),
+        AgentRecord {
+            agent_id: "agent-builder".to_owned(),
             handle: "builder".to_owned(),
             name: "Systems Builder".to_owned(),
             role: "Code & Architecture".to_owned(),
@@ -634,9 +633,9 @@ pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
 mod tests {
     use super::*;
 
-    fn bot(id: &str, handle: &str) -> BotRecord {
-        BotRecord {
-            bot_id: id.to_owned(),
+    fn bot(id: &str, handle: &str) -> AgentRecord {
+        AgentRecord {
+            agent_id: id.to_owned(),
             handle: handle.to_owned(),
             name: handle.to_owned(),
             role: "test".to_owned(),
@@ -651,13 +650,13 @@ mod tests {
 
     #[test]
     fn normalize_bot_handle_accepts_valid_and_rejects_reserved_or_invalid() {
-        assert_eq!(normalize_bot_handle("Chief").unwrap(), "chief");
-        assert_eq!(normalize_bot_handle("  @Bot_A-1  ").unwrap(), "bot_a-1");
+        assert_eq!(normalize_agent_handle("Chief").unwrap(), "chief");
+        assert_eq!(normalize_agent_handle("  @Bot_A-1  ").unwrap(), "bot_a-1");
         assert_eq!(
-            normalize_bot_handle(&"a".repeat(32)).unwrap(),
+            normalize_agent_handle(&"a".repeat(32)).unwrap(),
             "a".repeat(32)
         );
-        assert_eq!(normalize_bot_handle("9lives").unwrap(), "9lives");
+        assert_eq!(normalize_agent_handle("9lives").unwrap(), "9lives");
 
         for bad in [
             "",
@@ -675,52 +674,55 @@ mod tests {
             "@All",
         ] {
             assert!(
-                normalize_bot_handle(bad).is_err(),
+                normalize_agent_handle(bad).is_err(),
                 "expected '{bad}' to be rejected"
             );
         }
-        assert!(normalize_bot_handle(&"a".repeat(33)).is_err());
+        assert!(normalize_agent_handle(&"a".repeat(33)).is_err());
     }
 
     #[test]
     fn derive_bot_handle_slugifies_falls_back_and_disambiguates() {
-        assert_eq!(derive_bot_handle("Systems Builder", []), "systems-builder");
         assert_eq!(
-            derive_bot_handle("  @My  Cool!! Bot_v2  ", []),
+            derive_agent_handle("Systems Builder", []),
+            "systems-builder"
+        );
+        assert_eq!(
+            derive_agent_handle("  @My  Cool!! Bot_v2  ", []),
             "my-cool-bot-v2"
         );
-        assert_eq!(derive_bot_handle("🤖 日本語", []), "teammate");
-        assert_eq!(derive_bot_handle("   ", []), "teammate");
-        assert_eq!(derive_bot_handle("Everyone", []), "everyone-2");
-        assert_eq!(derive_bot_handle("All", ["all-2"]), "all-3");
+        assert_eq!(derive_agent_handle("🤖 日本語", []), "teammate");
+        assert_eq!(derive_agent_handle("   ", []), "teammate");
+        assert_eq!(derive_agent_handle("Everyone", []), "everyone-2");
+        assert_eq!(derive_agent_handle("All", ["all-2"]), "all-3");
 
         assert_eq!(
-            derive_bot_handle("Systems Builder", ["@Systems-Builder"]),
+            derive_agent_handle("Systems Builder", ["@Systems-Builder"]),
             "systems-builder-2"
         );
         assert_eq!(
-            derive_bot_handle("Systems Builder", ["systems-builder", "systems-builder-2"]),
+            derive_agent_handle("Systems Builder", ["systems-builder", "systems-builder-2"]),
             "systems-builder-3"
         );
         assert_eq!(
-            derive_bot_handle("🤖", ["teammate", "teammate-2"]),
+            derive_agent_handle("🤖", ["teammate", "teammate-2"]),
             "teammate-3"
         );
 
         let long = "a".repeat(40);
-        let first = derive_bot_handle(&long, []);
-        assert_eq!(first.len(), MAX_BOT_HANDLE_LEN);
-        assert_eq!(normalize_bot_handle(&first).unwrap(), first);
+        let first = derive_agent_handle(&long, []);
+        assert_eq!(first.len(), MAX_AGENT_HANDLE_LEN);
+        assert_eq!(normalize_agent_handle(&first).unwrap(), first);
 
-        let second = derive_bot_handle(&long, [first.as_str()]);
-        assert_eq!(second.len(), MAX_BOT_HANDLE_LEN);
+        let second = derive_agent_handle(&long, [first.as_str()]);
+        assert_eq!(second.len(), MAX_AGENT_HANDLE_LEN);
         assert!(second.ends_with("-2"));
-        assert_eq!(normalize_bot_handle(&second).unwrap(), second);
+        assert_eq!(normalize_agent_handle(&second).unwrap(), second);
 
         let hyphen_edge = format!("{}-bc", "a".repeat(29));
-        let edge_second = derive_bot_handle(&hyphen_edge, [hyphen_edge.as_str()]);
+        let edge_second = derive_agent_handle(&hyphen_edge, [hyphen_edge.as_str()]);
         assert_eq!(edge_second, format!("{}-2", "a".repeat(29)));
-        assert_eq!(normalize_bot_handle(&edge_second).unwrap(), edge_second);
+        assert_eq!(normalize_agent_handle(&edge_second).unwrap(), edge_second);
     }
 
     #[test]
@@ -862,17 +864,17 @@ mod tests {
 
     #[test]
     fn bot_record_serde_camelcase_and_route_service() {
-        let mut chief = starter_bots(1_700_000_000_000).remove(0);
+        let mut chief = starter_agents(1_700_000_000_000).remove(0);
         chief.service = Some(RouteService::Isoquant);
 
         let json = serde_json::to_value(&chief).unwrap();
-        assert_eq!(json["botId"], "bot-chief");
+        assert_eq!(json["agentId"], "agent-chief");
         assert_eq!(json["avatarColor"], "#f59e0b");
         assert_eq!(json["service"], "isoquant");
         assert!(json.get("instructions").is_none());
         assert!(json.get("skills").is_none());
 
-        let round_trip: BotRecord = serde_json::from_value(json.clone()).unwrap();
+        let round_trip: AgentRecord = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(round_trip, chief);
 
         let mut legacy = json;
@@ -882,22 +884,22 @@ mod tests {
             "description": "d",
             "promptTemplate": "t"
         }]);
-        let legacy_round_trip: BotRecord = serde_json::from_value(legacy).unwrap();
+        let legacy_round_trip: AgentRecord = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy_round_trip, chief);
 
         let mut bad = serde_json::to_value(&chief).unwrap();
         bad["service"] = serde_json::Value::String("bogus".to_owned());
-        assert!(serde_json::from_value::<BotRecord>(bad).is_err());
+        assert!(serde_json::from_value::<AgentRecord>(bad).is_err());
     }
 
     #[test]
     fn starter_bots_have_distinct_valid_handles() {
-        let bots = starter_bots(100);
+        let bots = starter_agents(100);
         assert_eq!(bots.len(), 3);
         let mut handles = HashSet::new();
         let mut colors = HashSet::new();
         for bot in &bots {
-            assert_eq!(normalize_bot_handle(&bot.handle).unwrap(), bot.handle);
+            assert_eq!(normalize_agent_handle(&bot.handle).unwrap(), bot.handle);
             assert!(!bot.role.trim().is_empty());
             assert!(handles.insert(bot.handle.clone()));
             assert!(colors.insert(bot.avatar_color.clone()));

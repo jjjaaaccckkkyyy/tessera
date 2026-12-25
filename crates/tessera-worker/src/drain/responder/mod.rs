@@ -237,7 +237,7 @@ impl GenerationResponder {
     }
 
     /// Hydrate per-Bot Agent prompts from `store` when an envelope carries
-    /// `botId`. Without this, per-Bot Agent prompt hydration is skipped.
+    /// `agentId`. Without this, per-Bot Agent prompt hydration is skipped.
     pub fn with_agent_prompts(mut self, store: crate::agent_prompt::AgentPromptStore) -> Self {
         self.agent_prompts = Some(store);
         self
@@ -374,9 +374,9 @@ impl Responder for GenerationResponder {
         let system_task = envelope.system_task();
         let is_prompt_gen =
             system_task == Some(tessera_core::types::SystemTask::GenerateAgentPrompt);
-        let bg_bot_id = if is_prompt_gen {
-            Some(envelope.bot_id().ok_or_else(|| {
-                AttemptError::permanent("missing botId for generate_agent_prompt system task")
+        let bg_agent_id = if is_prompt_gen {
+            Some(envelope.agent_id().ok_or_else(|| {
+                AttemptError::permanent("missing agentId for generate_agent_prompt system task")
             })?)
         } else {
             None
@@ -399,29 +399,29 @@ impl Responder for GenerationResponder {
             self.config.has_openrouter_key.then_some("configured"),
             self.config.has_isoquant_key.then_some("configured"),
         ) {
-            if let (Some(store), Some(bot_id)) = (bg_store, bg_bot_id) {
-                let _ = clear_bg_failure(store, envelope, bot_id, &missing).await;
+            if let (Some(store), Some(agent_id)) = (bg_store, bg_agent_id) {
+                let _ = clear_bg_failure(store, envelope, agent_id, &missing).await;
             }
             return Err(AttemptError::permanent(missing));
         }
         if resolved.routes.is_empty() {
-            if let (Some(store), Some(bot_id)) = (bg_store, bg_bot_id) {
-                let _ = clear_bg_failure(store, envelope, bot_id, "no inference routes").await;
+            if let (Some(store), Some(agent_id)) = (bg_store, bg_agent_id) {
+                let _ = clear_bg_failure(store, envelope, agent_id, "no inference routes").await;
             }
             return Err(AttemptError::permanent("no inference routes"));
         }
         let mut bg_saved_revision: Option<std::sync::Arc<std::sync::Mutex<Option<u64>>>> = None;
         let (agent_prompt_body, agent_prompt_provenance, agent_prompt_tool) = if is_prompt_gen {
             let store = bg_store.expect("checked above");
-            let bot_id = bg_bot_id.expect("checked above");
+            let agent_id = bg_agent_id.expect("checked above");
             let record = store
-                .get(envelope.agent_id(), bot_id)
+                .get(envelope.user_id(), agent_id)
                 .await
                 .map_err(|err| {
                     log::warn!(
                         error:% = err,
-                        agent_id = envelope.agent_id(),
-                        bot_id;
+                        user_id = envelope.user_id(),
+                        agent_id;
                         "agent prompt load failed — failing attempt retryably for SQS redelivery"
                     );
                     AttemptError::Retryable(format!("agent prompt load failed: {err}"))
@@ -431,7 +431,7 @@ impl Responder for GenerationResponder {
                 .as_ref()
                 .is_some_and(|p| p.generation_id == envelope.generation_id());
             if !matches_pending {
-                let mut extra = system_task_extra(bot_id);
+                let mut extra = system_task_extra(agent_id);
                 extra.insert("superseded".into(), Value::Bool(true));
                 return Ok(Reply {
                     reply_text: "Prompt generation superseded.".into(),
@@ -446,8 +446,8 @@ impl Responder for GenerationResponder {
                 None,
                 Some(AgentPromptToolExecutor {
                     store: store.clone(),
-                    owner_id: envelope.agent_id().to_owned(),
-                    bot_id: bot_id.to_owned(),
+                    owner_id: envelope.user_id().to_owned(),
+                    agent_id: agent_id.to_owned(),
                     mode: AgentPromptToolMode::BackgroundGeneration {
                         generation_id: envelope.generation_id().to_owned(),
                         saved_revision,
@@ -455,13 +455,13 @@ impl Responder for GenerationResponder {
                 }),
             )
         } else {
-            match (envelope.bot_id(), self.agent_prompts.as_ref()) {
-                (Some(bot_id), Some(store)) => {
-                    let record = store.get(envelope.agent_id(), bot_id).await.map_err(|err| {
+            match (envelope.agent_id(), self.agent_prompts.as_ref()) {
+                (Some(agent_id), Some(store)) => {
+                    let record = store.get(envelope.user_id(), agent_id).await.map_err(|err| {
                         log::warn!(
                             error:% = err,
-                            agent_id = envelope.agent_id(),
-                            bot_id;
+                            user_id = envelope.user_id(),
+                            agent_id;
                             "agent prompt load failed — failing attempt retryably for SQS redelivery"
                         );
                         AttemptError::Retryable(format!("agent prompt load failed: {err}"))
@@ -495,8 +495,8 @@ impl Responder for GenerationResponder {
                                     None,
                                     Some(AgentPromptToolExecutor {
                                         store: store.clone(),
-                                        owner_id: envelope.agent_id().to_owned(),
-                                        bot_id: bot_id.to_owned(),
+                                        owner_id: envelope.user_id().to_owned(),
+                                        agent_id: agent_id.to_owned(),
                                         mode: AgentPromptToolMode::FirstChatSetup,
                                     }),
                                 )
@@ -518,7 +518,7 @@ impl Responder for GenerationResponder {
         log::debug!(
             narrative = "attempt-start",
             generation_id = envelope.generation_id(),
-            agent_id = envelope.agent_id(),
+            user_id = envelope.user_id(),
             interface_id = envelope.interface_id(),
             attempt = attempt_index,
             model = resolved.routes[0].model,
@@ -558,13 +558,13 @@ impl Responder for GenerationResponder {
             .traceparent()
             .and_then(crate::envelope::parse_traceparent);
         let attachment_summaries = envelope.attachment_summaries();
-        let trace_session_id = bg_bot_id
+        let trace_session_id = bg_agent_id
             .map(tessera_core::types::prompt_generation_session_id)
             .unwrap_or_else(|| envelope.session_id().to_owned());
         let attempt = self
             .tracer
             .begin_attempt(&crate::observability::AttemptStart {
-                agent_id: envelope.agent_id(),
+                user_id: envelope.user_id(),
                 session_id: &trace_session_id,
                 interface_id: if is_prompt_gen {
                     tessera_core::types::SYSTEM_INTERFACE_ID
@@ -572,7 +572,7 @@ impl Responder for GenerationResponder {
                     envelope.interface_id()
                 },
                 outlet_service: envelope.outlet_service(),
-                agent_name: envelope.agent_name(),
+                user_name: envelope.user_name(),
                 generation_id: envelope.generation_id(),
                 prompt: envelope.prompt(),
                 ambient: envelope.ambient(),
@@ -710,12 +710,12 @@ impl Responder for GenerationResponder {
         };
         let served = if is_prompt_gen {
             crate::generation::PromptSource::bundled()
-                .resolve(envelope.agent_name(), None)
+                .resolve(envelope.user_name(), None)
                 .await
         } else {
             self.prompts
                 .resolve(
-                    envelope.agent_name(),
+                    envelope.user_name(),
                     envelope.system_prompt_template().as_ref(),
                 )
                 .await
@@ -728,8 +728,8 @@ impl Responder for GenerationResponder {
             Ok(rendered) => rendered,
             Err(error) => {
                 let message = error.to_string();
-                if let (Some(store), Some(bot_id)) = (bg_store, bg_bot_id) {
-                    let _ = clear_bg_failure(store, envelope, bot_id, &message).await;
+                if let (Some(store), Some(agent_id)) = (bg_store, bg_agent_id) {
+                    let _ = clear_bg_failure(store, envelope, agent_id, &message).await;
                 }
                 return Err(AttemptError::Permanent {
                     message,
@@ -871,7 +871,7 @@ impl Responder for GenerationResponder {
             }));
         }
         let stack_json = serde_json::to_string(&trace_messages).unwrap_or_else(|_| "[]".into());
-        let session_id = format!("{}:{trace_session_id}", envelope.agent_id());
+        let session_id = format!("{}:{trace_session_id}", envelope.user_id());
         // failed trace; only an asked field set produces them.
         let bounds_json = resolved.bounds.map(|bounds| {
             let mut generation = Map::new();
@@ -916,7 +916,7 @@ impl Responder for GenerationResponder {
         let plan_reporter = (!is_prompt_gen && self.report_plan_enabled).then(|| {
             crate::generation::plan::PlanReporter::new(
                 emitter.clone(),
-                envelope.agent_id(),
+                envelope.user_id(),
                 envelope.interface_id(),
                 envelope.generation_id(),
                 uuid::Uuid::new_v4().to_string(),
@@ -1050,6 +1050,9 @@ impl Responder for GenerationResponder {
                                 attempt.mark_first_chunk();
                                 match delta {
                                     crate::generation::Delta::Text(s) if !s.is_empty() => {
+                                        if let Some(task) = task.as_ref() {
+                                            task.on_output_started();
+                                        }
                                         emitter.emit(OutletEvent::Delta(s.to_owned()));
                                     }
                                     crate::generation::Delta::Reasoning(s) if !s.is_empty() => {
@@ -1066,6 +1069,9 @@ impl Responder for GenerationResponder {
                 u64::try_from(at.saturating_duration_since(leg_start).as_millis())
                     .unwrap_or(u64::MAX)
             });
+            if let Some(task) = task.as_ref() {
+                task.flush_retire().await;
+            }
             match outcome {
                 Err(_) => {
                     let message = "generation total deadline exceeded";
@@ -1167,8 +1173,8 @@ impl Responder for GenerationResponder {
                 Ok(Err(error)) => {
                     let mapped = map_generation_error(*error);
                     let message = mapped.to_string();
-                    if let (Some(store), Some(bot_id)) = (bg_store, bg_bot_id) {
-                        let _ = clear_bg_failure(store, envelope, bot_id, &message).await;
+                    if let (Some(store), Some(agent_id)) = (bg_store, bg_agent_id) {
+                        let _ = clear_bg_failure(store, envelope, agent_id, &message).await;
                     }
                     attempt
                         .start_generation_at(
@@ -1228,7 +1234,7 @@ impl Responder for GenerationResponder {
                     let mut reply_text = generated.text.trim().to_owned();
                     if is_prompt_gen {
                         let store = bg_store.expect("checked above");
-                        let bot_id = bg_bot_id.expect("checked above");
+                        let agent_id = bg_agent_id.expect("checked above");
                         match bg_saved_rev {
                             Some(rev) => {
                                 if reply_text.is_empty() {
@@ -1238,7 +1244,7 @@ impl Responder for GenerationResponder {
                             None => {
                                 let message = "model finished without calling set_agent_prompt";
                                 bg_superseded =
-                                    clear_bg_failure(store, envelope, bot_id, message).await;
+                                    clear_bg_failure(store, envelope, agent_id, message).await;
                                 if bg_superseded {
                                     reply_text = "Prompt generation superseded.".into();
                                 } else {
@@ -1430,7 +1436,7 @@ impl Responder for GenerationResponder {
                             .cost_usd
                             .filter(|c| c.is_finite() && *c >= 0.0);
                         let record = tessera_core::types::UsageRecord {
-                            agent_id: envelope.agent_id().to_owned(),
+                            user_id: envelope.user_id().to_owned(),
                             session_id: trace_session_id.clone(),
                             generation_id: envelope.generation_id().to_owned(),
                             kind: tessera_core::types::UsageRecordKind::Generation,
@@ -1468,8 +1474,8 @@ impl Responder for GenerationResponder {
                         &session,
                         &generated,
                     );
-                    if let Some(bot_id) = bg_bot_id {
-                        for (k, v) in system_task_extra(bot_id) {
+                    if let Some(agent_id) = bg_agent_id {
+                        for (k, v) in system_task_extra(agent_id) {
                             extra.insert(k, v);
                         }
                         if bg_superseded {
@@ -1525,7 +1531,7 @@ impl Responder for GenerationResponder {
     }
 }
 
-fn system_task_extra(bot_id: &str) -> Map<String, Value> {
+fn system_task_extra(agent_id: &str) -> Map<String, Value> {
     let mut extra = Map::new();
     extra.insert(
         "systemTask".into(),
@@ -1535,20 +1541,20 @@ fn system_task_extra(bot_id: &str) -> Map<String, Value> {
                 .to_owned(),
         ),
     );
-    extra.insert("botId".into(), Value::String(bot_id.to_owned()));
+    extra.insert("agentId".into(), Value::String(agent_id.to_owned()));
     extra
 }
 
 async fn clear_bg_failure(
     store: &crate::agent_prompt::AgentPromptStore,
     envelope: &Envelope,
-    bot_id: &str,
+    agent_id: &str,
     err_msg: &str,
 ) -> bool {
     match store
         .clear_generation_failed(
-            envelope.agent_id(),
-            bot_id,
+            envelope.user_id(),
+            agent_id,
             envelope.generation_id(),
             err_msg,
             tessera_core::types::now_epoch_ms(),
@@ -1560,8 +1566,8 @@ async fn clear_bg_failure(
         Err(store_err) => {
             log::warn!(
                 error:% = store_err,
-                agent_id = envelope.agent_id(),
-                bot_id,
+                user_id = envelope.user_id(),
+                agent_id,
                 generation_id = envelope.generation_id();
                 "failed to clear pending prompt generation state"
             );

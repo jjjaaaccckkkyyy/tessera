@@ -30,6 +30,16 @@ use oauth::{AuthCore, oauth_router};
 use session::{authenticate_bff_with_csrf, issue_bff_session_headers};
 use store::AuthStore;
 
+/// Decoupled ownership predicate checking whether `agent_id` belongs to
+/// `user_id` before `tessera-auth` mints a delegated internal MCP token.
+pub trait AgentOwnershipChecker: Send + Sync {
+    fn owns_agent<'a>(
+        &'a self,
+        user_id: &'a str,
+        agent_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Principal {
     pub sub: String,
@@ -119,6 +129,7 @@ impl Auth {
             keyring: RwLock::new(keyring),
             kms_client,
             jti_replay: std::sync::Mutex::new(std::collections::HashMap::new()),
+            agent_ownership: RwLock::new(None),
         });
 
         let core_for_session = Arc::clone(&core);
@@ -141,6 +152,17 @@ impl Auth {
             core,
             identity_router,
         })
+    }
+
+    /// Installs the `agent_id <> user_id` ownership checker used by RFC 8693
+    /// delegated token exchange.
+    pub fn with_agent_ownership_checker(self, checker: Arc<dyn AgentOwnershipChecker>) -> Self {
+        *self
+            .core
+            .agent_ownership
+            .write()
+            .expect("agent ownership write lock") = Some(checker);
+        self
     }
 
     /// Returns a state-resolved Axum router serving OAuth discovery, JWKS,
@@ -485,7 +507,7 @@ mod test_support {
     pub fn test_id_token(
         sub: &str,
         client_id: &str,
-        agent_name: Option<&str>,
+        user_name: Option<&str>,
         nonce: Option<&str>,
     ) -> String {
         let cfg = test_auth_config();
@@ -497,7 +519,7 @@ mod test_support {
                 client_id,
                 sub,
                 nonce,
-                display_name: agent_name,
+                display_name: user_name,
                 ttl_secs: 900,
                 now,
             })
@@ -519,6 +541,43 @@ mod test_support {
                 now,
             })
             .expect("sign expired test id_token")
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub struct StaticAgentOwnershipChecker {
+    allowed: std::collections::HashSet<(String, String)>,
+}
+
+#[cfg(feature = "test-support")]
+impl StaticAgentOwnershipChecker {
+    pub fn new<I, U, A>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (U, A)>,
+        U: Into<String>,
+        A: Into<String>,
+    {
+        Self {
+            allowed: pairs
+                .into_iter()
+                .map(|(u, a)| (u.into(), a.into()))
+                .collect(),
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl AgentOwnershipChecker for StaticAgentOwnershipChecker {
+    fn owns_agent<'a>(
+        &'a self,
+        user_id: &'a str,
+        agent_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>
+    {
+        let owned = self
+            .allowed
+            .contains(&(user_id.to_owned(), agent_id.to_owned()));
+        Box::pin(async move { Ok(owned) })
     }
 }
 

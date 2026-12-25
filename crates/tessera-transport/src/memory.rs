@@ -50,7 +50,7 @@ fn ensure_bound(
     registrations: &mut HashMap<String, Registration>,
     bindings: &mut HashMap<String, (String, u64)>,
     binding_hash: &str,
-    agent_id: &str,
+    user_id: &str,
     sub: &str,
     client_id: &str,
     now: u64,
@@ -60,7 +60,7 @@ fn ensure_bound(
         && binding_exp > now
         && let Some(reg) = registrations.get_mut(&existing_id)
         && reg.expires_at_ms > now
-        && reg.agent_id == agent_id
+        && reg.user_id == user_id
         && reg.sub == sub
         && reg.client_id == client_id
     {
@@ -80,7 +80,7 @@ fn ensure_bound(
     registrations.insert(
         id.clone(),
         Registration {
-            agent_id: agent_id.to_owned(),
+            user_id: user_id.to_owned(),
             sub: sub.to_owned(),
             client_id: client_id.to_owned(),
             expires_at_ms,
@@ -91,7 +91,7 @@ fn ensure_bound(
 }
 
 struct Registration {
-    agent_id: String,
+    user_id: String,
     sub: String,
     client_id: String,
     expires_at_ms: u64,
@@ -130,7 +130,7 @@ impl MemoryBackend {
 
     pub(crate) fn register(
         &self,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         config: Config,
@@ -146,7 +146,7 @@ impl MemoryBackend {
         guard.registrations.insert(
             id.clone(),
             Registration {
-                agent_id: agent_id.to_owned(),
+                user_id: user_id.to_owned(),
                 sub: sub.to_owned(),
                 client_id: client_id.to_owned(),
                 expires_at_ms: now.saturating_add(config.registration_ttl_ms),
@@ -155,10 +155,10 @@ impl MemoryBackend {
         Ok(id)
     }
 
-    pub(crate) fn ensure_for_agent(
+    pub(crate) fn ensure_for_user(
         &self,
         binding_hash: &str,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         config: Config,
@@ -170,7 +170,7 @@ impl MemoryBackend {
             &mut state.registrations,
             &mut state.agent_outlets,
             binding_hash,
-            agent_id,
+            user_id,
             sub,
             client_id,
             now,
@@ -181,7 +181,7 @@ impl MemoryBackend {
     pub(crate) fn ensure_for_generation(
         &self,
         binding_hash: &str,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         config: Config,
@@ -193,7 +193,7 @@ impl MemoryBackend {
             &mut state.registrations,
             &mut state.message_outlets,
             binding_hash,
-            agent_id,
+            user_id,
             sub,
             client_id,
             now,
@@ -204,7 +204,7 @@ impl MemoryBackend {
     pub(crate) fn authorized(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         config: Config,
@@ -218,7 +218,7 @@ impl MemoryBackend {
             guard.registrations.remove(id);
             return Ok(false);
         }
-        if reg.agent_id == agent_id && reg.sub == sub && reg.client_id == client_id {
+        if reg.user_id == user_id && reg.sub == sub && reg.client_id == client_id {
             reg.expires_at_ms = now.saturating_add(config.registration_ttl_ms);
             return Ok(true);
         }
@@ -243,7 +243,7 @@ impl MemoryBackend {
         }
         if reg.sub == sub && reg.client_id == client_id {
             reg.expires_at_ms = now.saturating_add(config.registration_ttl_ms);
-            return Ok(Some(reg.agent_id.clone()));
+            return Ok(Some(reg.user_id.clone()));
         }
         Ok(None)
     }
@@ -258,7 +258,7 @@ impl MemoryBackend {
             guard.registrations.remove(id);
             return Ok(None);
         }
-        Ok(Some(reg.agent_id.clone()))
+        Ok(Some(reg.user_id.clone()))
     }
 
     pub(crate) fn delta_publisher(&self, id: &str) -> MemoryDeltaPublisher {
@@ -271,7 +271,7 @@ impl MemoryBackend {
     pub(crate) fn publish_delta(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
         signal: LiveSignal,
         config: Config,
     ) -> anyhow::Result<()> {
@@ -284,7 +284,7 @@ impl MemoryBackend {
             guard.registrations.remove(id);
             return Err(TransportError::StreamNotFound.into());
         }
-        if reg.agent_id != agent_id {
+        if reg.user_id != user_id {
             return Err(TransportError::AgentMismatch.into());
         }
         reg.expires_at_ms = now.saturating_add(config.registration_ttl_ms);
@@ -303,7 +303,7 @@ impl MemoryBackend {
     pub(crate) fn publish(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
         generation_id: &str,
         kind: EventKind,
         payload: &Value,
@@ -314,7 +314,7 @@ impl MemoryBackend {
 
         let reg_valid = match guard.registrations.get(id) {
             Some(reg) if reg.expires_at_ms > now => {
-                if reg.agent_id != agent_id {
+                if reg.user_id != user_id {
                     return Err(TransportError::AgentMismatch.into());
                 }
                 true
@@ -338,21 +338,18 @@ impl MemoryBackend {
 
         if let Some((existing_id, exp)) = stream.replies.get(generation_id).cloned() {
             if exp > now {
-                if kind == EventKind::Reply {
-                    let new_reply_exp = now.saturating_add(config.reply_ttl_ms());
-                    stream.replies.insert(
-                        generation_id.to_owned(),
-                        (existing_id.clone(), new_reply_exp),
-                    );
-                    if !stream.events.is_empty() {
-                        stream.expires_at_ms = now.saturating_add(config.event_retention_ms);
-                    }
-                    if let Some(reg) = state.registrations.get_mut(id) {
-                        reg.expires_at_ms = now.saturating_add(config.registration_ttl_ms);
-                    }
-                    return Ok(existing_id);
+                let new_reply_exp = now.saturating_add(config.reply_ttl_ms());
+                stream.replies.insert(
+                    generation_id.to_owned(),
+                    (existing_id.clone(), new_reply_exp),
+                );
+                if !stream.events.is_empty() {
+                    stream.expires_at_ms = now.saturating_add(config.event_retention_ms);
                 }
-                return Err(TransportError::ReplyAlreadyPublished.into());
+                if let Some(reg) = state.registrations.get_mut(id) {
+                    reg.expires_at_ms = now.saturating_add(config.registration_ttl_ms);
+                }
+                return Ok(existing_id);
             }
             stream.replies.remove(generation_id);
         }
@@ -389,12 +386,10 @@ impl MemoryBackend {
             payload: payload.clone(),
         });
 
-        if kind == EventKind::Reply {
-            stream.replies.insert(
-                generation_id.to_owned(),
-                (event_id.clone(), now.saturating_add(config.reply_ttl_ms())),
-            );
-        }
+        stream.replies.insert(
+            generation_id.to_owned(),
+            (event_id.clone(), now.saturating_add(config.reply_ttl_ms())),
+        );
         stream.expires_at_ms = now.saturating_add(config.event_retention_ms);
         if let Some(reg) = state.registrations.get_mut(id) {
             reg.expires_at_ms = now.saturating_add(config.registration_ttl_ms);

@@ -23,7 +23,7 @@ const CLAIM_PREFIX: &str = "claim:";
 #[derive(Clone, Debug)]
 pub struct Push {
     pub generation_id: String,
-    pub agent_id: String,
+    pub user_id: String,
     pub interface_id: String,
     pub envelope_json: String,
 }
@@ -198,7 +198,7 @@ impl SqsInlet {
         };
         log::debug!(
             generation_id:% = push.generation_id,
-            agent_id:% = push.agent_id,
+            user_id:% = push.user_id,
             interface_id:% = push.interface_id,
             depth,
             bytes,
@@ -247,7 +247,7 @@ impl SqsInlet {
                     bucket: store.bucket().to_owned(),
                     key: key.clone(),
                     generation_id: push.generation_id.clone(),
-                    agent_id: push.agent_id.clone(),
+                    user_id: push.user_id.clone(),
                     interface_id: push.interface_id.clone(),
                     bytes,
                 };
@@ -288,7 +288,7 @@ impl SqsInlet {
         };
         log::debug!(
             generation_id:% = push.generation_id,
-            agent_id:% = push.agent_id,
+            user_id:% = push.user_id,
             interface_id:% = push.interface_id,
             sqs_message_id:% = sqs_message_id,
             bytes,

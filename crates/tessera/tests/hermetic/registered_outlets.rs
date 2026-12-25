@@ -217,7 +217,7 @@ async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
     let access = test_token("one", "tessera-web", SCOPES);
     let id_token = test_id_token("one", "tessera-web", Some("One"), None);
     let outlet_id = streams
-        .ensure_for_agent("one", "one", "tessera-web")
+        .ensure_for_user("one", "one", "tessera-web")
         .await
         .unwrap();
 
@@ -240,13 +240,13 @@ async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
     );
     let mut first = first_resp.into_body().into_data_stream();
 
-    let plan = streams
+    let reply = streams
         .publish(
             &outlet_id,
             "one",
             "sample",
-            "plan",
-            &json!({"generationId": "sample", "text": "working"}),
+            "reply",
+            &json!({"generationId": "sample", "outcome": "delivered", "replyText": "working"}),
         )
         .await
         .unwrap();
@@ -258,7 +258,7 @@ async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
     assert!(
         std::str::from_utf8(&frame)
             .unwrap()
-            .contains(&format!("id: {plan}"))
+            .contains(&format!("id: {reply}"))
     );
     drop(first);
 
@@ -266,13 +266,13 @@ async fn canonical_events_replays_only_new_events_and_shutdown_closes_stream() {
         .publish(
             &outlet_id,
             "one",
-            "sample",
+            "sample-2",
             "reply",
-            &json!({"generationId": "sample", "replyText": "ready"}),
+            &json!({"generationId": "sample-2", "replyText": "ready"}),
         )
         .await
         .unwrap();
-    let mut resumed = open(&plan).await.unwrap().into_body().into_data_stream();
+    let mut resumed = open(&reply).await.unwrap().into_body().into_data_stream();
     let frame = tokio::time::timeout(Duration::from_secs(2), resumed.next())
         .await
         .unwrap()

@@ -166,7 +166,7 @@ async fn identity_renders_the_served_body_and_persona_serves_verbatim() {
     langfuse
         .set(
             "tessera-identity",
-            mock_langfuse::ServedPrompt::text(2, "Identity keeps {{agentName}}."),
+            mock_langfuse::ServedPrompt::text(2, "Identity keeps {{userName}}."),
         )
         .await;
     langfuse

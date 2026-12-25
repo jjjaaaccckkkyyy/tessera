@@ -1,10 +1,15 @@
-//! The per-agent task registry: live generations whose model-supplied work
-//! estimate exceeds the operator's admission threshold, plus the intake
+//! The per-agent task registry: pre-output generations whose model-supplied
+//! work estimate exceeds the operator's admission threshold, plus the intake
 //! task-list route's read seam.
+//!
+//! Entries serve strictly as a hint for selecting which in-flight generation
+//! id to steer before output text begins streaming from inference. Once output
+//! starts, the entry is retired immediately; settlement also clears it as a
+//! backstop for generations that fail or abort before producing output.
 //!
 //! Storage mirrors the source daemon with Tessera's renames: the index is a
 //! set of generation ids per agent, each entry a hash. `mindName` becomes the
-//! optional `agentName`; the push-scoping `conversationId` (gone with
+//! optional `userName`; the push-scoping `conversationId` (gone with
 //! ADR-0007) becomes `interfaceId`. The settling and settled record statuses
 //! keep the source semantics: a register loses to either, the lister skips
 //! either, and the settle marks retire the entry.
@@ -58,7 +63,7 @@ pub enum RegisterOutcome {
 pub struct TaskEntry {
     pub generation_id: String,
     pub interface_id: String,
-    pub agent_name: Option<String>,
+    pub user_name: Option<String>,
     pub description: String,
     pub estimated_turns: u64,
     pub estimate_source: EstimateSource,
@@ -74,7 +79,7 @@ pub struct TaskEntry {
 pub struct TaskListItem {
     pub generation_id: String,
     pub interface_id: String,
-    pub agent_name: Option<String>,
+    pub user_name: Option<String>,
     pub description: String,
     pub estimated_turns: u64,
     pub estimate_source: EstimateSource,
@@ -88,7 +93,7 @@ impl From<TaskEntry> for TaskListItem {
         Self {
             generation_id: entry.generation_id,
             interface_id: entry.interface_id,
-            agent_name: entry.agent_name,
+            user_name: entry.user_name,
             description: entry.description,
             estimated_turns: entry.estimated_turns,
             estimate_source: entry.estimate_source,
@@ -156,7 +161,7 @@ pub fn parse_task_entry(fields: &HashMap<String, String>) -> Option<TaskEntry> {
     if chrono::DateTime::parse_from_rfc3339(&registered_at).is_err() {
         return None;
     }
-    let agent_name = match fields.get("agentName") {
+    let user_name = match fields.get("userName") {
         None => None,
         Some(name) if name.is_empty() => return None,
         Some(name) => Some(name.clone()),
@@ -169,7 +174,7 @@ pub fn parse_task_entry(fields: &HashMap<String, String>) -> Option<TaskEntry> {
     Some(TaskEntry {
         generation_id: nonempty(fields, "generationId")?,
         interface_id: nonempty(fields, "interfaceId")?,
-        agent_name,
+        user_name,
         description: fields.get("description")?.clone(),
         estimated_turns: parse_turns(fields.get("estimatedTurns"))?,
         estimate_source: EstimateSource::parse(fields.get("estimateSource")?.as_str())?,
@@ -252,13 +257,13 @@ impl TaskRegistry {
         registration: &TaskRegistration,
     ) -> Result<RegisterOutcome, TaskError> {
         let mut con = self.redis.clone();
-        let index = self.keys.task_index(env.agent_id());
-        let hash = self.keys.task_entry(env.agent_id(), env.generation_id());
+        let index = self.keys.task_index(env.user_id());
+        let hash = self.keys.task_entry(env.user_id(), env.generation_id());
         match self.record_status(env.generation_id()).await?.as_deref() {
             Some(crate::record::GENERATION_RECORD_SETTLING_STATUS) => {
                 log::debug!(
                     generation_id = env.generation_id(),
-                    agent_id = env.agent_id(),
+                    user_id = env.user_id(),
                     outcome = "already_settling";
                     "task write"
                 );
@@ -267,7 +272,7 @@ impl TaskRegistry {
             Some(crate::record::GENERATION_RECORD_SETTLED_STATUS) => {
                 log::debug!(
                     generation_id = env.generation_id(),
-                    agent_id = env.agent_id(),
+                    user_id = env.user_id(),
                     outcome = "already_done";
                     "task write"
                 );
@@ -288,7 +293,7 @@ impl TaskRegistry {
             pipe.query_async::<()>(&mut con).await?;
             log::debug!(
                 generation_id = env.generation_id(),
-                agent_id = env.agent_id(),
+                user_id = env.user_id(),
                 estimated_turns = registration.estimated_turns,
                 outcome = "removed_short";
                 "task write"
@@ -314,8 +319,8 @@ impl TaskRegistry {
             ("latestSteer".into(), "null".into()),
             ("steers".into(), "0".into()),
         ];
-        if let Some(name) = env.agent_name() {
-            record.push(("agentName".into(), name.to_owned()));
+        if let Some(name) = env.user_name() {
+            record.push(("userName".into(), name.to_owned()));
         }
         let mut hset = redis::cmd("HSET");
         hset.arg(&hash);
@@ -341,7 +346,7 @@ impl TaskRegistry {
         pipe.query_async::<()>(&mut con).await?;
         log::debug!(
             generation_id = env.generation_id(),
-            agent_id = env.agent_id(),
+            user_id = env.user_id(),
             interface_id = env.interface_id(),
             estimated_turns = registration.estimated_turns,
             description_bytes = registration.description.len(),
@@ -366,7 +371,7 @@ impl TaskRegistry {
             return Ok(());
         }
         let mut con = self.redis.clone();
-        let hash = self.keys.task_entry(env.agent_id(), env.generation_id());
+        let hash = self.keys.task_entry(env.user_id(), env.generation_id());
         // One pipelined guard round trip: the record status plus the entry
         // existence land together.
         let mut guard = redis::pipe();
@@ -421,16 +426,40 @@ impl TaskRegistry {
         Ok(())
     }
 
+    /// Retires the push's task entry and index membership atomically.
+    pub async fn retire(&self, env: &Envelope) -> Result<(), TaskError> {
+        let mut con = self.redis.clone();
+        let index = self.keys.task_index(env.user_id());
+        let hash = self.keys.task_entry(env.user_id(), env.generation_id());
+        let mut pipe = redis::pipe();
+        pipe.atomic()
+            .cmd("DEL")
+            .arg(&hash)
+            .ignore()
+            .cmd("SREM")
+            .arg(&index)
+            .arg(env.generation_id())
+            .ignore();
+        pipe.query_async::<()>(&mut con).await?;
+        log::debug!(
+            generation_id = env.generation_id(),
+            user_id = env.user_id(),
+            outcome = "retired";
+            "task retire"
+        );
+        Ok(())
+    }
+
     pub async fn list(&self, env: &Envelope) -> Result<Vec<TaskEntry>, TaskError> {
-        self.list_by_agent(env.agent_id()).await
+        self.list_by_agent(env.user_id()).await
     }
 
     /// The live entries for one agent: index members whose hashes are missing
     /// are pruned lazily, settling/done entries are skipped, malformed hashes
     /// are dropped, and the filter runs before the cap slice.
-    pub async fn list_by_agent(&self, agent_id: &str) -> Result<Vec<TaskEntry>, TaskError> {
+    pub async fn list_by_agent(&self, user_id: &str) -> Result<Vec<TaskEntry>, TaskError> {
         let mut con = self.redis.clone();
-        let index = self.keys.task_index(agent_id);
+        let index = self.keys.task_index(user_id);
         let ids: Vec<String> = redis::cmd("SMEMBERS")
             .arg(&index)
             .query_async(&mut con)
@@ -440,7 +469,7 @@ impl TaskRegistry {
         }
         let mut live = Vec::new();
         for id in &ids {
-            let hash = self.keys.task_entry(agent_id, id);
+            let hash = self.keys.task_entry(user_id, id);
             let fields: HashMap<String, String> = redis::cmd("HGETALL")
                 .arg(&hash)
                 .query_async(&mut con)
@@ -483,18 +512,18 @@ impl TaskRegistry {
 pub trait TaskLister: Send + Sync {
     fn list_live(
         &self,
-        agent_id: String,
+        user_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<TaskListItem>, TaskError>> + Send + '_>>;
 }
 
 impl TaskLister for TaskRegistry {
     fn list_live(
         &self,
-        agent_id: String,
+        user_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<TaskListItem>, TaskError>> + Send + '_>> {
         Box::pin(async move {
             Ok(self
-                .list_by_agent(&agent_id)
+                .list_by_agent(&user_id)
                 .await?
                 .into_iter()
                 .map(TaskListItem::from)
@@ -514,6 +543,8 @@ pub use tessera_core::tools::{
 };
 
 /// Executes `register_task` calls against the registry inside the tool loop.
+/// Entries persist in Redis only while output text has not started streaming,
+/// acting strictly as a hint for selecting which generation id to steer.
 /// The first valid call of the attempt writes (registering a long generation
 /// or confirming a short one stays unregistered) and opens the responder's
 /// first-batch gate; replays are rejected without touching the registry, so
@@ -527,7 +558,9 @@ pub struct TaskToolExecutor {
     envelope: Envelope,
     registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
     accepted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    output_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     estimate: std::sync::Arc<std::sync::Mutex<Option<(u64, EstimateSource)>>>,
+    retire_handle: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl TaskToolExecutor {
@@ -537,7 +570,49 @@ impl TaskToolExecutor {
             envelope: envelope.clone(),
             registered: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             accepted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            output_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             estimate: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            retire_handle: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Marks that output text streaming has begun and retires any registered
+    /// Redis task entry asynchronously without blocking the delta stream.
+    pub fn on_output_started(&self) {
+        use std::sync::atomic::Ordering;
+
+        if self.output_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if !self.registered.load(Ordering::SeqCst) {
+            return;
+        }
+        let registry = self.registry.clone();
+        let envelope = self.envelope.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(error) = registry.retire(&envelope).await {
+                log::warn!(
+                    error:%,
+                    generation_id = envelope.generation_id();
+                    "task retire on output start failed; settlement will clear it"
+                );
+            }
+        });
+        *self
+            .retire_handle
+            .lock()
+            .expect("the task retire handle lock holds") = Some(handle);
+    }
+
+    /// Waits for any spawned output-start retirement task to finish.
+    pub async fn flush_retire(&self) {
+        let handle = self
+            .retire_handle
+            .lock()
+            .expect("the task retire handle lock holds")
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
         }
     }
 
@@ -564,9 +639,16 @@ impl TaskToolExecutor {
         *self.estimate.lock().expect("the task estimate lock holds")
     }
 
-    /// Revises the registered description from mid-turn steering, like the
-    /// source steer node: a failed commit only warns, generation continues.
+    /// Revises the registered description from mid-turn steering while output
+    /// has not started streaming: a failed commit only warns, generation
+    /// continues. Once output has started, updates are skipped so the retired
+    /// Redis entry is never resurrected.
     pub async fn steer_update(&self, description: String) {
+        use std::sync::atomic::Ordering;
+
+        if self.output_started.load(Ordering::SeqCst) {
+            return;
+        }
         let Some((estimated_turns, estimate_source)) = self.accepted_estimate() else {
             return;
         };
@@ -621,11 +703,18 @@ impl tessera_core::tools::ToolExecutor for TaskToolExecutor {
                 "task already registered; do not call register_task again. The original full-task estimate is unchanged.",
             );
         }
+        if self.output_started.load(Ordering::SeqCst) {
+            self.accepted.store(true, Ordering::SeqCst);
+            self.retain(&registration);
+            return tessera_core::tools::ToolOutcome::ok(
+                r#"{"registered":false,"reason":"output already started"}"#,
+            );
+        }
         match self.registry.write(&self.envelope, &registration).await {
             Ok(RegisterOutcome::Fresh) => {
                 log::debug!(
                     generation_id = self.envelope.generation_id(),
-                    agent_id = self.envelope.agent_id(),
+                    user_id = self.envelope.user_id(),
                     call_id:% = call.id,
                     estimated_turns = registration.estimated_turns,
                     short,
@@ -685,7 +774,7 @@ mod tests {
         fields(&[
             ("generationId", "gen-1"),
             ("interfaceId", "web"),
-            ("agentName", "Atlas"),
+            ("userName", "Atlas"),
             ("description", "triage inbox"),
             ("estimatedTurns", "5"),
             ("estimateSource", "model"),
@@ -722,7 +811,7 @@ mod tests {
         let entry = parse_task_entry(&stored()).expect("parses");
         assert_eq!(entry.generation_id, "gen-1");
         assert_eq!(entry.interface_id, "web");
-        assert_eq!(entry.agent_name.as_deref(), Some("Atlas"));
+        assert_eq!(entry.user_name.as_deref(), Some("Atlas"));
         assert_eq!(entry.estimated_turns, 5);
         assert_eq!(entry.estimate_source, EstimateSource::Model);
         assert_eq!(entry.latest_steer, None);
@@ -732,8 +821,8 @@ mod tests {
     #[test]
     fn an_absent_agent_name_parses_to_none() {
         let mut hash = stored();
-        hash.remove("agentName");
-        assert_eq!(parse_task_entry(&hash).expect("parses").agent_name, None);
+        hash.remove("userName");
+        assert_eq!(parse_task_entry(&hash).expect("parses").user_name, None);
     }
 
     #[test]
@@ -741,7 +830,7 @@ mod tests {
         for (field, value) in [
             ("generationId", ""),
             ("interfaceId", ""),
-            ("agentName", ""),
+            ("userName", ""),
             ("estimatedTurns", "not-a-number"),
             ("estimatedTurns", "0"),
             ("estimatedTurns", "1.5"),
@@ -808,7 +897,7 @@ mod tests {
             serde_json::json!({
                 "generationId": "gen-1",
                 "interfaceId": "web",
-                "agentName": "Atlas",
+                "userName": "Atlas",
                 "description": "triage inbox",
                 "estimatedTurns": 5,
                 "estimateSource": "model",

@@ -17,7 +17,7 @@ const ASSERTION: &str = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJjYWxsZXIiLCJtaW5kIjoiYWd
 
 fn wire(generation_id: &str, assertion: Option<&str>) -> serde_json::Value {
     let mut wire = serde_json::json!({
-        "v": 1, "agentId": "agent-7", "interfaceId": "web", "prompt": "hi",
+        "v": 1, "userId": "agent-7", "interfaceId": "web", "prompt": "hi",
         "generationId": generation_id,
         "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
     });

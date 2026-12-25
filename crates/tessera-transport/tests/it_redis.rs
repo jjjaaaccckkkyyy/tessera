@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use redis::aio::ConnectionManager;
 use serde_json::json;
 use tessera_transport::{
-    DEFAULT_EVENT_RETENTION_SECONDS, DEFAULT_READ_LIMIT, DEFAULT_REGISTRATION_TTL_SECONDS, Event,
+    DEFAULT_EVENT_RETENTION_SECONDS, DEFAULT_READ_LIMIT, DEFAULT_REGISTRATION_TTL_SECONDS,
     LiveSignal, Streams, TransportError,
 };
 
@@ -294,16 +294,17 @@ async fn redis_atomic_idempotent_reply_and_transient_plan_and_paging() {
         .await
         .unwrap();
 
-    // Multiple plan events for msg-1.
-    let p1 = streams
+    // Durable plan events are rejected now that plans are purely ephemeral.
+    let plan_err = streams
         .publish(&id, "agent-1", "msg-1", "plan", &json!({"step": 1}))
         .await
-        .unwrap();
-    let p2 = streams
-        .publish(&id, "agent-1", "msg-1", "plan", &json!({"step": 2}))
-        .await
-        .unwrap();
-    assert_ne!(p1, p2);
+        .unwrap_err();
+    assert_eq!(
+        plan_err.downcast_ref::<TransportError>(),
+        Some(&TransportError::InvalidKind {
+            kind: "plan".into(),
+        })
+    );
 
     // Concurrent reply publications must produce exactly one Redis event.
     let mut joins = Vec::new();
@@ -328,7 +329,7 @@ async fn redis_atomic_idempotent_reply_and_transient_plan_and_paging() {
     }
     assert_eq!(ids.len(), 1);
     let reply_id = ids.into_iter().next().unwrap();
-    assert_eq!(h.xlen(&h.stream_key(&id)).await, 3);
+    assert_eq!(h.xlen(&h.stream_key(&id)).await, 1);
 
     // Sequential retry returns the same event ID.
     let retry_id = streams
@@ -336,19 +337,9 @@ async fn redis_atomic_idempotent_reply_and_transient_plan_and_paging() {
         .await
         .unwrap();
     assert_eq!(retry_id, reply_id);
-    assert_eq!(h.xlen(&h.stream_key(&id)).await, 3);
+    assert_eq!(h.xlen(&h.stream_key(&id)).await, 1);
 
-    // Late plan after terminal reply is rejected.
-    let err = streams
-        .publish(&id, "agent-1", "msg-1", "plan", &json!({"late": true}))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<TransportError>(),
-        Some(&TransportError::ReplyAlreadyPublished)
-    );
-
-    // Publish enough additional events on msg-2.. to test bounded paging across > DEFAULT_READ_LIMIT.
+    // Publish enough additional events on msg-extra-* to test bounded paging across > DEFAULT_READ_LIMIT.
     let extra = DEFAULT_READ_LIMIT + 15;
     for i in 0..extra {
         streams
@@ -356,7 +347,7 @@ async fn redis_atomic_idempotent_reply_and_transient_plan_and_paging() {
                 &id,
                 "agent-1",
                 &format!("msg-extra-{i}"),
-                "plan",
+                "reply",
                 &json!({"idx": i}),
             )
             .await
@@ -365,20 +356,12 @@ async fn redis_atomic_idempotent_reply_and_transient_plan_and_paging() {
 
     let page1 = streams.read(&id, "0-0").await.unwrap();
     assert_eq!(page1.len(), DEFAULT_READ_LIMIT);
-    assert_eq!(
-        page1[0],
-        Event {
-            id: p1.clone(),
-            kind: "plan".into(),
-            payload: json!({"step": 1}),
-        }
-    );
-    assert_eq!(page1[2].id, reply_id);
-    assert_eq!(page1[2].kind, "reply");
+    assert_eq!(page1[0].id, reply_id);
+    assert_eq!(page1[0].kind, "reply");
 
-    // Exclusive read after last ID of page1 returns the remaining 18 events.
+    // Exclusive read after last ID of page1 returns the remaining 16 events.
     let page2 = streams.read(&id, &page1.last().unwrap().id).await.unwrap();
-    assert_eq!(page2.len(), 18);
+    assert_eq!(page2.len(), 16);
     assert_ne!(page2[0].id, page1.last().unwrap().id);
 
     let page3 = streams.read(&id, &page2.last().unwrap().id).await.unwrap();
@@ -418,7 +401,7 @@ async fn redis_enforces_exact_rolling_24h_retention_even_on_active_streams() {
         .arg(&stream_key)
         .arg(&expired_id)
         .arg("kind")
-        .arg("plan")
+        .arg("reply")
         .arg("generationId")
         .arg("m-old")
         .arg("payload")
@@ -430,7 +413,7 @@ async fn redis_enforces_exact_rolling_24h_retention_even_on_active_streams() {
         .arg(&stream_key)
         .arg(&retained_id)
         .arg("kind")
-        .arg("plan")
+        .arg("reply")
         .arg("generationId")
         .arg("m-recent")
         .arg("payload")
@@ -483,18 +466,18 @@ async fn redis_enforces_exact_rolling_24h_retention_even_on_active_streams() {
         .await
         .unwrap();
     let s1 = short
-        .publish(&sid, "agent-1", "m1", "plan", &json!({"n": 1}))
+        .publish(&sid, "agent-1", "m1", "reply", &json!({"n": 1}))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1_150)).await;
     let s2 = short
-        .publish(&sid, "agent-1", "m2", "plan", &json!({"n": 2}))
+        .publish(&sid, "agent-1", "m2", "reply", &json!({"n": 2}))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1_150)).await;
     // s1 is now ~2.3s old (> 2s), s2 is ~1.15s old (< 2s). Stream stayed active.
     let s3 = short
-        .publish(&sid, "agent-1", "m2", "reply", &json!({"n": 3}))
+        .publish(&sid, "agent-1", "m3", "reply", &json!({"n": 3}))
         .await
         .unwrap();
     assert_eq!(h.xlen(&h.stream_key(&sid)).await, 2);
@@ -575,7 +558,7 @@ async fn redis_refreshes_registration_ttl_on_authorized_and_publish_and_expires_
             .is_none()
     );
     let err = streams
-        .publish(&id, "agent-1", "m2", "plan", &json!({}))
+        .publish(&id, "agent-1", "m2", "reply", &json!({}))
         .await
         .unwrap_err();
     assert_eq!(
@@ -594,12 +577,12 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
         .with_ttls(Duration::from_secs(2), Duration::from_secs(60))
         .unwrap();
 
-    // Concurrent calls for the same (agent_id, sub, client_id) converge on one outletId.
+    // Concurrent calls for the same (user_id, sub, client_id) converge on one outletId.
     let mut joins = Vec::new();
     for _ in 0..16 {
         let s = streams.clone();
         joins.push(tokio::spawn(async move {
-            s.ensure_for_agent("agent-1", "sub-1", "client-a")
+            s.ensure_for_user("agent-1", "sub-1", "client-a")
                 .await
                 .unwrap()
         }));
@@ -619,15 +602,15 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
 
     // Cross-agent, cross-owner, and cross-client tuples never collide.
     let other_agent = streams
-        .ensure_for_agent("agent-2", "sub-1", "client-a")
+        .ensure_for_user("agent-2", "sub-1", "client-a")
         .await
         .unwrap();
     let other_sub = streams
-        .ensure_for_agent("agent-1", "sub-2", "client-a")
+        .ensure_for_user("agent-1", "sub-2", "client-a")
         .await
         .unwrap();
     let other_client = streams
-        .ensure_for_agent("agent-1", "sub-1", "client-b")
+        .ensure_for_user("agent-1", "sub-1", "client-b")
         .await
         .unwrap();
     let distinct: HashSet<_> = [&primary, &other_agent, &other_sub, &other_client]
@@ -657,7 +640,7 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(
         streams
-            .ensure_for_agent("agent-1", "sub-1", "client-a")
+            .ensure_for_user("agent-1", "sub-1", "client-a")
             .await
             .unwrap(),
         primary
@@ -667,7 +650,7 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(
         streams
-            .ensure_for_agent("agent-1", "sub-1", "client-a")
+            .ensure_for_user("agent-1", "sub-1", "client-a")
             .await
             .unwrap(),
         primary
@@ -688,7 +671,7 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
             .unwrap()
     );
     let refreshed = streams
-        .ensure_for_agent("agent-1", "sub-1", "client-a")
+        .ensure_for_user("agent-1", "sub-1", "client-a")
         .await
         .unwrap();
     assert_ne!(primary, refreshed);
@@ -702,11 +685,11 @@ async fn redis_ensure_for_agent_is_idempotent_refreshes_ttl_expires_and_isolates
     // Input validation.
     assert!(
         streams
-            .ensure_for_agent("", "sub-1", "client-a")
+            .ensure_for_user("", "sub-1", "client-a")
             .await
             .is_err()
     );
-    assert!(streams.ensure_for_agent("agent-1", "", "").await.is_err());
+    assert!(streams.ensure_for_user("agent-1", "", "").await.is_err());
 
     h.teardown().await;
 }
@@ -781,6 +764,7 @@ async fn redis_open_delta_publisher_uses_plain_publish_and_preserves_direct_and_
         ("delta", "hello "),
         ("reasoning", "plan "),
         ("tool", r#"{"name":"lookup"}"#),
+        ("plan", "Checking notes"),
     ] {
         publisher.publish_delta("gen-1", kind, text).await.unwrap();
         let sig = tokio::time::timeout(Duration::from_secs(2), sub.recv())
@@ -799,8 +783,8 @@ async fn redis_open_delta_publisher_uses_plain_publish_and_preserves_direct_and_
 
     let publish_after = h.commandstat_calls("publish").await;
     assert!(
-        publish_after >= publish_before + 3,
-        "expected plain PUBLISH calls >= 3 (before={publish_before}, after={publish_after})"
+        publish_after >= publish_before + 4,
+        "expected plain PUBLISH calls >= 4 (before={publish_before}, after={publish_after})"
     );
 
     // Ephemeral deltas never append to the durable 24h Redis Stream.
@@ -982,13 +966,13 @@ async fn redis_pubsub_refcounts_local_fanout_and_unsubscribes_on_last_drop() {
     assert!(sub2.is_live());
     assert_eq!(h.pubsub_numsub(&channel).await, 1);
 
-    // Publish ephemeral delta + durable plan event; both local subscribers must receive both.
+    // Publish ephemeral delta + durable reply event; both local subscribers must receive both.
     streams
         .publish_delta(&id, "agent-1", "gen-1", "delta", "chunk-1")
         .await
         .unwrap();
     let plan_id = streams
-        .publish(&id, "agent-1", "gen-1", "plan", &json!({"step": 1}))
+        .publish(&id, "agent-1", "gen-0", "reply", &json!({"step": 1}))
         .await
         .unwrap();
 
@@ -1014,7 +998,7 @@ async fn redis_pubsub_refcounts_local_fanout_and_unsubscribes_on_last_drop() {
             wake,
             LiveSignal::DurableWake {
                 id: plan_id.clone(),
-                kind: "plan".to_owned(),
+                kind: "reply".to_owned(),
             }
         );
     }
@@ -1223,9 +1207,9 @@ async fn redis_pubsub_reconnects_after_client_kill_with_catchup_replay_and_track
     // Kill the multiplexer's shared Pub/Sub connection from Redis.
     h.kill_client(&mux_id).await;
 
-    // While disconnected, publish durable plan + reply to outlet_a and open a new subscription on outlet_b.
+    // While disconnected, publish two durable replies to outlet_a and open a new subscription on outlet_b.
     let plan_id = streams
-        .publish(&outlet_a, "agent-a", "gen-a", "plan", &json!({"step": 1}))
+        .publish(&outlet_a, "agent-a", "gen-a0", "reply", &json!({"step": 1}))
         .await
         .unwrap();
     let reply_id = streams

@@ -5,8 +5,8 @@ import { listOAuthSessions, revokeOAuthSession } from "../auth/oauthFlow";
 import type {
   ActiveRefreshFamily,
   AgentPromptResponse,
-  BotInput,
-  BotRecord,
+  AgentInput,
+  AgentRecord,
   RouteService,
   RoutineInput,
   ThreadInput,
@@ -25,7 +25,7 @@ import {
   emptyUninitializedPrompt,
   reconcilePromptRefresh,
   utf8ByteLength,
-} from "./BotPromptSection";
+} from "./AgentPromptSection";
 import { ErrorBanner } from "./ErrorBanner";
 
 function ModalShell({
@@ -115,19 +115,19 @@ export function BotFormModal({
   onDelete,
   onClose,
 }: {
-  bot: BotRecord | null;
-  existingBots?: BotRecord[];
+  bot: AgentRecord | null;
+  existingBots?: AgentRecord[];
   me: WorkspaceMe | null;
   initialTab?: "details" | "prompt";
   initialPromptDraft?: string;
   initialPromptError?: string | null;
   promptRefreshToken?: number;
   onSave: (
-    input: BotInput,
-    botId?: string,
+    input: AgentInput,
+    agentId?: string,
     initialPrompt?: string,
   ) => Promise<boolean | void>;
-  onDelete?: (botId: string) => Promise<void>;
+  onDelete?: (agentId: string) => Promise<void>;
   onClose: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<"details" | "prompt">(bot ? initialTab : "details");
@@ -188,7 +188,7 @@ export function BotFormModal({
         setPromptError(null);
       }
       try {
-        const fetched = await workspaceApi.getBotPrompt(bot.botId);
+        const fetched = await workspaceApi.getAgentPrompt(bot.agentId);
         if (seq !== promptReqSeqRef.current) return;
         setPrompt(fetched);
         if (opts?.preserveDraft || preserveInitialDraftRef.current) {
@@ -200,7 +200,7 @@ export function BotFormModal({
       } catch (err) {
         if (seq !== promptReqSeqRef.current) return;
         if (err instanceof ApiError && err.status === 404) {
-          const empty = emptyUninitializedPrompt(bot.botId);
+          const empty = emptyUninitializedPrompt(bot.agentId);
           setPrompt(empty);
           if (opts?.preserveDraft || preserveInitialDraftRef.current) {
             preserveInitialDraftRef.current = false;
@@ -227,10 +227,10 @@ export function BotFormModal({
     try {
       let latest: AgentPromptResponse;
       try {
-        latest = await workspaceApi.getBotPrompt(bot.botId);
+        latest = await workspaceApi.getAgentPrompt(bot.agentId);
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
-          latest = emptyUninitializedPrompt(bot.botId);
+          latest = emptyUninitializedPrompt(bot.agentId);
         } else {
           return;
         }
@@ -340,7 +340,7 @@ export function BotFormModal({
     setConfirmReset(false);
     setPromptBusy(true);
     try {
-      const saved = await workspaceApi.updateBotPrompt(bot.botId, {
+      const saved = await workspaceApi.updateAgentPrompt(bot.agentId, {
         body: promptDraft,
         expectedRevision: prompt.revision,
       });
@@ -390,7 +390,7 @@ export function BotFormModal({
     setPromptNotice(null);
     setPromptBusy(true);
     try {
-      const reset = await workspaceApi.resetBotPrompt(bot.botId, {
+      const reset = await workspaceApi.resetAgentPrompt(bot.agentId, {
         expectedRevision: prompt.revision,
       });
       setPrompt(reset);
@@ -421,7 +421,7 @@ export function BotFormModal({
     setPromptGenerating(true);
     try {
       const trimmedGuidance = guidanceDraft.trim();
-      const res = await workspaceApi.generateBotPrompt(bot.botId, {
+      const res = await workspaceApi.generateAgentPrompt(bot.agentId, {
         expectedRevision: prompt.revision,
         ...(trimmedGuidance ? { guidance: trimmedGuidance } : {}),
       });
@@ -490,7 +490,7 @@ export function BotFormModal({
     setError(null);
     setBusy(true);
     try {
-      const payload: BotInput = {
+      const payload: AgentInput = {
         ...(bot ? { handle: handle.trim().replace(/^@/, "") } : {}),
         name: name.trim(),
         role: role.trim(),
@@ -501,7 +501,7 @@ export function BotFormModal({
       };
       const maybeInitialPrompt =
         !bot && initialPrompt.trim().length > 0 ? initialPrompt : undefined;
-      const shouldClose = await onSave(payload, bot?.botId, maybeInitialPrompt);
+      const shouldClose = await onSave(payload, bot?.agentId, maybeInitialPrompt);
       if (shouldClose !== false) {
         onClose();
       }
@@ -517,7 +517,7 @@ export function BotFormModal({
     setError(null);
     setBusy(true);
     try {
-      await onDelete(bot.botId);
+      await onDelete(bot.agentId);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete teammate.");
@@ -910,21 +910,21 @@ export function GroupFormModal({
   onCreate,
   onClose,
 }: {
-  bots: BotRecord[];
+  bots: AgentRecord[];
   onCreate: (input: ThreadInput) => Promise<void>;
   onClose: () => void;
 }) {
   const [title, setTitle] = useState("");
-  const [selected, setSelected] = useState<string[]>(() => bots.slice(0, 2).map((b) => b.botId));
+  const [selected, setSelected] = useState<string[]>(() => bots.slice(0, 2).map((b) => b.agentId));
   const [maxHandoffHops, setMaxHandoffHops] = useState(3);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const toggle = (botId: string) => {
+  const toggle = (agentId: string) => {
     setSelected((prev) => {
-      if (prev.includes(botId)) return prev.filter((id) => id !== botId);
+      if (prev.includes(agentId)) return prev.filter((id) => id !== agentId);
       if (prev.length >= 6) return prev;
-      return [...prev, botId];
+      return [...prev, agentId];
     });
   };
 
@@ -940,7 +940,7 @@ export function GroupFormModal({
       await onCreate({
         title: title.trim() || undefined,
         kind: "group",
-        participantBotIds: selected,
+        participantAgentIds: selected,
         maxHandoffHops,
       });
       onClose();
@@ -976,12 +976,12 @@ export function GroupFormModal({
           </span>
           <div className="space-y-1.5">
             {bots.map((bot) => {
-              const checked = selected.includes(bot.botId);
+              const checked = selected.includes(bot.agentId);
               return (
                 <button
-                  key={bot.botId}
+                  key={bot.agentId}
                   type="button"
-                  onClick={() => toggle(bot.botId)}
+                  onClick={() => toggle(bot.agentId)}
                   className="flex w-full items-center gap-2.5 rounded-2xl border px-3 py-2.5 text-left transition-colors"
                   style={{
                     backgroundColor: checked ? "var(--pastel-sky)" : "var(--bg-surface)",
@@ -1073,7 +1073,7 @@ export function RoutineFormModal({
   onCreate,
   onClose,
 }: {
-  bots: BotRecord[];
+  bots: AgentRecord[];
   threads: ThreadRecord[];
   defaultBotId?: string;
   defaultThreadId?: string;
@@ -1081,7 +1081,7 @@ export function RoutineFormModal({
   onClose: () => void;
 }) {
   const [name, setName] = useState("");
-  const [botId, setBotId] = useState(defaultBotId || bots[0]?.botId || "");
+  const [agentId, setBotId] = useState(defaultBotId || bots[0]?.agentId || "");
   const [threadId, setThreadId] = useState(defaultThreadId || threads[0]?.threadId || "");
   const [prompt, setPrompt] = useState("");
   const [intervalSecs, setIntervalSecs] = useState(3600);
@@ -1096,7 +1096,7 @@ export function RoutineFormModal({
     try {
       await onCreate({
         name: name.trim(),
-        botId,
+        agentId,
         threadId,
         prompt: prompt.trim(),
         intervalSecs: Math.max(60, Math.floor(intervalSecs)),
@@ -1137,13 +1137,13 @@ export function RoutineFormModal({
             </label>
             <select
               id="rt-bot"
-              value={botId}
+              value={agentId}
               onChange={(e) => setBotId(e.target.value)}
               className="w-full rounded-xl border px-2.5 py-2 text-[13px] outline-none"
               style={inputStyle}
             >
               {bots.map((b) => (
-                <option key={b.botId} value={b.botId}>
+                <option key={b.agentId} value={b.agentId}>
                   {b.name} (@{b.handle})
                 </option>
               ))}
@@ -1230,7 +1230,7 @@ export function RoutineFormModal({
           </button>
           <button
             type="submit"
-            disabled={busy || !name.trim() || !prompt.trim() || !botId || !threadId}
+            disabled={busy || !name.trim() || !prompt.trim() || !agentId || !threadId}
             className="pixar-btn rounded-full px-5 py-2 text-[13px] font-bold disabled:opacity-45"
             style={{
               backgroundColor: "var(--accent)",

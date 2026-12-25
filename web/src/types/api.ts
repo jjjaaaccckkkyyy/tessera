@@ -1,7 +1,7 @@
 export type RouteService = "openrouter" | "isoquant";
 
-export interface BotRecord {
-  botId: string;
+export interface AgentRecord {
+  agentId: string;
   handle: string;
   name: string;
   role: string;
@@ -19,7 +19,7 @@ export interface ThreadRecord {
   threadId: string;
   title: string;
   kind: ThreadKind;
-  participantBotIds: string[];
+  participantAgentIds: string[];
   maxHandoffHops: number;
   createdAtMs: number;
   updatedAtMs: number;
@@ -39,9 +39,9 @@ export interface ThreadMessageMeta {
   generationId: string;
   rootGenerationId: string;
   threadId: string;
-  botId: string;
-  botHandle: string;
-  botName: string;
+  agentId: string;
+  agentHandle: string;
+  agentName: string;
   prompt: string;
   replyText: string | null;
   status: GenerationStatus;
@@ -49,7 +49,6 @@ export interface ThreadMessageMeta {
   hop: number;
   parentGenerationId: string | null;
   toolCalls: ToolCallSummary[];
-  planSteps: string[];
   createdAtMs: number;
   settledAtMs: number | null;
 }
@@ -57,7 +56,7 @@ export interface ThreadMessageMeta {
 export interface RoutineRecord {
   routineId: string;
   name: string;
-  botId: string;
+  agentId: string;
   threadId: string;
   prompt: string;
   intervalSecs: number;
@@ -70,8 +69,8 @@ export interface RoutineRecord {
 }
 
 export interface WorkspaceMe {
-  agentId: string;
-  agentName: string;
+  userId: string;
+  userName: string;
   sub: string;
   clientId: string;
   scopes: string[];
@@ -95,9 +94,9 @@ export interface ThreadMessagesResponse {
 
 export interface DispatchedTurn {
   generationId: string;
-  botId: string;
-  botHandle: string;
-  botName: string;
+  agentId: string;
+  agentHandle: string;
+  agentName: string;
   duplicate?: boolean;
   hop?: number;
 }
@@ -119,7 +118,7 @@ export interface SteerResponse {
 export interface TaskItem {
   generationId: string;
   interfaceId: string;
-  agentName: string | null;
+  userName: string | null;
   description: string;
   estimatedTurns: number;
   estimateSource: string;
@@ -203,7 +202,7 @@ export interface PromptGenerationState {
 }
 
 export interface AgentPromptResponse {
-  botId: string;
+  agentId: string;
   status: AgentPromptStatus;
   body: string;
   origin: AgentPromptOrigin;
@@ -227,7 +226,7 @@ export interface AgentPromptConflictBody {
   current: AgentPromptResponse;
 }
 
-export interface BotInput {
+export interface AgentInput {
   handle?: string;
   name: string;
   role?: string;
@@ -240,32 +239,17 @@ export interface BotInput {
 export interface ThreadInput {
   title?: string;
   kind: ThreadKind;
-  participantBotIds: string[];
+  participantAgentIds: string[];
   maxHandoffHops?: number;
 }
 
 export interface RoutineInput {
   name: string;
-  botId: string;
+  agentId: string;
   threadId: string;
   prompt: string;
   intervalSecs: number;
   enabled?: boolean;
-}
-
-export interface SsePlanPayload {
-  v?: number;
-  event?: string;
-  generationId: string;
-  attemptId?: string;
-  iteration?: number;
-  nextIteration?: number;
-  emittedAt?: string;
-  text: string;
-  threadId?: string;
-  botId?: string;
-  botHandle?: string;
-  botName?: string;
 }
 
 export interface SseReplyPayload {
@@ -276,9 +260,9 @@ export interface SseReplyPayload {
   error?: string | null;
   tools?: Array<{ tool?: string; name?: string; status?: string; detail?: string }>;
   threadId?: string;
-  botId?: string;
-  botHandle?: string;
-  botName?: string;
+  agentId?: string;
+  agentHandle?: string;
+  agentName?: string;
   hop?: number;
   parentGenerationId?: string;
   rootGenerationId?: string;
@@ -289,9 +273,9 @@ export interface SseEphemeralPayload {
   text: string;
   seq?: number;
   threadId?: string;
-  botId?: string;
-  botHandle?: string;
-  botName?: string;
+  agentId?: string;
+  agentHandle?: string;
+  agentName?: string;
   status?: string;
   detail?: string;
   name?: string;

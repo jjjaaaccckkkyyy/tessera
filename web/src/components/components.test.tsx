@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { BotRecord, ThreadRecord } from "../types/api";
+import type { AgentRecord, ThreadRecord } from "../types/api";
 import { deriveBotHandle } from "../utils/format";
 import { ActivityDrawer } from "./ActivityDrawer";
 import { AuthScreen } from "./AuthScreen";
@@ -52,13 +52,13 @@ describe("web UI components", () => {
           rootGenerationId: "gen-1",
           parentGenerationId: null,
           threadId: "t-1",
-          botId: null,
-          botHandle: null,
-          botName: null,
+          agentId: null,
+          agentHandle: null,
+          agentName: null,
           text: "Hi @chief, check `status` and <script>alert(1)</script>",
           status: "delivered",
           hop: 0,
-          planSteps: [],
+          planLines: [],
           reasoning: "",
           tools: [],
           toolReport: [],
@@ -148,8 +148,8 @@ describe("web UI components", () => {
   });
 
   it("BotFormModal hides handle and instructions on create, previews auto-derived handle, and preserves Teammate copy", () => {
-    const existing: BotRecord = {
-      botId: "bot-1",
+    const existing: AgentRecord = {
+      agentId: "bot-1",
       handle: "researcher",
       name: "Research Analyst",
       role: "Evidence & Synthesis",
@@ -192,8 +192,8 @@ describe("web UI components", () => {
   });
 
   it("ThreadView empty direct chat displays primaryBot.role beneath greeting", () => {
-    const bot: BotRecord = {
-      botId: "bot-1",
+    const bot: AgentRecord = {
+      agentId: "bot-1",
       handle: "researcher",
       name: "Research Analyst",
       role: "Evidence & Synthesis",
@@ -208,7 +208,7 @@ describe("web UI components", () => {
       threadId: "t-1",
       title: "Research Analyst",
       kind: "direct",
-      participantBotIds: [bot.botId],
+      participantAgentIds: [bot.agentId],
       maxHandoffHops: 3,
       createdAtMs: 1,
       updatedAtMs: 1,

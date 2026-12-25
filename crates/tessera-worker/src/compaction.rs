@@ -134,7 +134,7 @@ impl From<ContextError> for CompactionError {
 /// system message, and the attempt as user JSON — the prior summary, the
 /// stored exchanges, the incoming human text, and this attempt's outcome
 /// echo (`outcome`, `replyText`, `error`), mirroring the source
-/// `reflectionMessages` with Tessera renames (`agentName`, no
+/// `reflectionMessages` with Tessera renames (`userName`, no
 /// `conversationId`).
 pub fn compaction_messages(
     envelope: &Envelope,
@@ -158,8 +158,8 @@ pub fn compaction_messages(
         outcome_object.insert("error".into(), Value::String(error.to_owned()));
     }
     let mut user = Map::new();
-    if let Some(agent_name) = envelope.agent_name() {
-        user.insert("agentName".into(), Value::String(agent_name.to_owned()));
+    if let Some(user_name) = envelope.user_name() {
+        user.insert("userName".into(), Value::String(user_name.to_owned()));
     }
     user.insert(
         "summary".into(),
@@ -319,7 +319,7 @@ impl Compactor {
                     .write_compaction(crate::observability::CompactionWrite {
                         parent,
                         trace_context: Some(crate::observability::CompactionTraceContext {
-                            agent_id: envelope.agent_id().into(),
+                            user_id: envelope.user_id().into(),
                             interface_id: envelope.interface_id().into(),
                             generation_id: envelope.generation_id().into(),
                         }),
@@ -342,7 +342,7 @@ impl Compactor {
             let output_tokens = usage.output_tokens.unwrap_or(0);
             let cost_usd = usage.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
             let record = tessera_core::types::UsageRecord {
-                agent_id: envelope.agent_id().to_owned(),
+                user_id: envelope.user_id().to_owned(),
                 session_id: envelope.session_id().to_owned(),
                 generation_id: envelope.generation_id().to_owned(),
                 kind: tessera_core::types::UsageRecordKind::Compaction,
@@ -373,7 +373,7 @@ impl Compactor {
                 .write_compaction(crate::observability::CompactionWrite {
                     parent,
                     trace_context: Some(crate::observability::CompactionTraceContext {
-                        agent_id: envelope.agent_id().into(),
+                        user_id: envelope.user_id().into(),
                         interface_id: envelope.interface_id().into(),
                         generation_id: envelope.generation_id().into(),
                     }),
@@ -415,7 +415,7 @@ impl Compactor {
                 CompactionDetail::skipped("non-delivered-outcome", input_json),
             ));
         }
-        let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
+        let key = ContextKey::new(envelope.user_id(), envelope.session_id());
         let context = self.store.load(&key).await?.context;
         let check_input_json = serde_json::json!({
             "messageCount": context.messages.len(),
@@ -724,7 +724,7 @@ mod tests {
         let envelope = validate_envelope(
             &serde_json::json!({
                 "v": 1,
-                "agentId": "agent-1",
+                "userId": "agent-1",
                 "interfaceId": "web",
                 "prompt": format!("{ambient}\nhello"),
                 "generationId": "m-1",

@@ -1168,7 +1168,7 @@ async function main() {
       mailBridge,
     });
     const userAMe = await (await fetchJsonWithRefresh(origin, "/v1/workspace/me", userATokens)).json();
-    const userABots = (await (await fetchJsonWithRefresh(origin, "/v1/workspace/bots", userATokens)).json()).bots;
+    const userABots = (await (await fetchJsonWithRefresh(origin, "/v1/workspace/agents", userATokens)).json()).agents;
     const chiefBot = userABots.find((b) => b.handle === "chief");
     const researcherBot = userABots.find((b) => b.handle === "researcher");
     assert.ok(chiefBot && researcherBot, "Starter bots @chief and @researcher missing");
@@ -1255,11 +1255,11 @@ async function main() {
       userAThreads.find(
         (t) =>
           t.kind === "direct" &&
-          t.participantBotIds.includes(chiefBot.botId) &&
+          t.participantAgentIds.includes(chiefBot.agentId) &&
           t.lastMessagePreview?.includes("SLOW_STREAM_TEST"),
       ) ||
       userAThreads.find(
-        (t) => t.kind === "direct" && t.participantBotIds.includes(chiefBot.botId),
+        (t) => t.kind === "direct" && t.participantAgentIds.includes(chiefBot.agentId),
       );
     assert.ok(directThread, "Direct thread for @chief not found");
     const threadMsgsBefore = await (
@@ -1275,7 +1275,7 @@ async function main() {
     assert.ok(
       slowGenMeta,
       `Generation metadata for SLOW_STREAM_TEST missing. threads=${JSON.stringify(
-        userAThreads.map((t) => ({ id: t.threadId, kind: t.kind, bots: t.participantBotIds, preview: t.lastMessagePreview })),
+        userAThreads.map((t) => ({ id: t.threadId, kind: t.kind, bots: t.participantAgentIds, preview: t.lastMessagePreview })),
       )} msgs=${JSON.stringify(threadMsgsBefore)}`,
     );
 
@@ -1293,7 +1293,7 @@ async function main() {
     assert.ok(mainTextAfterReload.includes("Alpha segment ready."), "Missing beginning of streamed reply after reload");
 
     // Verify exact DynamoDB persistence
-    const ddbPk = `tessera:context:${userAMe.agentId}:${directThread.threadId}`;
+    const ddbPk = `tessera:context:${userAMe.userId}:${directThread.threadId}`;
     const ddbItems = queryDynamoContextItems(LS_NAME, ddbPk);
     const joinedDdbText = (ddbItems.Items || [])
       .map((item) => item.text?.S || "")
@@ -1318,12 +1318,12 @@ async function main() {
     assert.ok(activityText.includes("generationId"), "Activity drawer missing generationId provenance");
     assert.ok(activityText.includes("delivered"), "Activity drawer missing delivered status");
     assert.ok(
-      activityText.includes("register_task") || activityText.includes("report_plan") || activityText.includes("Tool calls"),
-      `Activity drawer missing tool section: ${activityText.slice(0, 400)}`,
+      !activityText.includes("Plan steps"),
+      `Activity drawer should not persist ephemeral Plan steps: ${activityText.slice(0, 400)}`,
     );
     assert.ok(
-      activityText.includes("Plan steps") || activityText.includes("Inspecting workspace latency"),
-      `Activity drawer missing plan section: ${activityText.slice(0, 400)}`,
+      !activityText.includes("register_task") && !activityText.includes("report_plan"),
+      `Activity drawer should not show bookkeeping tools after reload: ${activityText.slice(0, 400)}`,
     );
     const hasReasoningInDrawerOrBubble =
       activityText.includes("Reasoning") || mainTextAfterReload.includes("Step 3:");
@@ -1418,7 +1418,7 @@ async function main() {
       method: "POST",
       body: JSON.stringify({
         name: "E2E Health Pulse",
-        botId: chiefBot.botId,
+        agentId: chiefBot.agentId,
         threadId: directThread.threadId,
         prompt: "ROUTINE health check",
         intervalSecs: 5,
@@ -1486,8 +1486,8 @@ async function main() {
     // Assertion 2: Cross-user isolation (User B cannot access User A's bot/thread/message/steer/routine)
     const freshB = await refreshTokenPair(origin, userBTokens.refresh_token);
     const isolationChecks = [
-      ["PATCH bot", "PATCH", `/v1/workspace/bots/${chiefBot.botId}`, { name: "Hijack" }],
-      ["DELETE bot", "DELETE", `/v1/workspace/bots/${chiefBot.botId}`],
+      ["PATCH bot", "PATCH", `/v1/workspace/agents/${chiefBot.agentId}`, { name: "Hijack" }],
+      ["DELETE bot", "DELETE", `/v1/workspace/agents/${chiefBot.agentId}`],
       ["PATCH thread", "PATCH", `/v1/workspace/threads/${directThread.threadId}`, { title: "Hijack" }],
       ["DELETE thread", "DELETE", `/v1/workspace/threads/${directThread.threadId}`],
       ["GET messages", "GET", `/v1/workspace/threads/${directThread.threadId}/messages`],

@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use serde_json::Value;
 use tessera_transport::{DeltaPublisher, Streams, TransportError};
 use tokio::time::Instant;
 
@@ -84,14 +83,13 @@ impl OutletService for SseService {
             };
             let delta_pub = self
                 .streams
-                .open_delta_publisher(outlet_id, &open.agent_id)
+                .open_delta_publisher(outlet_id, &open.user_id)
                 .await
                 .map_err(classify_transport_error)?;
             Ok(Box::new(SseSink {
                 streams: self.streams.clone(),
                 delta_pub,
                 outlet_id: outlet_id.to_owned(),
-                agent_id: open.agent_id.clone(),
                 attempt_id: open.attempt_id.clone(),
                 coalesce_window: self.coalesce_window,
                 pending: None,
@@ -110,7 +108,6 @@ struct SseSink {
     streams: Streams,
     delta_pub: DeltaPublisher,
     outlet_id: String,
-    agent_id: String,
     attempt_id: String,
     coalesce_window: Duration,
     pending: Option<PendingDelta>,
@@ -195,16 +192,8 @@ impl OutletSink for SseSink {
                 }
                 OutletEvent::Plan(plan) => {
                     self.flush_pending_before("plan").await;
-                    let payload: Value =
-                        serde_json::to_value(&plan).expect("a plan event serializes");
-                    self.streams
-                        .publish(
-                            &self.outlet_id,
-                            &self.agent_id,
-                            &plan.generation_id,
-                            "plan",
-                            &payload,
-                        )
+                    self.delta_pub
+                        .publish_delta(&self.attempt_id, "plan", &plan.text)
                         .await
                         .map_err(classify_transport_error)?;
                 }
@@ -257,7 +246,7 @@ async fn sse_publish_and_readback(
     let event_id = streams
         .publish(
             outlet_id,
-            &body.agent_id,
+            &body.user_id,
             &body.generation_id,
             "reply",
             &payload,

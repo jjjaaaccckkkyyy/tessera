@@ -36,8 +36,8 @@ import {
 import { TesseraSseClient } from "./stream/sseClient";
 import type { SseFrame } from "./stream/sseParser";
 import type {
-  BotInput,
-  BotRecord,
+  AgentInput,
+  AgentRecord,
   RoutineInput,
   RoutineRecord,
   SseConnectionState,
@@ -56,7 +56,7 @@ export function App() {
 
   const [me, setMe] = useState<WorkspaceMe | null>(null);
   const [displayNameOverride, setDisplayNameOverride] = useState<string | null>(null);
-  const [bots, setBots] = useState<BotRecord[]>([]);
+  const [bots, setBots] = useState<AgentRecord[]>([]);
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
   const [routines, setRoutines] = useState<RoutineRecord[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -77,7 +77,7 @@ export function App() {
   const [reconnectCount, setReconnectCount] = useState(0);
   const [streamError, setStreamError] = useState<string | null>(null);
 
-  // Track globally running botIds across threads for sidebar dots.
+  // Track globally running agentIds across threads for sidebar dots.
   const [globalRunningBots, setGlobalRunningBots] = useState<Set<string>>(() => new Set());
 
   // Layout / drawers / modals
@@ -88,7 +88,7 @@ export function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [botModal, setBotModal] = useState<{
     open: boolean;
-    bot: BotRecord | null;
+    bot: AgentRecord | null;
     initialTab?: "details" | "prompt";
     initialPromptDraft?: string;
     initialPromptError?: string | null;
@@ -105,7 +105,7 @@ export function App() {
   const lastCursorRef = useRef<string>("0-0");
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
-  const botsRef = useRef<BotRecord[]>(bots);
+  const botsRef = useRef<AgentRecord[]>(bots);
   botsRef.current = bots;
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -173,13 +173,13 @@ export function App() {
     try {
       const [meRes, botsRes, threadsRes, routinesRes, tasksRes] = await Promise.all([
         workspaceApi.getMe(),
-        workspaceApi.listBots(),
+        workspaceApi.listAgents(),
         workspaceApi.listThreads(),
         workspaceApi.listRoutines(),
         workspaceApi.listTasks().catch(() => ({ tasks: [] as TaskItem[] })),
       ]);
       setMe(meRes);
-      setBots(botsRes.bots);
+      setBots(botsRes.agents);
       setThreads(threadsRes.threads);
       setRoutines(routinesRes.routines);
       setTasks(tasksRes.tasks);
@@ -281,7 +281,7 @@ export function App() {
           threadId?: string;
           interfaceId?: string;
           systemTask?: string;
-          botId?: string;
+          agentId?: string;
           outcome?: string;
           error?: string | null;
           superseded?: boolean;
@@ -293,19 +293,19 @@ export function App() {
           if (frame.id && /^\d+-\d+$/.test(frame.id)) {
             lastCursorRef.current = frame.id;
           }
-          if (frame.event === "reply" && parsed.botId) {
-            const botId = parsed.botId;
+          if (frame.event === "reply" && parsed.agentId) {
+            const agentId = parsed.agentId;
             setPromptRefreshByBot((prev) => ({
               ...prev,
-              [botId]: (prev[botId] ?? 0) + 1,
+              [agentId]: (prev[agentId] ?? 0) + 1,
             }));
             if (parsed.superseded !== true) {
-              const botName =
-                botsRef.current.find((b) => b.botId === botId)?.name ?? "teammate";
+              const agentName =
+                botsRef.current.find((b) => b.agentId === agentId)?.name ?? "teammate";
               showToast(
                 parsed.outcome === "delivered"
-                  ? `Updated ${botName}'s prompt`
-                  : `Couldn't update ${botName}'s prompt`,
+                  ? `Updated ${agentName}'s prompt`
+                  : `Couldn't update ${agentName}'s prompt`,
               );
             }
           }
@@ -313,20 +313,20 @@ export function App() {
         }
         frameGenId = parsed.generationId;
         frameThreadId = parsed.threadId;
-        if (parsed.botId) {
-          const botId = parsed.botId;
+        if (parsed.agentId) {
+          const agentId = parsed.agentId;
           if (frame.event === "reply") {
             setGlobalRunningBots((prev) => {
-              if (!prev.has(botId)) return prev;
+              if (!prev.has(agentId)) return prev;
               const next = new Set(prev);
-              next.delete(botId);
+              next.delete(agentId);
               return next;
             });
           } else if (frame.event === "plan" || frame.event === "delta" || frame.event === "tool" || frame.event === "reasoning") {
             setGlobalRunningBots((prev) => {
-              if (prev.has(botId)) return prev;
+              if (prev.has(agentId)) return prev;
               const next = new Set(prev);
-              next.add(botId);
+              next.add(agentId);
               return next;
             });
           }
@@ -424,7 +424,7 @@ export function App() {
   const runningBotIds = useMemo(() => {
     const set = new Set(globalRunningBots);
     for (const g of runningGenerations) {
-      if (g.botId) set.add(g.botId);
+      if (g.agentId) set.add(g.agentId);
     }
     return set;
   }, [globalRunningBots, runningGenerations]);
@@ -444,9 +444,9 @@ export function App() {
 
   // Handlers
   const handleSelectBot = useCallback(
-    async (bot: BotRecord) => {
+    async (bot: AgentRecord) => {
       const existing = threads.find(
-        (t) => t.kind === "direct" && t.participantBotIds.includes(bot.botId),
+        (t) => t.kind === "direct" && t.participantAgentIds.includes(bot.agentId),
       );
       if (existing) {
         setActiveThreadId(existing.threadId);
@@ -456,7 +456,7 @@ export function App() {
         const res = await workspaceApi.createThread({
           title: bot.name,
           kind: "direct",
-          participantBotIds: [bot.botId],
+          participantAgentIds: [bot.agentId],
         });
         setThreads((prev) => [res.thread, ...prev]);
         setActiveThreadId(res.thread.threadId);
@@ -469,11 +469,11 @@ export function App() {
 
   const handleSeedBots = useCallback(async () => {
     try {
-      const res = await workspaceApi.seedBots();
-      setBots(res.bots);
+      const res = await workspaceApi.seedAgents();
+      setBots(res.agents);
       showToast(res.seeded ? "Added starter teammates" : "Starter teammates ready");
-      if (res.bots.length > 0 && !activeThreadId) {
-        await handleSelectBot(res.bots[0]);
+      if (res.agents.length > 0 && !activeThreadId) {
+        await handleSelectBot(res.agents[0]);
       }
       await refreshWorkspace();
     } catch (err) {
@@ -483,48 +483,48 @@ export function App() {
 
   const handleSaveBot = useCallback(
     async (
-      input: BotInput,
-      botId?: string,
+      input: AgentInput,
+      agentId?: string,
       initialPrompt?: string,
     ): Promise<boolean | void> => {
-      if (botId) {
-        const res = await workspaceApi.updateBot(botId, input);
-        setBots((prev) => prev.map((b) => (b.botId === botId ? res.bot : b)));
-        showToast(`Updated ${res.bot.name}`);
+      if (agentId) {
+        const res = await workspaceApi.updateAgent(agentId, input);
+        setBots((prev) => prev.map((b) => (b.agentId === agentId ? res.agent : b)));
+        showToast(`Updated ${res.agent.name}`);
       } else {
-        const res = await workspaceApi.createBot(input);
-        setBots((prev) => [...prev, res.bot]);
-        void handleSelectBot(res.bot);
+        const res = await workspaceApi.createAgent(input);
+        setBots((prev) => [...prev, res.agent]);
+        void handleSelectBot(res.agent);
         if (initialPrompt && initialPrompt.trim().length > 0) {
           try {
-            await workspaceApi.updateBotPrompt(res.bot.botId, {
+            await workspaceApi.updateAgentPrompt(res.agent.agentId, {
               body: initialPrompt,
               expectedRevision: 0,
             });
           } catch (err) {
             const msg =
               err instanceof Error ? err.message : "Failed to save initial prompt.";
-            showToast(`Created ${res.bot.name}, prompt save failed`);
+            showToast(`Created ${res.agent.name}, prompt save failed`);
             setBotModal({
               open: true,
-              bot: res.bot,
+              bot: res.agent,
               initialTab: "prompt",
               initialPromptDraft: initialPrompt,
-              initialPromptError: `Created ${res.bot.name}, but saving the initial prompt failed: ${msg}`,
+              initialPromptError: `Created ${res.agent.name}, but saving the initial prompt failed: ${msg}`,
             });
             return false;
           }
         }
-        showToast(`Created ${res.bot.name}`);
+        showToast(`Created ${res.agent.name}`);
       }
     },
     [handleSelectBot, showToast],
   );
 
   const handleDeleteBot = useCallback(
-    async (botId: string) => {
-      await workspaceApi.deleteBot(botId);
-      setBots((prev) => prev.filter((b) => b.botId !== botId));
+    async (agentId: string) => {
+      await workspaceApi.deleteAgent(agentId);
+      setBots((prev) => prev.filter((b) => b.agentId !== agentId));
       await refreshWorkspace();
       showToast("Teammate removed");
     },
@@ -622,7 +622,7 @@ export function App() {
 
       const primaryBot =
         activeThread.kind === "direct"
-          ? bots.find((b) => b.botId === activeThread.participantBotIds[0])
+          ? bots.find((b) => b.agentId === activeThread.participantAgentIds[0])
           : undefined;
 
       setThreadError(null);
@@ -634,9 +634,9 @@ export function App() {
           generationId: clientGenId,
           threadId: activeThread.threadId,
           text,
-          botId: primaryBot?.botId ?? null,
-          botHandle: primaryBot?.handle ?? null,
-          botName: primaryBot?.name ?? null,
+          agentId: primaryBot?.agentId ?? null,
+          agentHandle: primaryBot?.handle ?? null,
+          agentName: primaryBot?.name ?? null,
           createdAtMs: Date.now(),
         }),
       );
@@ -644,7 +644,7 @@ export function App() {
       try {
         const res = await workspaceApi.sendMessage(activeThread.threadId, {
           prompt: text,
-          botId: primaryBot?.botId,
+          agentId: primaryBot?.agentId,
           generationId: clientGenId,
           reportPlan: true,
         });
@@ -809,7 +809,7 @@ export function App() {
 
     for (const bot of bots) {
       items.push({
-        id: `bot-${bot.botId}`,
+        id: `bot-${bot.agentId}`,
         group: "Teammates",
         label: bot.name,
         hint: `@${bot.handle}`,
@@ -821,7 +821,7 @@ export function App() {
         id: `grp-${thread.threadId}`,
         group: "Group Chats",
         label: thread.title,
-        hint: `${thread.participantBotIds.length} bots`,
+        hint: `${thread.participantAgentIds.length} bots`,
         onSelect: () => setActiveThreadId(thread.threadId),
       });
     }
@@ -946,7 +946,7 @@ export function App() {
 
       {botModal.open && (
         <BotFormModal
-          key={botModal.bot?.botId ?? "new"}
+          key={botModal.bot?.agentId ?? "new"}
           bot={botModal.bot}
           existingBots={bots}
           me={me}
@@ -954,7 +954,7 @@ export function App() {
           initialPromptDraft={botModal.initialPromptDraft}
           initialPromptError={botModal.initialPromptError}
           promptRefreshToken={
-            botModal.bot ? (promptRefreshByBot[botModal.bot.botId] ?? 0) : 0
+            botModal.bot ? (promptRefreshByBot[botModal.bot.agentId] ?? 0) : 0
           }
           onSave={handleSaveBot}
           onDelete={botModal.bot ? handleDeleteBot : undefined}
@@ -974,7 +974,7 @@ export function App() {
         <RoutineFormModal
           bots={bots}
           threads={threads}
-          defaultBotId={activeThread?.participantBotIds[0]}
+          defaultBotId={activeThread?.participantAgentIds[0]}
           defaultThreadId={activeThread?.threadId}
           onCreate={handleCreateRoutine}
           onClose={() => setRoutineModalOpen(false)}
@@ -983,7 +983,7 @@ export function App() {
 
       {profileModalOpen && (
         <ProfileModal
-          initialName={displayNameOverride || me?.agentName || ""}
+          initialName={displayNameOverride || me?.userName || ""}
           onSave={handleUpdateProfile}
           onRevokeAllSessions={handleRevokeAllSessions}
           onClose={() => setProfileModalOpen(false)}

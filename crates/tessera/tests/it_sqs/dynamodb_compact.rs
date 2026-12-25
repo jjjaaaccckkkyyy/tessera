@@ -117,8 +117,8 @@ impl Harness {
     fn envelope(&self, generation_id: &str, text: &str, model: &str) -> Envelope {
         let wire = json!({
             "v": 1,
-            "agentId": self.agent,
-            "agentName": "Atlas",
+            "userId": self.agent,
+            "userName": "Atlas",
             "interfaceId": self.interface,
             "prompt": text,
             "generationId": generation_id,
@@ -309,11 +309,11 @@ async fn compaction_keeps_the_cap_with_a_covering_summary() {
     }
 
     let attempt = tracer.begin_attempt(&AttemptStart {
-        agent_id: &h.agent,
+        user_id: &h.agent,
         session_id: tessera::envelope::DEFAULT_SESSION_ID,
         interface_id: &h.interface,
         outlet_service: "sse",
-        agent_name: Some("Atlas"),
+        user_name: Some("Atlas"),
         generation_id: "msg-cap",
         prompt: "one more",
         ambient: None,

@@ -1,12 +1,12 @@
 # DynamoDB context store
 
-`crates/tessera-store/src/context.rs` stores server-owned Agent context in DynamoDB keyed by `agentId` plus `sessionId` (ADR-0001, ADR-0008, ADR-0011).
+`crates/tessera-store/src/context.rs` stores server-owned Agent context in DynamoDB keyed by `userId` plus `sessionId` (ADR-0001, ADR-0008, ADR-0011).
 
 ## Table schema
 
 `ensure_context_table` provisions a pay-per-request table `(pk: S, sk: S)` with DynamoDB Time to Live enabled on `expires_at`.
 
-Each session partition (`pk = keys.context(agent_id, session_id)`) contains two item types:
+Each session partition (`pk = keys.context(user_id, session_id)`) contains two item types:
 
 1. `sk = "META"`:
    - `summary: S` holds the compaction-written summary string (`""` before first compaction).

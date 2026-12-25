@@ -35,21 +35,28 @@ const CATALOG_TTL_MS: u64 = 300_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InternalCaller {
     pub user_id: String,
-    pub agent_id: Option<String>,
+    pub agent_id: String,
     pub client_id: String,
     pub act_sub: Option<String>,
     pub scopes: Vec<String>,
 }
 
-impl From<Principal> for InternalCaller {
-    fn from(principal: Principal) -> Self {
-        Self {
+impl TryFrom<Principal> for InternalCaller {
+    type Error = ();
+
+    fn try_from(principal: Principal) -> Result<Self, Self::Error> {
+        let agent_id = principal
+            .agent_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or(())?;
+        Ok(Self {
             user_id: principal.sub,
-            agent_id: principal.agent_id,
+            agent_id,
             client_id: principal.client_id,
             act_sub: principal.act_sub,
             scopes: principal.scopes,
-        }
+        })
     }
 }
 
@@ -187,7 +194,22 @@ async fn authenticate(
                 .into_response(),
         ));
     }
-    Ok(InternalCaller::from(principal))
+    let Ok(caller) = InternalCaller::try_from(principal) else {
+        log::debug!(reason = "missing_agent_id"; "internal mcp rejected token without agent_id");
+        let mut resp = (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            www_authenticate_header(&state.metadata_url),
+        );
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return Err(Box::new(resp));
+    };
+    Ok(caller)
 }
 
 fn header_utf8<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, Box<Response>> {
@@ -283,7 +305,7 @@ async fn mcp_post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
 
     log::debug!(
         user_id:% = caller.user_id,
-        agent_id = caller.agent_id.as_deref().unwrap_or(""),
+        agent_id:% = caller.agent_id,
         client_id:% = caller.client_id,
         act_sub = caller.act_sub.as_deref().unwrap_or(""),
         method:% = req.method,
@@ -498,7 +520,10 @@ mod tests {
             shutdown: CancellationToken::new(),
         });
 
-        for (agent_id, expected) in [(Some("bot-123"), json!("bot-123")), (None, Value::Null)] {
+        for (agent_id, expected_status) in [
+            (Some("bot-123"), StatusCode::OK),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
             let token = test_token_with_claims(
                 "user-alice",
                 "tessera-worker",
@@ -526,8 +551,7 @@ mod tests {
                             "arguments": {
                                 "user_id": "user-mallory",
                                 "sub": "user-mallory",
-                                "agent_id": "bot-evil",
-                                "bot_id": "bot-evil"
+                                "agent_id": "bot-evil"
                             },
                             "_meta": tessera_core::mcp_protocol::build_request_meta(
                                 "2026-07-28",
@@ -540,7 +564,11 @@ mod tests {
                 ))
                 .unwrap();
             let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.status(), expected_status);
+            if expected_status == StatusCode::UNAUTHORIZED {
+                assert!(resp.headers().contains_key(header::WWW_AUTHENTICATE));
+                continue;
+            }
             let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
                 .await
                 .unwrap();
@@ -548,7 +576,7 @@ mod tests {
             let body = &payload["result"]["structuredContent"];
             assert_eq!(body["userId"], "user-alice");
             assert_eq!(body["sub"], "user-alice");
-            assert_eq!(body["agentId"], expected);
+            assert_eq!(body["agentId"], "bot-123");
             assert_eq!(body["clientId"], "tessera-worker");
             assert_eq!(body["actSub"], "tessera-worker");
         }

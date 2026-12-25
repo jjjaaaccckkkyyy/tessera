@@ -12,13 +12,14 @@ import {
   Wrench,
 } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
-import type { BotRecord } from "../types/api";
+import type { AgentRecord } from "../types/api";
 import { formatTime } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
 import {
   PLAN_TICKER_INTERVAL_MS,
   clampTickerIndex,
-  deriveThinkingLines,
+  deriveTickerLines,
+  deriveToolLines,
   nextTickerIndex,
   type ThinkingLine,
   type ThinkingLineKind,
@@ -392,7 +393,7 @@ function SafeMarkdown({ text, streaming = false }: { text: string; streaming?: b
 
 interface MessageBubbleProps {
   bubble: ThreadBubble;
-  bot?: BotRecord;
+  bot?: AgentRecord;
   selected?: boolean;
   onSelect?: () => void;
 }
@@ -427,7 +428,7 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
     );
   }
 
-  const displayName = bot?.name || bubble.botName || (bubble.botHandle ? `@${bubble.botHandle}` : "Assistant");
+  const displayName = bot?.name || bubble.agentName || (bubble.agentHandle ? `@${bubble.agentHandle}` : "Assistant");
   const color = bot?.avatarColor || "#3C8CE7";
   const isRunning = bubble.status === "running" || bubble.status === "queued";
   const isFailed = bubble.status === "failed";
@@ -442,13 +443,14 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
     }
   };
 
-  const thinkingLines = deriveThinkingLines(bubble);
-  const showPlanTicker = isRunning && !bubble.text && thinkingLines.length > 0;
-  const hasDetails = Boolean(bubble.reasoning) || thinkingLines.length > 0;
+  const tickerLines = deriveTickerLines(bubble);
+  const toolLines = deriveToolLines(bubble);
+  const showPlanTicker = isRunning && !bubble.text && tickerLines.length > 0;
+  const hasDetails = Boolean(bubble.reasoning) || toolLines.length > 0;
   const showDetailsToggle = hasDetails;
   const summaryLabel =
-    thinkingLines.length > 0
-      ? `${thinkingLines.length} ${thinkingLines.length === 1 ? "step" : "steps"}`
+    toolLines.length > 0
+      ? `${toolLines.length} ${toolLines.length === 1 ? "tool" : "tools"}`
       : bubble.reasoning
         ? "Thinking"
         : "";
@@ -521,9 +523,9 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
               color: "var(--text-secondary)",
             }}
           >
-            {thinkingLines.length > 0 && (
+            {toolLines.length > 0 && (
               <ul className="m-0 list-none space-y-1.5 p-0">
-                {thinkingLines.map((line) => (
+                {toolLines.map((line) => (
                   <li key={line.id} className="flex items-start gap-2 text-[13px] leading-snug">
                     <span
                       className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border"
@@ -553,7 +555,7 @@ export function MessageBubble({ bubble, bot, selected = false, onSelect }: Messa
           </div>
         )}
 
-        {showPlanTicker && <PlanTicker lines={thinkingLines} />}
+        {showPlanTicker && <PlanTicker lines={tickerLines} />}
 
         {!isFailed && !showPlanTicker && (
           <div

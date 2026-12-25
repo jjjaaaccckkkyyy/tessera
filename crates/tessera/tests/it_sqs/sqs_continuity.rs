@@ -29,8 +29,8 @@ fn id(tag: &str) -> String {
 fn envelope_with_session(generation_id: &str, text: &str, session_id: Option<&str>) -> Value {
     let mut wire = json!({
         "v": 1,
-        "agentId": "agent-it",
-        "agentName": "Atlas",
+        "userId": "agent-it",
+        "userName": "Atlas",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
         "prompt": text,

@@ -408,7 +408,7 @@ enum DurableBackend {
 /// DynamoDB context table `(pk: S, sk: S)` with zero extra tables.
 ///
 /// Keys:
-/// - `pk = "{prefix}usage:{agent_id}"`
+/// - `pk = "{prefix}usage:{user_id}"`
 /// - `sk = "{generation_id}#{kind}"`
 #[derive(Clone)]
 pub struct DurableUsageStore {
@@ -434,8 +434,8 @@ impl DurableUsageStore {
         }
     }
 
-    fn pk(&self, agent_id: &str) -> String {
-        format!("{}usage:{agent_id}", self.keys.prefix())
+    fn pk(&self, user_id: &str) -> String {
+        format!("{}usage:{user_id}", self.keys.prefix())
     }
 
     fn sk(generation_id: &str, kind: UsageRecordKind) -> String {
@@ -443,7 +443,7 @@ impl DurableUsageStore {
     }
 
     pub async fn put(&self, record: &UsageRecord) -> Result<(), DurableUsageError> {
-        let pk = self.pk(&record.agent_id);
+        let pk = self.pk(&record.user_id);
         let sk = Self::sk(&record.generation_id, record.kind);
         match &self.backend {
             DurableBackend::Memory(mem) => {
@@ -473,11 +473,11 @@ impl DurableUsageStore {
 
     pub async fn get(
         &self,
-        agent_id: &str,
+        user_id: &str,
         generation_id: &str,
         kind: UsageRecordKind,
     ) -> Result<Option<UsageRecord>, DurableUsageError> {
-        let pk = self.pk(agent_id);
+        let pk = self.pk(user_id);
         let sk = Self::sk(generation_id, kind);
         match &self.backend {
             DurableBackend::Memory(mem) => Ok(mem
@@ -511,9 +511,9 @@ impl DurableUsageStore {
     /// List all usage records for one agent, newest first.
     pub async fn list_for_agent(
         &self,
-        agent_id: &str,
+        user_id: &str,
     ) -> Result<Vec<UsageRecord>, DurableUsageError> {
-        let pk = self.pk(agent_id);
+        let pk = self.pk(user_id);
         let mut items = match &self.backend {
             DurableBackend::Memory(mem) => mem
                 .lock()
@@ -568,14 +568,14 @@ mod tests {
     use tessera_core::types::CostDetails;
 
     fn sample_record(
-        agent_id: &str,
+        user_id: &str,
         generation_id: &str,
         kind: UsageRecordKind,
         recorded_at_ms: u64,
         cost_usd: f64,
     ) -> UsageRecord {
         UsageRecord {
-            agent_id: agent_id.into(),
+            user_id: user_id.into(),
             session_id: "thr-1".into(),
             generation_id: generation_id.into(),
             kind,

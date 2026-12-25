@@ -8,18 +8,19 @@
 //! # Lifecycle and invariants
 //!
 //! - **Registration & object-level ownership**: [`Streams::register`] creates
-//!   a random opaque `outletId` bound to `(agent_id, sub, client_id)`. Both
+//!   a random opaque `outletId` bound to `(user_id, sub, client_id)`. Both
 //!   [`Streams::authorized`] (when returning `true`) and [`Streams::agent`]
 //!   (when returning `Some`) as well as successful [`Streams::publish`] calls
 //!   refresh the registration TTL. Unauthorized probes never refresh TTLs.
 //! - **Cross-agent isolation**: [`Streams::publish`] rejects any call whose
-//!   `agent_id` does not match the registered owner of `id`, preventing
+//!   `user_id` does not match the registered owner of `id`, preventing
 //!   cross-agent event delivery.
-//! - **Atomic idempotent publication**: `"reply"` is terminal and idempotent
-//!   per `(id, generation_id)` — concurrent or retried publications return the
-//!   original event ID without appending a duplicate event, and subsequent
-//!   `"plan"` publications for that `generation_id` are rejected. `"plan"` events
-//!   are transient and may be published multiple times per `generation_id`.
+//! - **Atomic idempotent publication**: `"reply"` is the sole durable stream
+//!   event kind and is terminal and idempotent per `(id, generation_id)` —
+//!   concurrent or retried publications return the original event ID without
+//!   appending a duplicate event. Ephemeral `"plan"`, `"delta"`, `"reasoning"`,
+//!   and `"tool"` events travel exclusively over live Pub/Sub via
+//!   [`LiveSignal::Delta`].
 //! - **Exact rolling 24h retention**: Both backends enforce an exact rolling
 //!   24-hour (`86_400s`) event retention window even on active streams whose
 //!   key TTL is continuously refreshed. Redis trims via `XADD ... MINID =` on
@@ -58,7 +59,7 @@ pub const DEFAULT_READ_LIMIT: usize = 100;
 pub struct Event {
     /// Canonical Redis stream event ID (`"<ms>-<seq>"`).
     pub id: String,
-    /// Event kind (`"plan"` or `"reply"`).
+    /// Event kind (`"reply"`).
     pub kind: String,
     /// JSON event payload.
     pub payload: Value,
@@ -66,10 +67,10 @@ pub struct Event {
 
 /// Real-time notification emitted on an outlet's live channel.
 ///
-/// Durable `"plan"` and `"reply"` events emit [`LiveSignal::DurableWake`] so
-/// SSE consumers immediately read from the 24-hour replay stream without polling.
-/// Ephemeral agent tokens and status chunks travel as [`LiveSignal::Delta`]
-/// without bloating 24-hour stream retention.
+/// Durable `"reply"` events emit [`LiveSignal::DurableWake`] so SSE consumers
+/// immediately read from the 24-hour replay stream without polling.
+/// Ephemeral agent tokens, status chunks, and pre-output `"plan"` ticker lines
+/// travel as [`LiveSignal::Delta`] without bloating 24-hour stream retention.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum LiveSignal {
@@ -173,11 +174,11 @@ impl LiveSubscription {
 pub enum TransportError {
     /// The outlet `id` does not exist or its registration expired.
     StreamNotFound,
-    /// The outlet `id` belongs to a different `agent_id`.
+    /// The outlet `id` belongs to a different `user_id`.
     AgentMismatch,
     /// A terminal `"reply"` event was already published for this `generation_id`.
     ReplyAlreadyPublished,
-    /// Event `kind` was neither `"plan"` nor `"reply"`.
+    /// Event `kind` was not `"reply"`.
     InvalidKind { kind: String },
     /// Cursor `after` was neither `"0-0"` nor a canonical `<ms>-<seq>` ID.
     InvalidStreamId { id: String },
@@ -194,10 +195,7 @@ impl fmt::Display for TransportError {
                 write!(f, "terminal reply already published for generation_id")
             }
             Self::InvalidKind { kind } => {
-                write!(
-                    f,
-                    "invalid event kind {kind:?}; expected \"plan\" or \"reply\""
-                )
+                write!(f, "invalid event kind {kind:?}; expected \"reply\"")
             }
             Self::InvalidStreamId { id } => {
                 write!(f, "invalid stream id {id:?}; expected canonical <ms>-<seq>")
@@ -211,14 +209,12 @@ impl std::error::Error for TransportError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventKind {
-    Plan,
     Reply,
 }
 
 impl EventKind {
     pub(crate) fn parse(raw: &str) -> Result<Self, TransportError> {
         match raw {
-            "plan" => Ok(Self::Plan),
             "reply" => Ok(Self::Reply),
             _ => Err(TransportError::InvalidKind {
                 kind: raw.to_owned(),
@@ -228,7 +224,6 @@ impl EventKind {
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Plan => "plan",
             Self::Reply => "reply",
         }
     }
@@ -318,7 +313,7 @@ impl Config {
 /// checks or TTL writes on every token.
 ///
 /// Obtained from [`Streams::open_delta_publisher`], which verifies outlet
-/// registration and owning `agent_id` once at open time.
+/// registration and owning `user_id` once at open time.
 #[derive(Clone)]
 pub struct DeltaPublisher {
     backend: DeltaPublisherBackend,
@@ -343,7 +338,7 @@ impl fmt::Debug for DeltaPublisher {
 }
 
 impl DeltaPublisher {
-    /// Publishes an ephemeral live delta (`"delta"`, `"reasoning"`, or `"tool"`)
+    /// Publishes an ephemeral live delta (`"delta"`, `"reasoning"`, `"tool"`, or `"plan"`)
     /// to connected SSE listeners without writing to the 24-hour replay stream.
     ///
     /// Empty `text` is ignored as a no-op after validating `generation_id` and `kind`.
@@ -488,94 +483,94 @@ impl Streams {
         Ok(self)
     }
 
-    /// Registers a new SSE outlet bound to `(agent_id, sub, client_id)` and
+    /// Registers a new SSE outlet bound to `(user_id, sub, client_id)` and
     /// returns its random opaque `outletId`.
     pub async fn register(
         &self,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
     ) -> anyhow::Result<String> {
-        validate_registration_owner(agent_id, sub, client_id)?;
+        validate_registration_owner(user_id, sub, client_id)?;
         let id = match &self.backend {
-            Backend::Redis(r) => r.register(agent_id, sub, client_id, self.config).await?,
-            Backend::Memory(m) => m.register(agent_id, sub, client_id, self.config)?,
+            Backend::Redis(r) => r.register(user_id, sub, client_id, self.config).await?,
+            Backend::Memory(m) => m.register(user_id, sub, client_id, self.config)?,
         };
-        log::debug!(outlet_id:% = id, agent_id, subject = sub, client_id; "outlet registered");
+        log::debug!(outlet_id:% = id, user_id, subject = sub, client_id; "outlet registered");
         Ok(id)
     }
 
     /// Idempotently resolves or provisions the canonical per-agent SSE outlet
-    /// bound to `(agent_id, sub, client_id)`.
+    /// bound to `(user_id, sub, client_id)`.
     ///
-    /// Calling this repeatedly for the same `(agent_id, sub, client_id)` returns
+    /// Calling this repeatedly for the same `(user_id, sub, client_id)` returns
     /// the exact same `outletId` and refreshes the registration TTL so clients
     /// can reconnect across generations and token expiries. Expired
     /// registrations allocate a fresh `outletId`.
-    pub async fn ensure_for_agent(
+    pub async fn ensure_for_user(
         &self,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
     ) -> anyhow::Result<String> {
-        validate_registration_owner(agent_id, sub, client_id)?;
-        let binding_hash = agent_outlet_hash(agent_id, sub, client_id);
+        validate_registration_owner(user_id, sub, client_id)?;
+        let binding_hash = agent_outlet_hash(user_id, sub, client_id);
         let id = match &self.backend {
             Backend::Redis(r) => {
-                r.ensure_for_agent(&binding_hash, agent_id, sub, client_id, self.config)
+                r.ensure_for_user(&binding_hash, user_id, sub, client_id, self.config)
                     .await?
             }
             Backend::Memory(m) => {
-                m.ensure_for_agent(&binding_hash, agent_id, sub, client_id, self.config)?
+                m.ensure_for_user(&binding_hash, user_id, sub, client_id, self.config)?
             }
         };
-        log::debug!(outlet_id:% = id, agent_id, subject = sub, client_id; "outlet ensured for agent");
+        log::debug!(outlet_id:% = id, user_id, subject = sub, client_id; "outlet ensured for agent");
         Ok(id)
     }
 
     /// Idempotently resolves or provisions a default SSE outlet for
-    /// `(agent_id, sub, client_id, generation_id)`.
+    /// `(user_id, sub, client_id, generation_id)`.
     ///
     /// Calling this twice for the same owner and `generation_id` returns the
     /// exact same `outletId` so duplicate intake retries never orphan an SSE stream.
     pub async fn ensure_for_generation(
         &self,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         generation_id: &str,
     ) -> anyhow::Result<String> {
-        if agent_id.is_empty() || generation_id.is_empty() {
+        if user_id.is_empty() || generation_id.is_empty() {
             return Err(TransportError::InvalidInput {
-                message: "agent_id and generation_id must not be empty".into(),
+                message: "user_id and generation_id must not be empty".into(),
             }
             .into());
         }
-        let binding_hash = generation_outlet_hash(agent_id, sub, client_id, generation_id);
+        let binding_hash = generation_outlet_hash(user_id, sub, client_id, generation_id);
         let id = match &self.backend {
             Backend::Redis(r) => {
-                r.ensure_for_generation(&binding_hash, agent_id, sub, client_id, self.config)
+                r.ensure_for_generation(&binding_hash, user_id, sub, client_id, self.config)
                     .await?
             }
             Backend::Memory(m) => {
-                m.ensure_for_generation(&binding_hash, agent_id, sub, client_id, self.config)?
+                m.ensure_for_generation(&binding_hash, user_id, sub, client_id, self.config)?
             }
         };
-        log::debug!(outlet_id:% = id, agent_id, generation_id, subject = sub, client_id; "outlet ensured for generation");
+        log::debug!(outlet_id:% = id, user_id, generation_id, subject = sub, client_id; "outlet ensured for generation");
         Ok(id)
     }
 
-    /// Verifies that `id` is registered to `agent_id` once and returns a lean
+    /// Verifies that `id` is registered to `user_id` once and returns a lean
     /// [`DeltaPublisher`] that emits ephemeral deltas without per-token
     /// ownership checks or TTL refreshes.
     pub async fn open_delta_publisher(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
     ) -> anyhow::Result<DeltaPublisher> {
-        validate_stream_target(id, agent_id)?;
+        validate_stream_target(id, user_id)?;
         match self.registered_agent(id).await? {
-            Some(owner) if owner == agent_id => {}
+            Some(owner) if owner == user_id => {}
             Some(_) => return Err(TransportError::AgentMismatch.into()),
             None => return Err(TransportError::StreamNotFound.into()),
         }
@@ -583,22 +578,22 @@ impl Streams {
             Backend::Redis(r) => DeltaPublisherBackend::Redis(r.delta_publisher(id)),
             Backend::Memory(m) => DeltaPublisherBackend::Memory(m.delta_publisher(id)),
         };
-        log::debug!(outlet_id = id, agent_id; "outlet delta publisher opened");
+        log::debug!(outlet_id = id, user_id; "outlet delta publisher opened");
         Ok(DeltaPublisher { backend })
     }
 
-    /// Publishes an ephemeral live agent delta (`"delta"`, `"reasoning"`, or
-    /// `"tool"`) to connected SSE listeners without writing to the 24-hour
-    /// replay stream.
+    /// Publishes an ephemeral live agent delta (`"delta"`, `"reasoning"`,
+    /// `"tool"`, or `"plan"`) to connected SSE listeners without writing to
+    /// the 24-hour replay stream.
     pub async fn publish_delta(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
         generation_id: &str,
         kind: &str,
         text: &str,
     ) -> anyhow::Result<()> {
-        if id.is_empty() || agent_id.is_empty() || generation_id.is_empty() || text.is_empty() {
+        if id.is_empty() || user_id.is_empty() || generation_id.is_empty() || text.is_empty() {
             return Ok(());
         }
         let bytes = text.len();
@@ -608,12 +603,12 @@ impl Streams {
             text: text.to_owned(),
         };
         let res = match &self.backend {
-            Backend::Redis(r) => r.publish_delta(id, agent_id, &signal, self.config).await,
-            Backend::Memory(m) => m.publish_delta(id, agent_id, signal, self.config),
+            Backend::Redis(r) => r.publish_delta(id, user_id, &signal, self.config).await,
+            Backend::Memory(m) => m.publish_delta(id, user_id, signal, self.config),
         };
         log::trace!(
             outlet_id = id,
-            agent_id,
+            user_id,
             generation_id,
             kind,
             bytes,
@@ -637,29 +632,29 @@ impl Streams {
         Ok(sub)
     }
 
-    /// Returns `true` iff `id` is a live registration matching `(agent_id, sub, client_id)`.
+    /// Returns `true` iff `id` is a live registration matching `(user_id, sub, client_id)`.
     ///
     /// Refreshes the registration TTL only when returning `true`.
     pub async fn authorized(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
     ) -> anyhow::Result<bool> {
-        if id.is_empty() || agent_id.is_empty() {
+        if id.is_empty() || user_id.is_empty() {
             return Ok(false);
         }
         let allowed = match &self.backend {
             Backend::Redis(r) => {
-                r.authorized(id, agent_id, sub, client_id, self.config)
+                r.authorized(id, user_id, sub, client_id, self.config)
                     .await?
             }
-            Backend::Memory(m) => m.authorized(id, agent_id, sub, client_id, self.config)?,
+            Backend::Memory(m) => m.authorized(id, user_id, sub, client_id, self.config)?,
         };
         log::debug!(
             outlet_id = id,
-            agent_id,
+            user_id,
             subject = sub,
             client_id,
             allowed;
@@ -668,7 +663,7 @@ impl Streams {
         Ok(allowed)
     }
 
-    /// Looks up the registered `agent_id` for `id` when `(sub, client_id)` matches.
+    /// Looks up the registered `user_id` for `id` when `(sub, client_id)` matches.
     ///
     /// Refreshes the registration TTL only when returning `Some`.
     pub async fn agent(
@@ -694,7 +689,7 @@ impl Streams {
         Ok(agent)
     }
 
-    /// Looks up the registered `agent_id` for `id` without caller `(sub, client_id)`
+    /// Looks up the registered `user_id` for `id` without caller `(sub, client_id)`
     /// scoping (used by workers verifying an already-admitted stream exists and
     /// belongs to the envelope's agent).
     pub async fn registered_agent(&self, id: &str) -> anyhow::Result<Option<String>> {
@@ -711,23 +706,21 @@ impl Streams {
     /// Redis event ID (`"<ms>-<seq>"`).
     ///
     /// Rejects unregistered/expired outlets (`StreamNotFound`), cross-agent
-    /// deliveries (`AgentMismatch`), unknown event kinds (`InvalidKind`), and
-    /// `"plan"` events arriving after a terminal `"reply"` for the same
-    /// `generation_id` (`ReplyAlreadyPublished`). Retrying `"reply"` with the same
-    /// `(id, generation_id)` returns the original event ID idempotently without
-    /// appending a duplicate event.
+    /// deliveries (`AgentMismatch`), and unknown event kinds (`InvalidKind`).
+    /// Retrying `"reply"` with the same `(id, generation_id)` returns the
+    /// original event ID idempotently without appending a duplicate event.
     ///
     /// Refreshes the registration TTL and trims events older than the rolling
     /// retention window.
     pub async fn publish(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
         generation_id: &str,
         kind: &str,
         payload: &Value,
     ) -> anyhow::Result<String> {
-        validate_stream_target(id, agent_id)?;
+        validate_stream_target(id, user_id)?;
         if generation_id.is_empty() {
             return Err(TransportError::InvalidInput {
                 message: "generation_id must not be empty".into(),
@@ -739,7 +732,7 @@ impl Streams {
             Backend::Redis(r) => {
                 r.publish(
                     id,
-                    agent_id,
+                    user_id,
                     generation_id,
                     parsed_kind,
                     payload,
@@ -749,7 +742,7 @@ impl Streams {
             }
             Backend::Memory(m) => m.publish(
                 id,
-                agent_id,
+                user_id,
                 generation_id,
                 parsed_kind,
                 payload,
@@ -758,10 +751,10 @@ impl Streams {
         };
         match &res {
             Ok(event_id) => {
-                log::debug!(outlet_id = id, agent_id, generation_id, kind, event_id:% = event_id; "outlet event published");
+                log::debug!(outlet_id = id, user_id, generation_id, kind, event_id:% = event_id; "outlet event published");
             }
             Err(error) => {
-                log::debug!(outlet_id = id, agent_id, generation_id, kind, error:%; "outlet event publish failed");
+                log::debug!(outlet_id = id, user_id, generation_id, kind, error:%; "outlet event publish failed");
             }
         }
         res
@@ -792,13 +785,13 @@ impl Streams {
     }
 }
 
-fn validate_stream_target(id: &str, agent_id: &str) -> anyhow::Result<()> {
+fn validate_stream_target(id: &str, user_id: &str) -> anyhow::Result<()> {
     if id.is_empty() {
         return Err(TransportError::StreamNotFound.into());
     }
-    if agent_id.is_empty() {
+    if user_id.is_empty() {
         return Err(TransportError::InvalidInput {
-            message: "agent_id must not be empty".into(),
+            message: "user_id must not be empty".into(),
         }
         .into());
     }
@@ -807,19 +800,19 @@ fn validate_stream_target(id: &str, agent_id: &str) -> anyhow::Result<()> {
 
 fn validate_delta_kind(kind: &str) -> Result<(), TransportError> {
     match kind {
-        "delta" | "reasoning" | "tool" => Ok(()),
+        "delta" | "reasoning" | "tool" | "plan" => Ok(()),
         _ => Err(TransportError::InvalidInput {
             message: format!(
-                "invalid delta kind {kind:?}; expected \"delta\", \"reasoning\", or \"tool\""
+                "invalid delta kind {kind:?}; expected \"delta\", \"reasoning\", \"tool\", or \"plan\""
             ),
         }),
     }
 }
 
-fn validate_registration_owner(agent_id: &str, sub: &str, client_id: &str) -> anyhow::Result<()> {
-    if agent_id.is_empty() {
+fn validate_registration_owner(user_id: &str, sub: &str, client_id: &str) -> anyhow::Result<()> {
+    if user_id.is_empty() {
         return Err(TransportError::InvalidInput {
-            message: "agent_id must not be empty".into(),
+            message: "user_id must not be empty".into(),
         }
         .into());
     }
@@ -836,9 +829,9 @@ pub(crate) fn new_outlet_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
-pub(crate) fn agent_outlet_hash(agent_id: &str, sub: &str, client_id: &str) -> String {
+pub(crate) fn agent_outlet_hash(user_id: &str, sub: &str, client_id: &str) -> String {
     let mut hasher = Sha256::new();
-    for part in ["agent", agent_id, sub, client_id] {
+    for part in ["agent", user_id, sub, client_id] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
     }
@@ -846,13 +839,13 @@ pub(crate) fn agent_outlet_hash(agent_id: &str, sub: &str, client_id: &str) -> S
 }
 
 pub(crate) fn generation_outlet_hash(
-    agent_id: &str,
+    user_id: &str,
     sub: &str,
     client_id: &str,
     generation_id: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    for part in [sub, client_id, agent_id, generation_id] {
+    for part in [sub, client_id, user_id, generation_id] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
     }
@@ -912,14 +905,14 @@ mod tests {
             .await
             .unwrap();
         let e1 = streams
-            .publish(&id, "agent-1", "m1", "plan", &json!({"step": 1}))
+            .publish(&id, "agent-1", "m1", "reply", &json!({"step": 1}))
             .await
             .unwrap();
 
         // Advance 12h and publish another event to keep the stream active.
         clock.store(t0 + 12 * 3_600_000, Ordering::SeqCst);
         let e2 = streams
-            .publish(&id, "agent-1", "m2", "plan", &json!({"step": 2}))
+            .publish(&id, "agent-1", "m2", "reply", &json!({"step": 2}))
             .await
             .unwrap();
 
@@ -942,7 +935,7 @@ mod tests {
 
         // Active publish at t0 + 24h + 1ms trims e1 physically and keeps e2 + e3.
         let e3 = streams
-            .publish(&id, "agent-1", "m2", "reply", &json!({"done": true}))
+            .publish(&id, "agent-1", "m3", "reply", &json!({"done": true}))
             .await
             .unwrap();
         let after_publish = streams.read(&id, "0-0").await.unwrap();
@@ -1033,7 +1026,7 @@ mod tests {
                 .is_none()
         );
         let err = streams
-            .publish(&id, "agent-1", "m2", "plan", &json!({}))
+            .publish(&id, "agent-1", "m2", "reply", &json!({}))
             .await
             .unwrap_err();
         assert_eq!(
@@ -1088,7 +1081,7 @@ mod tests {
         let streams = Streams::memory_with_clock(clock_fn);
 
         let id1 = streams
-            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .ensure_for_user("agent-1", "sub-1", "client-1")
             .await
             .unwrap();
         assert!(!id1.is_empty());
@@ -1099,7 +1092,7 @@ mod tests {
         // Advance 20h and call again: same outlet_id, TTL refreshed to t0 + 44h.
         clock.store(t0 + 20 * 3_600_000, Ordering::SeqCst);
         let id2 = streams
-            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .ensure_for_user("agent-1", "sub-1", "client-1")
             .await
             .unwrap();
         assert_eq!(id1, id2);
@@ -1113,7 +1106,7 @@ mod tests {
                 .unwrap()
         );
         let id3 = streams
-            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .ensure_for_user("agent-1", "sub-1", "client-1")
             .await
             .unwrap();
         assert_eq!(id1, id3);
@@ -1121,7 +1114,7 @@ mod tests {
         // At t0 + 49h - 1ms (1ms before expiry from t0 + 25h refresh), still same id.
         clock.store(t0 + 49 * 3_600_000 - 1, Ordering::SeqCst);
         let id4 = streams
-            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .ensure_for_user("agent-1", "sub-1", "client-1")
             .await
             .unwrap();
         assert_eq!(id1, id4);
@@ -1135,7 +1128,7 @@ mod tests {
                 .unwrap()
         );
         let id5 = streams
-            .ensure_for_agent("agent-1", "sub-1", "client-1")
+            .ensure_for_user("agent-1", "sub-1", "client-1")
             .await
             .unwrap();
         assert_ne!(id1, id5);

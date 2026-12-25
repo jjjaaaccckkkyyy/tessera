@@ -4325,6 +4325,7 @@ dependencies = [
  "tessera-auth",
  "tessera-core",
  "tessera-observability",
+ "tessera-store",
  "tokio",
  "tokio-util",
  "tower",

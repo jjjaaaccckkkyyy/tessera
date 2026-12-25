@@ -373,7 +373,7 @@ pub(crate) fn build_id_token_input(kid: &str, spec: IdTokenSpec<'_>) -> anyhow::
         "iss": spec.issuer,
         "aud": spec.client_id,
         "sub": spec.sub,
-        "agent_id": spec.sub,
+        "user_id": spec.sub,
         "iat": spec.now,
         "exp": exp,
     });
@@ -382,7 +382,7 @@ pub(crate) fn build_id_token_input(kid: &str, spec: IdTokenSpec<'_>) -> anyhow::
     }
     if let Some(name) = spec.display_name.map(str::trim).filter(|s| !s.is_empty()) {
         claims["name"] = json!(name);
-        claims["agent_name"] = json!(name);
+        claims["user_name"] = json!(name);
     }
     encode_signing_input(&header, &claims)
 }

@@ -33,8 +33,8 @@ pub fn init_logs() {
 pub fn envelope(generation_id: &str) -> Value {
     json!({
         "v": 1,
-        "agentId": "agent-it",
-        "agentName": "Atlas",
+        "userId": "agent-it",
+        "userName": "Atlas",
         "interfaceId": "web",
         "outlet": {"service": "callback"},
         "prompt": "hello there",

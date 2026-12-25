@@ -79,7 +79,7 @@ fn valid_pdf_bytes() -> Vec<u8> {
 fn base_wire(attachments: Value) -> Value {
     json!({
         "v": 1,
-        "agentId": "agent-att",
+        "userId": "agent-att",
         "interfaceId": "web",
         "prompt": "please inspect these",
         "generationId": "m-att-1",

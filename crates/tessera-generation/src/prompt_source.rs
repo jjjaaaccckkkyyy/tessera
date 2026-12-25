@@ -243,7 +243,7 @@ impl PromptSource {
     /// persona, tools-guide, and identity keep their own budgets.
     pub async fn resolve(
         &self,
-        agent_name: Option<&str>,
+        user_name: Option<&str>,
         selection: Option<&PromptSelection>,
     ) -> ResolvedPrompts {
         let Some(inner) = &self.inner else {
@@ -251,7 +251,7 @@ impl PromptSource {
                 core: bundled_core(&self.core_name),
                 persona: bundled_persona(&self.persona_name),
                 tools_guide: bundled_tools_guide(&self.tools_guide_name),
-                identity: bundled_identity(&self.identity_name, agent_name),
+                identity: bundled_identity(&self.identity_name, user_name),
             };
         };
         let config = &inner.config;
@@ -260,7 +260,7 @@ impl PromptSource {
             walk_core(inner, selection, walk_deadline),
             resolve_persona(inner),
             resolve_tools_guide(inner),
-            resolve_identity(inner, agent_name),
+            resolve_identity(inner, user_name),
         );
         ResolvedPrompts {
             core,
@@ -328,9 +328,9 @@ fn bundled_core(name: &str) -> ResolvedCore {
     }
 }
 
-fn bundled_identity(name: &str, agent_name: Option<&str>) -> ResolvedIdentity {
+fn bundled_identity(name: &str, user_name: Option<&str>) -> ResolvedIdentity {
     ResolvedIdentity {
-        body: render_identity(BUNDLED_IDENTITY_TEMPLATE, agent_name),
+        body: render_identity(BUNDLED_IDENTITY_TEMPLATE, user_name),
         name: name.into(),
         version: 0,
         source: PromptSourceKind::Bundled,
@@ -538,7 +538,7 @@ async fn walk_core(
     bundled_core(&inner.config.core_name)
 }
 
-async fn resolve_identity(inner: &LiveInner, agent_name: Option<&str>) -> ResolvedIdentity {
+async fn resolve_identity(inner: &LiveInner, user_name: Option<&str>) -> ResolvedIdentity {
     let name = inner.config.identity_name.clone();
     let label = inner.config.label.clone();
     match fetch_with_budget(inner, &name, &label).await {
@@ -549,7 +549,7 @@ async fn resolve_identity(inner: &LiveInner, agent_name: Option<&str>) -> Resolv
                 "identity prompt resolved"
             );
             ResolvedIdentity {
-                body: render_identity(&fetched.body, agent_name),
+                body: render_identity(&fetched.body, user_name),
                 name: fetched.name,
                 version: fetched.version,
                 source: PromptSourceKind::Env,
@@ -562,7 +562,7 @@ async fn resolve_identity(inner: &LiveInner, agent_name: Option<&str>) -> Resolv
                 budgetMs = inner.config.budget.as_millis() as u64;
                 "identity selection '{name}' @ '{label}' exceeded the identity fetch budget"
             );
-            bundled_identity(&inner.config.identity_name, agent_name)
+            bundled_identity(&inner.config.identity_name, user_name)
         }
         Err(error) => {
             log::warn!(
@@ -571,7 +571,7 @@ async fn resolve_identity(inner: &LiveInner, agent_name: Option<&str>) -> Resolv
                 err:% = error;
                 "identity selection '{name}' @ '{label}' degraded, serving the bundled default ({error})"
             );
-            bundled_identity(&inner.config.identity_name, agent_name)
+            bundled_identity(&inner.config.identity_name, user_name)
         }
     }
 }

@@ -90,7 +90,7 @@ pub fn settle_marks(
     now_ms: u64,
 ) -> redis::Pipeline {
     let generation_id = envelope.generation_id();
-    let agent_id = envelope.agent_id();
+    let user_id = envelope.user_id();
     let record = keys.generation_record(generation_id);
     let mut pipe = redis::pipe();
     pipe.atomic()
@@ -110,11 +110,11 @@ pub fn settle_marks(
         .arg(GENERATION_RECORD_STEERING_COUNT_FIELD)
         .arg(GENERATION_RECORD_STEERING_JSON_FIELD)
         .cmd("SREM")
-        .arg(keys.task_index(agent_id))
+        .arg(keys.task_index(user_id))
         .arg(generation_id)
         .ignore()
         .cmd("DEL")
-        .arg(keys.task_entry(agent_id, generation_id))
+        .arg(keys.task_entry(user_id, generation_id))
         .ignore()
         .cmd("EXPIRE")
         .arg(&record)
@@ -348,7 +348,7 @@ pub(super) async fn resume_post_finish_settle<R: Responder>(
         claim,
         parent,
     } = ctx;
-    let key = ContextKey::new(envelope.agent_id(), envelope.session_id());
+    let key = ContextKey::new(envelope.user_id(), envelope.session_id());
     if !envelope.is_system_task() {
         if let Err(error) =
             crate::context::append_settled_pair(&shared.context, &key, envelope, &body).await
@@ -402,7 +402,7 @@ pub(super) async fn resume_post_finish_settle<R: Responder>(
         && let Ok(total) = serde_json::from_value::<crate::usage::UsageTotal>(usage_val.clone())
         && durable
             .get(
-                envelope.agent_id(),
+                envelope.user_id(),
                 envelope.generation_id(),
                 tessera_core::types::UsageRecordKind::Generation,
             )
@@ -418,7 +418,7 @@ pub(super) async fn resume_post_finish_settle<R: Responder>(
             .and_then(serde_json::Value::as_u64)
             .map_or(1, |t| t.saturating_add(1));
         let record = tessera_core::types::UsageRecord {
-            agent_id: envelope.agent_id().to_owned(),
+            user_id: envelope.user_id().to_owned(),
             session_id: envelope.session_id().to_owned(),
             generation_id: envelope.generation_id().to_owned(),
             kind: tessera_core::types::UsageRecordKind::Generation,
@@ -769,7 +769,7 @@ mod tests {
     ) -> Envelope {
         let mut wire = json!({
             "v": 1,
-            "agentId": "agent-1",
+            "userId": "agent-1",
             "interfaceId": "web",
             "prompt": "hello",
             "generationId": generation_id,
@@ -787,7 +787,7 @@ mod tests {
     fn envelope_service(generation_id: &str, service: &str) -> Envelope {
         let wire = json!({
             "v": 1,
-            "agentId": "agent-1",
+            "userId": "agent-1",
             "interfaceId": "web",
             "prompt": "hello",
             "generationId": generation_id,
@@ -1652,9 +1652,9 @@ mod tests {
         let env = validate_envelope(
             &json!({
                 "v": 1,
-                "agentId": "agent-1",
+                "userId": "agent-1",
                 "interfaceId": "web",
-                "botId": "bot-1",
+                "agentId": "bot-1",
                 "prompt": "hi",
                 "generationId": "m-prompt-down",
                 "queuedAt": "2026-12-20T00:00:00.000Z",

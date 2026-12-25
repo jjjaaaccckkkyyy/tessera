@@ -14,14 +14,14 @@ use crate::{
     Config, Event, EventKind, LiveSignal, LiveSubscription, StreamId, TransportError, new_outlet_id,
 };
 
-const REG_AGENT_FIELD: &str = "agentId";
+const REG_AGENT_FIELD: &str = "userId";
 const REG_SUB_FIELD: &str = "sub";
 const REG_CLIENT_FIELD: &str = "clientId";
 
 static AUTHORIZED_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r#"
-local vals = redis.call('HMGET', KEYS[1], 'agentId', 'sub', 'clientId')
+local vals = redis.call('HMGET', KEYS[1], 'userId', 'sub', 'clientId')
 if not vals[1] then
   return 0
 end
@@ -37,7 +37,7 @@ return 0
 static AGENT_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r#"
-local vals = redis.call('HMGET', KEYS[1], 'agentId', 'sub', 'clientId')
+local vals = redis.call('HMGET', KEYS[1], 'userId', 'sub', 'clientId')
 if not vals[1] then
   return false
 end
@@ -58,7 +58,7 @@ local reg_prefix = ARGV[6]
 local existing = redis.call('GET', KEYS[1])
 if existing then
   local existing_reg = reg_prefix .. existing
-  local vals = redis.call('HMGET', existing_reg, 'agentId', 'sub', 'clientId')
+  local vals = redis.call('HMGET', existing_reg, 'userId', 'sub', 'clientId')
   if vals[1] == ARGV[2] and vals[2] == ARGV[3] and vals[3] == ARGV[4] then
     redis.call('EXPIRE', existing_reg, ttl)
     redis.call('EXPIRE', KEYS[1], ttl)
@@ -68,7 +68,7 @@ end
 
 local candidate = ARGV[1]
 local candidate_reg = reg_prefix .. candidate
-redis.call('HSET', candidate_reg, 'agentId', ARGV[2], 'sub', ARGV[3], 'clientId', ARGV[4])
+redis.call('HSET', candidate_reg, 'userId', ARGV[2], 'sub', ARGV[3], 'clientId', ARGV[4])
 redis.call('EXPIRE', candidate_reg, ttl)
 redis.call('SET', KEYS[1], candidate, 'EX', ttl)
 return candidate
@@ -79,7 +79,7 @@ return candidate
 static PUBLISH_DELTA_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r#"
-local reg_agent = redis.call('HGET', KEYS[1], 'agentId')
+local reg_agent = redis.call('HGET', KEYS[1], 'userId')
 if not reg_agent then
   return {'ERR', 'NOT_FOUND'}
 end
@@ -96,7 +96,7 @@ return {'OK', '1'}
 static PUBLISH_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r#"
-local reg_agent = redis.call('HGET', KEYS[1], 'agentId')
+local reg_agent = redis.call('HGET', KEYS[1], 'userId')
 if not reg_agent then
   return {'ERR', 'NOT_FOUND'}
 end
@@ -107,16 +107,12 @@ end
 local kind = ARGV[3]
 local existing_reply = redis.call('GET', KEYS[3])
 if existing_reply then
-  if kind == 'reply' then
-    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[7]))
-    redis.call('EXPIRE', KEYS[3], tonumber(ARGV[8]))
-    if redis.call('EXISTS', KEYS[2]) == 1 then
-      redis.call('EXPIRE', KEYS[2], tonumber(ARGV[6]))
-    end
-    return {'OK', existing_reply}
-  else
-    return {'ERR', 'ALREADY_TERMINATED'}
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[7]))
+  redis.call('EXPIRE', KEYS[3], tonumber(ARGV[8]))
+  if redis.call('EXISTS', KEYS[2]) == 1 then
+    redis.call('EXPIRE', KEYS[2], tonumber(ARGV[6]))
   end
+  return {'OK', existing_reply}
 end
 
 local t = redis.call('TIME')
@@ -255,7 +251,7 @@ impl RedisBackend {
 
     pub(crate) async fn register(
         &self,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         config: Config,
@@ -268,7 +264,7 @@ impl RedisBackend {
             .cmd("HSET")
             .arg(&key)
             .arg(REG_AGENT_FIELD)
-            .arg(agent_id)
+            .arg(user_id)
             .arg(REG_SUB_FIELD)
             .arg(sub)
             .arg(REG_CLIENT_FIELD)
@@ -284,17 +280,17 @@ impl RedisBackend {
         Ok(id)
     }
 
-    pub(crate) async fn ensure_for_agent(
+    pub(crate) async fn ensure_for_user(
         &self,
         binding_hash: &str,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         config: Config,
     ) -> anyhow::Result<String> {
         self.ensure_bound_outlet(
             self.agent_outlet_key(binding_hash),
-            agent_id,
+            user_id,
             sub,
             client_id,
             config,
@@ -306,14 +302,14 @@ impl RedisBackend {
     pub(crate) async fn ensure_for_generation(
         &self,
         binding_hash: &str,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         config: Config,
     ) -> anyhow::Result<String> {
         self.ensure_bound_outlet(
             self.msg_outlet_key(binding_hash),
-            agent_id,
+            user_id,
             sub,
             client_id,
             config,
@@ -325,7 +321,7 @@ impl RedisBackend {
     async fn ensure_bound_outlet(
         &self,
         binding_key: String,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         config: Config,
@@ -336,7 +332,7 @@ impl RedisBackend {
         let id: String = ENSURE_BOUND_OUTLET_SCRIPT
             .key(binding_key)
             .arg(candidate)
-            .arg(agent_id)
+            .arg(user_id)
             .arg(sub)
             .arg(client_id)
             .arg(config.registration_ttl_secs())
@@ -350,7 +346,7 @@ impl RedisBackend {
     pub(crate) async fn authorized(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
         sub: &str,
         client_id: &str,
         config: Config,
@@ -358,7 +354,7 @@ impl RedisBackend {
         let mut con = self.redis.clone();
         let ok: i64 = AUTHORIZED_SCRIPT
             .key(self.reg_key(id))
-            .arg(agent_id)
+            .arg(user_id)
             .arg(sub)
             .arg(client_id)
             .arg(config.registration_ttl_secs())
@@ -391,7 +387,7 @@ impl RedisBackend {
         let mut con = self.redis.clone();
         let agent: Option<String> = redis::cmd("HGET")
             .arg(self.reg_key(id))
-            .arg("agentId")
+            .arg("userId")
             .query_async(&mut con)
             .await
             .context("lookup registered outlet agent in redis")?;
@@ -408,7 +404,7 @@ impl RedisBackend {
     pub(crate) async fn publish_delta(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
         signal: &LiveSignal,
         config: Config,
     ) -> anyhow::Result<()> {
@@ -416,7 +412,7 @@ impl RedisBackend {
         let mut con = self.redis.clone();
         let (status, value): (String, String) = PUBLISH_DELTA_SCRIPT
             .key(self.reg_key(id))
-            .arg(agent_id)
+            .arg(user_id)
             .arg(self.live_channel(id))
             .arg(payload)
             .arg(config.registration_ttl_secs())
@@ -441,7 +437,7 @@ impl RedisBackend {
     pub(crate) async fn publish(
         &self,
         id: &str,
-        agent_id: &str,
+        user_id: &str,
         generation_id: &str,
         kind: EventKind,
         payload: &Value,
@@ -454,7 +450,7 @@ impl RedisBackend {
             .key(self.reg_key(id))
             .key(self.stream_key(id))
             .key(self.reply_key(id, generation_id))
-            .arg(agent_id)
+            .arg(user_id)
             .arg(generation_id)
             .arg(kind.as_str())
             .arg(payload_json)

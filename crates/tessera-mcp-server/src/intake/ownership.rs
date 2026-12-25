@@ -77,7 +77,7 @@ impl Owners {
         log::debug!(
             subject,
             client_id = client,
-            agent_id = agent,
+            user_id = agent,
             generation_id,
             bound;
             "owner generation bind"

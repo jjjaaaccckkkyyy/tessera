@@ -66,7 +66,7 @@ async fn unregistered_sse_stream_is_poisoned_without_invoking_responder() {
     let missing_msg = format!("sse-fail-{}", it_support::run_suffix());
     let wire_fail = json!({
         "v": 1,
-        "agentId": "agent-it",
+        "userId": "agent-it",
         "interfaceId": "web",
         "outlet": {"service": "sse", "target": {"outletId": "unregistered-outlet"}},
         "prompt": "hello",
@@ -125,7 +125,7 @@ async fn retried_settlement_uses_the_original_stored_reply() {
     let retry_msg = format!("sse-retry-{}", it_support::run_suffix());
     let wire_retry = json!({
         "v": 1,
-        "agentId": "agent-it",
+        "userId": "agent-it",
         "interfaceId": "web",
         "outlet": {"service": "sse", "target": {"outletId": outlet_id}},
         "prompt": "second push",

@@ -17,37 +17,30 @@ function assertInvariants(state: ThreadStreamState) {
 
   for (const m of state.messages) {
     if (m.role === "ai") {
-      const iters = m.planSteps.map((s) => s.iteration);
-      for (let i = 1; i < iters.length; i += 1) {
-        expect(iters[i]).toBeGreaterThanOrEqual(iters[i - 1]);
-      }
-      const stepKeys = m.planSteps.map((s) => s.stepKey);
-      expect(new Set(stepKeys).size).toBe(stepKeys.length);
+      expect(Array.isArray(m.planLines)).toBe(true);
     }
   }
 }
 
 describe("reduceThreadStream (Proto 3 scenarios)", () => {
-  it("1. normal streaming", () => {
+  it("1. normal streaming clears ephemeral plan lines when output starts", () => {
     let s = createEmptyThreadState();
     s = reduceThreadStream(s, {
       type: "OPTIMISTIC_USER_SEND",
       generationId: "g1",
       threadId: "t1",
       text: "Summarize ADR-0012",
-      botId: "bot-chief",
-      botHandle: "chief",
-      botName: "Chief of Staff",
+      agentId: "agent-chief",
+      agentHandle: "chief",
+      agentName: "Chief of Staff",
     });
 
-    const frames = [
+    const preOutput = [
       {
         event: "plan",
-        id: "1700000001000-0",
+        id: null,
         data: JSON.stringify({
           generationId: "g1",
-          attemptId: "a1",
-          iteration: 1,
           text: "Reading docs",
         }),
       },
@@ -63,18 +56,38 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
       },
       {
         event: "plan",
-        id: "1700000002000-0",
+        id: null,
         data: JSON.stringify({
           generationId: "g1",
-          attemptId: "a1",
-          iteration: 2,
           text: "Drafting summary",
         }),
       },
       {
+        event: "plan",
+        id: null,
+        data: JSON.stringify({
+          generationId: "g1",
+          text: "Reading   docs",
+        }),
+      },
+    ];
+
+    for (const frame of preOutput) {
+      s = reduceThreadStream(s, { type: "SSE_FRAME", frame });
+    }
+    expect(s.messages[1].planLines).toEqual(["Reading docs", "Drafting summary"]);
+    expect(s.lastDurableEventId).toBe("0-0");
+
+    const postOutput = [
+      {
         event: "delta",
         id: null,
         data: JSON.stringify({ generationId: "g1", text: "ADR-0012 " }),
+      },
+      {
+        event: "plan",
+        id: null,
+        data: JSON.stringify({ generationId: "g1", text: "Should be ignored after delta" }),
       },
       {
         event: "delta",
@@ -93,7 +106,7 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
       },
     ];
 
-    for (const frame of frames) {
+    for (const frame of postOutput) {
       s = reduceThreadStream(s, { type: "SSE_FRAME", frame });
     }
 
@@ -102,7 +115,7 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
     const ai = s.messages[1];
     expect(ai.status).toBe("delivered");
     expect(ai.text).toBe("ADR-0012 introduces OIDC.");
-    expect(ai.planSteps).toHaveLength(2);
+    expect(ai.planLines).toEqual([]);
     expect(ai.tools).toHaveLength(1);
     expect(ai.reasoning).toBe("Checking OIDC claims...");
     expect(s.lastDurableEventId).toBe("1700000003000-0");
@@ -120,8 +133,8 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
     const pre = [
       {
         event: "plan",
-        id: "1700000010000-0",
-        data: JSON.stringify({ generationId: "g2", attemptId: "a1", iteration: 1, text: "Step 1" }),
+        id: null,
+        data: JSON.stringify({ generationId: "g2", text: "Step 1" }),
       },
       {
         event: "tool",
@@ -138,17 +151,13 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
       s = reduceThreadStream(s, { type: "SSE_FRAME", frame });
     }
     expect(s.messages[1].status).toBe("running");
+    expect(s.messages[1].planLines).toEqual([]);
 
     const post = [
       {
         event: "plan",
-        id: "1700000010000-0",
-        data: JSON.stringify({ generationId: "g2", attemptId: "a1", iteration: 1, text: "Step 1" }),
-      },
-      {
-        event: "plan",
-        id: "1700000011000-0",
-        data: JSON.stringify({ generationId: "g2", attemptId: "a1", iteration: 2, text: "Step 2" }),
+        id: null,
+        data: JSON.stringify({ generationId: "g2", text: "Step 2" }),
       },
       {
         event: "delta",
@@ -187,8 +196,8 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
     const ai = s.messages[1];
     expect(ai.status).toBe("delivered");
     expect(ai.text).toBe("SSE uses persistent HTTP.");
-    expect(ai.planSteps).toHaveLength(2);
-    expect(s.stats.durableDuplicatesIgnored).toBe(2);
+    expect(ai.planLines).toEqual([]);
+    expect(s.stats.durableDuplicatesIgnored).toBe(1);
     expect(s.stats.ephemeralAfterTerminalIgnored).toBe(1);
   });
 
@@ -198,9 +207,9 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
         generationId: "g10",
         rootGenerationId: "g10",
         threadId: "t1",
-        botId: "bot-chief",
-        botHandle: "chief",
-        botName: "Chief",
+        agentId: "agent-chief",
+        agentHandle: "chief",
+        agentName: "Chief",
         prompt: "First question",
         replyText: "First answer",
         status: "delivered",
@@ -208,7 +217,6 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
         hop: 0,
         parentGenerationId: null,
         toolCalls: [],
-        planSteps: ["Done"],
         createdAtMs: 1000,
         settledAtMs: 2000,
       },
@@ -216,9 +224,9 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
         generationId: "g11",
         rootGenerationId: "g11",
         threadId: "t1",
-        botId: "bot-builder",
-        botHandle: "builder",
-        botName: "Builder",
+        agentId: "agent-builder",
+        agentHandle: "builder",
+        agentName: "Builder",
         prompt: "Second in-flight question",
         replyText: null,
         status: "running",
@@ -226,7 +234,6 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
         hop: 0,
         parentGenerationId: null,
         toolCalls: [],
-        planSteps: [],
         createdAtMs: 3000,
         settledAtMs: null,
       },
@@ -257,8 +264,8 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
       },
       {
         event: "plan",
-        id: "1700000101000-0",
-        data: JSON.stringify({ generationId: "g11", attemptId: "a1", iteration: 1, text: "Working" }),
+        id: null,
+        data: JSON.stringify({ generationId: "g11", text: "Working" }),
       },
       {
         event: "delta",
@@ -319,13 +326,13 @@ describe("reduceThreadStream (Proto 3 scenarios)", () => {
     const frames = [
       {
         event: "plan",
-        id: "1700000300000-0",
-        data: JSON.stringify({ generationId: "ga", attemptId: "a1", iteration: 1, text: "A1" }),
+        id: null,
+        data: JSON.stringify({ generationId: "ga", text: "A1" }),
       },
       {
         event: "plan",
-        id: "1700000300001-0",
-        data: JSON.stringify({ generationId: "gb", attemptId: "b1", iteration: 1, text: "B1" }),
+        id: null,
+        data: JSON.stringify({ generationId: "gb", text: "B1" }),
       },
       {
         event: "delta",

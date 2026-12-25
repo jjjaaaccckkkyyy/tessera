@@ -4,8 +4,10 @@
  * Invariants:
  * - Every bubble is keyed deterministically by `{role}:{generationId}` (or
  *   `history:{index}:{role}` for legacy context rows without metadata).
- * - Durable `plan` / `reply` frames carry canonical `<ms>-<seq>` IDs tracked in
+ * - Durable `reply` frames carry canonical `<ms>-<seq>` IDs tracked in
  *   `seenDurableIds` with monotonic BigInt cursor `lastDurableEventId`.
+ * - Ephemeral `plan` frames drive only the live pre-output ticker and clear
+ *   once output `delta` text starts, `reply` arrives, or send fails.
  * - Terminal generations (`delivered` / `failed`) ignore late durable and
  *   ephemeral frames.
  * - `reply.replyText` is authoritative to heal any ephemeral delta lost during
@@ -19,20 +21,11 @@ import type {
   ContextMessage,
   GenerationStatus,
   SseEphemeralPayload,
-  SsePlanPayload,
   SseReplyPayload,
   ThreadMessageMeta,
   ToolCallSummary,
 } from "../types/api";
 import type { SseFrame } from "./sseParser";
-
-export interface PlanStep {
-  stepKey: string;
-  iteration: number;
-  text: string;
-  eventId: string | null;
-  emittedAt: string | null;
-}
 
 export interface TimelineTool {
   seq: number;
@@ -49,13 +42,13 @@ export interface ThreadBubble {
   rootGenerationId: string | null;
   parentGenerationId: string | null;
   threadId: string | null;
-  botId: string | null;
-  botHandle: string | null;
-  botName: string | null;
+  agentId: string | null;
+  agentHandle: string | null;
+  agentName: string | null;
   text: string;
   status: "sent" | GenerationStatus;
   hop: number;
-  planSteps: PlanStep[];
+  planLines: string[];
   reasoning: string;
   tools: TimelineTool[];
   toolReport: ToolCallSummary[];
@@ -96,9 +89,9 @@ export type ThreadStreamAction =
       rootGenerationId?: string;
       threadId: string;
       text: string;
-      botId?: string | null;
-      botHandle?: string | null;
-      botName?: string | null;
+      agentId?: string | null;
+      agentHandle?: string | null;
+      agentName?: string | null;
       createdAtMs?: number;
     }
   | {
@@ -109,9 +102,9 @@ export type ThreadStreamAction =
       threadId?: string;
       dispatched?: Array<{
         generationId: string;
-        botId: string;
-        botHandle: string;
-        botName: string;
+        agentId: string;
+        agentHandle: string;
+        agentName: string;
         hop?: number;
       }>;
     }
@@ -162,7 +155,7 @@ function cloneState(state: ThreadStreamState): ThreadStreamState {
   return {
     messages: state.messages.map((m) => ({
       ...m,
-      planSteps: m.planSteps.map((p) => ({ ...p })),
+      planLines: [...m.planLines],
       tools: m.tools.map((t) => ({ ...t })),
       toolReport: m.toolReport.map((tr) => ({ ...tr })),
     })),
@@ -179,9 +172,9 @@ function ensureAiBubble(
   generationId: string,
   meta?: {
     threadId?: string | null;
-    botId?: string | null;
-    botHandle?: string | null;
-    botName?: string | null;
+    agentId?: string | null;
+    agentHandle?: string | null;
+    agentName?: string | null;
     hop?: number;
     parentGenerationId?: string | null;
     rootGenerationId?: string | null;
@@ -191,9 +184,9 @@ function ensureAiBubble(
   if (generationId in next.byGeneration) {
     const existing = next.messages[next.byGeneration[generationId]];
     if (meta?.threadId && !existing.threadId) existing.threadId = meta.threadId;
-    if (meta?.botId && !existing.botId) existing.botId = meta.botId;
-    if (meta?.botHandle && !existing.botHandle) existing.botHandle = meta.botHandle;
-    if (meta?.botName && !existing.botName) existing.botName = meta.botName;
+    if (meta?.agentId && !existing.agentId) existing.agentId = meta.agentId;
+    if (meta?.agentHandle && !existing.agentHandle) existing.agentHandle = meta.agentHandle;
+    if (meta?.agentName && !existing.agentName) existing.agentName = meta.agentName;
     if (meta?.hop !== undefined && existing.hop === 0) existing.hop = meta.hop;
     if (meta?.parentGenerationId && !existing.parentGenerationId) {
       existing.parentGenerationId = meta.parentGenerationId;
@@ -211,13 +204,13 @@ function ensureAiBubble(
     rootGenerationId: meta?.rootGenerationId ?? generationId,
     parentGenerationId: meta?.parentGenerationId ?? null,
     threadId: meta?.threadId ?? null,
-    botId: meta?.botId ?? null,
-    botHandle: meta?.botHandle ?? null,
-    botName: meta?.botName ?? null,
+    agentId: meta?.agentId ?? null,
+    agentHandle: meta?.agentHandle ?? null,
+    agentName: meta?.agentName ?? null,
     text: "",
     status: "running",
     hop: meta?.hop ?? 0,
-    planSteps: [],
+    planLines: [],
     reasoning: "",
     tools: [],
     toolReport: [],
@@ -293,22 +286,13 @@ function hydrateFromBackend(
       rootGenerationId: matched?.rootGenerationId ?? genId,
       parentGenerationId: matched?.parentGenerationId ?? null,
       threadId: action.threadId,
-      botId: role === "ai" ? (matched?.botId ?? null) : null,
-      botHandle: role === "ai" ? (matched?.botHandle ?? null) : null,
-      botName: role === "ai" ? (matched?.botName ?? null) : null,
+      agentId: role === "ai" ? (matched?.agentId ?? null) : null,
+      agentHandle: role === "ai" ? (matched?.agentHandle ?? null) : null,
+      agentName: role === "ai" ? (matched?.agentName ?? null) : null,
       text: cm.text,
       status: role === "human" ? "sent" : (matched?.status ?? "delivered"),
       hop: matched?.hop ?? 0,
-      planSteps:
-        role === "ai" && matched
-          ? matched.planSteps.map((step, idx) => ({
-              stepKey: `meta:${matched.generationId}:${idx + 1}`,
-              iteration: idx + 1,
-              text: step,
-              eventId: null,
-              emittedAt: null,
-            }))
-          : [],
+      planLines: [],
       reasoning: "",
       tools:
         role === "ai" && matched
@@ -359,13 +343,13 @@ function hydrateFromBackend(
           rootGenerationId: meta.rootGenerationId,
           parentGenerationId: meta.parentGenerationId,
           threadId: meta.threadId,
-          botId: null,
-          botHandle: null,
-          botName: null,
+          agentId: null,
+          agentHandle: null,
+          agentName: null,
           text: meta.prompt,
           status: "sent",
           hop: 0,
-          planSteps: [],
+          planLines: [],
           reasoning: "",
           tools: [],
           toolReport: [],
@@ -391,19 +375,13 @@ function hydrateFromBackend(
         rootGenerationId: meta.rootGenerationId,
         parentGenerationId: meta.parentGenerationId,
         threadId: meta.threadId,
-        botId: meta.botId,
-        botHandle: meta.botHandle,
-        botName: meta.botName,
+        agentId: meta.agentId,
+        agentHandle: meta.agentHandle,
+        agentName: meta.agentName,
         text: meta.replyText ?? prevAi?.text ?? "",
         status: meta.status,
         hop: meta.hop,
-        planSteps: meta.planSteps.map((step, idx) => ({
-          stepKey: `meta:${meta.generationId}:${idx + 1}`,
-          iteration: idx + 1,
-          text: step,
-          eventId: null,
-          emittedAt: null,
-        })),
+        planLines: !(meta.replyText ?? prevAi?.text ?? "") ? [...(prevAi?.planLines ?? [])] : [],
         reasoning: prevAi?.reasoning ?? "",
         tools: meta.toolCalls.map((tc, idx) => ({
           seq: idx + 1,
@@ -446,13 +424,13 @@ export function reduceThreadStream(
         rootGenerationId: action.rootGenerationId ?? action.generationId,
         parentGenerationId: null,
         threadId: action.threadId,
-        botId: null,
-        botHandle: null,
-        botName: null,
+        agentId: null,
+        agentHandle: null,
+        agentName: null,
         text: action.text,
         status: "sent",
         hop: 0,
-        planSteps: [],
+        planLines: [],
         reasoning: "",
         tools: [],
         toolReport: [],
@@ -465,9 +443,9 @@ export function reduceThreadStream(
     }
     ensureAiBubble(next, action.generationId, {
       threadId: action.threadId,
-      botId: action.botId ?? null,
-      botHandle: action.botHandle ?? null,
-      botName: action.botName ?? null,
+      agentId: action.agentId ?? null,
+      agentHandle: action.agentHandle ?? null,
+      agentName: action.agentName ?? null,
       rootGenerationId: action.rootGenerationId ?? action.generationId,
       createdAtMs: action.createdAtMs ?? Date.now(),
     });
@@ -501,9 +479,9 @@ export function reduceThreadStream(
       for (const entry of action.dispatched) {
         ensureAiBubble(next, entry.generationId, {
           threadId: action.threadId ?? null,
-          botId: entry.botId,
-          botHandle: entry.botHandle,
-          botName: entry.botName,
+          agentId: entry.agentId,
+          agentHandle: entry.agentHandle,
+          agentName: entry.agentName,
           hop: entry.hop ?? 0,
           rootGenerationId: action.rootGenerationId,
         });
@@ -519,6 +497,7 @@ export function reduceThreadStream(
       const ai = next.messages[aiIdx];
       ai.status = "failed";
       ai.error = action.error;
+      ai.planLines = [];
       ai.settledAtMs = Date.now();
     }
     return next;
@@ -527,60 +506,6 @@ export function reduceThreadStream(
   if (action.type === "SSE_FRAME") {
     const { event, id, data } = action.frame;
     const canonicalId = sanitizeLastEventId(id);
-
-    if (event === "plan") {
-      const payload = parseJsonSafe<SsePlanPayload>(data);
-      if (!payload?.generationId) return state;
-      if (action.activeThreadId && payload.threadId && payload.threadId !== action.activeThreadId) {
-        return state;
-      }
-
-      const next = cloneState(state);
-      if (canonicalId && next.seenDurableIds[canonicalId]) {
-        next.stats.durableDuplicatesIgnored += 1;
-        return next;
-      }
-      if (canonicalId) {
-        next.seenDurableIds[canonicalId] = true;
-        if (compareStreamIds(canonicalId, next.lastDurableEventId) > 0) {
-          next.lastDurableEventId = canonicalId;
-        }
-      }
-
-      const bubble = ensureAiBubble(next, payload.generationId, {
-        threadId: payload.threadId,
-        botId: payload.botId,
-        botHandle: payload.botHandle,
-        botName: payload.botName,
-      });
-
-      if (isTerminal(bubble.status)) {
-        next.stats.durableDuplicatesIgnored += 1;
-        return next;
-      }
-
-      const iteration = payload.iteration ?? bubble.planSteps.length + 1;
-      const stepKey = `${payload.attemptId ?? "0"}:${iteration}`;
-      const existingIdx = bubble.planSteps.findIndex((s) => s.stepKey === stepKey);
-      const entry: PlanStep = {
-        stepKey,
-        iteration,
-        text: payload.text || "",
-        eventId: canonicalId,
-        emittedAt: payload.emittedAt ?? null,
-      };
-      if (existingIdx !== -1) {
-        bubble.planSteps[existingIdx] = entry;
-      } else {
-        bubble.planSteps.push(entry);
-        bubble.planSteps.sort(
-          (a, b) => a.iteration - b.iteration || compareStreamIds(a.eventId, b.eventId),
-        );
-      }
-      if (canonicalId) bubble.lastEventId = canonicalId;
-      next.stats.durableFramesApplied += 1;
-      return next;
-    }
 
     if (event === "reply") {
       const payload = parseJsonSafe<SseReplyPayload>(data);
@@ -603,9 +528,9 @@ export function reduceThreadStream(
 
       const bubble = ensureAiBubble(next, payload.generationId, {
         threadId: payload.threadId,
-        botId: payload.botId,
-        botHandle: payload.botHandle,
-        botName: payload.botName,
+        agentId: payload.agentId,
+        agentHandle: payload.agentHandle,
+        agentName: payload.agentName,
         hop: payload.hop,
         parentGenerationId: payload.parentGenerationId,
         rootGenerationId: payload.rootGenerationId,
@@ -635,13 +560,14 @@ export function reduceThreadStream(
         }));
       }
 
+      bubble.planLines = [];
       bubble.settledAtMs = Date.now();
       if (canonicalId) bubble.lastEventId = canonicalId;
       next.stats.durableFramesApplied += 1;
       return next;
     }
 
-    if (event === "delta" || event === "reasoning" || event === "tool") {
+    if (event === "delta" || event === "reasoning" || event === "tool" || event === "plan") {
       const payload = parseJsonSafe<SseEphemeralPayload>(data);
       if (!payload?.generationId) return state;
       if (action.activeThreadId && payload.threadId && payload.threadId !== action.activeThreadId) {
@@ -651,9 +577,9 @@ export function reduceThreadStream(
       const next = cloneState(state);
       const bubble = ensureAiBubble(next, payload.generationId, {
         threadId: payload.threadId,
-        botId: payload.botId,
-        botHandle: payload.botHandle,
-        botName: payload.botName,
+        agentId: payload.agentId,
+        agentHandle: payload.agentHandle,
+        agentName: payload.agentName,
       });
 
       if (isTerminal(bubble.status)) {
@@ -663,6 +589,22 @@ export function reduceThreadStream(
 
       if (event === "delta") {
         bubble.text += payload.text || "";
+        if (bubble.text.length > 0) {
+          bubble.planLines = [];
+        }
+      } else if (event === "plan") {
+        if (!bubble.text) {
+          const line = (payload.text || "").trim();
+          const normalized = line.toLowerCase().replace(/\s+/g, " ");
+          if (
+            line &&
+            !bubble.planLines.some(
+              (existing) => existing.trim().toLowerCase().replace(/\s+/g, " ") === normalized,
+            )
+          ) {
+            bubble.planLines.push(line);
+          }
+        }
       } else if (event === "reasoning") {
         bubble.reasoning += payload.text || "";
       } else if (event === "tool") {

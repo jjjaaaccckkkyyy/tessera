@@ -179,11 +179,11 @@ pub struct AttemptSettlement {
 
 /// Everything a trace records about the push the attempt answers.
 pub struct AttemptStart<'a> {
-    pub agent_id: &'a str,
+    pub user_id: &'a str,
     pub session_id: &'a str,
     pub interface_id: &'a str,
     pub outlet_service: &'a str,
-    pub agent_name: Option<&'a str>,
+    pub user_name: Option<&'a str>,
     pub generation_id: &'a str,
     pub prompt: &'a str,
     pub ambient: Option<&'a Value>,
@@ -420,7 +420,7 @@ impl Tracer {
         if let Some(ambient) = start.ambient {
             log::debug!(
                 narrative = "ambient-facts",
-                agent_id = start.agent_id,
+                user_id = start.user_id,
                 interface_id = start.interface_id,
                 generation_id = start.generation_id,
                 ambient:? = ambient;
@@ -444,12 +444,12 @@ impl Tracer {
         if let Some(system_message) = start.system_message {
             input.insert("systemMessage".into(), Value::String(system_message.into()));
         }
-        let session = format!("{}:{}", start.agent_id, start.session_id);
+        let session = format!("{}:{}", start.user_id, start.session_id);
         let mut attributes = vec![
             KeyValue::new("session.id", session.clone()),
             KeyValue::new("session_id", start.session_id.to_owned()),
             KeyValue::new("outlet.service", start.outlet_service.to_owned()),
-            KeyValue::new("user.id", start.agent_id.to_owned()),
+            KeyValue::new("user.id", start.user_id.to_owned()),
             KeyValue::new(
                 "langfuse.tags",
                 serde_json::to_string(&[TRACE_TAG]).unwrap_or_default(),
@@ -460,8 +460,8 @@ impl Tracer {
                 &Value::String(start.generation_id.into()),
             ),
             json_attr(
-                "langfuse.trace.metadata.agentId",
-                &Value::String(start.agent_id.into()),
+                "langfuse.trace.metadata.userId",
+                &Value::String(start.user_id.into()),
             ),
             json_attr(
                 "langfuse.trace.metadata.interfaceId",
@@ -480,10 +480,10 @@ impl Tracer {
                 &Value::String(inner.consumer.clone()),
             ),
         ];
-        if let Some(agent_name) = start.agent_name {
+        if let Some(user_name) = start.user_name {
             attributes.push(json_attr(
-                "langfuse.trace.metadata.agentName",
-                &Value::String(agent_name.into()),
+                "langfuse.trace.metadata.userName",
+                &Value::String(user_name.into()),
             ));
         }
         if let Some(routing) = &start.routing {
@@ -509,7 +509,7 @@ impl Tracer {
                 tracer: inner,
                 root_context,
                 session,
-                user: start.agent_id.to_owned(),
+                user: start.user_id.to_owned(),
                 settled: Mutex::new(false),
                 started_at: Instant::now(),
                 model_started_at: Mutex::new(None),
@@ -560,8 +560,8 @@ impl Tracer {
         }
         if let Some(context) = &write.trace_context {
             span.set_attribute(json_attr(
-                "langfuse.trace.metadata.agentId",
-                &Value::String(context.agent_id.clone()),
+                "langfuse.trace.metadata.userId",
+                &Value::String(context.user_id.clone()),
             ));
             span.set_attribute(json_attr(
                 "langfuse.trace.metadata.interfaceId",
@@ -778,7 +778,7 @@ pub struct CompactionPromptMeta {
 /// The push a parentless compaction root trace belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactionTraceContext {
-    pub agent_id: String,
+    pub user_id: String,
     pub interface_id: String,
     pub generation_id: String,
 }
