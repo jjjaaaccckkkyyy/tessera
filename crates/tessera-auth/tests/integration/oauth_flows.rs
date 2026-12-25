@@ -1962,7 +1962,15 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
         delegated_token_ttl_secs: Some(90),
     });
 
-    let auth = Auth::memory(cfg).unwrap();
+    let unconfigured_auth = Auth::memory(cfg.clone()).unwrap();
+    let auth = Auth::memory(cfg)
+        .unwrap()
+        .with_agent_ownership_checker(std::sync::Arc::new(
+            tessera_auth::StaticAgentOwnershipChecker::new([
+                ("user-alice", "bot-alpha"),
+                ("user-bob", "bot-bob"),
+            ]),
+        ));
     let issuer = auth.issuer().to_owned();
     let token_endpoint = format!("{issuer}/oauth/token");
     let app = auth.router();
@@ -1974,7 +1982,99 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
     )
     .unwrap();
 
-    // Valid token exchange.
+    // Unconfigured ownership checker fails closed with 500 server_error.
+    let a_unconf = sign_ed25519_assertion(
+        WORKER_SEED,
+        "tessera-worker",
+        &token_endpoint,
+        "jti-unconfigured",
+        now_secs() + 120,
+    );
+    let (h, b) = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", "tessera-worker"),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", &a_unconf),
+        ("resource", RESOURCE),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", "user-alice"),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", "bot-alpha"),
+        ("scope", "internal:tools"),
+    ]);
+    let (status, _, bytes) = send(
+        &unconfigured_auth.router(),
+        Method::POST,
+        "/oauth/token",
+        h,
+        b,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_body(&bytes).await["error"], "server_error");
+
+    // Failing ownership checker fails closed with 503 temporarily_unavailable.
+    struct FailingChecker;
+    impl tessera_auth::AgentOwnershipChecker for FailingChecker {
+        fn owns_agent<'a>(
+            &'a self,
+            _user_id: &'a str,
+            _agent_id: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>
+        {
+            Box::pin(async { Err(anyhow::anyhow!("ddb unavailable")) })
+        }
+    }
+    let failing_auth =
+        unconfigured_auth.with_agent_ownership_checker(std::sync::Arc::new(FailingChecker));
+    let a_fail = sign_ed25519_assertion(
+        WORKER_SEED,
+        "tessera-worker",
+        &token_endpoint,
+        "jti-checker-err",
+        now_secs() + 120,
+    );
+    let (h, b) = form_body(&[
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:token-exchange",
+        ),
+        ("client_id", "tessera-worker"),
+        (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        ),
+        ("client_assertion", &a_fail),
+        ("resource", RESOURCE),
+        (
+            "subject_token_type",
+            "urn:tessera:params:oauth:token-type:subject-id",
+        ),
+        ("subject_token", "user-alice"),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", "bot-alpha"),
+        ("scope", "internal:tools"),
+    ]);
+    let (status, _, bytes) = send(&failing_auth.router(), Method::POST, "/oauth/token", h, b).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_body(&bytes).await["error"], "temporarily_unavailable");
+
+    // Valid token exchange with owned (user_id, agent_id).
     let assertion = sign_ed25519_assertion(
         WORKER_SEED,
         "tessera-worker",
@@ -1999,6 +2099,11 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
             "urn:tessera:params:oauth:token-type:subject-id",
         ),
         ("subject_token", "user-alice"),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", "bot-alpha"),
         ("scope", "internal:tools"),
     ]);
     let (status, resp_headers, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
@@ -2027,63 +2132,57 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
     assert_eq!(principal.sub, "user-alice");
     assert_eq!(principal.client_id, "tessera-worker");
     assert_eq!(principal.act_sub.as_deref(), Some("tessera-worker"));
-    assert_eq!(principal.agent_id, None);
+    assert_eq!(principal.agent_id.as_deref(), Some("bot-alpha"));
     assert_eq!(principal.scopes, vec!["internal:tools"]);
 
-    // Token exchange WITH actor_token embeds optional agent_id claim.
-    let a_agent = sign_ed25519_assertion(
-        WORKER_SEED,
-        "tessera-worker",
-        &token_endpoint,
-        "jti-valid-agent-1",
-        now_secs() + 120,
-    );
-    let (h, b) = form_body(&[
-        (
-            "grant_type",
-            "urn:ietf:params:oauth:grant-type:token-exchange",
-        ),
-        ("client_id", "tessera-worker"),
-        (
-            "client_assertion_type",
-            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-        ),
-        ("client_assertion", &a_agent),
-        ("resource", RESOURCE),
-        (
-            "subject_token_type",
-            "urn:tessera:params:oauth:token-type:subject-id",
-        ),
-        ("subject_token", "user-alice"),
-        (
-            "actor_token_type",
-            "urn:tessera:params:oauth:token-type:agent-id",
-        ),
-        ("actor_token", "bot-alpha"),
-        ("scope", "internal:tools"),
-    ]);
-    let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
-    assert_eq!(status, StatusCode::OK);
-    let agent_delegated = json_body(&bytes).await["access_token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut agent_authz = HeaderMap::new();
-    agent_authz.insert(
-        header::AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {agent_delegated}")).unwrap(),
-    );
-    let agent_principal = verifier
-        .authenticate(&agent_authz)
-        .await
-        .expect("valid delegated jwt with agent_id");
-    assert_eq!(agent_principal.sub, "user-alice");
-    assert_eq!(agent_principal.client_id, "tessera-worker");
-    assert_eq!(agent_principal.act_sub.as_deref(), Some("tessera-worker"));
-    assert_eq!(agent_principal.agent_id.as_deref(), Some("bot-alpha"));
+    // Cross-user and nonexistent agent ownership rejections -> 400 access_denied.
+    for (jti, agent_id) in [
+        ("jti-cross-owner", "bot-bob"),
+        ("jti-unknown-agent", "bot-unknown"),
+    ] {
+        let a_owned = sign_ed25519_assertion(
+            WORKER_SEED,
+            "tessera-worker",
+            &token_endpoint,
+            jti,
+            now_secs() + 120,
+        );
+        let (h, b) = form_body(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("client_id", "tessera-worker"),
+            (
+                "client_assertion_type",
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            ),
+            ("client_assertion", &a_owned),
+            ("resource", RESOURCE),
+            (
+                "subject_token_type",
+                "urn:tessera:params:oauth:token-type:subject-id",
+            ),
+            ("subject_token", "user-alice"),
+            (
+                "actor_token_type",
+                "urn:tessera:params:oauth:token-type:agent-id",
+            ),
+            ("actor_token", agent_id),
+            ("scope", "internal:tools"),
+        ]);
+        let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "case {jti}");
+        assert_eq!(
+            json_body(&bytes).await["error"],
+            "access_denied",
+            "case {jti}"
+        );
+    }
 
-    // Invalid actor_token / actor_token_type combinations -> 400 invalid_request.
+    // Missing or invalid actor_token / actor_token_type combinations -> 400 invalid_request.
     let invalid_actor_cases: &[(&str, &[(&str, &str)])] = &[
+        ("jti-missing-both", &[]),
         ("jti-actor-no-type", &[("actor_token", "bot-alpha")]),
         (
             "jti-type-no-actor",
@@ -2175,6 +2274,11 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
             "urn:tessera:params:oauth:token-type:subject-id",
         ),
         ("subject_token", "user-alice"),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", "bot-alpha"),
     ]);
     let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2205,6 +2309,11 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
             "urn:tessera:params:oauth:token-type:subject-id",
         ),
         ("subject_token", "user-alice"),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", "bot-alpha"),
     ]);
     let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2235,6 +2344,11 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
             "urn:tessera:params:oauth:token-type:subject-id",
         ),
         ("subject_token", "user-alice"),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", "bot-alpha"),
         ("scope", "admin:all"),
     ]);
     let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
@@ -2266,6 +2380,11 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
             "urn:tessera:params:oauth:token-type:subject-id",
         ),
         ("subject_token", "user-alice"),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", "bot-alpha"),
     ]);
     let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2296,6 +2415,11 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
             "urn:tessera:params:oauth:token-type:subject-id",
         ),
         ("subject_token", "user-alice"),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", "bot-alpha"),
     ]);
     let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2326,6 +2450,11 @@ async fn token_exchange_issues_audience_scoped_delegated_jwt_and_rejects_violati
             "urn:tessera:params:oauth:token-type:subject-id",
         ),
         ("subject_token", "user-alice"),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", "bot-alpha"),
     ]);
     let (status, _, bytes) = send(&app, Method::POST, "/oauth/token", h, b).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

@@ -202,6 +202,15 @@ async fn rejects_unauthenticated_wrong_aud_forged_expired_and_wrong_scope_reques
         Some(now_secs() + 600),
         now_secs() + 900,
     );
+    let missing_agent_id = test_token_with_claims(
+        "user-alice",
+        "tessera-worker",
+        &resource_url,
+        "internal:tools",
+        Some("tessera-worker"),
+        None,
+        120,
+    );
 
     let cases: Vec<(&str, Option<String>)> = vec![
         ("missing", None),
@@ -212,6 +221,10 @@ async fn rejects_unauthenticated_wrong_aud_forged_expired_and_wrong_scope_reques
         ("intake_wrong_aud", Some(format!("Bearer {intake_token}"))),
         ("expired", Some(format!("Bearer {expired}"))),
         ("future_nbf", Some(format!("Bearer {future_nbf}"))),
+        (
+            "missing_agent_id",
+            Some(format!("Bearer {missing_agent_id}")),
+        ),
     ];
 
     for (label, hdr) in cases {
@@ -273,7 +286,13 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
         allowed_resources: vec![mcp_url.clone()],
         delegated_token_ttl_secs: Some(60),
     });
-    let auth = Auth::memory(cfg).unwrap();
+    let auth = Auth::memory(cfg)
+        .unwrap()
+        .with_agent_ownership_checker(Arc::new(tessera_auth::StaticAgentOwnershipChecker::new([
+            ("user-alice", "bot-alpha"),
+            ("user-alice", "bot-beta"),
+            ("user-bob", "bot-bob"),
+        ])));
     let jwks = auth.jwks_json();
     let auth_router = auth.router();
     tokio::spawn(async move {
@@ -445,7 +464,7 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
         ),
         run_caller(
             "user-bob",
-            None,
+            Some("bot-bob"),
             json!({
                 "user_id": "user-alice",
                 "sub": "user-alice",
@@ -453,6 +472,52 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
                 "bot_id": "bot-alpha",
             }),
         ),
+    );
+
+    // Cross-user ownership spoofing and missing agent_id fail closed at token exchange / client boundary.
+    let probe = || http.post(mcp_url.clone());
+    let cross_owner_err = bearer_for(
+        &http,
+        &policy,
+        AuthServer {
+            id: "internal",
+            url: &mcp_url,
+            auth: &resolved,
+            subject: Some("user-bob"),
+            agent_id: Some("bot-alpha"),
+            actor_server: false,
+        },
+        &cache,
+        Duration::from_secs(5),
+        &probe,
+    )
+    .await
+    .expect_err("cross-user agent_id must fail closed");
+    assert!(
+        matches!(cross_owner_err, McpError::Auth { .. }),
+        "{cross_owner_err:?}"
+    );
+
+    let missing_agent_err = bearer_for(
+        &http,
+        &policy,
+        AuthServer {
+            id: "internal",
+            url: &mcp_url,
+            auth: &resolved,
+            subject: Some("user-bob"),
+            agent_id: None,
+            actor_server: false,
+        },
+        &cache,
+        Duration::from_secs(5),
+        &probe,
+    )
+    .await
+    .expect_err("missing agent_id must fail closed");
+    assert!(
+        matches!(missing_agent_err, McpError::Auth { .. }),
+        "{missing_agent_err:?}"
     );
 
     assert_ne!(alice_alpha_tok, alice_beta_tok);
@@ -470,7 +535,7 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
     assert_eq!(alice_beta_payload["actSub"], "tessera-worker");
     assert_eq!(bob_payload["userId"], "user-bob");
     assert_eq!(bob_payload["sub"], "user-bob");
-    assert_eq!(bob_payload["agentId"], Value::Null);
+    assert_eq!(bob_payload["agentId"], "bot-bob");
     assert_eq!(bob_payload["clientId"], "tessera-worker");
     assert_eq!(bob_payload["actSub"], "tessera-worker");
 

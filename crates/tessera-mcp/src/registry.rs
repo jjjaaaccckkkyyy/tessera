@@ -354,6 +354,19 @@ impl McpHandle {
                 );
                 continue;
             }
+            if server
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.delegate_subject)
+                && (subject.is_none() || agent_id.is_none())
+            {
+                log::warn!(
+                    warning = "mcp-delegated-server-skipped",
+                    server_id = server.id;
+                    "delegated mcp server skipped — push lacks verified user_id or agent_id"
+                );
+                continue;
+            }
             match self.discover(&server, assertion, subject, agent_id).await {
                 Ok(tools) => out.push(server.with_tools(tools)),
                 Err(err) => {

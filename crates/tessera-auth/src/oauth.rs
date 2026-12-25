@@ -38,6 +38,7 @@ pub(crate) struct AuthCore {
     pub keyring: RwLock<KeyRing>,
     pub kms_client: Option<aws_sdk_kms::Client>,
     pub jti_replay: std::sync::Mutex<HashMap<String, u64>>,
+    pub agent_ownership: RwLock<Option<Arc<dyn crate::AgentOwnershipChecker>>>,
 }
 
 pub(crate) fn oauth_router(core: Arc<AuthCore>) -> Router {
@@ -706,44 +707,35 @@ async fn token_exchange(core: &AuthCore, form: &HashMap<String, String>) -> Resp
             "missing subject_token",
         );
     };
-    let agent_id = match (
-        form.get("actor_token").map(String::as_str),
-        form.get("actor_token_type").map(String::as_str),
-    ) {
-        (None, None) => None,
-        (Some(_), None) => {
-            return oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "missing actor_token_type",
-            );
-        }
-        (None, Some(_)) => {
-            return oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "missing actor_token",
-            );
-        }
-        (Some(raw_agent), Some(actor_type)) => {
-            if actor_type != TOKEN_TYPE_AGENT_ID {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "unsupported actor_token_type",
-                );
-            }
-            let trimmed = raw_agent.trim();
-            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "invalid actor_token",
-                );
-            }
-            Some(trimmed)
-        }
+    let Some(actor_token_type) = form.get("actor_token_type").map(String::as_str) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing actor_token_type",
+        );
     };
+    if actor_token_type != TOKEN_TYPE_AGENT_ID {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "unsupported actor_token_type",
+        );
+    }
+    let Some(raw_agent) = form.get("actor_token").map(String::as_str) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing actor_token",
+        );
+    };
+    let agent_id = raw_agent.trim();
+    if agent_id.is_empty() || agent_id.len() > 256 || agent_id.chars().any(char::is_control) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid actor_token",
+        );
+    }
 
     let Some(client) = core.config.clients.get(client_id) else {
         return oauth_error(
@@ -825,6 +817,55 @@ async fn token_exchange(core: &AuthCore, form: &HashMap<String, String>) -> Resp
         }
     };
 
+    let checker = core
+        .agent_ownership
+        .read()
+        .expect("agent ownership read lock")
+        .clone();
+    let Some(checker) = checker else {
+        log::warn!(
+            client_id:% = client_id,
+            subject:% = subject_token,
+            agent_id:% = agent_id;
+            "token-exchange rejected: agent ownership checker not configured"
+        );
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "agent ownership verification is not configured",
+        );
+    };
+    match checker.owns_agent(subject_token, agent_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            log::debug!(
+                client_id:% = client_id,
+                subject:% = subject_token,
+                agent_id:% = agent_id;
+                "token-exchange rejected: agent does not belong to subject"
+            );
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "access_denied",
+                "agent does not belong to subject",
+            );
+        }
+        Err(err) => {
+            log::warn!(
+                error:% = err,
+                client_id:% = client_id,
+                subject:% = subject_token,
+                agent_id:% = agent_id;
+                "token-exchange rejected: agent ownership verification failed"
+            );
+            return oauth_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "agent ownership verification unavailable",
+            );
+        }
+    }
+
     let ttl_secs = client
         .delegated_token_ttl_secs
         .unwrap_or(120)
@@ -840,7 +881,7 @@ async fn token_exchange(core: &AuthCore, form: &HashMap<String, String>) -> Resp
             ttl_secs,
             now,
             act_sub: Some(client_id),
-            agent_id,
+            agent_id: Some(agent_id),
         })
         .await
     {
@@ -858,7 +899,7 @@ async fn token_exchange(core: &AuthCore, form: &HashMap<String, String>) -> Resp
     log::debug!(
         client_id:% = client_id,
         subject:% = subject_token,
-        agent_id = agent_id.unwrap_or(""),
+        agent_id:% = agent_id,
         resource,
         scope_count = granted.len();
         "token-exchange delegated token issued"

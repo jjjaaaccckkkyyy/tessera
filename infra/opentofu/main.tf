@@ -176,6 +176,14 @@ data "aws_iam_policy_document" "tessera_http" {
     ]
   }
 
+  statement {
+    sid     = "ReadContextTableForAgentOwnership"
+    actions = ["dynamodb:GetItem"]
+    resources = [
+      aws_dynamodb_table.context.arn,
+    ]
+  }
+
   dynamic "statement" {
     for_each = var.enable_kms_signing ? [1] : []
     content {

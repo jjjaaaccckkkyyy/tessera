@@ -2,6 +2,8 @@
 //! graceful-shutdown runner (`Auth::router()` + `/healthz` + `/readyz`).
 
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -11,9 +13,29 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::{Value, json};
-use tessera_auth::Auth;
+use tessera_auth::{AgentOwnershipChecker, Auth};
+use tessera_core::keys::Keys;
+use tessera_store::workspace::WorkspaceStore;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+
+struct WorkspaceAgentOwnershipChecker(WorkspaceStore);
+
+impl AgentOwnershipChecker for WorkspaceAgentOwnershipChecker {
+    fn owns_agent<'a>(
+        &'a self,
+        user_id: &'a str,
+        agent_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0
+                .get_bot(user_id, agent_id)
+                .await
+                .map(|bot| bot.is_some())
+                .map_err(anyhow::Error::from)
+        })
+    }
+}
 
 use crate::config::{HttpArgs, HttpConfig};
 
@@ -225,7 +247,14 @@ pub async fn run(args: HttpArgs) -> anyhow::Result<()> {
         aws_sdk_kms::Client::new(&sdk)
     };
 
-    let auth = tessera_auth::Auth::new_with_kms(auth_config, db, kms).await?;
+    let workspace_store = WorkspaceStore::dynamodb(
+        db.clone(),
+        &config.context_table,
+        Keys::with_prefix(&config.redis_key_prefix),
+    );
+    let auth = tessera_auth::Auth::new_with_kms(auth_config, db, kms)
+        .await?
+        .with_agent_ownership_checker(Arc::new(WorkspaceAgentOwnershipChecker(workspace_store)));
 
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
@@ -335,4 +364,42 @@ fn closing(status: StatusCode, body: Value) -> Response {
         .headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("close"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tessera_core::workspace::BotRecord;
+
+    #[tokio::test]
+    async fn workspace_agent_ownership_checker_enforces_user_isolation() {
+        let store = WorkspaceStore::memory(Keys::with_prefix("test-http:"));
+        let bot = |id: &str| BotRecord {
+            bot_id: id.to_owned(),
+            handle: id.to_owned(),
+            name: id.to_owned(),
+            role: "assistant".to_owned(),
+            service: None,
+            model: None,
+            effort: None,
+            avatar_color: "#89b4fa".to_owned(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        store
+            .put_bot("user-alice", &bot("bot-alpha"))
+            .await
+            .unwrap();
+        store.put_bot("user-bob", &bot("bot-bob")).await.unwrap();
+
+        let checker = WorkspaceAgentOwnershipChecker(store);
+        assert!(checker.owns_agent("user-alice", "bot-alpha").await.unwrap());
+        assert!(!checker.owns_agent("user-alice", "bot-bob").await.unwrap());
+        assert!(
+            !checker
+                .owns_agent("user-alice", "bot-missing")
+                .await
+                .unwrap()
+        );
+    }
 }

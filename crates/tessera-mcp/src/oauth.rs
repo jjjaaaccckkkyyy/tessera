@@ -174,7 +174,8 @@ pub async fn bearer_for(
     let cache_key = if server.auth.delegate_subject {
         let subject = server
             .subject
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 McpError::auth(AuthStage::Token, "delegated mcp server requires a subject")
             })?;
@@ -182,11 +183,16 @@ pub async fn bearer_for(
             .agent_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .ok_or_else(|| {
+                McpError::auth(
+                    AuthStage::Token,
+                    "delegated mcp server requires an agent_id",
+                )
+            })?;
         TokenCacheKey {
             server_id: server.id.to_owned(),
             subject: Some(subject.to_owned()),
-            agent_id,
+            agent_id: Some(agent_id.to_owned()),
         }
     } else {
         TokenCacheKey {
@@ -230,6 +236,12 @@ pub async fn bearer_for(
                 let subject = cache_key.subject.as_deref().ok_or_else(|| {
                     McpError::auth(AuthStage::Token, "delegated mcp server requires a subject")
                 })?;
+                let agent_id = cache_key.agent_id.as_deref().ok_or_else(|| {
+                    McpError::auth(
+                        AuthStage::Token,
+                        "delegated mcp server requires an agent_id",
+                    )
+                })?;
                 token_exchange_credentials(
                     http,
                     policy,
@@ -239,7 +251,7 @@ pub async fn bearer_for(
                     &assertion,
                     server.url,
                     subject,
-                    cache_key.agent_id.as_deref(),
+                    agent_id,
                     server.auth.scope.as_deref(),
                     timeout,
                 )
@@ -505,7 +517,7 @@ async fn token_exchange_credentials(
     assertion: &str,
     resource: &str,
     subject: &str,
-    agent_id: Option<&str>,
+    agent_id: &str,
     scope: Option<&str>,
     timeout: Duration,
 ) -> Result<Token, McpError> {
@@ -529,17 +541,13 @@ async fn token_exchange_credentials(
             "urn:tessera:params:oauth:token-type:subject-id",
         ),
         ("subject_token", subject),
+        (
+            "actor_token_type",
+            "urn:tessera:params:oauth:token-type:agent-id",
+        ),
+        ("actor_token", agent_id),
     ]
     .into_iter()
-    .chain(agent_id.into_iter().flat_map(|id| {
-        [
-            (
-                "actor_token_type",
-                "urn:tessera:params:oauth:token-type:agent-id",
-            ),
-            ("actor_token", id),
-        ]
-    }))
     .chain(scope.map(|scope| ("scope", scope)))
     .map(|(key, value)| format!("{key}={}", percent_encode(value)))
     .collect::<Vec<_>>()

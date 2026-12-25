@@ -43,6 +43,20 @@ pub struct HttpArgs {
     /// DynamoDB auth table name (overrides `table` in AUTH_CONFIG_FILE).
     #[arg(long, env = "AUTH_TABLE_NAME")]
     pub auth_table_name: Option<String>,
+    /// Shared DynamoDB context/workspace table name for agent ownership checks.
+    #[arg(
+        long,
+        env = "CONTEXT_TABLE",
+        default_value = tessera_store::context::DEFAULT_CONTEXT_TABLE_NAME
+    )]
+    pub context_table: String,
+    /// Key prefix for items in `CONTEXT_TABLE`.
+    #[arg(
+        long,
+        env = "REDIS_KEY_PREFIX",
+        default_value = tessera_core::keys::DEFAULT_KEY_PREFIX
+    )]
+    pub redis_key_prefix: String,
     /// Mail bridge HTTP endpoint URL for OTP delivery (overrides `mailUrl` in AUTH_CONFIG_FILE).
     #[arg(long, env = "MAIL_URL")]
     pub mail_url: Option<String>,
@@ -104,6 +118,8 @@ impl fmt::Debug for HttpArgs {
             .field("oauth_issuer_url", &self.oauth_issuer_url)
             .field("oauth_audience", &self.oauth_audience)
             .field("auth_table_name", &self.auth_table_name)
+            .field("context_table", &self.context_table)
+            .field("redis_key_prefix", &self.redis_key_prefix)
             .field("mail_url", &self.mail_url)
             .field("mail_token", &redacted_opt(&self.mail_token))
             .field("cookie_secret", &redacted_opt(&self.cookie_secret))
@@ -137,6 +153,8 @@ pub struct HttpConfig {
     pub oauth_issuer_url: Option<String>,
     pub oauth_audience: Option<String>,
     pub auth_table_name: Option<String>,
+    pub context_table: String,
+    pub redis_key_prefix: String,
     pub mail_url: Option<String>,
     pub mail_token: Option<String>,
     pub cookie_secret: Option<String>,
@@ -160,6 +178,8 @@ impl fmt::Debug for HttpConfig {
             .field("oauth_issuer_url", &self.oauth_issuer_url)
             .field("oauth_audience", &self.oauth_audience)
             .field("auth_table_name", &self.auth_table_name)
+            .field("context_table", &self.context_table)
+            .field("redis_key_prefix", &self.redis_key_prefix)
             .field("mail_url", &self.mail_url)
             .field("mail_token", &redacted_opt(&self.mail_token))
             .field("cookie_secret", &redacted_opt(&self.cookie_secret))
@@ -253,6 +273,15 @@ impl HttpConfig {
             oauth_issuer_url: non_empty(&args.oauth_issuer_url),
             oauth_audience: non_empty(&args.oauth_audience),
             auth_table_name: non_empty(&args.auth_table_name),
+            context_table: {
+                let t = args.context_table.trim();
+                if t.is_empty() {
+                    tessera_store::context::DEFAULT_CONTEXT_TABLE_NAME.to_owned()
+                } else {
+                    t.to_owned()
+                }
+            },
+            redis_key_prefix: args.redis_key_prefix.clone(),
             mail_url: non_empty(&args.mail_url),
             mail_token: non_empty(&args.mail_token),
             cookie_secret: non_empty(&args.cookie_secret),

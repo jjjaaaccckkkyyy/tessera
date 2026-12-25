@@ -67,7 +67,7 @@ When `create_iam_policies = true`, the stack creates three separate managed poli
 
 | Policy | Allowed | Denied / omitted |
 | --- | --- | --- |
-| `<name_prefix>-http` | Auth table + index read/write/describe; optional `kms:Sign`, `kms:GetPublicKey`, `kms:DescribeKey` on the signing key; optional `ssm:GetParameter` on the internal MCP public key parameter | Zero SQS, zero S3, zero context table, zero Secrets Manager permissions |
+| `<name_prefix>-http` | Auth table + index read/write/describe; read-only `dynamodb:GetItem` on the context table for agent ownership checks; optional `kms:Sign`, `kms:GetPublicKey`, `kms:DescribeKey` on the signing key; optional `ssm:GetParameter` on the internal MCP public key parameter | Zero SQS, zero S3, zero context-table writes, zero Secrets Manager permissions |
 | `<name_prefix>-mcp` | SQS `SendMessage` / `GetQueueAttributes`; S3 `PutObject` on claim checks; auth table (+ index) and context table read/write/transact | Zero `kms:Sign`, zero `sqs:ReceiveMessage`, zero internal MCP key permissions |
 | `<name_prefix>-worker` | SQS `ReceiveMessage` / `DeleteMessage` / `ChangeMessageVisibility` / `GetQueueAttributes`; S3 `GetObject` / `PutObject` / `DeleteObject` on claim checks; context table read/write; optional `secretsmanager:GetSecretValue` / `secretsmanager:DescribeSecret` on the internal MCP private key secret | Zero auth table permissions, zero `kms:Sign` |
 
