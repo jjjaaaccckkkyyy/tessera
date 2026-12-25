@@ -205,10 +205,30 @@ async fn a_delivered_attempt_traces_its_tool_round_and_terminal_spend() {
         turn0_out_json["tool_calls"][0]["function"]["name"],
         "web_search"
     );
+    let turn0_msgs = serde_json::to_string(&turn0_in_json["messages"]).unwrap();
+    assert!(
+        !turn0_msgs.contains("<system-reminder"),
+        "turn 0 messages should not contain raw <system-reminder> tags: {turn0_msgs}"
+    );
+    assert!(
+        turn0_msgs.contains("> Completed tool turns:")
+            || !turn0_msgs.contains("Completed tool turns:"),
+        "turn 0 runtime-turn-hint should be quoted when present: {turn0_msgs}"
+    );
     let Attr::String(turn1_in) = attr(&turns[1], "langfuse.observation.input").unwrap() else {
         panic!("turn 1 input is JSON string");
     };
     let turn1_in_json: Value = serde_json::from_str(turn1_in.as_str()).unwrap();
+    let turn1_msgs = serde_json::to_string(&turn1_in_json["messages"]).unwrap();
+    assert!(
+        !turn1_msgs.contains("<system-reminder"),
+        "turn 1 messages should not contain raw <system-reminder> tags: {turn1_msgs}"
+    );
+    assert!(
+        turn1_msgs.contains("> Completed tool turns:")
+            || !turn1_msgs.contains("Completed tool turns:"),
+        "turn 1 runtime-turn-hint should be quoted when present: {turn1_msgs}"
+    );
     assert!(
         turn1_in_json["messages"]
             .as_array()

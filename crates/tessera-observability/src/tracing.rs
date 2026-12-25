@@ -8,7 +8,9 @@
 //! never fail a reply: the batch processor owns the only export path, and
 //! [`Tracer::flush`] swallows its result.
 
-use super::mask::{mask_attribute_value, quote_ambient_attribute, redact_data_url_attribute};
+use super::mask::{
+    mask_attribute_value, quote_system_reminder_attribute, redact_data_url_attribute,
+};
 
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -266,8 +268,8 @@ impl<P: SpanProcessor> SpanProcessor for MaskingProcessor<P> {
                 }
             }
         }
-        // Format ambient blocks as Markdown blockquotes after masking so the
-        // masking anchors remain intact while Langfuse receives readable quotes.
+        // Format `<system-reminder>` blocks as Markdown blockquotes after masking
+        // so the masking anchors remain intact while Langfuse receives readable quotes.
         for kv in span.attributes.iter_mut() {
             if matches!(
                 kv.key.as_str(),
@@ -278,7 +280,7 @@ impl<P: SpanProcessor> SpanProcessor for MaskingProcessor<P> {
                     | GEN_AI_INPUT_MESSAGES
                     | GEN_AI_OUTPUT_MESSAGES
                     | GEN_AI_SYSTEM_INSTRUCTIONS
-            ) && let Some(quoted) = quote_ambient_attribute(&kv.value)
+            ) && let Some(quoted) = quote_system_reminder_attribute(&kv.value)
             {
                 kv.value = quoted;
             }

@@ -184,38 +184,50 @@ fn rewrite_export_value(
         Value::Array(members) => {
             let mut changed = false;
             let last_idx = members.len().saturating_sub(1);
-            let next: Vec<Value> = members
-                .iter()
-                .enumerate()
-                .map(|(index, member)| {
-                    let mut rewritten = if parent_key == Some("messages") && member.is_string() {
-                        Value::String(rewrite_text(member.as_str().unwrap()))
-                    } else {
-                        rewrite_export_value(
-                            member,
-                            parent_key,
-                            mask_ambient_obj,
-                            separate_quoted_parts,
-                            rewrite_text,
-                        )
-                    };
-                    // Langfuse's toIOPreview joins all-text content arrays with ""
-                    // and CommonMark treats a single newline as lazy blockquote
-                    // continuation, so terminate non-final quoted parts with "\n\n".
-                    if separate_quoted_parts
-                        && parent_key == Some("content")
-                        && index < last_idx
-                        && rewritten != *member
-                        && let Value::Object(obj) = &mut rewritten
-                        && let Some(Value::String(text)) = obj.get_mut("text")
-                        && !text.ends_with("\n\n")
+            let mut next: Vec<Value> = Vec::with_capacity(members.len());
+            for (index, member) in members.iter().enumerate() {
+                let mut rewritten = if parent_key == Some("messages") && member.is_string() {
+                    Value::String(rewrite_text(member.as_str().unwrap()))
+                } else {
+                    rewrite_export_value(
+                        member,
+                        parent_key,
+                        mask_ambient_obj,
+                        separate_quoted_parts,
+                        rewrite_text,
+                    )
+                };
+                // Langfuse's toIOPreview joins all-text content arrays with ""
+                // and CommonMark treats a single newline as lazy blockquote
+                // continuation, so separate quoted parts with "\n\n" where needed.
+                if separate_quoted_parts
+                    && parent_key == Some("content")
+                    && rewritten != *member
+                    && let Value::Object(obj) = &mut rewritten
+                    && let Some(Value::String(text)) = obj.get_mut("text")
+                {
+                    if index > 0
+                        && let Some(Value::Object(prev_obj)) = next.last()
+                        && let Some(Value::String(prev)) = prev_obj.get("text")
+                        && !prev.ends_with("\n\n")
                     {
+                        if prev.ends_with('\n') && !text.starts_with('\n') {
+                            text.insert(0, '\n');
+                        } else if !prev.ends_with('\n') {
+                            if text.starts_with('\n') {
+                                text.insert(0, '\n');
+                            } else {
+                                text.insert_str(0, "\n\n");
+                            }
+                        }
+                    }
+                    if index < last_idx && !text.ends_with("\n\n") {
                         text.push_str("\n\n");
                     }
-                    changed |= rewritten != *member;
-                    rewritten
-                })
-                .collect();
+                }
+                changed |= rewritten != *member;
+                next.push(rewritten);
+            }
             if changed {
                 Value::Array(next)
             } else {
@@ -377,16 +389,29 @@ pub fn redact_json_data_urls(value: &Value) -> Value {
     }
 }
 
-/// Format one `<system-reminder type="ambient">...</system-reminder>` block
-/// as a Markdown blockquote for Langfuse traces. Everything else rides
-/// verbatim.
-pub fn quote_ambient_block_text(text: &str) -> String {
-    let Some(inner) = text
-        .strip_prefix(AMBIENT_OPEN_TAG)
-        .and_then(|rest| rest.strip_suffix(AMBIENT_CLOSE_TAG))
-    else {
-        return text.to_owned();
-    };
+fn find_system_reminder_open_tag(s: &str) -> Option<(usize, usize)> {
+    const PREFIX: &str = "<system-reminder";
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].find(PREFIX) {
+        let open_start = search_from + rel;
+        let after_prefix = open_start + PREFIX.len();
+        let &next_byte = s.as_bytes().get(after_prefix)?;
+        if next_byte != b'>' && !next_byte.is_ascii_whitespace() {
+            search_from = after_prefix;
+            continue;
+        }
+        let rest = &s[after_prefix..];
+        let gt_rel = rest.find('>')?;
+        if rest[..gt_rel].contains('<') {
+            search_from = after_prefix;
+            continue;
+        }
+        return Some((open_start, after_prefix + gt_rel + 1));
+    }
+    None
+}
+
+fn format_blockquote(inner: &str) -> String {
     inner
         .split('\n')
         .map(|line| {
@@ -400,10 +425,50 @@ pub fn quote_ambient_block_text(text: &str) -> String {
         .join("\n")
 }
 
-/// Rewrite `<system-reminder type="ambient">` blocks in one observation
-/// attribute value as Markdown blockquotes. Returns `None` when nothing
-/// changed.
-pub fn quote_ambient_attribute(value: &Attr) -> Option<Attr> {
+/// Format every complete `<system-reminder ...>...</system-reminder>` block as
+/// a Markdown blockquote for Langfuse traces. Everything else rides verbatim.
+pub fn quote_system_reminder_text(text: &str) -> String {
+    if !text.contains("<system-reminder") || !text.contains(AMBIENT_CLOSE_TAG) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut replaced = false;
+    while let Some((open_start, body_start)) = find_system_reminder_open_tag(rest) {
+        let after_open = &rest[body_start..];
+        let Some(close_rel) = after_open.find(AMBIENT_CLOSE_TAG) else {
+            break;
+        };
+        let inner = &after_open[..close_rel];
+        out.push_str(&rest[..open_start]);
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            if out.ends_with('\n') {
+                out.push('\n');
+            } else {
+                out.push_str("\n\n");
+            }
+        }
+        out.push_str(&format_blockquote(inner));
+        rest = &after_open[close_rel + AMBIENT_CLOSE_TAG.len()..];
+        if !rest.trim().is_empty() && !rest.starts_with("\r\n\r\n") && !rest.starts_with("\n\n") {
+            rest = rest
+                .strip_prefix("\r\n")
+                .or_else(|| rest.strip_prefix('\n'))
+                .unwrap_or(rest);
+            out.push_str("\n\n");
+        }
+        replaced = true;
+    }
+    if !replaced {
+        return text.to_owned();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Rewrite all `<system-reminder>` blocks in one observation attribute value
+/// as Markdown blockquotes. Returns `None` when nothing changed.
+pub fn quote_system_reminder_attribute(value: &Attr) -> Option<Attr> {
     let Attr::String(encoded) = value else {
         return None;
     };
@@ -415,7 +480,7 @@ pub fn quote_ambient_attribute(value: &Attr) -> Option<Attr> {
     match serde_json::from_str::<Value>(encoded) {
         Ok(decoded) => {
             let quoted =
-                rewrite_export_value(&decoded, None, false, true, &quote_ambient_block_text);
+                rewrite_export_value(&decoded, None, false, true, &quote_system_reminder_text);
             if quoted == decoded {
                 None
             } else {
@@ -428,7 +493,7 @@ pub fn quote_ambient_attribute(value: &Attr) -> Option<Attr> {
             if declares_structure(encoded) {
                 return None;
             }
-            let quoted = quote_ambient_block_text(encoded);
+            let quoted = quote_system_reminder_text(encoded);
             if quoted == encoded {
                 None
             } else {

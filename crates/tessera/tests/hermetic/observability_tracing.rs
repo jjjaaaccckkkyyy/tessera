@@ -1190,7 +1190,7 @@ fn masking_processor_masks_ambient_inside_wrapped_messages_without_touching_tool
 }
 
 #[test]
-fn masking_processor_quotes_ambient_even_when_mask_off_without_touching_hints_or_tools() {
+fn masking_processor_quotes_all_system_reminders_even_when_mask_off_without_touching_tools() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), false, None);
     let attempt = tracer.begin_attempt(&start("agent-quote-off"));
@@ -1209,9 +1209,11 @@ fn masking_processor_quotes_ambient_even_when_mask_off_without_touching_hints_or
                     "type": "text",
                     "text": "<system-reminder type=\"ambient\">Current time (UTC): 2026-12-24T15:29Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR).</system-reminder>"
                 },
+                { "type": "text", "text": "find news" },
                 { "type": "text", "text": hint }
             ]
-        }
+        },
+        { "role": "user", "content": hint }
     ])
     .to_string();
     let generation = attempt.start_generation(
@@ -1236,11 +1238,20 @@ fn masking_processor_quotes_ambient_even_when_mask_off_without_touching_hints_or
         ambient_text,
         "> Current time (UTC): 2026-12-24T15:29Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR).\n\n"
     );
-    assert!(!ambient_text.contains("<system-reminder"));
     assert_eq!(
         input_json["messages"][0]["content"][1]["text"],
-        json!(hint),
-        "runtime-turn-hint must remain untouched"
+        json!("find news")
+    );
+    let trailing_hint = input_json["messages"][0]["content"][2]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(trailing_hint, "\n\n> Completed tool turns: 1.");
+    let standalone_hint = input_json["messages"][1]["content"].as_str().unwrap();
+    assert_eq!(standalone_hint, "> Completed tool turns: 1.");
+    let serialized_messages = serde_json::to_string(&input_json["messages"]).unwrap();
+    assert!(
+        !serialized_messages.contains("<system-reminder"),
+        "traced messages must not retain raw <system-reminder> tags: {serialized_messages}"
     );
     assert_eq!(
         input_json["tools"][0]["function"]["description"],
