@@ -122,6 +122,7 @@ pub(crate) struct TokenSpec<'a> {
     pub ttl_secs: u64,
     pub now: u64,
     pub act_sub: Option<&'a str>,
+    pub agent_id: Option<&'a str>,
 }
 
 pub(crate) struct IdTokenSpec<'a> {
@@ -176,6 +177,8 @@ struct JwtClaims {
     scope: Option<String>,
     #[serde(default)]
     act: Option<ActClaim>,
+    #[serde(default)]
+    agent_id: Option<String>,
 }
 
 enum PendingKey {
@@ -352,6 +355,9 @@ pub(crate) fn build_access_token_input(kid: &str, spec: TokenSpec<'_>) -> anyhow
     });
     if let Some(act_sub) = spec.act_sub.map(str::trim).filter(|s| !s.is_empty()) {
         claims["act"] = json!({ "sub": act_sub });
+    }
+    if let Some(agent_id) = spec.agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        claims["agent_id"] = json!(agent_id);
     }
     encode_signing_input(&header, &claims)
 }
@@ -624,6 +630,10 @@ impl KeyRing {
             act_sub: claims
                 .act
                 .map(|a| a.sub.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            agent_id: claims
+                .agent_id
+                .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
         })
     }

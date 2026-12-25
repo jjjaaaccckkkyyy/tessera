@@ -146,6 +146,7 @@ async fn rejects_unauthenticated_wrong_aud_forged_expired_and_wrong_scope_reques
         &resource_url,
         "internal:tools",
         Some("tessera-worker"),
+        Some("bot-alpha"),
         120,
     );
     let mut tampered = valid_token.clone();
@@ -157,6 +158,7 @@ async fn rejects_unauthenticated_wrong_aud_forged_expired_and_wrong_scope_reques
         "tessera-web",
         "https://tessera-mcp-server.test",
         "internal:tools",
+        None,
         None,
         120,
     );
@@ -233,6 +235,7 @@ async fn rejects_unauthenticated_wrong_aud_forged_expired_and_wrong_scope_reques
         &resource_url,
         "prompts:write",
         Some("tessera-worker"),
+        Some("bot-alpha"),
         120,
     );
     let (status, _, body) = post_mcp(&app, Some(&format!("Bearer {no_scope}")), tools_list).await;
@@ -317,6 +320,7 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
             url: &mcp_url,
             auth: &bad_issuer,
             subject: Some("user-alice"),
+            agent_id: Some("bot-alpha"),
             actor_server: false,
         },
         &TokenCache::new(),
@@ -330,8 +334,8 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
         "{mismatch_err:?}"
     );
 
-    // Concurrent delegated exchanges for Alice and Bob (port-preserving RFC 9728 discovery).
-    let run_user = |sub: &'static str, spoof_arg: &'static str| {
+    // Concurrent delegated exchanges across users AND agents under the same user.
+    let run_caller = |sub: &'static str, agent_id: Option<&'static str>, spoof_args: Value| {
         let http = http.clone();
         let policy = policy.clone();
         let mcp_url = mcp_url.clone();
@@ -347,6 +351,7 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
                     url: &mcp_url,
                     auth: &resolved,
                     subject: Some(sub),
+                    agent_id,
                     actor_server: false,
                 },
                 &cache,
@@ -385,11 +390,7 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
                 Some(tessera_core::mcp_protocol::CacheScope::Public)
             );
             let call = client
-                .call_tool(
-                    &session,
-                    "whoami",
-                    &json!({ "user_id": spoof_arg, "sub": spoof_arg }),
-                )
+                .call_tool(&session, "whoami", &spoof_args)
                 .await
                 .expect("whoami call");
             client.close_session(&session).await;
@@ -418,29 +419,92 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
         }
     };
 
-    let ((alice_tok, alice_payload), (bob_tok, bob_payload)) = tokio::join!(
-        run_user("user-alice", "user-bob"),
-        run_user("user-bob", "user-alice")
+    let (
+        (alice_alpha_tok, alice_alpha_payload),
+        (alice_beta_tok, alice_beta_payload),
+        (bob_tok, bob_payload),
+    ) = tokio::join!(
+        run_caller(
+            "user-alice",
+            Some("bot-alpha"),
+            json!({
+                "user_id": "user-bob",
+                "sub": "user-bob",
+                "agent_id": "bot-beta",
+                "bot_id": "bot-beta",
+            }),
+        ),
+        run_caller(
+            "user-alice",
+            Some("bot-beta"),
+            json!({
+                "user_id": "user-bob",
+                "agent_id": "bot-alpha",
+                "bot_id": "bot-alpha",
+            }),
+        ),
+        run_caller(
+            "user-bob",
+            None,
+            json!({
+                "user_id": "user-alice",
+                "sub": "user-alice",
+                "agent_id": "bot-alpha",
+                "bot_id": "bot-alpha",
+            }),
+        ),
     );
 
-    assert_ne!(alice_tok, bob_tok);
-    assert_eq!(alice_payload["sub"], "user-alice");
-    assert_eq!(alice_payload["clientId"], "tessera-worker");
-    assert_eq!(alice_payload["actSub"], "tessera-worker");
+    assert_ne!(alice_alpha_tok, alice_beta_tok);
+    assert_ne!(alice_alpha_tok, bob_tok);
+    assert_ne!(alice_beta_tok, bob_tok);
+    assert_eq!(alice_alpha_payload["userId"], "user-alice");
+    assert_eq!(alice_alpha_payload["sub"], "user-alice");
+    assert_eq!(alice_alpha_payload["agentId"], "bot-alpha");
+    assert_eq!(alice_alpha_payload["clientId"], "tessera-worker");
+    assert_eq!(alice_alpha_payload["actSub"], "tessera-worker");
+    assert_eq!(alice_beta_payload["userId"], "user-alice");
+    assert_eq!(alice_beta_payload["sub"], "user-alice");
+    assert_eq!(alice_beta_payload["agentId"], "bot-beta");
+    assert_eq!(alice_beta_payload["clientId"], "tessera-worker");
+    assert_eq!(alice_beta_payload["actSub"], "tessera-worker");
+    assert_eq!(bob_payload["userId"], "user-bob");
     assert_eq!(bob_payload["sub"], "user-bob");
+    assert_eq!(bob_payload["agentId"], Value::Null);
     assert_eq!(bob_payload["clientId"], "tessera-worker");
     assert_eq!(bob_payload["actSub"], "tessera-worker");
 
-    // Simulated post-expiry delivery 2: evicting Alice's cache entry mints a fresh JWT.
+    // Simulated post-expiry delivery 2: evicting Alice/bot-alpha mints a fresh JWT
+    // without disturbing Alice/bot-beta's cached token.
     cache
         .evict(&TokenCacheKey {
             server_id: "internal".into(),
             subject: Some("user-alice".into()),
+            agent_id: Some("bot-alpha".into()),
         })
         .await;
-    let (alice_tok_retry, alice_payload_retry) = run_user("user-alice", "user-bob").await;
-    assert_ne!(alice_tok, alice_tok_retry);
-    assert_eq!(alice_payload_retry["sub"], "user-alice");
+    let (alice_alpha_retry_tok, alice_alpha_retry_payload) = run_caller(
+        "user-alice",
+        Some("bot-alpha"),
+        json!({ "user_id": "user-bob", "agent_id": "bot-beta" }),
+    )
+    .await;
+    assert_ne!(alice_alpha_tok, alice_alpha_retry_tok);
+    assert_eq!(alice_alpha_retry_payload["userId"], "user-alice");
+    assert_eq!(alice_alpha_retry_payload["sub"], "user-alice");
+    assert_eq!(alice_alpha_retry_payload["agentId"], "bot-alpha");
+    assert_eq!(
+        cache
+            .get(&TokenCacheKey {
+                server_id: "internal".into(),
+                subject: Some("user-alice".into()),
+                agent_id: Some("bot-beta".into()),
+            })
+            .await
+            .as_deref(),
+        Some(alice_beta_tok.as_str())
+    );
+    let alice_tok = alice_alpha_tok.clone();
 
     // Legacy 2025-11-25 client remains supported via dual-era handling.
     let legacy_client = McpClient::new(
@@ -571,7 +635,12 @@ async fn end_to_end_delegated_oauth_discovery_multi_user_isolation_retry_and_scr
     );
     assert!(!redacted.contains(&alice_tok));
     let logs = capture.snapshot();
-    for secret in [&alice_tok, &bob_tok, &alice_tok_retry] {
+    for secret in [
+        &alice_alpha_tok,
+        &alice_beta_tok,
+        &bob_tok,
+        &alice_alpha_retry_tok,
+    ] {
         assert!(!logs.contains(secret), "raw bearer token leaked into logs");
     }
     let _ = Arc::new(auth);

@@ -524,6 +524,7 @@ async fn token(State(core): State<Arc<AuthCore>>, headers: HeaderMap, body: Byte
 const CLIENT_ASSERTION_TYPE_JWT_BEARER: &str =
     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 const TOKEN_TYPE_SUBJECT_ID: &str = "urn:tessera:params:oauth:token-type:subject-id";
+const TOKEN_TYPE_AGENT_ID: &str = "urn:tessera:params:oauth:token-type:agent-id";
 const TOKEN_TYPE_ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 #[derive(Deserialize)]
@@ -705,6 +706,44 @@ async fn token_exchange(core: &AuthCore, form: &HashMap<String, String>) -> Resp
             "missing subject_token",
         );
     };
+    let agent_id = match (
+        form.get("actor_token").map(String::as_str),
+        form.get("actor_token_type").map(String::as_str),
+    ) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "missing actor_token_type",
+            );
+        }
+        (None, Some(_)) => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "missing actor_token",
+            );
+        }
+        (Some(raw_agent), Some(actor_type)) => {
+            if actor_type != TOKEN_TYPE_AGENT_ID {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "unsupported actor_token_type",
+                );
+            }
+            let trimmed = raw_agent.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "invalid actor_token",
+                );
+            }
+            Some(trimmed)
+        }
+    };
 
     let Some(client) = core.config.clients.get(client_id) else {
         return oauth_error(
@@ -801,6 +840,7 @@ async fn token_exchange(core: &AuthCore, form: &HashMap<String, String>) -> Resp
             ttl_secs,
             now,
             act_sub: Some(client_id),
+            agent_id,
         })
         .await
     {
@@ -818,6 +858,7 @@ async fn token_exchange(core: &AuthCore, form: &HashMap<String, String>) -> Resp
     log::debug!(
         client_id:% = client_id,
         subject:% = subject_token,
+        agent_id = agent_id.unwrap_or(""),
         resource,
         scope_count = granted.len();
         "token-exchange delegated token issued"
@@ -1332,6 +1373,7 @@ async fn token_refresh(core: &AuthCore, form: &HashMap<String, String>) -> Respo
                     ttl_secs: core.config.access_token_ttl_secs,
                     now,
                     act_sub: None,
+                    agent_id: None,
                 })
                 .await
             {
@@ -1484,6 +1526,7 @@ async fn issue_token_pair(
             ttl_secs: core.config.access_token_ttl_secs,
             now,
             act_sub: None,
+            agent_id: None,
         })
         .await
     {

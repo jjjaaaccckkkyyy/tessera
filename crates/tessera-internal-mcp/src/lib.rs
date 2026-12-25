@@ -34,7 +34,8 @@ const CATALOG_TTL_MS: u64 = 300_000;
 /// Tool handlers must derive identity exclusively from this struct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InternalCaller {
-    pub sub: String,
+    pub user_id: String,
+    pub agent_id: Option<String>,
     pub client_id: String,
     pub act_sub: Option<String>,
     pub scopes: Vec<String>,
@@ -43,7 +44,8 @@ pub struct InternalCaller {
 impl From<Principal> for InternalCaller {
     fn from(principal: Principal) -> Self {
         Self {
-            sub: principal.sub,
+            user_id: principal.sub,
+            agent_id: principal.agent_id,
             client_id: principal.client_id,
             act_sub: principal.act_sub,
             scopes: principal.scopes,
@@ -280,7 +282,8 @@ async fn mcp_post(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     };
 
     log::debug!(
-        subject:% = caller.sub,
+        user_id:% = caller.user_id,
+        agent_id = caller.agent_id.as_deref().unwrap_or(""),
         client_id:% = caller.client_id,
         act_sub = caller.act_sub.as_deref().unwrap_or(""),
         method:% = req.method,
@@ -403,7 +406,7 @@ fn tools_list_payload() -> Value {
     json!({
         "tools": [{
             "name": "whoami",
-            "description": "Return the verified OAuth user identity for the current request",
+            "description": "Return the verified OAuth user and agent identity for the current request",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -424,7 +427,9 @@ fn handle_tool_call(
         "whoami" => {
             // Identity comes strictly from the verified JWT; tool arguments are ignored.
             let body = json!({
-                "sub": caller.sub,
+                "userId": caller.user_id,
+                "sub": caller.user_id,
+                "agentId": caller.agent_id,
                 "clientId": caller.client_id,
                 "actSub": caller.act_sub,
                 "scopes": caller.scopes,
@@ -463,4 +468,89 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
             "message": message,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use tessera_auth::{Auth, test_auth_config, test_token_with_claims};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn whoami_returns_verified_user_and_agent_id_and_ignores_spoof_args() {
+        let auth = Auth::memory(test_auth_config()).unwrap();
+        let resource_base = "http://127.0.0.1:18093";
+        let resource_url = format!("{resource_base}/mcp");
+        let verifier = JwtVerifier::from_jwks_value(
+            "https://tessera.test",
+            vec![resource_base.to_owned(), resource_url.clone()],
+            &auth.jwks_json(),
+        )
+        .unwrap();
+        let app = build_router(InternalMcpDeps {
+            public_url: resource_base.to_owned(),
+            oauth_issuer_url: "https://tessera.test".to_owned(),
+            required_scope: DEFAULT_REQUIRED_SCOPE.to_owned(),
+            allowed_origins: Vec::new(),
+            verifier,
+            shutdown: CancellationToken::new(),
+        });
+
+        for (agent_id, expected) in [(Some("bot-123"), json!("bot-123")), (None, Value::Null)] {
+            let token = test_token_with_claims(
+                "user-alice",
+                "tessera-worker",
+                &resource_url,
+                DEFAULT_REQUIRED_SCOPE,
+                Some("tessera-worker"),
+                agent_id,
+                120,
+            );
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "whoami")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "whoami",
+                            "arguments": {
+                                "user_id": "user-mallory",
+                                "sub": "user-mallory",
+                                "agent_id": "bot-evil",
+                                "bot_id": "bot-evil"
+                            },
+                            "_meta": tessera_core::mcp_protocol::build_request_meta(
+                                "2026-07-28",
+                                "t",
+                                "1",
+                            )
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            let body = &payload["result"]["structuredContent"];
+            assert_eq!(body["userId"], "user-alice");
+            assert_eq!(body["sub"], "user-alice");
+            assert_eq!(body["agentId"], expected);
+            assert_eq!(body["clientId"], "tessera-worker");
+            assert_eq!(body["actSub"], "tessera-worker");
+        }
+    }
 }

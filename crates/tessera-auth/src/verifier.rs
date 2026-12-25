@@ -105,6 +105,8 @@ struct JwtClaims {
     scope: Option<String>,
     #[serde(default)]
     act: Option<ActClaim>,
+    #[serde(default)]
+    agent_id: Option<String>,
 }
 
 struct CachedKeys {
@@ -283,6 +285,10 @@ impl JwtVerifier {
             act_sub: claims
                 .act
                 .map(|a| a.sub.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            agent_id: claims
+                .agent_id
+                .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
         })
     }

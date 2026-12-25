@@ -37,6 +37,7 @@ pub struct Principal {
     pub exp: u64,
     pub scopes: Vec<String>,
     pub act_sub: Option<String>,
+    pub agent_id: Option<String>,
 }
 
 impl Principal {
@@ -444,6 +445,7 @@ mod test_support {
                 ttl_secs: 900,
                 now,
                 act_sub: None,
+                agent_id: None,
             })
             .expect("sign test token")
     }
@@ -454,6 +456,7 @@ mod test_support {
         audience: &str,
         scope: &str,
         act_sub: Option<&str>,
+        agent_id: Option<&str>,
         ttl_secs: u64,
     ) -> String {
         let cfg = test_auth_config();
@@ -474,6 +477,7 @@ mod test_support {
                 ttl_secs,
                 now,
                 act_sub,
+                agent_id,
             })
             .expect("sign test token with claims")
     }

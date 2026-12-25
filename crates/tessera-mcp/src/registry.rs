@@ -109,9 +109,12 @@ pub struct BoundTool {
     /// The envelope's actor assertion, when this actor-enabled server
     /// carries the push on behalf of the caller.
     pub actor_assertion: Option<String>,
-    /// The verified `agent_id` (`sub`) used when minting a delegated OAuth
+    /// The verified `user_id` (`sub`) used when minting a delegated OAuth
     /// token for this tool's server.
     pub delegated_subject: Option<String>,
+    /// The verified `agent_id` (workspace bot ID) used when minting a
+    /// delegated OAuth token for this tool's server.
+    pub delegated_agent_id: Option<String>,
 }
 
 /// The per-push binding the generation loop executes through.
@@ -323,13 +326,22 @@ impl McpHandle {
     /// WARN when the push carries no assertion. Failures WARN and skip the
     /// server — the push proceeds without its tools.
     pub async fn refresh(&self, assertion: Option<&str>) -> Vec<ResolvedServer> {
-        self.refresh_with_subject(assertion, None).await
+        self.refresh_with_identity(assertion, None, None).await
     }
 
     pub async fn refresh_with_subject(
         &self,
         assertion: Option<&str>,
         subject: Option<&str>,
+    ) -> Vec<ResolvedServer> {
+        self.refresh_with_identity(assertion, subject, None).await
+    }
+
+    pub async fn refresh_with_identity(
+        &self,
+        assertion: Option<&str>,
+        subject: Option<&str>,
+        agent_id: Option<&str>,
     ) -> Vec<ResolvedServer> {
         let mut out = Vec::new();
         for entry in &self.config.servers {
@@ -342,7 +354,7 @@ impl McpHandle {
                 );
                 continue;
             }
-            match self.discover(&server, assertion, subject).await {
+            match self.discover(&server, assertion, subject, agent_id).await {
                 Ok(tools) => out.push(server.with_tools(tools)),
                 Err(err) => {
                     warn_server_unreachable(&server, &err);
@@ -357,6 +369,7 @@ impl McpHandle {
         server: &StaticServer,
         assertion: Option<&str>,
         subject: Option<&str>,
+        agent_id: Option<&str>,
     ) -> Result<Vec<ListedTool>, Arc<McpError>> {
         let now_ms = Self::now_ms();
         let ctx = self.catalog_context(server);
@@ -377,7 +390,7 @@ impl McpHandle {
         let shared = flight
             .get_or_init(|| async {
                 Arc::new(
-                    self.discover_live(&ctx, server, assertion, subject)
+                    self.discover_live(&ctx, server, assertion, subject, agent_id)
                         .await
                         .map_err(Arc::new),
                 )
@@ -408,9 +421,12 @@ impl McpHandle {
         server: &StaticServer,
         assertion: Option<&str>,
         subject: Option<&str>,
+        agent_id: Option<&str>,
     ) -> Result<Vec<ListedTool>, McpError> {
         let live_assertion = if server.actor { assertion } else { None };
-        let (tools, cache_hint) = self.list_live(server, live_assertion, subject).await?;
+        let (tools, cache_hint) = self
+            .list_live(server, live_assertion, subject, agent_id)
+            .await?;
         let (tools, dropped) = cap_server_tools(
             tools,
             self.config.tools_max_per_server,
@@ -474,6 +490,7 @@ impl McpHandle {
         server: &StaticServer,
         actor_assertion: Option<&str>,
         subject: Option<&str>,
+        agent_id: Option<&str>,
     ) -> Result<(Vec<ListedTool>, ListToolsCacheHint), McpError> {
         let discovery_timeout = resolve_mcp_tool_timeout_policy(
             self.config.tool_timeout_ms,
@@ -482,7 +499,13 @@ impl McpHandle {
             None,
         );
         let client = self
-            .client_for(server, actor_assertion, subject, discovery_timeout)
+            .client_for(
+                server,
+                actor_assertion,
+                subject,
+                agent_id,
+                discovery_timeout,
+            )
             .await?;
         let session = client.open_session("tessera").await?;
         let result = client.list_tools(&session).await;
@@ -508,7 +531,7 @@ impl McpHandle {
             tool_timeouts_ms: Vec::new(),
             timeout_default_ms: None,
         };
-        match self.list_live(&server, None, None).await {
+        match self.list_live(&server, None, None, None).await {
             Ok((tools, _)) => Some(server.with_tools(tools)),
             Err(err) => {
                 warn_server_unreachable(&server, &err);
@@ -524,6 +547,7 @@ impl McpHandle {
         server: &StaticServer,
         actor_assertion: Option<&str>,
         subject: Option<&str>,
+        agent_id: Option<&str>,
         timeout_policy: McpToolTimeoutPolicy,
     ) -> Result<McpClient, McpError> {
         let timeout = std::time::Duration::from_millis(timeout_policy.timeout_ms);
@@ -555,6 +579,7 @@ impl McpHandle {
                     url: &server.url,
                     auth,
                     subject,
+                    agent_id,
                     actor_server: server.actor,
                 },
                 &self.tokens,
@@ -657,7 +682,7 @@ impl McpHandle {
         );
         let outcome = async {
             let client = self
-                .client_for(server, assertion, None, discovery_timeout)
+                .client_for(server, assertion, None, None, discovery_timeout)
                 .await?;
             let session = client.open_session("tessera-probe").await?;
             let result = client.list_tools(&session).await;
@@ -758,7 +783,11 @@ impl McpHandle {
             );
         }
         let mut registry = self
-            .refresh_with_subject(actor_assertion.as_deref(), Some(envelope.agent_id()))
+            .refresh_with_identity(
+                actor_assertion.as_deref(),
+                Some(envelope.agent_id()),
+                envelope.bot_id(),
+            )
             .await;
         registry.sort_by(|a, b| a.id.cmp(&b.id));
         let configured: HashSet<&str> = self.config.servers.iter().map(|s| s.id.as_str()).collect();
@@ -932,6 +961,15 @@ impl McpHandle {
                     } else {
                         None
                     },
+                    delegated_agent_id: if server
+                        .auth
+                        .as_ref()
+                        .is_some_and(|auth| auth.delegate_subject)
+                    {
+                        envelope.bot_id().map(str::to_owned)
+                    } else {
+                        None
+                    },
                 });
             }
         }
@@ -1003,6 +1041,7 @@ impl McpHandle {
                 .evict(&TokenCacheKey {
                     server_id: bound.server_id.clone(),
                     subject: bound.delegated_subject.clone(),
+                    agent_id: bound.delegated_agent_id.clone(),
                 })
                 .await;
             let retried = self
@@ -1204,6 +1243,7 @@ impl McpHandle {
                     server,
                     bound.actor_assertion.as_deref(),
                     bound.delegated_subject.as_deref(),
+                    bound.delegated_agent_id.as_deref(),
                     policy,
                 )
                 .await?;

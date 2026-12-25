@@ -109,6 +109,7 @@ struct CachedToken {
 pub struct TokenCacheKey {
     pub server_id: String,
     pub subject: Option<String>,
+    pub agent_id: Option<String>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -156,6 +157,7 @@ pub struct AuthServer<'a> {
     pub url: &'a str,
     pub auth: &'a ResolvedAuth,
     pub subject: Option<&'a str>,
+    pub agent_id: Option<&'a str>,
     pub actor_server: bool,
 }
 
@@ -169,19 +171,29 @@ pub async fn bearer_for(
     timeout: Duration,
     authenticate: &(impl Fn() -> reqwest::RequestBuilder + Send + Sync),
 ) -> Result<Option<String>, McpError> {
-    let cache_key = TokenCacheKey {
-        server_id: server.id.to_owned(),
-        subject: if server.auth.delegate_subject {
-            let subject = server
-                .subject
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    McpError::auth(AuthStage::Token, "delegated mcp server requires a subject")
-                })?;
-            Some(subject.to_owned())
-        } else {
-            None
-        },
+    let cache_key = if server.auth.delegate_subject {
+        let subject = server
+            .subject
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                McpError::auth(AuthStage::Token, "delegated mcp server requires a subject")
+            })?;
+        let agent_id = server
+            .agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        TokenCacheKey {
+            server_id: server.id.to_owned(),
+            subject: Some(subject.to_owned()),
+            agent_id,
+        }
+    } else {
+        TokenCacheKey {
+            server_id: server.id.to_owned(),
+            subject: None,
+            agent_id: None,
+        }
     };
     if let Some(token) = cache.get(&cache_key).await {
         return Ok(Some(token));
@@ -227,6 +239,7 @@ pub async fn bearer_for(
                     &assertion,
                     server.url,
                     subject,
+                    cache_key.agent_id.as_deref(),
                     server.auth.scope.as_deref(),
                     timeout,
                 )
@@ -492,6 +505,7 @@ async fn token_exchange_credentials(
     assertion: &str,
     resource: &str,
     subject: &str,
+    agent_id: Option<&str>,
     scope: Option<&str>,
     timeout: Duration,
 ) -> Result<Token, McpError> {
@@ -517,6 +531,15 @@ async fn token_exchange_credentials(
         ("subject_token", subject),
     ]
     .into_iter()
+    .chain(agent_id.into_iter().flat_map(|id| {
+        [
+            (
+                "actor_token_type",
+                "urn:tessera:params:oauth:token-type:agent-id",
+            ),
+            ("actor_token", id),
+        ]
+    }))
     .chain(scope.map(|scope| ("scope", scope)))
     .map(|(key, value)| format!("{key}={}", percent_encode(value)))
     .collect::<Vec<_>>()
@@ -949,27 +972,67 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn token_cache_isolates_subjects_per_server() {
+    async fn token_cache_isolates_subjects_and_agents_per_server() {
         let cache = TokenCache::new();
-        let alice = TokenCacheKey {
+        let alice_alpha = TokenCacheKey {
             server_id: "internal".into(),
             subject: Some("user-alice".into()),
+            agent_id: Some("bot-alpha".into()),
+        };
+        let alice_beta = TokenCacheKey {
+            server_id: "internal".into(),
+            subject: Some("user-alice".into()),
+            agent_id: Some("bot-beta".into()),
+        };
+        let alice_none = TokenCacheKey {
+            server_id: "internal".into(),
+            subject: Some("user-alice".into()),
+            agent_id: None,
         };
         let bob = TokenCacheKey {
             server_id: "internal".into(),
             subject: Some("user-bob".into()),
+            agent_id: None,
         };
         let machine = TokenCacheKey {
             server_id: "internal".into(),
             subject: None,
+            agent_id: None,
         };
-        cache.put(alice.clone(), "tok-alice".into(), 120).await;
+        cache
+            .put(alice_alpha.clone(), "tok-alice-alpha".into(), 120)
+            .await;
+        cache
+            .put(alice_beta.clone(), "tok-alice-beta".into(), 120)
+            .await;
+        cache
+            .put(alice_none.clone(), "tok-alice-none".into(), 120)
+            .await;
         cache.put(bob.clone(), "tok-bob".into(), 120).await;
-        assert_eq!(cache.get(&alice).await.as_deref(), Some("tok-alice"));
+        assert_eq!(
+            cache.get(&alice_alpha).await.as_deref(),
+            Some("tok-alice-alpha")
+        );
+        assert_eq!(
+            cache.get(&alice_beta).await.as_deref(),
+            Some("tok-alice-beta")
+        );
+        assert_eq!(
+            cache.get(&alice_none).await.as_deref(),
+            Some("tok-alice-none")
+        );
         assert_eq!(cache.get(&bob).await.as_deref(), Some("tok-bob"));
         assert_eq!(cache.get(&machine).await, None);
-        cache.evict(&alice).await;
-        assert_eq!(cache.get(&alice).await, None);
+        cache.evict(&alice_alpha).await;
+        assert_eq!(cache.get(&alice_alpha).await, None);
+        assert_eq!(
+            cache.get(&alice_beta).await.as_deref(),
+            Some("tok-alice-beta")
+        );
+        assert_eq!(
+            cache.get(&alice_none).await.as_deref(),
+            Some("tok-alice-none")
+        );
         assert_eq!(cache.get(&bob).await.as_deref(), Some("tok-bob"));
     }
 }
