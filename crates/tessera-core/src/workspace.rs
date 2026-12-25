@@ -56,16 +56,6 @@ mod opt_route_service {
     }
 }
 
-/// Reusable prompt template attached to a workspace bot.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BotSkill {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub prompt_template: String,
-}
-
 /// User-scoped bot persona and optional route override.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,7 +68,6 @@ pub struct BotRecord {
     pub service: Option<RouteService>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub skills: Vec<BotSkill>,
     pub avatar_color: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -610,20 +599,6 @@ pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
             service: None,
             model: None,
             effort: None,
-            skills: vec![
-                BotSkill {
-                    id: "skill-chief-plan".to_owned(),
-                    name: "Action Plan".to_owned(),
-                    description: "Turn an objective into owners, milestones, and risks.".to_owned(),
-                    prompt_template: "Produce a tight, prioritized action plan with owners, milestones, dependencies, and top risks for: {{topic}}".to_owned(),
-                },
-                BotSkill {
-                    id: "skill-chief-brief".to_owned(),
-                    name: "Executive Brief".to_owned(),
-                    description: "Distill a discussion into decisions and next steps.".to_owned(),
-                    prompt_template: "Summarize the current state into: 1) Key decisions, 2) Open questions, 3) Next actions with owners.".to_owned(),
-                },
-            ],
             avatar_color: "#f59e0b".to_owned(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -636,20 +611,6 @@ pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
             service: None,
             model: None,
             effort: None,
-            skills: vec![
-                BotSkill {
-                    id: "skill-researcher-compare".to_owned(),
-                    name: "Compare Options".to_owned(),
-                    description: "Build a structured tradeoff matrix across options.".to_owned(),
-                    prompt_template: "Compare the candidate options for {{topic}} across cost, complexity, reliability, and tradeoffs. Recommend one with clear rationale.".to_owned(),
-                },
-                BotSkill {
-                    id: "skill-researcher-verify".to_owned(),
-                    name: "Fact Check".to_owned(),
-                    description: "Audit assumptions and flag unverified claims.".to_owned(),
-                    prompt_template: "List every factual assumption in the prompt, mark each as verified/uncertain/unsupported, and identify what evidence would settle the uncertain items.".to_owned(),
-                },
-            ],
             avatar_color: "#10b981".to_owned(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -662,20 +623,6 @@ pub fn starter_bots(now_ms: u64) -> Vec<BotRecord> {
             service: None,
             model: None,
             effort: None,
-            skills: vec![
-                BotSkill {
-                    id: "skill-builder-spec".to_owned(),
-                    name: "Technical Spec".to_owned(),
-                    description: "Draft interfaces, invariants, and test cases.".to_owned(),
-                    prompt_template: "Write a concise implementation spec for {{feature}} covering data types, API surface, edge cases, invariants, and verification tests.".to_owned(),
-                },
-                BotSkill {
-                    id: "skill-builder-review".to_owned(),
-                    name: "Bug & Risk Review".to_owned(),
-                    description: "Spot failure modes, races, and boundary bugs.".to_owned(),
-                    prompt_template: "Review the proposed design or snippet for failure modes, concurrency races, security boundaries, and missing edge-case tests.".to_owned(),
-                },
-            ],
             avatar_color: "#6366f1".to_owned(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -696,7 +643,6 @@ mod tests {
             service: None,
             model: None,
             effort: None,
-            skills: Vec::new(),
             avatar_color: "#000000".to_owned(),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -924,10 +870,20 @@ mod tests {
         assert_eq!(json["avatarColor"], "#f59e0b");
         assert_eq!(json["service"], "isoquant");
         assert!(json.get("instructions").is_none());
-        assert!(json["skills"][0]["promptTemplate"].is_string());
+        assert!(json.get("skills").is_none());
 
-        let round_trip: BotRecord = serde_json::from_value(json).unwrap();
+        let round_trip: BotRecord = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(round_trip, chief);
+
+        let mut legacy = json;
+        legacy["skills"] = serde_json::json!([{
+            "id": "s1",
+            "name": "Legacy",
+            "description": "d",
+            "promptTemplate": "t"
+        }]);
+        let legacy_round_trip: BotRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy_round_trip, chief);
 
         let mut bad = serde_json::to_value(&chief).unwrap();
         bad["service"] = serde_json::Value::String("bogus".to_owned());
@@ -935,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn starter_bots_have_distinct_valid_handles_and_skills() {
+    fn starter_bots_have_distinct_valid_handles() {
         let bots = starter_bots(100);
         assert_eq!(bots.len(), 3);
         let mut handles = HashSet::new();
@@ -945,7 +901,6 @@ mod tests {
             assert!(!bot.role.trim().is_empty());
             assert!(handles.insert(bot.handle.clone()));
             assert!(colors.insert(bot.avatar_color.clone()));
-            assert_eq!(bot.skills.len(), 2);
             assert!(bot.service.is_none());
             assert!(bot.model.is_none());
             assert!(bot.effort.is_none());

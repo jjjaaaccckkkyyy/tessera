@@ -2,7 +2,6 @@ import { useEffect, useRef } from "react";
 import { Menu, PanelRight, Plus, Sparkles, Users } from "lucide-react";
 import type { ThreadBubble } from "../stream/reducer";
 import type { BotRecord, ThreadRecord, WorkspaceMe } from "../types/api";
-import { PASTEL_TONES } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
 import { BrandMark } from "./BrandMark";
 import { Composer } from "./Composer";
@@ -278,36 +277,6 @@ export function ThreadView({
                   Mention teammates with <strong>@handle</strong> or <strong>@everyone</strong> to start a group chat.
                 </p>
               </>
-            )}
-
-            {primaryBot && primaryBot.skills.length > 0 && (
-              <div className="grid w-full max-w-lg grid-cols-1 gap-3 sm:grid-cols-2">
-                {primaryBot.skills.map((skill, idx) => {
-                  const tone = PASTEL_TONES[idx % PASTEL_TONES.length];
-                  return (
-                    <button
-                      key={skill.id}
-                      type="button"
-                      onClick={() => onDraftChange(skill.promptTemplate)}
-                      className="pixar-card pixar-pastel-card rounded-3xl border p-4 text-left"
-                      style={{
-                        backgroundColor: tone.bg,
-                        borderColor: tone.border,
-                        color: tone.ink,
-                      }}
-                    >
-                      <div className="font-display text-[15.5px] font-semibold">
-                        {skill.name}
-                      </div>
-                      {skill.description && (
-                        <div className="mt-1 text-[13px] leading-snug" style={{ color: "var(--text-secondary)" }}>
-                          {skill.description}
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
             )}
           </div>
         ) : (
