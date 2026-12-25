@@ -105,6 +105,7 @@ fn store_req(
         statement: statement.to_owned(),
         placement,
         supersedes_predicate,
+        supersedes_fact_ids: Vec::new(),
         valid_from: None,
     }
 }
@@ -856,6 +857,7 @@ async fn agent_notepad_short_term_ttl_and_self_notes() {
                     statement: "Remember this briefly".to_owned(),
                     placement: MemoryPlacement::AgentShortTerm { ttl_seconds: 60 },
                     supersedes_predicate: false,
+                    supersedes_fact_ids: Vec::new(),
                     valid_from: Some(backdated),
                 },
             )
@@ -1258,6 +1260,273 @@ async fn user_scope_rejects_short_term_and_supersede_respects_scope_and_tier() {
             !statements.contains(&"Agent temp v1"),
             "superseded Agent temp v1 still active in {statements:?}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn store_supersedes_explicit_fact_ids_atomically_and_enforces_isolation() {
+    with_isolated_backend(|backend| async move {
+        let alice_a1 = caller("user-alice", "agent-1");
+        let alice_a2 = caller("user-alice", "agent-2");
+        let bob = caller("user-bob", "agent-1");
+
+        // 1. Subject rename scenario from trace 6b0165bee3a6f3d8d4c51f2868d470a7.
+        let t0 = chrono::Utc::now() - chrono::Duration::seconds(60);
+        let t_mid = t0 + chrono::Duration::seconds(30);
+        let jacky = backend
+            .store(
+                &alice_a1,
+                StoreRequest {
+                    subject: entity("Jacky", "person", "The user I work with."),
+                    predicate: "has-name".to_owned(),
+                    object: Some(entity("Jacky", "person", "")),
+                    statement: "The user's name is Jacky.".to_owned(),
+                    placement: MemoryPlacement::UserLongTerm,
+                    supersedes_predicate: false,
+                    supersedes_fact_ids: Vec::new(),
+                    valid_from: Some(t0),
+                },
+            )
+            .await
+            .unwrap();
+
+        let renamed = backend
+            .store(
+                &alice_a1,
+                StoreRequest {
+                    subject: entity("SpringChicken", "person", "The user I work with."),
+                    predicate: "has-name".to_owned(),
+                    object: Some(entity("SpringChicken", "person", "")),
+                    statement: "The user's name is SpringChicken.".to_owned(),
+                    placement: MemoryPlacement::UserLongTerm,
+                    supersedes_predicate: false,
+                    supersedes_fact_ids: vec![jacky.fact_id.clone()],
+                    valid_from: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.superseded_count, 1);
+
+        let now_recall = backend
+            .recall(
+                &alice_a1,
+                RecallRequest {
+                    query: Some("user's name".to_owned()),
+                    entity: None,
+                    hops: 0,
+                    as_of: None,
+                    scope: RecallScope::All,
+                    tier: RecallTier::All,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        let now_stmts: Vec<&str> = now_recall
+            .facts
+            .iter()
+            .map(|f| f.statement.as_str())
+            .collect();
+        assert_eq!(now_stmts, vec!["The user's name is SpringChicken."]);
+
+        let past_recall = backend
+            .recall(
+                &alice_a1,
+                RecallRequest {
+                    query: Some("user's name".to_owned()),
+                    entity: None,
+                    hops: 0,
+                    as_of: Some(t_mid),
+                    scope: RecallScope::All,
+                    tier: RecallTier::All,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        let past_stmts: Vec<&str> = past_recall
+            .facts
+            .iter()
+            .map(|f| f.statement.as_str())
+            .collect();
+        assert_eq!(past_stmts, vec!["The user's name is Jacky."]);
+
+        // 2. Multiple IDs + overlap with supersedes_predicate counts each distinct fact once.
+        let extra = backend
+            .store(
+                &alice_a1,
+                store_req(
+                    entity("OldAlias", "person", ""),
+                    "alias",
+                    None,
+                    "Legacy alias note",
+                    MemoryPlacement::UserLongTerm,
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        let overlap = backend
+            .store(
+                &alice_a1,
+                StoreRequest {
+                    subject: entity("SpringChicken", "person", ""),
+                    predicate: "has-name".to_owned(),
+                    object: Some(entity("SpringChicken", "person", "")),
+                    statement: "The user's name is SpringChicken v2.".to_owned(),
+                    placement: MemoryPlacement::UserLongTerm,
+                    supersedes_predicate: true,
+                    supersedes_fact_ids: vec![renamed.fact_id.clone(), extra.fact_id.clone()],
+                    valid_from: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(overlap.superseded_count, 2);
+
+        // 3. Idempotency: re-passing already invalidated IDs supersedes 0 facts.
+        let replay = backend
+            .store(
+                &alice_a1,
+                StoreRequest {
+                    subject: entity("SpringChicken", "person", ""),
+                    predicate: "note".to_owned(),
+                    object: None,
+                    statement: "Replay note".to_owned(),
+                    placement: MemoryPlacement::UserLongTerm,
+                    supersedes_predicate: false,
+                    supersedes_fact_ids: vec![jacky.fact_id.clone(), extra.fact_id.clone()],
+                    valid_from: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.superseded_count, 0);
+
+        // 4. Cross-user isolation: Bob cannot supersede Alice's active fact.
+        let bob_attempt = backend
+            .store(
+                &bob,
+                StoreRequest {
+                    subject: entity("Bob", "person", ""),
+                    predicate: "note".to_owned(),
+                    object: None,
+                    statement: "Bob note".to_owned(),
+                    placement: MemoryPlacement::UserLongTerm,
+                    supersedes_predicate: false,
+                    supersedes_fact_ids: vec![overlap.fact_id.clone()],
+                    valid_from: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_attempt.superseded_count, 0);
+
+        // 5. Cross-agent isolation: agent-2 cannot supersede agent-1's private fact,
+        //    but can supersede Alice's shared user-scoped fact.
+        let a1_private = backend
+            .store(
+                &alice_a1,
+                store_req(
+                    entity("Private", "note", ""),
+                    "note",
+                    None,
+                    "Agent 1 secret",
+                    MemoryPlacement::AgentLongTerm,
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        let a2_on_private = backend
+            .store(
+                &alice_a2,
+                StoreRequest {
+                    subject: entity("Agent2", "note", ""),
+                    predicate: "note".to_owned(),
+                    object: None,
+                    statement: "Agent 2 attempt".to_owned(),
+                    placement: MemoryPlacement::AgentLongTerm,
+                    supersedes_predicate: false,
+                    supersedes_fact_ids: vec![a1_private.fact_id.clone()],
+                    valid_from: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(a2_on_private.superseded_count, 0);
+
+        let a1_check = backend
+            .recall(
+                &alice_a1,
+                RecallRequest {
+                    query: Some("Agent 1 secret".to_owned()),
+                    entity: None,
+                    hops: 0,
+                    as_of: None,
+                    scope: RecallScope::Agent,
+                    tier: RecallTier::LongTerm,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(a1_check.facts.len(), 1);
+        assert_eq!(a1_check.facts[0].fact_id, a1_private.fact_id);
+
+        let a2_on_shared = backend
+            .store(
+                &alice_a2,
+                StoreRequest {
+                    subject: entity("SpringChicken", "person", ""),
+                    predicate: "display-name".to_owned(),
+                    object: None,
+                    statement: "Updated by agent 2".to_owned(),
+                    placement: MemoryPlacement::UserLongTerm,
+                    supersedes_predicate: false,
+                    supersedes_fact_ids: vec![overlap.fact_id.clone()],
+                    valid_from: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(a2_on_shared.superseded_count, 1);
+
+        // 6. Malformed fact_id fails before storing the new fact.
+        let malformed = backend
+            .store(
+                &alice_a1,
+                StoreRequest {
+                    subject: entity("BadFact", "note", ""),
+                    predicate: "note".to_owned(),
+                    object: None,
+                    statement: "Should never persist".to_owned(),
+                    placement: MemoryPlacement::UserLongTerm,
+                    supersedes_predicate: false,
+                    supersedes_fact_ids: vec!["not-a-record-id".to_owned()],
+                    valid_from: None,
+                },
+            )
+            .await;
+        assert!(malformed.is_err());
+        let bad_recall = backend
+            .recall(
+                &alice_a1,
+                RecallRequest {
+                    query: Some("Should never persist".to_owned()),
+                    entity: None,
+                    hops: 0,
+                    as_of: None,
+                    scope: RecallScope::All,
+                    tier: RecallTier::All,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(bad_recall.facts.is_empty());
     })
     .await;
 }
