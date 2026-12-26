@@ -27,6 +27,7 @@ fn empty_registry_by_default() {
     let config = run_config(&[]).unwrap();
     assert!(config.mcp.servers.is_empty());
     assert!(config.mcp.envelope_servers);
+    assert!(config.mcp.tool_catalog_cache_enabled);
     assert_eq!(config.mcp.tool_cache_ttl_ms, 21_600_000);
     assert_eq!(config.mcp.tool_timeout_ms, 30_000);
     assert_eq!(config.mcp.tool_result_max_bytes, 262_144);
@@ -41,6 +42,21 @@ fn explicit_catalog_ttl_is_honored_with_a_floor() {
     assert_eq!(config.mcp.tool_cache_ttl_ms, 60_000);
     let err = run_config(&["--mcp-tool-catalog-ttl-ms", "999"]).unwrap_err();
     assert!(err.contains("at least 1000"), "unexpected error: {err}");
+}
+
+#[test]
+fn catalog_cache_toggle_defaults_on_parses_on_off_and_rejects_invalid() {
+    let config = run_config(&[]).unwrap();
+    assert!(config.mcp.tool_catalog_cache_enabled);
+    let config = run_config(&["--mcp-tool-catalog-cache-enabled", "off"]).unwrap();
+    assert!(!config.mcp.tool_catalog_cache_enabled);
+    let config = run_config(&["--mcp-tool-catalog-cache-enabled", "on"]).unwrap();
+    assert!(config.mcp.tool_catalog_cache_enabled);
+    let err = run_config(&["--mcp-tool-catalog-cache-enabled", "invalid"]).unwrap_err();
+    assert!(
+        err.contains("MCP_TOOL_CATALOG_CACHE_ENABLED"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
