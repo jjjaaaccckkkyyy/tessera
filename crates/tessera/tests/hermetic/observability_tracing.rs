@@ -1190,7 +1190,7 @@ fn masking_processor_masks_ambient_inside_wrapped_messages_without_touching_tool
 }
 
 #[test]
-fn masking_processor_quotes_ambient_even_when_mask_off_without_touching_hints_or_tools() {
+fn masking_processor_quotes_all_system_reminders_even_when_mask_off_without_touching_tools() {
     let exporter = MemoryExporter::default();
     let tracer = Tracer::with_exporter(exporter.clone(), false, None);
     let attempt = tracer.begin_attempt(&start("agent-quote-off"));
@@ -1209,9 +1209,11 @@ fn masking_processor_quotes_ambient_even_when_mask_off_without_touching_hints_or
                     "type": "text",
                     "text": "<system-reminder type=\"ambient\">Current time (UTC): 2026-12-24T15:29Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR).</system-reminder>"
                 },
+                { "type": "text", "text": "find news" },
                 { "type": "text", "text": hint }
             ]
-        }
+        },
+        { "role": "user", "content": hint }
     ])
     .to_string();
     let generation = attempt.start_generation(
@@ -1236,15 +1238,212 @@ fn masking_processor_quotes_ambient_even_when_mask_off_without_touching_hints_or
         ambient_text,
         "> Current time (UTC): 2026-12-24T15:29Z. The human is in Paris (timezone: Europe/Paris; locale: fr-FR).\n\n"
     );
-    assert!(!ambient_text.contains("<system-reminder"));
     assert_eq!(
         input_json["messages"][0]["content"][1]["text"],
-        json!(hint),
-        "runtime-turn-hint must remain untouched"
+        json!("find news")
+    );
+    let trailing_hint = input_json["messages"][0]["content"][2]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(trailing_hint, "\n\n> Completed tool turns: 1.");
+    let standalone_hint = input_json["messages"][1]["content"].as_str().unwrap();
+    assert_eq!(standalone_hint, "> Completed tool turns: 1.");
+    let serialized_messages = serde_json::to_string(&input_json["messages"]).unwrap();
+    assert!(
+        !serialized_messages.contains("<system-reminder"),
+        "traced messages must not retain raw <system-reminder> tags: {serialized_messages}"
     );
     assert_eq!(
         input_json["tools"][0]["function"]["description"],
         json!(tool.description),
         "tools description must remain untouched"
+    );
+}
+
+#[test]
+fn thread_session_id_is_exported_without_user_prefix() {
+    use tessera::generation::ToolCallReport;
+
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), false, None);
+    let mut attempt_start = start("user-uuid-1");
+    attempt_start.session_id = "thr-e8b494de39144ace90df0704f19e5992";
+    let attempt = tracer.begin_attempt(&attempt_start);
+
+    let generation = attempt.start_generation("operator/default", "[]", &[]);
+    generation.finish_success("ok", Some(5), Some(3), GenerationAttribution::default());
+
+    let call = ToolCallReport {
+        tool: "memory_recall".into(),
+        call_id: Some("call-1".into()),
+        ok: true,
+        error: None,
+        latency_ms: 5,
+        started_at_ms: Some(1_700_000_000_000),
+        ended_at_ms: Some(1_700_000_000_005),
+        result_count: 1,
+        provider: None,
+        tier: None,
+        served_mode: None,
+        fetch: None,
+        input: Some(r#"{"query":"hi"}"#.into()),
+        shrink: None,
+        ask: None,
+        output: "{}".into(),
+        round_index: 0,
+    };
+    let round = attempt.start_tool_round();
+    attempt.record_tool_observation(&call, Some(&round));
+    round.end();
+    attempt.settle(delivered("ok"));
+    tracer.flush();
+
+    let expected = Some(Attr::String("thr-e8b494de39144ace90df0704f19e5992".into()));
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(attr(&roots[0], "session.id"), expected);
+    assert_eq!(
+        attr(&roots[0], "user.id"),
+        Some(Attr::String("user-uuid-1".into()))
+    );
+
+    let gens = exporter.roots(tessera::observability::INFERENCE_SPAN_NAME);
+    assert_eq!(gens.len(), 1);
+    assert_eq!(attr(&gens[0], "session.id"), expected);
+
+    let tools = exporter.roots(tessera::observability::TOOL_SPAN_NAME);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(attr(&tools[0], "session.id"), expected);
+}
+
+#[test]
+fn trace_id_matches_uuid_generation_id_and_groups_retries() {
+    use opentelemetry::trace::TraceId;
+    use tessera::generation::ToolCallReport;
+    use tessera::observability::{
+        CompactionOutcome, CompactionTraceContext, CompactionWrite, trace_id_for_generation,
+    };
+
+    let exporter = MemoryExporter::default();
+    let tracer = Tracer::with_exporter(exporter.clone(), false, None);
+
+    // 1. 32-hex generation_id maps directly to trace_id across root, inference, tool, and compaction.
+    let mut s_hex = start("user-1");
+    s_hex.generation_id = "2519893b4633499d8ef8e3edbffc6fdd";
+    let attempt_hex = tracer.begin_attempt(&s_hex);
+    let gen_hex = attempt_hex.start_generation("operator/default", "[]", &[]);
+    gen_hex.finish_success("ok", Some(1), Some(1), GenerationAttribution::default());
+    let call = ToolCallReport {
+        tool: "memory_recall".into(),
+        call_id: Some("call-hex".into()),
+        ok: true,
+        error: None,
+        latency_ms: 2,
+        started_at_ms: Some(1_700_000_000_000),
+        ended_at_ms: Some(1_700_000_000_002),
+        result_count: 1,
+        provider: None,
+        tier: None,
+        served_mode: None,
+        fetch: None,
+        input: Some("{}".into()),
+        shrink: None,
+        ask: None,
+        output: "{}".into(),
+        round_index: 0,
+    };
+    let round = attempt_hex.start_tool_round();
+    attempt_hex.record_tool_observation(&call, Some(&round));
+    round.end();
+    let sc_hex = attempt_hex.span_context().expect("span context");
+    attempt_hex.settle(delivered("ok"));
+    tracer.write_compaction(CompactionWrite {
+        parent: Some(&sc_hex),
+        trace_context: None,
+        outcome: CompactionOutcome::Skipped,
+        model: None,
+        prompt: None,
+        usage: None,
+        provider_generation_id: None,
+        gate: Some("under-cap"),
+        input: None,
+        output: None,
+    });
+
+    // 2. Hyphenated UUID generation_id yields the same 32-hex trace_id.
+    let mut s_hyph = start("user-1");
+    s_hyph.generation_id = "2519893b-4633-499d-8ef8-e3edbffc6fdd";
+    let attempt_hyph = tracer.begin_attempt(&s_hyph);
+    attempt_hyph.settle(delivered("ok"));
+
+    // 3. Non-UUID custom generation_id hashes deterministically and groups retries.
+    let mut s_retry1 = start("user-1");
+    s_retry1.generation_id = "custom-job-42";
+    s_retry1.attempt = 1;
+    let a1 = tracer.begin_attempt(&s_retry1);
+    a1.settle(delivered("first"));
+    let mut s_retry2 = start("user-1");
+    s_retry2.generation_id = "custom-job-42";
+    s_retry2.attempt = 2;
+    let a2 = tracer.begin_attempt(&s_retry2);
+    a2.settle(delivered("second"));
+
+    // 4. Parentless compaction uses trace_context.generation_id.
+    tracer.write_compaction(CompactionWrite {
+        parent: None,
+        trace_context: Some(CompactionTraceContext {
+            user_id: "user-1".into(),
+            interface_id: "web".into(),
+            generation_id: "2519893b4633499d8ef8e3edbffc6fdd".into(),
+        }),
+        outcome: CompactionOutcome::Skipped,
+        model: None,
+        prompt: None,
+        usage: None,
+        provider_generation_id: None,
+        gate: Some("under-cap"),
+        input: None,
+        output: None,
+    });
+    tracer.flush();
+
+    let expected_hex = "2519893b4633499d8ef8e3edbffc6fdd";
+    let roots = exporter.roots("tessera.generation");
+    assert_eq!(roots.len(), 4);
+    assert_eq!(roots[0].span_context.trace_id().to_string(), expected_hex);
+    assert_eq!(
+        roots[0].parent_span_id,
+        opentelemetry::trace::SpanId::INVALID
+    );
+    assert_eq!(roots[1].span_context.trace_id().to_string(), expected_hex);
+
+    let custom_tid = trace_id_for_generation("custom-job-42");
+    assert_ne!(custom_tid, TraceId::INVALID);
+    assert_eq!(roots[2].span_context.trace_id(), custom_tid);
+    assert_eq!(roots[3].span_context.trace_id(), custom_tid);
+
+    let gens = exporter.roots(tessera::observability::INFERENCE_SPAN_NAME);
+    assert_eq!(gens.len(), 1);
+    assert_eq!(gens[0].span_context.trace_id().to_string(), expected_hex);
+
+    let tools = exporter.roots(tessera::observability::TOOL_SPAN_NAME);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].span_context.trace_id().to_string(), expected_hex);
+
+    let compactions = exporter.roots(tessera::observability::COMPACTION_SPAN_NAME);
+    assert_eq!(compactions.len(), 2);
+    assert_eq!(
+        compactions[0].span_context.trace_id().to_string(),
+        expected_hex
+    );
+    assert_eq!(
+        compactions[1].span_context.trace_id().to_string(),
+        expected_hex
+    );
+
+    // 5. Nil UUID produces a valid non-zero TraceId.
+    assert_ne!(
+        trace_id_for_generation("00000000-0000-0000-0000-000000000000"),
+        TraceId::INVALID
     );
 }

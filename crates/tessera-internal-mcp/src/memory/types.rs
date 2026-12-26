@@ -19,6 +19,7 @@ pub const DEFAULT_LIMIT: usize = 10;
 pub const DEFAULT_SHORT_TERM_TTL_SECONDS: u64 = 86_400; // 24h
 pub const MIN_SHORT_TERM_TTL_SECONDS: u64 = 60; // 1m
 pub const MAX_SHORT_TERM_TTL_SECONDS: u64 = 2_592_000; // 30d
+pub const MAX_SUPERSEDES_FACT_IDS: usize = 32;
 
 /// Identity fields ignored at the boundary so caller identity comes solely from `InternalCaller`.
 const SPOOFED_IDENTITY_KEYS: &[&str] = &["user_id", "sub", "agent_id", "client_id"];
@@ -167,6 +168,7 @@ pub struct StoreRequest {
     pub statement: String,
     pub placement: MemoryPlacement,
     pub supersedes_predicate: bool,
+    pub supersedes_fact_ids: Vec<String>,
     pub valid_from: Option<DateTime<Utc>>,
 }
 
@@ -254,6 +256,7 @@ impl StoreRequest {
                 "tier",
                 "ttl_seconds",
                 "supersedes_predicate",
+                "supersedes_fact_ids",
                 "valid_from",
             ],
             true,
@@ -356,6 +359,45 @@ impl StoreRequest {
             })?,
         };
 
+        let supersedes_fact_ids = match obj.get("supersedes_fact_ids") {
+            None => Vec::new(),
+            Some(v) => {
+                let arr = v.as_array().ok_or_else(|| {
+                    MemoryError::InvalidInput(
+                        "supersedes_fact_ids must be an array of fact_id strings".to_owned(),
+                    )
+                })?;
+                if arr.len() > MAX_SUPERSEDES_FACT_IDS {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "supersedes_fact_ids exceeds maximum of {MAX_SUPERSEDES_FACT_IDS} ids"
+                    )));
+                }
+                let mut ids = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item.as_str().ok_or_else(|| {
+                        MemoryError::InvalidInput(
+                            "supersedes_fact_ids entries must be non-empty strings".to_owned(),
+                        )
+                    })?;
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return Err(MemoryError::InvalidInput(
+                            "supersedes_fact_ids entries must be non-empty strings".to_owned(),
+                        ));
+                    }
+                    if trimmed.len() > MAX_STATEMENT_BYTES {
+                        return Err(MemoryError::InvalidInput(format!(
+                            "supersedes_fact_ids entry exceeds maximum length of {MAX_STATEMENT_BYTES} bytes"
+                        )));
+                    }
+                    if !ids.iter().any(|existing: &String| existing == trimmed) {
+                        ids.push(trimmed.to_owned());
+                    }
+                }
+                ids
+            }
+        };
+
         let valid_from = parse_optional_rfc3339(obj, "valid_from")?;
 
         Ok(Self {
@@ -365,6 +407,7 @@ impl StoreRequest {
             statement,
             placement,
             supersedes_predicate,
+            supersedes_fact_ids,
             valid_from,
         })
     }
@@ -551,7 +594,7 @@ pub fn memory_tool_schemas() -> Vec<Value> {
     vec![
         json!({
             "name": "memory_store",
-            "description": "Atomically upsert subject (and optional object) entities and record a bi-temporal fact edge scoped to the verified caller. When object is omitted, stores a self-edge note on subject with predicate defaulting to 'note'.",
+            "description": "Atomically upsert subject (and optional object) entities and record a bi-temporal fact edge scoped to the verified caller. For facts about the user (such as name, preferences, location, or work), always use the stable canonical subject {\"name\": \"user\", \"kind\": \"person\"} so single-valued updates (for example user -> has-name -> NewName with supersedes_predicate=true) replace prior values in one call without creating duplicate person entities. When object is omitted, stores a self-edge note on subject with predicate defaulting to 'note'.",
             "inputSchema": {
                 "type": "object",
                 "required": ["subject", "statement"],
@@ -591,7 +634,17 @@ pub fn memory_tool_schemas() -> Vec<Value> {
                     "supersedes_predicate": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, soft-invalidates existing active facts with the same subject, predicate, scope, and tier."
+                        "description": "When true, soft-invalidates existing active facts with the same subject, predicate, scope, and tier. Prefer this for single-valued updates on a stable subject (such as user -> has-name -> NewName). Use supersedes_fact_ids when replacing legacy facts whose subject or predicate changed."
+                    },
+                    "supersedes_fact_ids": {
+                        "type": "array",
+                        "maxItems": MAX_SUPERSEDES_FACT_IDS,
+                        "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_STATEMENT_BYTES
+                        },
+                        "description": "Optional list of prior fact_id values (from memory_recall) to atomically soft-invalidate in the same transaction, even when subject or predicate changed."
                     },
                     "valid_from": {
                         "type": "string",
@@ -618,7 +671,7 @@ pub fn memory_tool_schemas() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_ENTITY_SLUG_BYTES,
-                        "description": "Entity name or slug to seed graph traversal."
+                        "description": "Entity name or slug to seed graph traversal (use 'user' for facts about the human)."
                     },
                     "hops": {
                         "type": "integer",
@@ -955,6 +1008,11 @@ mod tests {
         at_max["statement"] = json!("t".repeat(MAX_STATEMENT_BYTES));
         at_max["valid_from"] = json!("2026-01-02T03:04:05Z");
         at_max["supersedes_predicate"] = json!(true);
+        at_max["supersedes_fact_ids"] = json!(
+            (0..MAX_SUPERSEDES_FACT_IDS)
+                .map(|i| format!("fact:id{i}"))
+                .collect::<Vec<_>>()
+        );
         at_max["scope"] = json!("agent");
         at_max["tier"] = json!("short_term");
         at_max["ttl_seconds"] = json!(MAX_SHORT_TERM_TTL_SECONDS);
@@ -972,7 +1030,15 @@ mod tests {
             }
         );
         assert!(parsed.supersedes_predicate);
+        assert_eq!(parsed.supersedes_fact_ids.len(), MAX_SUPERSEDES_FACT_IDS);
         assert!(parsed.valid_from.is_some());
+
+        let mut deduped = valid_store_json();
+        deduped["supersedes_fact_ids"] = json!(["  fact:a ", "fact:b", "fact:a", " fact:c"]);
+        assert_eq!(
+            StoreRequest::parse(&deduped).unwrap().supersedes_fact_ids,
+            vec!["fact:a", "fact:b", "fact:c"]
+        );
 
         // Agent short-term defaults ttl_seconds to DEFAULT_SHORT_TERM_TTL_SECONDS.
         let mut default_ttl = valid_store_json();
@@ -1138,6 +1204,35 @@ mod tests {
                 v["supersedes_predicate"] = json!("yes");
                 v
             }),
+            ("supersedes_fact_ids non-array", {
+                let mut v = valid_store_json();
+                v["supersedes_fact_ids"] = json!("fact:abc");
+                v
+            }),
+            ("supersedes_fact_ids non-string entry", {
+                let mut v = valid_store_json();
+                v["supersedes_fact_ids"] = json!([123]);
+                v
+            }),
+            ("supersedes_fact_ids empty entry", {
+                let mut v = valid_store_json();
+                v["supersedes_fact_ids"] = json!(["   "]);
+                v
+            }),
+            ("supersedes_fact_ids exceeds max items", {
+                let mut v = valid_store_json();
+                v["supersedes_fact_ids"] = json!(
+                    (0..=MAX_SUPERSEDES_FACT_IDS)
+                        .map(|i| format!("fact:id{i}"))
+                        .collect::<Vec<_>>()
+                );
+                v
+            }),
+            ("supersedes_fact_ids entry exceeds max bytes", {
+                let mut v = valid_store_json();
+                v["supersedes_fact_ids"] = json!(["f".repeat(MAX_STATEMENT_BYTES + 1)]);
+                v
+            }),
             ("empty statement", {
                 let mut v = valid_store_json();
                 v["statement"] = json!("   ");
@@ -1171,6 +1266,7 @@ mod tests {
         assert_eq!(norm.object.as_ref().unwrap().summary, "");
         assert_eq!(norm.placement, MemoryPlacement::UserLongTerm);
         assert!(!norm.supersedes_predicate);
+        assert!(norm.supersedes_fact_ids.is_empty());
         assert!(norm.valid_from.is_none());
     }
 
@@ -1388,8 +1484,25 @@ mod tests {
             MAX_SHORT_TERM_TTL_SECONDS
         );
         assert!(store_props["ttl_seconds"].get("default").is_none());
+        assert_eq!(store_props["supersedes_fact_ids"]["type"], "array");
+        assert_eq!(
+            store_props["supersedes_fact_ids"]["maxItems"],
+            MAX_SUPERSEDES_FACT_IDS
+        );
+        assert!(
+            schemas[0]["description"]
+                .as_str()
+                .unwrap()
+                .contains(r#""name": "user""#)
+        );
 
         let recall_props = &schemas[1]["inputSchema"]["properties"];
+        assert!(
+            recall_props["entity"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("'user'")
+        );
         assert_eq!(recall_props["hops"]["maximum"], MAX_HOPS);
         assert_eq!(recall_props["limit"]["minimum"], MIN_LIMIT);
         assert_eq!(recall_props["limit"]["maximum"], MAX_LIMIT);

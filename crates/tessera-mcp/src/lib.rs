@@ -173,9 +173,11 @@ pub struct McpConfig {
     pub servers: Vec<McpServerEntry>,
     /// Kill-switch for per-push inline servers; the registry is unaffected.
     pub envelope_servers: bool,
-    /// Fixed catalog lifetime; always applied, matching the reference
-    /// 21.6M default. Server hints never extend or shorten it.
+    /// Operator maximum catalog lifetime; server `ttlMs` hints may shorten
+    /// but never extend it.
     pub tool_cache_ttl_ms: u64,
+    /// Whether to read and write the shared Redis tool catalog cache.
+    pub tool_catalog_cache_enabled: bool,
     /// Per-MCP-call bound; expiry becomes an error observation.
     pub tool_timeout_ms: u64,
     /// Per-call result cap; over it an error observation names the cap.
@@ -206,6 +208,7 @@ impl Default for McpConfig {
             servers: Vec::new(),
             envelope_servers: true,
             tool_cache_ttl_ms: DEFAULT_TOOL_CACHE_TTL_MS,
+            tool_catalog_cache_enabled: true,
             tool_timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
             tool_result_max_bytes: DEFAULT_TOOL_RESULT_MAX_BYTES,
             tool_definition_max_bytes: DEFAULT_TOOL_DEFINITION_MAX_BYTES,

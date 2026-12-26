@@ -90,7 +90,13 @@ fn prepare_envelope_stamps_identity_and_defaults_strictly() {
     assert!(env.json().get("messageId").is_none());
     assert!(env.json().get("messageText").is_none());
 
-    // Generated generationId is a valid UUID v4.
+    // Generated generationId is a lowercase 32-hex UUID v4.
+    assert_eq!(env.generation_id().len(), 32);
+    assert!(
+        env.generation_id()
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
     let parsed = uuid::Uuid::parse_str(env.generation_id()).expect("uuid parses");
     assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
 }

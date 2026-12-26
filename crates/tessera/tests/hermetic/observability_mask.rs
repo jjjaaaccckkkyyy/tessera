@@ -10,8 +10,8 @@
 use opentelemetry::Value as Attr;
 use serde_json::json;
 use tessera::observability::{
-    mask_ambient_block_text, mask_attribute_value, quote_ambient_attribute,
-    quote_ambient_block_text,
+    mask_ambient_block_text, mask_attribute_value, quote_system_reminder_attribute,
+    quote_system_reminder_text,
 };
 
 fn masked(input: &str) -> String {
@@ -224,45 +224,76 @@ fn mask_takes_a_bare_text_lane_through_the_block_grammar() {
 }
 
 #[test]
-fn quote_formats_ambient_blocks_and_leaves_other_text_verbatim() {
+fn quote_formats_all_system_reminder_blocks_and_leaves_other_text_verbatim() {
     assert_eq!(
-        quote_ambient_block_text(
+        quote_system_reminder_text(
             r#"<system-reminder type="ambient">Current time (UTC): 2026-12-24T15:29Z.</system-reminder>"#
         ),
         "> Current time (UTC): 2026-12-24T15:29Z."
     );
     assert_eq!(
-        quote_ambient_block_text(
+        quote_system_reminder_text(
             "<system-reminder type=\"ambient\">Line one\n\nLine two</system-reminder>"
         ),
         "> Line one\n>\n> Line two"
     );
-    let hint =
-        r#"<system-reminder type="runtime-turn-hint">Completed tool turns: 1.</system-reminder>"#;
-    assert_eq!(quote_ambient_block_text(hint), hint);
+    assert_eq!(
+        quote_system_reminder_text(
+            r#"<system-reminder type="runtime-turn-hint">Completed tool turns: 1.</system-reminder>"#
+        ),
+        "> Completed tool turns: 1."
+    );
+    assert_eq!(
+        quote_system_reminder_text("<system-reminder>Bare reminder.</system-reminder>"),
+        "> Bare reminder."
+    );
+    assert_eq!(
+        quote_system_reminder_text(
+            r#"<system-reminder type="steering" id="1">Steer now.</system-reminder>"#
+        ),
+        "> Steer now."
+    );
+    assert_eq!(
+        quote_system_reminder_text(
+            "hello\n<system-reminder type=\"hint\">note</system-reminder>\nworld"
+        ),
+        "hello\n\n> note\n\nworld"
+    );
+    assert_eq!(
+        quote_system_reminder_text(
+            "<system-reminder type=\"a\">one</system-reminder>\n<system-reminder type=\"b\">two</system-reminder>"
+        ),
+        "> one\n\n> two"
+    );
     let unclosed = r#"<system-reminder type="ambient">Current time (UTC): 2026-12-24T15:29Z."#;
-    assert_eq!(quote_ambient_block_text(unclosed), unclosed);
-    assert_eq!(quote_ambient_block_text("plain text"), "plain text");
+    assert_eq!(quote_system_reminder_text(unclosed), unclosed);
+    let non_matching = "<system-reminders>x</system-reminders>";
+    assert_eq!(quote_system_reminder_text(non_matching), non_matching);
+    assert_eq!(quote_system_reminder_text("plain text"), "plain text");
 }
 
 #[test]
-fn quote_attribute_rewrites_nested_ambient_parts_without_touching_tools() {
+fn quote_attribute_rewrites_all_system_reminder_parts_without_touching_tools() {
     let raw = r#"<system-reminder type="ambient">Current time (UTC): 2026-12-24T15:29Z.</system-reminder>"#;
     let quoted = "> Current time (UTC): 2026-12-24T15:29Z.";
     let hint =
         r#"<system-reminder type="runtime-turn-hint">Completed tool turns: 1.</system-reminder>"#;
+    let quoted_hint = "> Completed tool turns: 1.";
     let tool_desc = format!("Tool mentions {raw}");
     let encoded = serde_json::to_string(&json!({
         "messages": [
             raw,
             {"role": "user", "content": raw},
+            {"role": "user", "content": hint},
             {"role": "user", "content": [{"type": "text", "text": raw}]},
-            {"role": "user", "content": [{"type": "text", "text": raw}, {"type": "text", "text": hint}]}
+            {"role": "user", "content": [{"type": "text", "text": raw}, {"type": "text", "text": hint}]},
+            {"role": "user", "content": [{"type": "text", "text": raw}, {"type": "text", "text": "find news"}, {"type": "text", "text": hint}]}
         ],
         "tools": [{"type": "function", "function": {"name": "demo", "description": tool_desc}}]
     }))
     .unwrap();
-    let Some(Attr::String(out)) = quote_ambient_attribute(&Attr::String(encoded.into())) else {
+    let Some(Attr::String(out)) = quote_system_reminder_attribute(&Attr::String(encoded.into()))
+    else {
         panic!("expected rewritten attribute");
     };
     let parsed: serde_json::Value = serde_json::from_str(out.as_str()).unwrap();
@@ -272,18 +303,27 @@ fn quote_attribute_rewrites_nested_ambient_parts_without_touching_tools() {
             "messages": [
                 quoted,
                 {"role": "user", "content": quoted},
+                {"role": "user", "content": quoted_hint},
                 {"role": "user", "content": [{"type": "text", "text": quoted}]},
-                {"role": "user", "content": [{"type": "text", "text": format!("{quoted}\n\n")}, {"type": "text", "text": hint}]}
+                {"role": "user", "content": [{"type": "text", "text": format!("{quoted}\n\n")}, {"type": "text", "text": quoted_hint}]},
+                {"role": "user", "content": [{"type": "text", "text": format!("{quoted}\n\n")}, {"type": "text", "text": "find news"}, {"type": "text", "text": format!("\n\n{quoted_hint}")}]}
             ],
             "tools": [{"type": "function", "function": {"name": "demo", "description": tool_desc}}]
         })
     );
+    let joined: String = parsed["messages"][5]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(joined, format!("{quoted}\n\nfind news\n\n{quoted_hint}"));
     assert_eq!(
-        quote_ambient_attribute(&Attr::String(raw.into())),
+        quote_system_reminder_attribute(&Attr::String(raw.into())),
         Some(Attr::String(quoted.into()))
     );
     assert_eq!(
-        quote_ambient_attribute(&Attr::String(r#"{"messages":["hello"]}"#.into())),
+        quote_system_reminder_attribute(&Attr::String(r#"{"messages":["hello"]}"#.into())),
         None
     );
 }

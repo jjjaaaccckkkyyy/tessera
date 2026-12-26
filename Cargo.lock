@@ -5434,6 +5434,7 @@ dependencies = [
  "opentelemetry_sdk",
  "reqwest",
  "serde_json",
+ "sha2 0.11.1",
  "tessera-core",
  "thiserror 2.0.21",
  "tokio",

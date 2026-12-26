@@ -221,6 +221,11 @@ pub fn run_dev(root: &Path, mut env_map: BTreeMap<String, String>, no_web: bool)
     );
     set_default(
         &mut env_map,
+        "MCP_TOOL_CATALOG_CACHE_ENABLED",
+        "off".to_string(),
+    );
+    set_default(
+        &mut env_map,
         "MCP_SERVER_REGISTRY_JSON",
         format!(
             r#"[{{"id":"internal","url":"{internal_mcp_resource_url}","protocolVersion":"2026-07-28","auth":{{"method":"private-key-jwt","clientId":"tessera-worker","keyEnv":"INTERNAL_MCP_CLIENT_KEY_PEM","expectedIssuer":"{oauth_issuer_url}","scope":"internal:tools","delegateSubject":true}}}}]"#

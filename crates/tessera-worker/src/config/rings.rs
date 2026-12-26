@@ -81,6 +81,10 @@ pub(super) fn parse_mcp(
         "TOOL_RESULT_SHRINK_ENABLED",
         &args.tool_result_shrink_enabled,
     )?;
+    config.tool_catalog_cache_enabled = on_off(
+        "MCP_TOOL_CATALOG_CACHE_ENABLED",
+        &args.mcp_tool_catalog_cache_enabled,
+    )?;
     config.tool_cache_ttl_ms = match args.mcp_tool_catalog_ttl_ms {
         Some(ttl) if ttl < 1_000 => {
             return Err(invalid("MCP_TOOL_CATALOG_TTL_MS must be at least 1000"));

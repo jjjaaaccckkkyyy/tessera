@@ -18,8 +18,8 @@ pub use logging::{
     init_test_logging, validate_rust_log,
 };
 pub use mask::{
-    mask_ambient_block_text, mask_attribute_value, quote_ambient_attribute,
-    quote_ambient_block_text, redact_data_url_attribute, redact_data_url_string,
+    mask_ambient_block_text, mask_attribute_value, quote_system_reminder_attribute,
+    quote_system_reminder_text, redact_data_url_attribute, redact_data_url_string,
     redact_json_data_urls,
 };
 pub use tessera_core::log_context;
@@ -29,4 +29,5 @@ pub use tracing::{
     CompactionWrite, GenerationAttribution, GenerationSpan, INFERENCE_SPAN_NAME, InferenceLeg,
     LegOutcome, MaskingProcessor, PromptProvenance, PromptSourceKind, SERVICE_NAME, SPAN_NAME,
     SettledOutcome, TOOL_ROUND_SPAN_NAME, TOOL_SPAN_NAME, TRACE_TAG, ToolRound, Tracer,
+    trace_id_for_generation,
 };

@@ -262,8 +262,10 @@ Options:
           The envelope-servers kill-switch: `off` closes the per-push inline MCP extension surface without unregistering anything (default `on`) [env: MCP_INLINE_SERVERS_ENABLED=] [default: on]
       --tool-result-shrink-enabled <TOOL_RESULT_SHRINK_ENABLED>
           Shrink over-cap MCP tool results per the registry's shrink policies (`on` by default); `off` keeps the blanket refusal [env: TOOL_RESULT_SHRINK_ENABLED=] [default: on]
+      --mcp-tool-catalog-cache-enabled <MCP_TOOL_CATALOG_CACHE_ENABLED>
+          Read and write the shared Redis MCP tool catalog cache (`on` by default); `off` ignores cached entries and runs live `tools/list` on every push [env: MCP_TOOL_CATALOG_CACHE_ENABLED=] [default: on]
       --mcp-tool-catalog-ttl-ms <MCP_TOOL_CATALOG_TTL_MS>
-          Fixed lifetime of every server's catalog entry, in ms (>= 1000; unset applies the 21.6M default). Schema freshness under operator control; server hints never apply [env: MCP_TOOL_CATALOG_TTL_MS=]
+          Operator maximum lifetime of every server's catalog entry, in ms (>= 1000; unset applies the 21.6M default). Server `ttlMs` hints may shorten this lifetime, never extend it [env: MCP_TOOL_CATALOG_TTL_MS=]
       --mcp-operation-timeout-ms <MCP_OPERATION_TIMEOUT_MS>
           Per-MCP-call bound in ms (>= 100); a wedged call becomes an Error observation at this bound [env: MCP_OPERATION_TIMEOUT_MS=] [default: 30000]
       --mcp-fallback-tool-result-max-bytes <MCP_FALLBACK_TOOL_RESULT_MAX_BYTES>

@@ -320,9 +320,14 @@ pub struct WorkerArgs {
     /// (`on` by default); `off` keeps the blanket refusal.
     #[arg(long, env = "TOOL_RESULT_SHRINK_ENABLED", default_value = "on")]
     pub tool_result_shrink_enabled: String,
-    /// Fixed lifetime of every server's catalog entry, in ms (>= 1000;
-    /// unset applies the 21.6M default). Schema freshness under operator
-    /// control; server hints never apply.
+    /// Read and write the shared Redis MCP tool catalog cache (`on` by
+    /// default); `off` ignores cached entries and runs live `tools/list` on
+    /// every push.
+    #[arg(long, env = "MCP_TOOL_CATALOG_CACHE_ENABLED", default_value = "on")]
+    pub mcp_tool_catalog_cache_enabled: String,
+    /// Operator maximum lifetime of every server's catalog entry, in ms
+    /// (>= 1000; unset applies the 21.6M default). Server `ttlMs` hints may
+    /// shorten this lifetime, never extend it.
     #[arg(long, env = "MCP_TOOL_CATALOG_TTL_MS")]
     pub mcp_tool_catalog_ttl_ms: Option<u64>,
     /// Per-MCP-call bound in ms (>= 100); a wedged call becomes an Error

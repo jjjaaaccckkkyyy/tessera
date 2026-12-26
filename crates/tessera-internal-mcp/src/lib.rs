@@ -674,7 +674,7 @@ mod tests {
                     scope,
                     tier,
                     expires_at,
-                    superseded_count: 0,
+                    superseded_count: req.supersedes_fact_ids.len(),
                 })
             })
         }
@@ -1171,5 +1171,51 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(legacy_vis_resp["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn memory_store_forwards_and_validates_supersedes_fact_ids() {
+        let (app, token) = test_app(Some(Arc::new(StubMemoryBackend::default())));
+
+        let (status, resp) = call_mcp(
+            &app,
+            &token,
+            "2026-07-28",
+            "tools/call",
+            Some("memory_store"),
+            json!({
+                "name": "memory_store",
+                "arguments": {
+                    "subject": { "name": "SpringChicken", "kind": "person" },
+                    "predicate": "has-name",
+                    "object": { "name": "SpringChicken", "kind": "person" },
+                    "statement": "User's name is SpringChicken",
+                    "supersedes_fact_ids": ["fact:old1", "fact:old1", "fact:old2"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp["result"]["isError"], false);
+        assert_eq!(resp["result"]["structuredContent"]["superseded_count"], 2);
+
+        let (status, bad_resp) = call_mcp(
+            &app,
+            &token,
+            "2026-07-28",
+            "tools/call",
+            Some("memory_store"),
+            json!({
+                "name": "memory_store",
+                "arguments": {
+                    "subject": { "name": "SpringChicken", "kind": "person" },
+                    "statement": "User's name is SpringChicken",
+                    "supersedes_fact_ids": ["   "]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bad_resp["error"]["code"], -32602);
     }
 }

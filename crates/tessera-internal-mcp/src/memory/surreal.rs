@@ -370,6 +370,14 @@ impl SurrealMemoryBackend {
         let to_agent_id = agent_entity_record_id(&caller.user_id, &caller.agent_id, &obj_slug);
         let from_ids = vec![from_user_id.clone(), from_agent_id.clone()];
 
+        let mut supersede_ids = Vec::with_capacity(req.supersedes_fact_ids.len());
+        for fid in &req.supersedes_fact_ids {
+            let rid = RecordId::parse_simple(fid).map_err(|_| {
+                MemoryError::InvalidInput(format!("invalid fact_id in supersedes_fact_ids: {fid}"))
+            })?;
+            supersede_ids.push(rid);
+        }
+
         let scope = req.placement.scope();
         let tier = req.placement.tier();
         let is_agent_scope = scope == MemoryScope::Agent;
@@ -427,16 +435,16 @@ IF $has_object AND (!$is_agent_scope OR !$to_has_user) {
             ELSE $expires_at END,
         updated_at = $now;
 };
-LET $superseded = IF $supersedes {
+LET $superseded = IF $supersedes OR array::len($supersede_ids) > 0 {
     (UPDATE fact SET invalid_at = $now
      WHERE user_id = $user_id
-       AND `in` IN $from_ids
-       AND predicate = $predicate
-       AND scope = $scope
-       AND tier = $tier
        AND invalid_at IS NONE
        AND (expires_at IS NONE OR expires_at > $now)
        AND (scope = 'user' OR agent_id = $agent_id)
+       AND (
+           ($supersedes AND `in` IN $from_ids AND predicate = $predicate AND scope = $scope AND tier = $tier)
+           OR (array::len($supersede_ids) > 0 AND id IN $supersede_ids)
+       )
      RETURN id)
 } ELSE {
     []
@@ -483,6 +491,7 @@ RETURN {
             .bind(("obj_kind", obj_kind))
             .bind(("obj_summary", obj_summary))
             .bind(("supersedes", req.supersedes_predicate))
+            .bind(("supersede_ids", supersede_ids))
             .bind(("predicate", predicate.clone()))
             .bind(("statement", req.statement))
             .bind(("valid_from", valid_from_dt))

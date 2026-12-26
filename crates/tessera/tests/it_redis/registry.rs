@@ -434,3 +434,103 @@ async fn probe_inline_runs_the_ephemeral_endpoint() {
     assert!(probe.ok, "unexpected failure: {:?}", probe.detail);
     assert_eq!(probe.tools, vec!["t0"]);
 }
+
+#[tokio::test]
+async fn catalog_cache_disabled_ignores_existing_redis_entry_and_never_writes() {
+    let redis = tessera::redis_client::connect(&redis_url())
+        .await
+        .expect("connect to test redis");
+    let prefix = format!("tessera-test-{}:", run_suffix());
+    let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (url, mock) = mock_mcp_server(lists.clone()).await;
+
+    let ctx = CatalogKeyContext {
+        url: &url,
+        protocol_version: None,
+        actor: false,
+        headers: &[],
+        auth_identity: None,
+        trusted_hosts_only: true,
+        trusted_hosts: &["127.0.0.1".into()],
+        skip_ssrf_check_for_actor: true,
+        tools_max_per_server: 32,
+        tool_definition_max_bytes: 16_384,
+        allowlist: None,
+    };
+    let catalog = Catalog::new(redis.clone(), prefix.clone(), DEFAULT_TOOL_CACHE_TTL_MS);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let stale = ListedTool {
+        name: "stale".into(),
+        description: "stale".into(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    assert!(
+        catalog
+            .put(&ctx, std::slice::from_ref(&stale), now_ms, &[])
+            .await
+    );
+
+    let config = McpConfig {
+        servers: vec![McpServerEntry {
+            id: "live".into(),
+            url: url.clone(),
+            protocol_version: None,
+            headers: Vec::new(),
+            token_env: None,
+            auth: None,
+            actor: false,
+            tools: None,
+            tool_shrink: Vec::new(),
+            shrink_default: None,
+            tool_timeouts_ms: Vec::new(),
+            timeout_default_ms: None,
+        }],
+        domain_allowlist: vec!["127.0.0.1".into()],
+        allowlist_only: true,
+        tool_catalog_cache_enabled: false,
+        ..McpConfig::default()
+    };
+    let handle = McpHandle::new(config, redis.clone(), prefix.clone());
+    let wire = serde_json::json!({
+        "v": 1, "userId": "agent-7", "interfaceId": "web", "prompt": "hi",
+        "generationId": "msg-no-catalog-cache",
+        "queuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+    });
+    let envelope = validate_envelope(
+        &wire,
+        &[InferenceRoute::openrouter(
+            "deepseek/deepseek-v4.1-flash-1017",
+        )],
+    )
+    .expect("the fixture is valid");
+
+    for _ in 0..2 {
+        let bound = handle.bind_for(&envelope).await;
+        assert!(bound.find("t0").is_some(), "must bind live tool t0");
+        assert!(
+            bound.find("stale").is_none(),
+            "must ignore stale cached tool"
+        );
+    }
+    assert_eq!(
+        lists.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "each push must call live tools/list when cache is off"
+    );
+    let cached = catalog
+        .get(&ctx, now_ms + 1_000)
+        .await
+        .expect("pre-seeded redis entry must remain untouched");
+    assert_eq!(cached.tools, vec![stale]);
+
+    let key = tessera::generation::mcp::catalog::key_for(&prefix, &ctx);
+    let _: i64 = redis::cmd("UNLINK")
+        .arg(&key)
+        .query_async(&mut redis.clone())
+        .await
+        .unwrap();
+    mock.abort();
+}

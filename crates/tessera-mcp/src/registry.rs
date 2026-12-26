@@ -197,7 +197,7 @@ impl ProbeReason {
 #[derive(Clone)]
 pub struct McpHandle {
     config: McpConfig,
-    catalog: Catalog,
+    catalog: Option<Catalog>,
     tokens: TokenCache,
     getenv: EnvReader,
     inflight: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<SharedDiscovery>>>>>,
@@ -221,9 +221,12 @@ impl McpHandle {
         getenv: EnvReader,
     ) -> Self {
         let fixed_ttl_ms = config.tool_cache_ttl_ms;
+        let catalog = config
+            .tool_catalog_cache_enabled
+            .then(|| Catalog::new(redis, prefix, fixed_ttl_ms));
         Self {
             config,
-            catalog: Catalog::new(redis, prefix, fixed_ttl_ms),
+            catalog,
             tokens: TokenCache::new(),
             getenv,
             inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -386,7 +389,9 @@ impl McpHandle {
     ) -> Result<Vec<ListedTool>, Arc<McpError>> {
         let now_ms = Self::now_ms();
         let ctx = self.catalog_context(server);
-        if let Some(entry) = self.catalog.get(&ctx, now_ms).await {
+        if let Some(catalog) = &self.catalog
+            && let Some(entry) = catalog.get(&ctx, now_ms).await
+        {
             return Ok(entry.tools);
         }
         let key = key_digest(&ctx);
@@ -459,10 +464,12 @@ impl McpHandle {
                 "mcp per-server tool cap trims the server to {order}"
             );
         }
-        if cache_hint.is_cacheable() {
+        if let Some(catalog) = &self.catalog
+            && cache_hint.is_cacheable()
+        {
             let secrets = server.secrets();
-            self.catalog
-                .put(ctx, &tools, Self::now_ms(), &secrets)
+            catalog
+                .put_with_ttl(ctx, &tools, Self::now_ms(), &secrets, cache_hint.ttl_ms)
                 .await;
         }
         Ok(tools)

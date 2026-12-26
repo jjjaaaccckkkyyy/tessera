@@ -1927,7 +1927,7 @@ async fn send_thread_message<I: Inlet>(
             ));
         }
         Some(id) => id.to_owned(),
-        None => uuid::Uuid::new_v4().to_string(),
+        None => uuid::Uuid::new_v4().simple().to_string(),
     };
     let report_plan = req.report_plan.unwrap_or(true);
     let mut dispatched = Vec::with_capacity(target_agents.len());

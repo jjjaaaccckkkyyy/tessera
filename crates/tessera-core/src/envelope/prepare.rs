@@ -76,7 +76,7 @@ pub fn prepare_envelope(
     }
 
     let generation_id = match input.generation_id {
-        None => uuid::Uuid::new_v4().to_string(),
+        None => uuid::Uuid::new_v4().simple().to_string(),
         Some(id) if !id.trim().is_empty() => id,
         Some(_) => return Err("generationId: must be a non-empty string".into()),
     };
